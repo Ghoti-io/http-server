@@ -37,6 +37,10 @@
 
 #include <ghoti.io/http-server/engine.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /**
  * @brief One protocol's half of an engine.
  *
@@ -95,5 +99,9 @@ struct GHSRV_Engine {
  * @return The table, or NULL while that protocol is not built.
  */
 const GHSRV_EngineOps * ghsrv_engine_ops_for(GHSRV_EngineKind kind);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // GHOTI_IO_GHSRV_ENGINE_INTERNAL_H

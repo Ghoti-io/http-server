@@ -1,0 +1,300 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * The shared message layer: the rules RFC 9110 gives every HTTP version,
+ * written once for both engines and both roles.
+ *
+ * The HTTP/1.1 and HTTP/2 engines call these instead of each carrying its own
+ * copy, so a rule cannot hold in one version and drift in the other. Each
+ * rule is stated for both roles, because the same rule binds a server sending
+ * a response and a client reading one: the role says which side of it the
+ * caller is on.
+ *
+ * Every entry point is declared here with what it decides; none is built yet.
+ * Each returns ::GHSRV_ERR_UNSUPPORTED and writes none of its outputs until
+ * the engine that first needs it is built.
+ *
+ * References: RFC 9110 sections 5.6.7 (dates), 6.4.1 and 6.6.1 (content and
+ * `Date`), 8.6 (`Content-Length`), 10.1.1 (`Expect`), 15 (status codes);
+ * RFC 9112 sections 6 (message body) and 9.6 (closing); RFC 9113 sections
+ * 8.1 and 8.7.
+ */
+
+#ifndef GHOTI_IO_GHSRV_MESSAGE_INTERNAL_H
+#define GHOTI_IO_GHSRV_MESSAGE_INTERNAL_H
+
+#include <ghoti.io/http-server/macros.h>
+
+#include <ghoti.io/http-server/engine.h>
+#include <ghoti.io/http-server/limits.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** @brief The parts of a message head and body a rule reads. */
+typedef struct GHSRV_MessageInfo {
+  GHSRV_EngineKind kind;   ///< The version's engine.
+  unsigned version_minor;  ///< HTTP/1.x: 0 or 1; HTTP/2: 0.
+  /** The request's method, or for a response the method it answers. */
+  const char * method;
+  size_t method_len;       ///< Its length in bytes.
+  uint16_t status;         ///< A response's status; 0 for a request.
+  const GHSRV_Field * fields; ///< The fields as given; NULL when none.
+  size_t field_count;      ///< How many.
+} GHSRV_MessageInfo;
+
+/** @brief What an `Expect` field asks of the receiver (RFC 9110, 10.1.1). */
+typedef enum GHSRV_ExpectAction {
+  /**
+   * Nothing: no expectation, or one that is ignored (any `Expect` in an
+   * HTTP/1.0 request).
+   */
+  GHSRV_EXPECT_NONE = 1,
+  /**
+   * `100-continue`. A server sends 100 when the handler first asks for the
+   * content or returns without a final response, and closes after a final
+   * response sent without one; a client waits for the 100 (or a final
+   * response) before sending content.
+   */
+  GHSRV_EXPECT_CONTINUE,
+  /** An expectation that cannot be met: answered 417. */
+  GHSRV_EXPECT_FAILED
+} GHSRV_ExpectAction;
+
+/** @brief Whether a response carries content, and how it ends. */
+typedef enum GHSRV_ContentRule {
+  /**
+   * No content, whatever the fields say: a response to HEAD, a 1xx, 204 or
+   * 304. A 1xx or 204 also carries no `Content-Length` or
+   * `Transfer-Encoding`.
+   */
+  GHSRV_CONTENT_NONE = 1,
+  /**
+   * A 2xx to CONNECT: the connection (HTTP/1.1) or the stream (HTTP/2)
+   * becomes a tunnel, with no `Transfer-Encoding`.
+   */
+  GHSRV_CONTENT_TUNNEL,
+  /** Content framed by the library: a length, chunks, or DATA frames. */
+  GHSRV_CONTENT_FRAMED
+} GHSRV_ContentRule;
+
+/** @brief The length of an IMF-fixdate, "Sun, 06 Nov 1994 08:49:37 GMT". */
+#define GHSRV_DATE_LENGTH 29
+
+/**
+ * @brief The content sent so far against the length the head declared.
+ *
+ * A mismatch aborts the exchange so the peer sees an incomplete message, never
+ * a complete wrong one.
+ */
+typedef struct GHSRV_SentLength {
+  int declared;     ///< Non-zero when the head declared a length.
+  uint64_t length;  ///< The declared length.
+  uint64_t sent;    ///< Bytes of content sent so far.
+} GHSRV_SentLength;
+
+/** @brief Why a request was refused before its handler finished it. */
+typedef enum GHSRV_RefusalCause {
+  GHSRV_REFUSE_MALFORMED = 1,   ///< Bytes the protocol forbids (400).
+  GHSRV_REFUSE_VERSION,         ///< An HTTP version not served (505).
+  GHSRV_REFUSE_TRANSFER_CODING, ///< A transfer coding not implemented (501).
+  GHSRV_REFUSE_TARGET,          ///< The request target over its cap (414).
+  GHSRV_REFUSE_METHOD,          ///< The method over its cap (501).
+  GHSRV_REFUSE_FIELDS,          ///< The field section over its cap (431).
+  GHSRV_REFUSE_BODY,            ///< The content over its cap (413).
+  GHSRV_REFUSE_CHUNK_LINE,      ///< A chunk-size line or extension over its cap (400).
+  GHSRV_REFUSE_TRAILERS,        ///< The trailer section over its cap (431).
+  GHSRV_REFUSE_OUT_OF_MEMORY,   ///< An allocation failed (503).
+  GHSRV_REFUSE_INTERNAL         ///< This library's own fault (500).
+} GHSRV_RefusalCause;
+
+/** @brief Each timeout of ::GHSRV_Timeouts, as the thing that fired. */
+typedef enum GHSRV_TimeoutKind {
+  GHSRV_TIMEOUT_H1_HEAD = 1,
+  GHSRV_TIMEOUT_H1_IDLE,
+  GHSRV_TIMEOUT_H2_HEADER_BLOCK,
+  GHSRV_TIMEOUT_H2_STREAM_HEAD,
+  GHSRV_TIMEOUT_H2_IDLE,
+  GHSRV_TIMEOUT_H2_SETTINGS_ACK,
+  GHSRV_TIMEOUT_BODY_PROGRESS, ///< The body stall or the body rate floor.
+  GHSRV_TIMEOUT_WRITE_PROGRESS, ///< The write stall or the write rate floor.
+  GHSRV_TIMEOUT_PHA_ANSWER,
+  GHSRV_TIMEOUT_REVOCATION_FETCH,
+  GHSRV_TIMEOUT_REVOCATION_URL,
+  GHSRV_TIMEOUT_WS_CLOSE,
+  GHSRV_TIMEOUT_WS_PING,
+  GHSRV_TIMEOUT_WS_IDLE,
+  GHSRV_TIMEOUT_LINGER,
+  GHSRV_TIMEOUT_DRAIN          ///< The deadline given to a stop.
+} GHSRV_TimeoutKind;
+
+/** @brief What the engine does about a refusal or a timeout. */
+typedef enum GHSRV_OutcomeAction {
+  GHSRV_OUTCOME_NOTHING = 1,        ///< Nothing to the connection (a ping is due, say).
+  GHSRV_OUTCOME_RESPOND_AND_CLOSE,  ///< Send `status` with `Connection: close`, then the staged close.
+  GHSRV_OUTCOME_CLOSE,              ///< Close without a response; mid-message, the peer sees it incomplete.
+  GHSRV_OUTCOME_STAGED_CLOSE,       ///< The staged close of RFC 9112, section 9.6.
+  GHSRV_OUTCOME_RESPOND_AND_RESET,  ///< HTTP/2: send `status`, then RST_STREAM with `code`.
+  GHSRV_OUTCOME_RESET_STREAM,       ///< HTTP/2: RST_STREAM with `code`.
+  GHSRV_OUTCOME_GOAWAY,             ///< HTTP/2: GOAWAY with `code`, then close.
+  GHSRV_OUTCOME_WS_CLOSE,           ///< WebSocket: a Close frame with `code`.
+  GHSRV_OUTCOME_WS_PING,            ///< WebSocket: send a ping.
+  GHSRV_OUTCOME_NEXT_URL,           ///< Revocation: try the next URL.
+  GHSRV_OUTCOME_UNAVAILABLE         ///< Revocation: answer the want "unavailable".
+} GHSRV_OutcomeAction;
+
+/** @brief An outcome, with its status or code. */
+typedef struct GHSRV_Outcome {
+  GHSRV_OutcomeAction action; ///< What to do.
+  uint16_t status;            ///< The status to send, or 0.
+  uint32_t code;              ///< The HTTP/2 error code or WebSocket close code, or 0.
+  int cancel_handler;         ///< Non-zero when the exchange's handler is canceled.
+} GHSRV_Outcome;
+
+/** @brief Where an exchange is, for the rules whose outcome depends on it. */
+typedef struct GHSRV_ExchangeState {
+  int head_byte_seen;      ///< Any byte of a request head has arrived.
+  int response_started;    ///< The response head has been sent.
+  int any_stream_progress; ///< HTTP/2: some stream of the connection made progress.
+  int urls_left;           ///< Revocation: URLs not yet tried.
+} GHSRV_ExchangeState;
+
+/**
+ * @brief What a request's `Expect` field asks (RFC 9110, section 10.1.1).
+ *
+ * @param role Which side of the request the caller is: the server receiving
+ *        it or the client sending it.
+ * @param request The request.
+ * @param[out] action What to do.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
+    const GHSRV_MessageInfo * request, GHSRV_ExpectAction * action);
+
+/**
+ * @brief Whether a response carries content (RFC 9110, sections 6.4.1 and
+ *        9.3.6; RFC 9112, section 6.3; RFC 9113, section 8.1).
+ *
+ * @param role Which side of the response the caller is: the server sending it
+ *        or the client reading it.
+ * @param response The response, with the method it answers.
+ * @param[out] rule The rule.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
+    const GHSRV_MessageInfo * response, GHSRV_ContentRule * rule);
+
+/**
+ * @brief Check that the fields an application gave leave the framing to the
+ *        library: `Content-Length`, `Transfer-Encoding` and, in HTTP/2, the
+ *        connection-specific fields are the library's to write, and `Date`
+ *        is written by the library.
+ *
+ * @param role The side sending the message.
+ * @param message The message as the application gave it.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a field the library owns;
+ *         ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_check_fields(
+    GHSRV_Role role, const GHSRV_MessageInfo * message);
+
+/**
+ * @brief Write the `Date` field's value for a time, as an IMF-fixdate (RFC
+ *        9110, sections 5.6.7 and 6.6.1).
+ *
+ * @param unix_seconds The time, in seconds since 1970-01-01T00:00:00Z.
+ * @param[out] out ::GHSRV_DATE_LENGTH characters and a NUL.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_date(
+    int64_t unix_seconds, char out[GHSRV_DATE_LENGTH + 1]);
+
+/**
+ * @brief Start counting the content of a message against its declared length.
+ *
+ * @param[out] check The count.
+ * @param declared Non-zero when the head declared a length.
+ * @param length The declared length.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_length_start(
+    GHSRV_SentLength * check, int declared, uint64_t length);
+
+/**
+ * @brief Count content about to be sent.
+ *
+ * @param check The count.
+ * @param n The bytes about to be sent.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID when they would pass the declared
+ *         length; ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_length_add(GHSRV_SentLength * check, size_t n);
+
+/**
+ * @brief Check the content at its end against the declared length.
+ *
+ * @param check The count.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID when less than the declared length
+ *         was sent; ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
+
+/**
+ * @brief What a refused request gets: the status for each cause, and whether
+ *        the connection (HTTP/1.1) or the stream (HTTP/2) ends with it.
+ *
+ * @param role The side that refused it.
+ * @param kind The version's engine.
+ * @param cause Why.
+ * @param state Where the exchange is (a response already started means no
+ *        status can be sent).
+ * @param[out] outcome What to do.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
+    GHSRV_EngineKind kind, GHSRV_RefusalCause cause,
+    const GHSRV_ExchangeState * state, GHSRV_Outcome * outcome);
+
+/**
+ * @brief What happens when a timeout fires.
+ *
+ * @param role The side whose timeout fired.
+ * @param kind The version's engine.
+ * @param which The timeout.
+ * @param state Where the exchange is.
+ * @param[out] outcome What to do.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ */
+GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
+    GHSRV_EngineKind kind, GHSRV_TimeoutKind which,
+    const GHSRV_ExchangeState * state, GHSRV_Outcome * outcome);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GHSRV_MESSAGE_INTERNAL_H

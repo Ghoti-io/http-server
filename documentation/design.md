@@ -301,6 +301,33 @@ would run a protocol checks its arguments and role and then returns
 `GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. Each protocol, when it is
 built, fills in one table of entry points behind the shared checks.
 
+## The shared message layer
+
+RFC 9110 gives every HTTP version the same rules about messages, and the two
+engines differ only in how they put them on the wire. Those rules are written
+once, in one internal layer both engines call, so a rule cannot hold in one
+version and drift in the other:
+
+| Rule | Entry point | HTTP/1.1 | HTTP/2 |
+| --- | --- | --- | --- |
+| `Expect: 100-continue` (RFC 9110, 10.1.1): 100 when the handler first asks for the content or returns without a final response; another expectation 417; ignored in HTTP/1.0; a final response sent without a 100 is followed by close | `ghsrv_message_expect` | a status line | an interim HEADERS |
+| No content after HEAD, 1xx, 204 and 304, and none of the framing fields in 1xx or 204; a 2xx to CONNECT is a tunnel (RFC 9110, 6.4.1 and 9.3.6) | `ghsrv_message_content_rule` | no body, no `Transfer-Encoding` | END_STREAM on the HEADERS |
+| The framing fields are the library's: `Content-Length`, `Transfer-Encoding` and their HTTP/2 equivalents, and `Date`; `Server` is never added | `ghsrv_message_check_fields` | | |
+| `Date` as an IMF-fixdate (RFC 9110, 5.6.7 and 6.6.1) | `ghsrv_message_date` | | |
+| Content sent is checked against the length the head declared, and a mismatch aborts the exchange so the peer sees an incomplete message, never a complete wrong one | `ghsrv_message_length_start`, `_add`, `_end` | no terminating chunk, or the length unmet | RST_STREAM |
+| A refused request gets the status for its cause (400 malformed, 505 version, 501 transfer coding or method, 414 target, 431 fields or trailers, 413 content, 400 chunk line, 503 out of memory, 500 internal), unless its response has started | `ghsrv_message_refusal_outcome` | status and close | status where RFC 9113 allows one, then a reset |
+| What each timeout does when it fires (*Limits and timeouts*) | `ghsrv_message_timeout_outcome` | | |
+
+Each rule takes the role, because the same rule binds the server sending a
+response and the client reading one.
+
+The layer is internal: it is the engines' shared code, not a promise to an
+application, which sees its effects through the engines. Every entry point is
+declared with what it decides, and none is built yet: each returns
+`GHSRV_ERR_UNSUPPORTED` and writes nothing until the engine that first needs it
+is built, and a unit test calls each, in both roles and versions and for every
+refusal cause and timeout, and requires exactly that.
+
 ## Conventions the code will follow
 
 - **Allocation.** Everything allocated for a caller goes through the allocator
