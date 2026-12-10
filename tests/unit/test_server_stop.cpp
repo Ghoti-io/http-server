@@ -76,7 +76,9 @@ TEST(ServerStop, IdleConnectionIsClosedAtOnce) {
   WaitForConnection(srv);
   const Clock::time_point t0 = Clock::now();
   ASSERT_EQ(ghsrv_server_stop(srv.server, 60000), GHSRV_OK);
-  ASSERT_TRUE(c.ReadToEnd(5000));
+  ASSERT_TRUE(c.ReadToEnd(5000))
+      << "[check: idle-closed-at-stop] an idle connection was still open "
+         "5 s after the stop";
   EXPECT_TRUE(c.closed);
   EXPECT_EQ(c.got, "");
   EXPECT_LT(MsSince(t0), 2000);
@@ -121,10 +123,17 @@ TEST(ServerStop, HeadDuringDrainGets503AndClose) {
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   StopSeen(srv, 60000);
   ASSERT_TRUE(c.Send("\r\n"));
-  ASSERT_TRUE(c.ReadToEnd(5000));
+  // Whether the head reached the handler is asked first: a head served
+  // there is answered by nobody, so the read below would only time out.
+  GHSRV_Request * served = srv.inbox.Take(500);
+  EXPECT_EQ(served, nullptr)
+      << "[check: drain-head-not-served] a head during the drain was served";
+  if (served != nullptr) {
+    ghsrv_request_release(served);
+  }
+  EXPECT_TRUE(c.ReadToEnd(5000));
   EXPECT_EQ(c.got.substr(0, 13), "HTTP/1.1 503 ");
   EXPECT_NE(c.got.find("\r\nConnection: close\r\n"), std::string::npos);
-  EXPECT_EQ(srv.inbox.Take(200), nullptr) << "a head during the drain was served";
 }
 
 // A request pipelined behind the exchange under way at the stop is never
@@ -178,23 +187,100 @@ TEST(ServerStop, FinishesAtTheDrainDeadlineWithAHandlerThatNeverResponds) {
   ghsrv_request_release(r);
 }
 
-// The drain deadline reaches the engine: an exchange that finishes within
-// it is answered, not canceled at the stop.
+// The drain deadline reaches the engine, and is the one it acts on: an
+// exchange that finishes within it is answered, not canceled at the stop,
+// and one whose handler never answers is canceled at it, not before and
+// not much after (the bound is 400 ms past it; net's backstop, the drain
+// plus a linger raised to 5 s here, is far beyond that).
 TEST(ServerStop, EngineDrainDeadlineCancelsBeforeNetsBackstop) {
   loopback::Server srv;
+  srv.config.timeouts.linger_ms = 5000;
   srv.Start();
-  Client c;
-  ASSERT_TRUE(c.Connect(srv.port));
-  ASSERT_TRUE(c.Send(kGet));
+  Client answered;
+  ASSERT_TRUE(answered.Connect(srv.port));
+  ASSERT_TRUE(answered.Send(kGet));
   GHSRV_Request * r = srv.inbox.Take();
   ASSERT_NE(r, nullptr);
-  ASSERT_EQ(ghsrv_server_stop(srv.server, 2000), GHSRV_OK);
+  Client parked;
+  ASSERT_TRUE(parked.Connect(srv.port));
+  ASSERT_TRUE(parked.Send(kGet));
+  GHSRV_Request * never = srv.inbox.Take();
+  ASSERT_NE(never, nullptr);
+  const long long drain = 600;
+  const Clock::time_point t0 = Clock::now();
+  ASSERT_EQ(ghsrv_server_stop(srv.server, static_cast<uint64_t>(drain)),
+      GHSRV_OK);
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   Answer(r, "in time");
   ghsrv_request_release(r);
-  ASSERT_TRUE(c.ReadToEnd(5000));
-  EXPECT_NE(c.got.find("\r\n\r\nin time"), std::string::npos);
-  EXPECT_FALSE(c.reset);
+  ASSERT_TRUE(answered.ReadToEnd(5000));
+  EXPECT_NE(answered.got.find("\r\n\r\nin time"), std::string::npos)
+      << "[check: answered-within-drain] an exchange finished within the "
+         "drain was not answered:\n" << answered.got;
+  EXPECT_FALSE(answered.reset);
+  ASSERT_TRUE(parked.ReadToEnd(10000));
+  const long long took = MsSince(t0);
+  EXPECT_GE(took, drain - 50);
+  EXPECT_LT(took, drain + 400)
+      << "[check: drain-deadline-is-the-engines] the unanswered exchange "
+         "ended " << took << " ms after the stop, not at the drain deadline";
+  ghsrv_request_release(never);
+}
+
+// A connection this library has finished with but cannot end is ended by
+// net's backstop, which the stop sets to the drain plus the linger. The
+// request asks for close, so once its response is complete the connection
+// is closing in stages: the whole response is in net's buffer (its bound
+// raised to hold it), larger than the socket buffers, to a peer that never
+// reads, with every write rule set well past the test's span. Its FIN can
+// never go out, and nothing of this library's has a deadline left on it.
+// The connection ends, counted as stopped at the deadline, no sooner than
+// the drain plus the linger and well before the write rules would have.
+TEST(ServerStop, NetsBackstopIsTheDrainPlusTheLinger) {
+  loopback::Server srv;
+  srv.config.timeouts.linger_ms = 1500;
+  srv.config.timeouts.write_stall_ms = 120000;
+  srv.config.timeouts.write_rate_window_ms = 120000;
+  srv.config.timeouts.write_rate_grace_ms = 120000;
+  srv.config.net_limits.max_output_bytes = 64u << 20;
+  srv.config.net_limits.budget_bytes = 256u << 20;
+  srv.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(c.Send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  GHSRV_Request * r = srv.inbox.Take();
+  ASSERT_NE(r, nullptr);
+  const std::string body(24u << 20, 'x');
+  Answer(r, body);
+  ghsrv_request_release(r);
+  // The response is handed to net whole, and stuck there.
+  for (int i = 0; i < 1000 && srv.Stats().requests != 0; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const uint64_t drain = 300;
+  const uint64_t backstop = drain + srv.config.timeouts.linger_ms;
+  const Clock::time_point t0 = Clock::now();
+  ASSERT_EQ(ghsrv_server_stop(srv.server, drain), GHSRV_OK);
+  std::future<GHSRV_Result> joined = std::async(std::launch::async,
+      [&srv] { return ghsrv_server_join(srv.server); });
+  const bool in_time =
+      joined.wait_for(std::chrono::milliseconds(backstop + 3000)) ==
+      std::future_status::ready;
+  const long long took = MsSince(t0);
+  EXPECT_TRUE(in_time)
+      << "[check: backstop-not-past-drain-plus-linger] the stop had not "
+         "finished " << took << " ms after it began";
+  if (!in_time) {
+    c.Close(); // the peer goes, so the connection ends and the join returns
+  }
+  ASSERT_EQ(joined.get(), GHSRV_OK);
+  srv.stopped = true;
+  EXPECT_GE(took, static_cast<long long>(backstop) - 50)
+      << "[check: backstop-not-before-drain-plus-linger] the connection was "
+         "ended " << took << " ms after the stop, before the drain plus "
+         "the linger (" << backstop << " ms)";
+  EXPECT_GE(srv.Stats().net.stopped_at_deadline, 1u);
 }
 
 // A second stop changes nothing: the first deadline stands, even when the

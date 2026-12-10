@@ -1298,14 +1298,45 @@ plant stop-waits-on-handler src/driver/driver.c testServer_stop \
 
 # The drain deadline never reaching the sessions: they cancel at the stop.
 plant drain-deadline-ignored src/driver/driver.c testServer_stop \
-  'ServerStop.EngineDrainDeadlineCancelsBeforeNetsBackstop' \
+  'ServerStop.EngineDrainDeadlineCancelsBeforeNetsBackstop @ answered-within-drain' \
   '  uint64_t deadline = d->config.hooks.drain_deadline != NULL' \
   '  uint64_t deadline = 0 != 0' 
 
-# The stop never reaching the sessions, so a head that completes during
-# the drain is served.
-plant drain-serves-new-head src/driver/driver.c testServer_stop \
-  'ServerStop.HeadDuringDrainGets503AndClose' \
+# net's backstop set to a fixed hour, so a connection nothing else will end
+# outlives the drain and the linger.
+plant backstop-fixed-hour src/server/server.c testServer_stop \
+  'ServerStop.NetsBackstopIsTheDrainPlusTheLinger @ backstop-not-past-drain-plus-linger' \
+  '  return from_net(gnio_server_stop(server->net, net_ms));' \
+  '  (void)net_ms;
+  return from_net(gnio_server_stop(server->net, 3600000));'
+
+# net's backstop set to the drain alone, so a lingering close is cut off at
+# the drain deadline.
+plant backstop-drain-alone src/server/server.c testServer_stop \
+  'ServerStop.NetsBackstopIsTheDrainPlusTheLinger @ backstop-not-before-drain-plus-linger' \
+  '  return from_net(gnio_server_stop(server->net, net_ms));' \
+  '  (void)net_ms;
+  return from_net(gnio_server_stop(server->net, drain_ms < room ? drain_ms : room));'
+
+# The engine given a drain deadline a second later than the stop's.
+plant drain-deadline-late src/driver/driver.c testServer_stop \
+  'ServerStop.EngineDrainDeadlineCancelsBeforeNetsBackstop @ drain-deadline-is-the-engines' \
+  '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {' \
+  '  if (ghsrv_session_shutdown(d->session, deadline + 1000) != GHSRV_OK) {'
+
+# A draining engine starting a new request: the stop reaches the session,
+# but a head that completes during the drain is served.
+plant drain-serves-new-head src/engine/h1.c testServer_stop \
+  'ServerStop.HeadDuringDrainGets503AndClose @ drain-head-not-served' \
+  '  if (h->draining) {
+    refuse(h, GHSRV_REFUSE_DRAINING);' \
+  '  if (0) {
+    refuse(h, GHSRV_REFUSE_DRAINING);'
+
+# The stop never reaching the sessions: an idle connection is not closed at
+# the stop, and nothing is drained.
+plant stop-not-reaching-sessions src/driver/driver.c testServer_stop \
+  'ServerStop.IdleConnectionIsClosedAtOnce @ idle-closed-at-stop' \
   '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {
     internal_error(d);
   }' \
