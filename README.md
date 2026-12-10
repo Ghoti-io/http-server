@@ -191,6 +191,13 @@ tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harnesses
 it, built with the ordinary compiler (`fuzz-replay`), and plants a list of
 defects one at a time, requiring that a test catches each (`check-defects`). `make help` lists every target.
 
+`make check-interop` runs curl and slowhttptest against the echo example,
+each at the version `tools/oracle/containers/IMAGES` pins, and fails if
+either is another; `make interop-plants` requires that a planted defect
+fails each of its cases. Both need a container engine (podman, or docker
+through `GHSRV_CONTAINER`) and the peers' image, which `make interop-build`
+builds; neither is part of `make test`.
+
 `tools/specs/fetch.sh` downloads the specifications the design cites into
 `.specs/` and checks each against the SHA-256 pinned for it.
 `tools/specs/fetch.sh --check DIR` checks a copy without changing anything, and

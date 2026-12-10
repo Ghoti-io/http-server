@@ -1,0 +1,23 @@
+# The interoperability peers, pinned.
+#
+# One line per peer, tab-separated: <name> <image> <dpkg version> <what it
+# answers>. Both name the same image (containers/peers/Containerfile).
+#
+# The image is built here, so the tag is not a digest of the finished image.
+# What is pinned is everything the build reads - the base by digest and
+# Debian's packages by full apt version against a dated snapshot - and the
+# run-time check is the real guarantee: before every run the harness asks
+# dpkg in the image for each package's version and fails, never skips, when
+# it is not the version named here.
+#
+# Raising a pin is deliberate, and a separate commit from the change that
+# makes the gate green: a new peer version is new behavior to read.
+#
+# The tag is `deb13-N`: Debian 13 fixes the base, N moves whenever the
+# image's contents can differ.
+#
+# Building it:
+#   make interop-build
+
+curl	localhost/ghoti-http-server-oracle-peers:deb13-1	8.14.1-2+deb13u5	An HTTP/1.1 and HTTP/1.0 client: methods, Content-Length and chunked uploads, Expect: 100-continue, several requests on one connection
+slowhttptest	localhost/ghoti-http-server-oracle-peers:deb13-1	1.9.0-1+b1	Slow head (-H), slow body (-B) and slow read (-X), over many connections, with a per-second CSV of the connections' states

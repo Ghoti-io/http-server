@@ -181,6 +181,8 @@ build.
   over each `net` connection (*Serving on sockets* below).
 - The echo example, `examples/echo.h` and `examples/echo_server.c` (*The
   echo example* below), which the loopback tests serve.
+- `make check-interop` and `make interop-plants`, curl and slowhttptest
+  against the echo example (*Interoperability* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
 - Unit tests of all of the above; two fuzz harnesses, `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, NULL settings, and
@@ -1038,6 +1040,53 @@ forwards to, so that `net`'s own buffers and the accept are among them. Each
 requires that nothing leaks, that no refusal is answered 500, and that every
 503 says close; the second also that the server is then destroyed with
 nothing held.
+
+### Interoperability
+
+`make check-interop` runs two peers against the echo example: curl, which
+speaks HTTP/1.1 and HTTP/1.0 as most programs that talk to a server do, and
+slowhttptest, which holds connections open as long as a server allows. They
+run in an image built from `tools/oracle/containers/peers/Containerfile`
+(`make interop-build`), the example in the build image, all on the host's
+network. Both are oracles by their behavior only. Before each run the
+harness asks the image for each peer's version and fails, never skips, if
+it is not the one `tools/oracle/containers/IMAGES` pins. The target needs a
+container engine, so it is not part of `make test`.
+
+curl's cases: `GET`, `HEAD` twice on one connection, a 300 kB upload with
+`Content-Length` and a 200 kB chunked upload (each echoed byte for byte, by
+SHA-256), `Expect: 100-continue` (a 100 before the final response, with
+curl's own wait set to 20 s so a missing 100 cannot hide behind it), three
+requests on one connection, and HTTP/1.0 (answered with `Connection:
+close`, and the connection closed). Every response is checked for its
+status, a `Date` field, its `Connection` field, and no `Server` field.
+
+slowhttptest's three cases each open 200 connections at once and must end
+with "no open connections left" within a bound, with every connection seen
+held at once and the probe finding the server available throughout:
+
+| Case | Attack | Bound |
+| --- | --- | --- |
+| slow head (`-H`) | a header line every 2 s | the head timeout, 10 s, plus slack |
+| slow body (`-B`) | a few bytes every 2 s | the body rate floor's grace and window, 20 s, plus slack |
+| slow read (`-X`) | 400 bytes a second through a window of at most 512 bytes, of a 50 MB response | the write rate floor's grace and window, 20 s, plus 10 s, plus slack |
+
+The slack is 3 s (`GHSRV_INTEROP_SLACK_S`): slowhttptest counts whole
+seconds. The slow-read bound carries 10 s more because the server resets
+each connection at 20 s, but the client learns of it only after reading
+what its own receive buffer already held. At 5 bytes a second that would
+take minutes, which is why the case reads 400 a second, still below the
+floor of 1024. The slow-read server runs with the write stall raised from
+30 s to 120 s (`echo_server --write-stall-ms`). Once the kernel's send
+buffer is full, the server's writes stop, so the stall rule alone would end
+each connection at 30 s, inside the bound; with it raised, the rate floor
+is the only rule that can. Without that, a server missing the floor passed
+the case, which `make interop-plants` showed.
+
+`make interop-plants` copies the tree once for each of four defects (the
+100 never sent, the head timer never armed, the body rate floor removed,
+the write rate floor removed), builds the example in the copy, and requires
+the case written for it to fail.
 
 ## Plants
 

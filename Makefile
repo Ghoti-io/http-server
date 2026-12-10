@@ -350,7 +350,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs check-defects
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs check-defects check-interop interop-plants interop-build
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -424,6 +424,26 @@ check-defects: ## Fail unless the tests catch each planted defect
 	@GHOTI_CHECK_JOBS=$(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1) \
 		tools/check-defects.sh "$(MAKE)" "$(BUILD_DIR)" "$(EXE_EXTENSION)" \
 		BUILD=$(BUILD_TYPE) $(if $(PREFIX),PREFIX=$(PREFIX))
+
+# Interoperability with curl and slowhttptest (tools/oracle/interop.py),
+# against the echo example. These run on a host with a container engine, not
+# in the build image: the example runs in the build image and the peers in
+# their own (tools/oracle/containers/IMAGES), on the host's network. They are
+# not part of `make test`, which needs no container engine. check-interop
+# fails, never skips, when a peer is not the pinned version; interop-plants
+# requires that each planted defect fail the case written for it.
+PYTHON ?= python3
+INTEROP_PEERS := $(shell awk -F'\t' '!/^\#/ && NF >= 2 {print $$2; exit}' tools/oracle/containers/IMAGES)
+INTEROP_ARGS = --tree $(CURDIR) --app-dir $(APP_DIR) $(if $(PREFIX),--prefix $(PREFIX),--prefix /usr/local)
+
+interop-build: ## Build the pinned interoperability peers' image
+	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_PEERS) tools/oracle/containers/peers
+
+check-interop: ## Run curl and slowhttptest against the echo example (needs a container engine)
+	$(PYTHON) tools/oracle/interop.py check $(INTEROP_ARGS)
+
+interop-plants: ## Fail unless each planted defect fails its interoperability case
+	$(PYTHON) tools/oracle/interop.py plants $(INTEROP_ARGS)
 
 # Every fuzz harness, built with the ordinary compiler and flags and no
 # libFuzzer, fed each file of its own corpus once. A harness aborts when an
