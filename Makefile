@@ -1,0 +1,807 @@
+# Ghoti.io HTTP Server.
+#
+# The test-executable rules take the static archive as a normal prerequisite,
+# because the recipe links it, and the shared library as an order-only one,
+# because check-symbols wants it and the tests do not link it.
+
+SUITE := ghoti.io
+PROJECT := http-server
+
+# The libraries this one depends on.  Each is found by pkg-config and is a hard
+# error when it is not.  A library is listed only once this one uses a symbol
+# from it, so the list grows with the code: the commit that first calls into a
+# library adds it here, to EDGES_ALLOWED and to the suite manifest together.
+# Planned:
+#   certificate - matching a client certificate's names and finding its OCSP responder.
+#   tls - TLS configuration, client certificates and early data.
+#   net - listening, connections, deadlines and the memory budget.
+#   http - the HTTP/1.1, HTTP/2 and WebSocket codecs.
+DEPS := cutil
+
+# The Ghoti libraries this one may include or link (check-edges): exactly DEPS,
+# so an edge is allowed only once the suite manifest declares it.
+EDGES_ALLOWED := cutil
+
+BUILD ?= release
+MAJOR_VERSION := 0
+MINOR_VERSION := 0.0
+VERSION_MINOR_ONLY := $(word 1,$(subst ., ,$(MINOR_VERSION)))
+VERSION_PATCH_ONLY := $(or $(word 2,$(subst ., ,$(MINOR_VERSION))),0)
+VERSION := $(MAJOR_VERSION).$(MINOR_VERSION)
+
+# Names this build everywhere: the .pc file, the install directory, the soname
+# and the symbol token. Defaults to the major version. Override for a build
+# that wants its own identity: make BRANCH=-dev
+BRANCH ?= -$(MAJOR_VERSION)
+
+ifeq ($(BRANCH),-$(MAJOR_VERSION))
+VERSION_STRING := $(VERSION)
+else
+VERSION_STRING := $(VERSION)$(BRANCH)
+endif
+
+# override: BRANCH may have come from the command line, and a command-line
+# variable otherwise beats a plain assignment. Without it, `make BRANCH=-dev
+# BUILD=debug` produced a debug build carrying the release token.
+ifeq ($(BUILD),debug)
+    override BRANCH := $(BRANCH)-debug
+    override VERSION_STRING := $(VERSION_STRING)-debug
+endif
+
+# Decided here, before the platform rewrite below. `BUILD := linux/$(BUILD)`
+# is a plain assignment, so a command-line BUILD=debug stays "debug" and an
+# environment BUILD=debug becomes "linux/debug". Testing it up here is true
+# in both cases. Release is -O2 because that is what ships.
+ifeq ($(BUILD),debug)
+OPT_CFLAGS := -O0
+else
+OPT_CFLAGS := -O2
+endif
+
+# The shared object records only the libraries it uses a symbol from.
+# pkg-config --libs of a dependency lists that dependency's own dependencies
+# too, and without this they would all appear in NEEDED.
+ifeq ($(shell uname -s),Linux)
+AS_NEEDED := -Wl,--as-needed
+else
+AS_NEEDED :=
+endif
+
+BASE_NAME := lib$(SUITE)-$(PROJECT)$(BRANCH).so
+LIBVER_SYMBOL := $(shell echo "ghotiio_$(PROJECT)$(BRANCH)" | sed 's/[.-]/_/g')
+BASE_NAME_PREFIX := lib$(SUITE)-$(PROJECT)$(BRANCH)
+SO_NAME := $(BASE_NAME).$(MAJOR_VERSION)
+STATIC_TARGET := $(BASE_NAME_PREFIX).a
+ENV_VARS :=
+
+# Do not assign PKG_CONFIG_PATH. Make exports an inherited variable with
+# whatever value the makefile last gave it, so overwriting it handed every
+# sub-make a different path from the parent's.
+PKG_CONFIG_PATH_ENV := $(PKG_CONFIG_PATH)
+
+UNAME_S := $(shell uname -s)
+
+ifeq ($(UNAME_S), Linux)
+	OS_NAME := Linux
+	LIB_EXTENSION := so
+	OS_SPECIFIC_CXX_FLAGS := -shared
+	OS_SPECIFIC_LIBRARY_NAME_FLAG := -Wl,-soname,$(SO_NAME)
+	TARGET := $(SO_NAME).$(MINOR_VERSION)
+	EXE_EXTENSION :=
+	PC_INSTALL_PATH := /usr/local/share/pkgconfig
+	INCLUDE_INSTALL_PATH := /usr/local/include
+	LIB_INSTALL_PATH := /usr/local/lib
+	PC_INCLUDE_DIR := $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH)
+	PC_LIB_DIR := $(LIB_INSTALL_PATH)/$(SUITE)
+	override BUILD := linux/$(BUILD)
+
+else ifeq ($(UNAME_S), Darwin)
+	OS_NAME := Mac
+	LIB_EXTENSION := dylib
+	OS_SPECIFIC_CXX_FLAGS := -shared
+	OS_SPECIFIC_LIBRARY_NAME_FLAG := -Wl,-install_name,$(BASE_NAME_PREFIX).dylib
+	TARGET := $(BASE_NAME_PREFIX).dylib
+	EXE_EXTENSION :=
+	PC_INSTALL_PATH := /usr/local/share/pkgconfig
+	INCLUDE_INSTALL_PATH := /usr/local/include
+	LIB_INSTALL_PATH := /usr/local/lib
+	PC_INCLUDE_DIR := $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH)
+	PC_LIB_DIR := $(LIB_INSTALL_PATH)/$(SUITE)
+	override BUILD := mac/$(BUILD)
+
+# TODO(windows): the Windows branches in this file have never been run for this
+# library.
+else ifeq ($(findstring MINGW32_NT,$(UNAME_S)),MINGW32_NT)
+	OS_NAME := Windows
+	LIB_EXTENSION := dll
+	OS_SPECIFIC_CXX_FLAGS := -shared
+	OS_SPECIFIC_LIBRARY_NAME_FLAG = -Wl,--out-implib,$(APP_DIR)/$(BASE_NAME_PREFIX).dll.a
+	TARGET := $(BASE_NAME_PREFIX).dll
+	EXE_EXTENSION := .exe
+	PC_INSTALL_PATH := /mingw32/lib/pkgconfig
+	INCLUDE_INSTALL_PATH := /mingw32/include
+	LIB_INSTALL_PATH := /mingw32/lib
+	BIN_INSTALL_PATH := /mingw32/bin
+	PC_INCLUDE_DIR = $(shell cygpath -m $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH))
+	PC_LIB_DIR = $(shell cygpath -m $(LIB_INSTALL_PATH)/$(SUITE))
+	override BUILD := win32/$(BUILD)
+
+else ifeq ($(findstring MINGW64_NT,$(UNAME_S)),MINGW64_NT)
+	OS_NAME := Windows
+	LIB_EXTENSION := dll
+	OS_SPECIFIC_CXX_FLAGS := -shared
+	OS_SPECIFIC_LIBRARY_NAME_FLAG = -Wl,--out-implib,$(APP_DIR)/$(BASE_NAME_PREFIX).dll.a
+	TARGET := $(BASE_NAME_PREFIX).dll
+	EXE_EXTENSION := .exe
+	PC_INSTALL_PATH := /mingw64/lib/pkgconfig
+	INCLUDE_INSTALL_PATH := /mingw64/include
+	LIB_INSTALL_PATH := /mingw64/lib
+	BIN_INSTALL_PATH := /mingw64/bin
+	PC_INCLUDE_DIR = $(shell cygpath -m $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH))
+	PC_LIB_DIR = $(shell cygpath -m $(LIB_INSTALL_PATH)/$(SUITE))
+	override BUILD := win64/$(BUILD)
+
+else
+    $(error Unsupported OS: $(UNAME_S))
+endif
+
+ifdef PREFIX
+INCLUDE_INSTALL_PATH := $(PREFIX)/include
+LIB_INSTALL_PATH := $(PREFIX)/lib
+BIN_INSTALL_PATH := $(PREFIX)/bin
+PC_INSTALL_PATH := $(PREFIX)/share/pkgconfig
+ifeq ($(OS_NAME), Windows)
+PC_INCLUDE_DIR = $(shell cygpath -m $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH))
+PC_LIB_DIR = $(shell cygpath -m $(LIB_INSTALL_PATH)/$(SUITE))
+else
+PC_INCLUDE_DIR := $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH)
+PC_LIB_DIR := $(LIB_INSTALL_PATH)/$(SUITE)
+endif
+LDCONF_INSTALL_PATH :=
+endif
+
+PKG_CONFIG_LOOKUP_PATH := $(if $(PKG_CONFIG_PATH_ENV),$(PKG_CONFIG_PATH_ENV):)$(PC_INSTALL_PATH)
+
+CXX := g++
+CXXFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wno-error=unused-function -Wfatal-errors -std=c++20 -O1 -g $(EXTRA_CXXFLAGS)
+CC := cc
+# -Wstrict-aliasing=1 and -fstrict-aliasing, named rather than inherited.
+# -Wall sets the aliasing warning to level 3, which is silent on the probe
+# check-aliasing compiles. An explicit level beats -Wall from either side.
+# -fstrict-aliasing is off below -O2 unless named, so a debug or coverage
+# tree would otherwise have the warning armed and the assumption off.
+# The probe is a pointer parameter stored through a second variable: that
+# shape is reported at level 1 and silent at 0, 2, and 3. Do not simplify it
+# to `*(int *)&local`, which fires at every level from 1 up and certifies
+# nothing. check-aliasing is the measurement.
+CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wfloat-conversion -fstrict-aliasing -Wstrict-aliasing=1 -Wno-error=unused-function -Wfatal-errors -std=c17 $(OPT_CFLAGS) -g $(EXTRA_CFLAGS)
+ifeq ($(OS_NAME), Windows)
+CFLAGS += -DGHSRV_STATIC
+CXXFLAGS += -DGHSRV_STATIC
+endif
+LIB_CFLAGS := $(CFLAGS) -fvisibility=hidden -DGHSRV_BUILD $(EXTRA_CFLAGS)
+LDFLAGS := -L /usr/lib -lstdc++ -lm $(EXTRA_LDFLAGS)
+ifdef PREFIX
+LDFLAGS += -Wl,-rpath,$(LIB_INSTALL_PATH)/$(SUITE)
+ifeq ($(OS_NAME), Windows)
+export PATH := $(BIN_INSTALL_PATH):$(PATH)
+endif
+endif
+
+BUILD_DIR := ./build/$(BUILD)
+OBJ_DIR := $(BUILD_DIR)/objects
+FLAGS_STAMP := $(OBJ_DIR)/.flags
+GEN_DIR := $(BUILD_DIR)/generated
+APP_DIR := $(BUILD_DIR)/apps
+
+ifeq ($(UNAME_S), Linux)
+	LIB_CFLAGS += -fPIC
+endif
+
+INCLUDE := -I include/ -I $(GEN_DIR)/
+
+# libver-gen writes the generated header, which needs no dependency.
+DEPLESS_GOALS := docs docs-pdf clean fuzz-clean cloc help libver-gen
+ifeq ($(filter-out $(DEPLESS_GOALS),$(or $(MAKECMDGOALS),all)),)
+SKIP_DEP_CHECK := 1
+endif
+
+# The names carry $(BRANCH). ghoti.io-cutil never matches the installed file.
+DEP_PCS := $(foreach d,$(DEPS),ghoti.io-$(d)$(BRANCH))
+$(foreach pc,$(DEP_PCS),$(if $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --exists $(pc) 2>/dev/null && echo yes),,$(if $(SKIP_DEP_CHECK),,$(error $(pc) was not found by pkg-config. Build and install the suite's libraries in dependency order into a local prefix (the suite repository's install.sh does it), then pass the same PREFIX here - or point PKG_CONFIG_PATH at the directory holding its .pc file. There is deliberately no sibling-checkout fallback.))))
+DEP_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --cflags $(DEP_PCS) 2>/dev/null)
+DEP_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs $(DEP_PCS) 2>/dev/null)
+INCLUDE += $(DEP_CFLAGS)
+
+SOURCES := $(shell find src -type f -name '*.c')
+LIBOBJECTS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SOURCES))
+
+TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cflags gtest`
+
+# Nothing here reads input yet, so the one fuzz harness drives the entry points
+# that exist (see tests/fuzz/fuzz_core.cpp). It is not a gate: it needs clang,
+# and `make fuzz` is a campaign, not a check. The first function that reads
+# input brings its own harness and corpus.
+#
+# coverage clears this: --coverage links the gcov runtime, whose mangle_path
+# check-symbols is right to reject in a shipping library.
+TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build
+
+VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
+
+TEST_HELPER_SRC := $(wildcard tests/test_helpers.cpp)
+TEST_HELPER_OBJ := $(patsubst tests/%.cpp,$(OBJ_DIR)/tests/%.o,$(TEST_HELPER_SRC))
+
+# The archive, not the shared library: a static link resolves hidden symbols.
+# --whole-archive because a constructor-registered object would otherwise be
+# dropped. The archive is a normal prerequisite of every test, so a clean
+# tree builds it; the .so is order-only because check-symbols wants it and
+# the tests do not link it.
+SELF_LIBRARY := -Wl,--whole-archive $(APP_DIR)/$(STATIC_TARGET) -Wl,--no-whole-archive $(DEP_LIBS)
+
+ifeq ($(OS_NAME), Windows)
+TEST_LDFLAGS := -Wl,--wrap=__mingw_fprintf
+else
+TEST_LDFLAGS :=
+endif
+
+TEST_PAIRS := $(shell find tests -type f -name 'test_*.cpp' 2>/dev/null | sort | grep -v test_helpers | while read f; do \
+	echo "$$f|$$(basename "$$f" .cpp | sed 's/test_/test/; s/^test\([a-z]\)/test\U\1/')"; done)
+TEST_SOURCES := $(foreach pair,$(TEST_PAIRS),$(word 1,$(subst |, ,$(pair))))
+TEST_NAMES := $(foreach pair,$(TEST_PAIRS),$(word 2,$(subst |, ,$(pair))))
+TEST_EXECUTABLES := $(addprefix $(APP_DIR)/,$(addsuffix $(EXE_EXTENSION),$(TEST_NAMES)))
+
+EXAMPLE_SOURCES := $(shell find examples -type f -name '*.c' 2>/dev/null)
+EXAMPLES := $(patsubst examples/%.c,$(APP_DIR)/examples/%$(EXE_EXTENSION),$(EXAMPLE_SOURCES))
+
+all: $(APP_DIR)/$(TARGET) $(APP_DIR)/$(STATIC_TARGET) ## Build shared + static libraries
+
+TEST_DEPFILES := $(foreach pair,$(TEST_PAIRS),$(OBJ_DIR)/tests/$(basename $(notdir $(word 1,$(subst |, ,$(pair))))).d)
+DEPFILES := $(LIBOBJECTS:.o=.d) $(TEST_HELPER_OBJ:.o=.d) $(TEST_DEPFILES)
+-include $(DEPFILES)
+
+LIBVER_GEN := $(GEN_DIR)/ghoti.io/$(PROJECT)/libver_gen.h
+
+.PHONY: force-libver
+force-libver:
+
+$(LIBVER_GEN): force-libver
+	@if [ -z "$(LIBVER_SYMBOL)" ]; then \
+		printf "### LIBVER_SYMBOL is empty ###\n" >&2; \
+		printf "Every exported symbol would lose its version namespace.\n" >&2; \
+		exit 1; \
+	fi
+	@mkdir -p $(@D)
+	@printf '%s\n' \
+		'// Generated by the Makefile. Do not edit; it is written from the Makefile'"'"'s BRANCH.' \
+		'#ifndef GHOTI_IO_GHSRV_LIBVER_GEN_H' \
+		'#define GHOTI_IO_GHSRV_LIBVER_GEN_H' \
+		'' \
+		'/** The symbol namespace for this build, from the Makefile'"'"'s BRANCH. */' \
+		'#define GHOTIIO_HTTP_SERVER_NAME $(LIBVER_SYMBOL)' \
+		'' \
+		'/** Human-readable version of this build. */' \
+		'#define GHOTIIO_HTTP_SERVER_VERSION "$(VERSION_STRING)"' \
+		'' \
+		'/** The same version as three integers. */' \
+		'#define GHOTIIO_HTTP_SERVER_VERSION_MAJOR $(MAJOR_VERSION)' \
+		'#define GHOTIIO_HTTP_SERVER_VERSION_MINOR $(VERSION_MINOR_ONLY)' \
+		'#define GHOTIIO_HTTP_SERVER_VERSION_PATCH $(VERSION_PATCH_ONLY)' \
+		'' \
+		'#endif // GHOTI_IO_GHSRV_LIBVER_GEN_H' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+libver-gen: $(LIBVER_GEN) ## Write the generated version header (needs no dependency)
+
+$(OBJ_DIR)/%.o: src/%.c $(FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(LIB_CFLAGS) $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+$(APP_DIR)/$(TARGET): $(LIBOBJECTS)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -shared -o $@ $^ $(LDFLAGS) $(AS_NEEDED) $(DEP_LIBS) $(OS_SPECIFIC_LIBRARY_NAME_FLAG)
+ifeq ($(OS_NAME), Linux)
+	@ln -f -s $(TARGET) $(APP_DIR)/$(SO_NAME)
+	@ln -f -s $(SO_NAME) $(APP_DIR)/$(BASE_NAME)
+endif
+
+$(APP_DIR)/$(STATIC_TARGET): $(LIBOBJECTS)
+	@mkdir -p $(@D)
+	@rm -f $@
+	ar rcs $@ $^
+
+ifneq ($(TEST_HELPER_SRC),)
+$(TEST_HELPER_OBJ): $(TEST_HELPER_SRC) $(FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+endif
+
+$(OBJ_DIR)/tests/%.o: tests/%.cpp $(FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -Itests -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+$(OBJ_DIR)/tests/%.o: tests/unit/%.cpp $(FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -Itests -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+define test-executable-rule
+TEST_OBJ_$1 := $(OBJ_DIR)/tests/$(basename $(notdir $1)).o
+
+$(APP_DIR)/$2$(EXE_EXTENSION): $$(TEST_OBJ_$1) $(TEST_HELPER_OBJ) \
+		$(APP_DIR)/$(STATIC_TARGET) | $(APP_DIR)/$(TARGET)
+	@mkdir -p $$(@D)
+	$(CXX) $(CXXFLAGS) -o $$@ $$(TEST_OBJ_$1) $(TEST_HELPER_OBJ) $(LDFLAGS) $(TEST_LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS) $(TESTFLAGS)
+endef
+
+$(foreach pair,$(TEST_PAIRS),\
+	$(eval $(call test-executable-rule,$(word 1,$(subst |, ,$(pair))),$(word 2,$(subst |, ,$(pair))))))
+
+$(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) \
+		$(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges
+.PHONY: libver-gen
+.PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
+.PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
+.PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core
+
+watch: ## Watch sources and rebuild
+	@while true; do \
+		make --no-print-directory all; \
+		inotifywait -qr -e modify -e create -e delete -e move src include tests Makefile; \
+		done
+
+test-watch: ## Watch sources and rerun the tests
+	@while true; do \
+		make --no-print-directory test; \
+		inotifywait -qr -e modify -e create -e delete -e move src include tests Makefile; \
+		done
+
+examples: $(APP_DIR)/$(TARGET) $(EXAMPLES) ## Build the examples
+
+# The dependencies' library directories, from the -L words pkg-config gave, so
+# a test run finds them when they are installed in a prefix of their own.
+EMPTY :=
+SPACE := $(EMPTY) $(EMPTY)
+DEP_LIB_DIRS := $(subst $(SPACE),:,$(strip $(patsubst -L%,%,$(filter -L%,$(DEP_LIBS)))))
+TEST_LD_PATH := $(APP_DIR):$(LIB_INSTALL_PATH)/$(SUITE)$(if $(DEP_LIB_DIRS),:$(DEP_LIB_DIRS))
+
+check-aliasing: ## Fail if -Wstrict-aliasing is not armed at level 1
+	@mkdir -p $(BUILD_DIR)
+	@printf 'int ghsrv_alias_probe(float * f);\nint ghsrv_alias_probe(float * f) { int * i = (int *)f; *i = 7; return *i; }\n' > $(BUILD_DIR)/alias_probe.c
+	@printf 'int ghsrv_alias_clean(int * i);\nint ghsrv_alias_clean(int * i) { *i = 7; return *i; }\n' > $(BUILD_DIR)/alias_clean.c
+	@probe=$$($(CC) $(CFLAGS) -Wno-error -c $(BUILD_DIR)/alias_probe.c -o $(BUILD_DIR)/alias_probe.o 2>&1); \
+	ctl=$$($(CC) $(CFLAGS) -Wno-error -c $(BUILD_DIR)/alias_clean.c -o $(BUILD_DIR)/alias_clean.o 2>&1); ctlrc=$$?; \
+	if [ $$ctlrc -ne 0 ]; then \
+		printf 'check-aliasing: the control file did not compile, so this gate is measuring nothing:\n%s\n' "$$ctl" >&2; \
+		exit 1; \
+	fi; \
+	if printf '%s' "$$ctl" | grep -q 'strict-aliasing'; then \
+		printf 'check-aliasing: the control file drew a strict-aliasing diagnostic, so the probe proves nothing:\n%s\n' "$$ctl" >&2; \
+		exit 1; \
+	fi; \
+	if printf '%s' "$$probe" | grep -q 'strict-aliasing'; then \
+		printf 'check-aliasing: the planted violation is reported\n'; \
+		exit 0; \
+	fi; \
+	qout=$$($(CC) -Q --help=warnings $(CFLAGS) 2>/dev/null); qrc=$$?; \
+	level=$$(printf '%s' "$$qout" | awk '/-Wstrict-aliasing=</{print $$2}'); \
+	if [ $$qrc -ne 0 ] || [ -z "$$level" ]; then \
+		printf 'check-aliasing: no diagnostic, and %s reports no -Wstrict-aliasing level. That is a compiler which accepts the option and implements nothing.\n' "$(CC)" >&2; \
+	elif [ "$$level" = 1 ]; then \
+		printf 'check-aliasing: level 1 is set and the planted store still drew no diagnostic.\n' >&2; \
+	else \
+		printf 'check-aliasing: CFLAGS resolves to -Wstrict-aliasing=%s; only level 1 reports this probe.\n' "$$level" >&2; \
+	fi; \
+	exit 1
+
+check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a variable
+	@python3 tools/check-stamps.py
+
+check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside EDGES_ALLOWED
+	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --includes .
+	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --links $(APP_DIR)
+
+####################################################################
+# Symbols
+####################################################################
+
+check-symbols: $(APP_DIR)/$(TARGET) ## Fail if any exported symbol lacks the version namespace
+ifeq ($(OS_NAME), Linux)
+	@leaked=$$(nm -D --defined-only $(APP_DIR)/$(TARGET) \
+		| awk '$$2 ~ /^[TDBR]$$/ {print $$3}' \
+		| grep -v '^$(LIBVER_SYMBOL)_' | grep -v '^_' || true); \
+	if [ -n "$$leaked" ]; then \
+		printf '### Exported symbols missing the $(LIBVER_SYMBOL)_ namespace ###\n%s\n' "$$leaked" >&2; \
+		exit 1; \
+	fi
+	@unexported=$$(find include -name '*.h' -exec awk '/^#if DOXYGEN/{d=1} d==0 && /^[a-z_][A-Za-z0-9_ ]*\**[[:space:]]*ghsrv_[a-z0-9_]+[[:space:]]*\(/{print FILENAME": "$$0} /^#endif/{d=0}' {} + \
+		| grep -vE 'typedef|static inline' || true); \
+	if [ -n "$$unexported" ]; then \
+		printf '### Public declarations without GHSRV_API ###\n%s\n' "$$unexported" >&2; \
+		exit 1; \
+	fi
+	@split=$$(nm -D --undefined-only $(APP_DIR)/$(TARGET) \
+		| awk '{print $$2}' | grep '^$(LIBVER_SYMBOL)_' || true); \
+	if [ -n "$$split" ]; then \
+		printf '### Renamed but undefined - a split symbol ###\n%s\n' "$$split" >&2; \
+		exit 1; \
+	fi
+	@nomacros=$$(find include src -name '*.h' \
+		! -name 'libver.h' ! -name 'libver_gen.h' ! -name 'namespace.h' ! -name 'macros.h' \
+		-exec grep -L '#include <ghoti.io/$(PROJECT)/macros.h>' {} + || true); \
+	if [ -n "$$nomacros" ]; then \
+		printf '### Headers that do not include macros.h ###\n%s\n' "$$nomacros" >&2; \
+		exit 1; \
+	fi
+	@badguards=$$(find include src -name '*.h' -exec awk 'FNR==1{d=0} !d && /^#ifndef/{print $$2; d=1}' {} + \
+		| awk '$$1 !~ /^GHOTI_IO_GHSRV_/ {print $$1}' || true); \
+	if [ -n "$$badguards" ]; then \
+		printf '### Include guards with the wrong prefix ###\n%s\n' "$$badguards" >&2; \
+		exit 1; \
+	fi
+	@dupguards=$$(find include src -name '*.h' -exec awk 'FNR==1{d=0} !d && /^#ifndef/{print $$2; d=1}' {} + \
+		| sort | uniq -d || true); \
+	if [ -n "$$dupguards" ]; then \
+		printf '### Headers sharing an include guard ###\n%s\n' "$$dupguards" >&2; \
+		exit 1; \
+	fi
+	@printf 'Every exported symbol carries the %s_ namespace.\n' "$(LIBVER_SYMBOL)"
+else
+	@printf 'check-symbols: skipped (Linux only)\n'
+endif
+
+test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(TEST_GATES) ## Build and run the tests
+	@for test_exe in $(TEST_EXECUTABLES); do \
+		test_name=$$(basename $$test_exe $(EXE_EXTENSION)); \
+		printf '\n### Running %s ###\n\n' "$$test_name"; \
+		LD_LIBRARY_PATH="$(TEST_LD_PATH)" $$test_exe --gtest_brief=1 || exit 1; \
+	done
+
+test-quiet: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) ## Run tests, one line per suite
+	@total_tests=0; total_passed=0; total_failed=0; total_time=0; failed_suites=""; any_failed=0; \
+	printf '\n%-30s %8s %10s %s\n' "Test Suite" "Tests" "Time" "Status"; \
+	for test_exe in $(TEST_EXECUTABLES); do \
+		test_name=$$(basename $$test_exe $(EXE_EXTENSION)); \
+		output=$$(LD_LIBRARY_PATH="$(TEST_LD_PATH)" $$test_exe --gtest_brief=1 2>&1); \
+		exit_code=$$?; \
+		num_tests=$$(echo "$$output" | grep -oP '\[\s*=+\s*\]\s*\K\d+(?=\s+tests?)' | head -1); \
+		time_ms=$$(echo "$$output" | grep -oP '\(\K\d+(?=\s*ms\s*total\))' | head -1); \
+		[ -z "$$num_tests" ] && num_tests=0; \
+		[ -z "$$time_ms" ] && time_ms=0; \
+		total_tests=$$((total_tests + num_tests)); \
+		total_time=$$((total_time + time_ms)); \
+		if [ $$exit_code -eq 0 ]; then \
+			total_passed=$$((total_passed + num_tests)); \
+			printf '%-30s %8d %8dms PASS\n' "$$test_name" "$$num_tests" "$$time_ms"; \
+		else \
+			any_failed=1; \
+			failures=$$(echo "$$output" | grep -oP '\[\s*FAILED\s*\]\s*\K\d+' | head -1); \
+			[ -z "$$failures" ] && failures=$$num_tests; \
+			[ "$$failures" -eq 0 ] && failures=1; \
+			total_failed=$$((total_failed + failures)); \
+			total_passed=$$((total_passed + num_tests - failures)); \
+			printf '%-30s %8d %8dms FAIL (exit %d)\n' "$$test_name" "$$num_tests" "$$time_ms" "$$exit_code"; \
+			failed_suites="$$failed_suites\n=== $$test_name FAILURES ===\n$$output\n"; \
+		fi; \
+	done; \
+	if [ $$any_failed -eq 0 ]; then \
+		printf '%-30s %8d %6dms PASS\n\n' "TOTAL" "$$total_tests" "$$total_time"; \
+	else \
+		printf '%-30s %8d %6dms FAIL (%d failed)\n' "TOTAL" "$$total_tests" "$$total_time" "$$total_failed"; \
+		printf '%s\n' "$$failed_suites"; \
+		exit 1; \
+	fi
+
+test-valgrind: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) ## Run the tests under Valgrind
+ifeq ($(OS_NAME), Linux)
+	@for test_exe in $(TEST_EXECUTABLES); do \
+		printf '\n### Valgrind %s ###\n\n' "$$(basename $$test_exe)"; \
+		LD_LIBRARY_PATH="$(TEST_LD_PATH)" valgrind $(VALGRIND_FLAGS) $$test_exe --gtest_brief=1 || exit 1; \
+	done
+else
+	@printf 'Valgrind is only available on Linux\n' >&2; exit 1
+endif
+
+test-valgrind-quiet: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) ## Valgrind, one line per suite
+ifeq ($(OS_NAME), Linux)
+	@total_tests=0; total_failed=0; total_time=0; failed_suites=""; \
+	printf '\n%-30s %8s %10s %s\n' "Test Suite (Valgrind)" "Tests" "Time" "Status"; \
+	for test_exe in $(TEST_EXECUTABLES); do \
+		test_name=$$(basename $$test_exe $(EXE_EXTENSION)); \
+		output=$$(LD_LIBRARY_PATH="$(TEST_LD_PATH)" valgrind $(VALGRIND_FLAGS) $$test_exe --gtest_brief=1 2>&1); \
+		exit_code=$$?; \
+		num_tests=$$(echo "$$output" | grep -oP '\[\s*=+\s*\]\s*\K\d+(?=\s+tests?)' | head -1); \
+		time_ms=$$(echo "$$output" | grep -oP '\(\K\d+(?=\s*ms\s*total\))' | head -1); \
+		[ -z "$$num_tests" ] && num_tests=0; \
+		[ -z "$$time_ms" ] && time_ms=0; \
+		total_tests=$$((total_tests + num_tests)); \
+		total_time=$$((total_time + time_ms)); \
+		has_leak=$$(echo "$$output" | grep -c "are definitely lost\|are indirectly lost\|are possibly lost" || true); \
+		if [ $$exit_code -eq 0 ] && [ $$has_leak -eq 0 ]; then \
+			printf '%-30s %8d %8dms PASS\n' "$$test_name" "$$num_tests" "$$time_ms"; \
+		else \
+			total_failed=$$((total_failed + 1)); \
+			printf '%-30s %8d %8dms FAIL\n' "$$test_name" "$$num_tests" "$$time_ms"; \
+			failed_suites="$$failed_suites\n=== $$test_name ===\n$$output\n"; \
+		fi; \
+	done; \
+	if [ $$total_failed -eq 0 ]; then \
+		printf '%-30s %8d %6dms PASS\n\n' "TOTAL" "$$total_tests" "$$total_time"; \
+	else \
+		printf '%-30s %8d %6dms FAIL (%d suites)\n' "TOTAL" "$$total_tests" "$$total_time" "$$total_failed"; \
+		printf '%s\n' "$$failed_suites"; \
+		exit 1; \
+	fi
+else
+	@printf 'Valgrind is only available on Linux\n' >&2; exit 1
+endif
+
+####################################################################
+# ASan + UBSan, in their own tree
+####################################################################
+
+UBSAN_CHECKS := undefined,float-cast-overflow
+ASAN_UBSAN_FLAGS := -fsanitize=address,$(UBSAN_CHECKS) -fno-sanitize-recover=$(UBSAN_CHECKS) -fno-omit-frame-pointer -g -O1
+COV_BUILD_DIR := ./build/$(BUILD)-cov
+ASAN_BUILD_DIR := ./build/$(BUILD)-asan
+ASAN_OBJ_DIR := $(ASAN_BUILD_DIR)/objects
+ASAN_FLAGS_STAMP := $(ASAN_OBJ_DIR)/.flags
+ASAN_APP_DIR := $(ASAN_BUILD_DIR)/apps
+ASAN_LIBOBJECTS := $(patsubst src/%.c,$(ASAN_OBJ_DIR)/%.o,$(SOURCES))
+ASAN_DEPFILES := $(ASAN_LIBOBJECTS:.o=.d) \
+	$(foreach pair,$(TEST_PAIRS),$(ASAN_OBJ_DIR)/tests/$(basename $(notdir $(word 1,$(subst |, ,$(pair))))).d)
+-include $(ASAN_DEPFILES)
+ASAN_ARCHIVE := $(ASAN_APP_DIR)/$(STATIC_TARGET)
+ASAN_SELF_LIBRARY := -Wl,--whole-archive $(ASAN_ARCHIVE) -Wl,--no-whole-archive $(DEP_LIBS)
+ASAN_CFLAGS := $(CFLAGS) $(ASAN_UBSAN_FLAGS) -DGHSRV_BUILD
+ASAN_CXXFLAGS := $(CXXFLAGS) $(ASAN_UBSAN_FLAGS)
+ASAN_LDFLAGS := $(LDFLAGS) $(ASAN_UBSAN_FLAGS)
+ifeq ($(UNAME_S), Linux)
+	ASAN_CFLAGS += -fPIC
+endif
+
+$(ASAN_OBJ_DIR)/%.o: src/%.c $(ASAN_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(ASAN_CFLAGS) $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+$(ASAN_ARCHIVE): $(ASAN_LIBOBJECTS)
+	@mkdir -p $(@D)
+	@rm -f $@
+	ar rcs $@ $^
+
+$(ASAN_OBJ_DIR)/tests/%.o: tests/%.cpp $(ASAN_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(ASAN_CXXFLAGS) $(INCLUDE) -Itests -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+$(ASAN_OBJ_DIR)/tests/%.o: tests/unit/%.cpp $(ASAN_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(ASAN_CXXFLAGS) $(INCLUDE) -Itests -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+define asan-test-executable-rule
+ASAN_TEST_OBJ_$1 := $(ASAN_OBJ_DIR)/tests/$(basename $(notdir $1)).o
+
+$(ASAN_APP_DIR)/$2$(EXE_EXTENSION): $$(ASAN_TEST_OBJ_$1) $(ASAN_ARCHIVE)
+	@mkdir -p $$(@D)
+	$(CXX) $(ASAN_CXXFLAGS) -o $$@ $$(ASAN_TEST_OBJ_$1) $(ASAN_LDFLAGS) $(ASAN_SELF_LIBRARY) $(DEP_LIBS) $(TESTFLAGS)
+endef
+
+$(foreach pair,$(TEST_PAIRS),\
+	$(eval $(call asan-test-executable-rule,$(word 1,$(subst |, ,$(pair))),$(word 2,$(subst |, ,$(pair))))))
+
+ASAN_TEST_EXECUTABLES := $(addprefix $(ASAN_APP_DIR)/,$(addsuffix $(EXE_EXTENSION),$(TEST_NAMES)))
+ASAN_RUNTIME := $(shell $(CC) -print-file-name=libasan.so 2>/dev/null)
+
+test-asan: $(ASAN_TEST_EXECUTABLES) ## Build with ASan+UBSan and run the tests
+	@for test_exe in $(ASAN_TEST_EXECUTABLES); do \
+		printf '\n### ASan+UBSan %s ###\n\n' "$$(basename $$test_exe)"; \
+		LD_PRELOAD="$(ASAN_RUNTIME)$${LD_PRELOAD:+:$$LD_PRELOAD}" \
+		LD_LIBRARY_PATH="$(ASAN_APP_DIR):$(LIB_INSTALL_PATH)/$(SUITE)$(if $(DEP_LIB_DIRS),:$(DEP_LIB_DIRS))" \
+			$$test_exe --gtest_brief=1 || exit 1; \
+	done
+	@printf '\nASan+UBSan suite clean.\n'
+
+# The ASan tree is built with its own flags (-O1 and the instrumentation), and
+# with -Werror a warning that only those flags raise fails test-asan while
+# `make test` passes; that goes unseen until someone runs test-asan, because
+# nothing else builds the tree. So `make test` builds every ASan+UBSan test
+# program, library objects and test objects and the link, without running
+# them: running is test-asan's job. Linux only, where the sanitizer is part of
+# the toolchain.
+check-sanitizer-build: ## Fail if the ASan+UBSan test programs stop building
+ifeq ($(OS_NAME), Linux)
+check-sanitizer-build: $(ASAN_TEST_EXECUTABLES)
+	@printf 'The ASan+UBSan test programs build.\n'
+else
+	@printf 'check-sanitizer-build: skipped (Linux only)\n'
+endif
+
+####################################################################
+# Fuzzing (libFuzzer)
+####################################################################
+#
+# The library is rebuilt with -fsanitize=fuzzer-no-link rather than linking
+# the ordinary archive: libFuzzer steers its mutations by the coverage it
+# observes, and a harness linked against uninstrumented objects sees none of
+# the library's branches.
+FUZZ_CC ?= clang
+FUZZ_CXX ?= clang++
+FUZZ_CC_OK := $(shell command -v $(FUZZ_CC) 2>/dev/null)
+# -fstrict-aliasing is named so that the fuzz tree's aliasing assumption is
+# stated rather than inherited from the fuzzing compiler's default. This line
+# carries -w, so the fuzz tree is not a warning gate.
+FUZZ_SAN := -fsanitize=address,$(UBSAN_CHECKS) -fno-omit-frame-pointer -g -O1 -fstrict-aliasing
+FUZZ_LIB_FLAGS := $(FUZZ_SAN) -fsanitize=fuzzer-no-link
+FUZZ_BIN_FLAGS := $(FUZZ_SAN) -fsanitize=fuzzer
+FUZZ_DIR := $(BUILD_DIR)/fuzz
+FUZZ_OBJ_DIR := $(FUZZ_DIR)/objects
+FUZZ_FLAGS_STAMP := $(FUZZ_OBJ_DIR)/.flags
+FUZZ_APP_DIR := $(FUZZ_DIR)/apps
+FUZZ_OBJECTS := $(patsubst src/%.c,$(FUZZ_OBJ_DIR)/%.o,$(SOURCES))
+FUZZ_CORPUS := tests/fuzz/corpus
+
+# A smoke-test length by default; for a real campaign: make fuzz FUZZ_TIME=3600
+FUZZ_TIME ?= 60
+
+$(FUZZ_OBJ_DIR)/%.o: src/%.c $(FUZZ_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(FUZZ_LIB_FLAGS) -std=c17 -w $(INCLUDE) -c $< -o $@
+
+# $1 = harness basename (fuzz_core), $2 = target suffix (core)
+define fuzz-rule
+fuzz-$2: ## Build the $2 fuzz harness (requires clang)
+fuzz-$2: $$(FUZZ_APP_DIR)/$1
+
+$$(FUZZ_APP_DIR)/$1: tests/fuzz/$1.cpp $$(wildcard tests/fuzz/*.h) \
+		$$(FUZZ_OBJECTS) $$(FUZZ_FLAGS_STAMP) | $$(LIBVER_GEN)
+	@if [ -z "$$(FUZZ_CC_OK)" ]; then \
+		echo "fuzzing requires $$(FUZZ_CXX); install clang or set FUZZ_CC/FUZZ_CXX" >&2; \
+		exit 1; \
+	fi
+	@mkdir -p $$(@D)
+	$$(FUZZ_CXX) $$(FUZZ_BIN_FLAGS) -std=c++20 -w $$(INCLUDE) \
+		-o $$@ $$< $$(FUZZ_OBJECTS) $$(DEP_LIBS)
+
+fuzz-run-$2: ## Run the $2 fuzzer for $$(FUZZ_TIME) seconds, seeded from its corpus
+fuzz-run-$2: $$(FUZZ_APP_DIR)/$1
+	@mkdir -p $$(FUZZ_CORPUS)/$2
+	@printf '\n### Fuzzing $2 for $$(FUZZ_TIME)s ###\n'
+	@LD_LIBRARY_PATH="$$(TEST_LD_PATH)" $$(FUZZ_APP_DIR)/$1 $$(FUZZ_CORPUS)/$2 \
+		-max_total_time=$$(FUZZ_TIME) -print_final_stats=1
+endef
+
+$(eval $(call fuzz-rule,fuzz_core,core))
+
+fuzz: fuzz-run-core ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+
+fuzz-clean: ## Remove the fuzz build (keeps the corpus)
+	-@rm -rf $(FUZZ_DIR)
+
+####################################################################
+# Install
+####################################################################
+
+LDCONF_INSTALL_PATH ?= /etc/ld.so.conf.d
+PC_REQUIRES := $(DEP_PCS)
+PKGCONFIG_INSTALL_PATH ?= $(PC_INSTALL_PATH)
+
+install: all ## Install the library
+	@mkdir -p $(LIB_INSTALL_PATH)/$(SUITE)
+ifeq ($(OS_NAME), Linux)
+	@cp $(APP_DIR)/$(TARGET) $(LIB_INSTALL_PATH)/$(SUITE)/
+	@ln -f -s $(TARGET) $(LIB_INSTALL_PATH)/$(SUITE)/$(SO_NAME)
+	@ln -f -s $(SO_NAME) $(LIB_INSTALL_PATH)/$(SUITE)/$(BASE_NAME)
+	@if [ -n "$(LDCONF_INSTALL_PATH)" ]; then mkdir -p $(LDCONF_INSTALL_PATH); fi
+	@if [ -n "$(LDCONF_INSTALL_PATH)" ]; then echo "$(LIB_INSTALL_PATH)/$(SUITE)" > $(LDCONF_INSTALL_PATH)/$(SUITE)-$(PROJECT)$(BRANCH).conf; fi
+endif
+ifeq ($(OS_NAME), Windows)
+	@mkdir -p $(BIN_INSTALL_PATH) $(LIB_INSTALL_PATH)/$(SUITE)
+	@cp $(APP_DIR)/$(TARGET).a $(LIB_INSTALL_PATH)/$(SUITE)/
+	@cp $(APP_DIR)/$(TARGET) $(BIN_INSTALL_PATH)/
+endif
+	@rm -rf $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH)
+	@mkdir -p $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH)
+	@if [ -d include/ghoti.io ]; then \
+		cp -r include/ghoti.io $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH)/ ; \
+	fi
+	@if [ -d $(GEN_DIR)/ghoti.io ]; then \
+		cp -r $(GEN_DIR)/ghoti.io $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH)/ ; \
+	fi
+	@mkdir -p $(PKGCONFIG_INSTALL_PATH)
+	@cat pkgconfig/$(SUITE)-$(PROJECT).pc | sed 's/(SUITE)/$(SUITE)/g; s/(PROJECT)/$(PROJECT)/g; s/(BRANCH)/$(BRANCH)/g; s/(VERSION)/$(VERSION)/g; s|(PC_LIB_DIR)|$(PC_LIB_DIR)|g; s|(PC_INCLUDE_DIR)|$(PC_INCLUDE_DIR)|g; s|(REQUIRES)|$(PC_REQUIRES)|g' > $(PKGCONFIG_INSTALL_PATH)/$(SUITE)-$(PROJECT)$(BRANCH).pc
+ifeq ($(OS_NAME), Linux)
+	@if [ -n "$(LDCONF_INSTALL_PATH)" ]; then ldconfig >> /dev/null 2>&1; fi
+endif
+	@echo "Ghoti.io $(PROJECT)$(BRANCH) installed"
+
+uninstall: ## Delete the installed files
+ifeq ($(OS_NAME), Linux)
+	@rm -f $(LIB_INSTALL_PATH)/$(SUITE)/$(BASE_NAME)*
+	@rm -f $(LDCONF_INSTALL_PATH)/$(SUITE)-$(PROJECT)$(BRANCH).conf
+endif
+ifeq ($(OS_NAME), Windows)
+	@rm -f $(LIB_INSTALL_PATH)/$(SUITE)/$(TARGET).a
+	@rm -f $(BIN_INSTALL_PATH)/$(TARGET)
+endif
+	@rm -rf $(INCLUDE_INSTALL_PATH)/$(SUITE)/$(PROJECT)$(BRANCH)
+	@rm -f $(PKGCONFIG_INSTALL_PATH)/$(SUITE)-$(PROJECT)$(BRANCH).pc
+ifeq ($(OS_NAME), Linux)
+	@if [ -n "$(LDCONF_INSTALL_PATH)" ]; then ldconfig >> /dev/null 2>&1; fi
+endif
+	@echo "Ghoti.io $(PROJECT)$(BRANCH) has been uninstalled"
+
+debug: ## Build in DEBUG mode
+	make all BUILD=debug
+
+install-debug: ## Install the DEBUG library
+	make install BUILD=debug
+
+uninstall-debug: ## Uninstall the DEBUG library
+	make uninstall BUILD=debug
+
+test-debug: ## Run the tests in DEBUG mode
+	make test BUILD=debug
+
+test-valgrind-debug: ## Valgrind in DEBUG mode
+	make test-valgrind BUILD=debug
+
+watch-debug: ## Watch and rebuild in DEBUG mode
+	make watch BUILD=debug
+
+test-watch-debug: ## Watch and test in DEBUG mode
+	make test-watch BUILD=debug
+
+docs: ## Generate documentation under docs/
+	doxygen
+
+docs-pdf: docs ## Generate the PDF manual
+	cd ./docs/latex/ && make
+	mv -f ./docs/latex/refman.pdf ./docs/$(SUITE)-$(PROJECT)$(BRANCH)-docs.pdf
+
+cloc: ## Count the lines of code used in the project
+	cloc src include tests Makefile
+
+coverage: ## Build instrumented, run the tests, and report line coverage
+	@rm -rf $(COV_BUILD_DIR)/objects/*.gcda \
+		$(COV_BUILD_DIR)/objects/*/*.gcda 2> /dev/null || true
+	@status=0; \
+	$(MAKE) --no-print-directory test TEST_GATES= \
+		BUILD_DIR=$(COV_BUILD_DIR) \
+		EXTRA_CFLAGS="--coverage -O0 -fprofile-update=atomic" \
+		EXTRA_LDFLAGS="--coverage" > /dev/null || status=$$?; \
+	if [ $$status -eq 0 ]; then \
+		tools/coverage.sh $(COV_BUILD_DIR)/objects || status=$$?; \
+	else \
+		printf 'coverage: the instrumented test run failed; no report\n' >&2; \
+	fi; \
+	exit $$status
+
+clean: ## Remove the build directories
+	-@rm -rf ./build
+
+help: ## Display this help
+	@grep -E '^[ a-zA-Z_-]+:.*?## .*$$' Makefile | sort | sed 's/\([^:]*\):.*## \(.*\)/\1:\2/' | awk -F: '{printf "%-22s %s\n", $$1, $$2}'
+
+####################################################################
+# Flag stamps. At the end so they are not the default goal, and so the
+# directories they name have already been assigned.
+####################################################################
+
+.PHONY: force-flags
+
+$(FLAGS_STAMP): force-flags
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(CC) $(CXX) $(LIB_CFLAGS) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(INCLUDE) $(SELF_LIBRARY) $(DEP_LIBS) $(AS_NEEDED) $(TESTFLAGS) $(TEST_LDFLAGS) $(OS_SPECIFIC_LIBRARY_NAME_FLAG)' > $@.new
+	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
+
+$(ASAN_FLAGS_STAMP): force-flags
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(CC) $(CXX) $(ASAN_CFLAGS) $(ASAN_CXXFLAGS) $(ASAN_LDFLAGS) $(INCLUDE) $(ASAN_SELF_LIBRARY) $(DEP_LIBS) $(TESTFLAGS)' > $@.new
+	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
+
+$(FUZZ_FLAGS_STAMP): force-flags
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(FUZZ_CC) $(FUZZ_CXX) $(FUZZ_SAN) $(FUZZ_LIB_FLAGS) $(FUZZ_BIN_FLAGS) $(INCLUDE) $(DEP_LIBS)' > $@.new
+	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@

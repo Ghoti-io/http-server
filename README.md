@@ -1,0 +1,144 @@
+# Ghoti.io HTTP Server
+
+An HTTP server runtime (`GHSRV`). Its aim is that a program can listen on a
+port and serve HTTP/1.1, HTTP/2 and WebSocket, in the clear or over TLS 1.2 and
+1.3, directly or behind proxies and load balancers, without blocking a thread
+and without writing the rules in between. It joins the
+[http](https://github.com/Ghoti-io/http) codec, which does no I/O, to
+[net](https://github.com/Ghoti-io/net)'s connections, and owns what neither
+has: which protocol a connection speaks, when to read and when to stop, what to
+send when the codec refuses input, how long anything may take, how much memory
+a peer can make it hold, and how to drain and stop. It is part of the [Ghoti.io
+suite](https://github.com/Ghoti-io/suite).
+
+## Status
+
+**Scaffold only.** Nothing under *Scope* is implemented yet. The library
+builds, installs, reports its version, and carries the suite's result
+vocabulary and allocator, and its gates and test harnesses are in place for the
+code to come. No interface is stable until the suite's first release.
+
+## Scope
+
+What the library is for, as planned:
+
+- **Protocols.** HTTP/1.1 as a server (RFC 9112); HTTP/2 selected by ALPN or by
+  prior knowledge (RFC 9113); WebSocket over both (RFC 6455, RFC 8441); and the
+  message rules the versions share (RFC 9110).
+- **Engines with a role.** The protocol engines do no I/O of their own, and
+  nothing in them assumes the connection was accepted, so a client can use them
+  too.
+- **Authority and proxies.** A request for an authority the connection does not
+  serve is answered 421. `Forwarded` and `X-Forwarded-*` are believed only from
+  configured proxies; the PROXY protocol comes through `net`.
+- **TLS decisions.** Client certificates and post-handshake authentication,
+  early data under RFC 8470, and revocation checking of client certificates,
+  with a fetcher for OCSP responses and CRLs.
+- **Timeouts and limits** on every quantity a peer controls, inside one memory
+  budget, including the HTTP/2-specific resource-exhaustion patterns.
+- **Operations.** Draining, stopping and reloading without dropping listening
+  sockets; request objects usable from other threads; counters and logs that
+  carry no secrets.
+
+Refused, each for a reason: `Upgrade: h2c` (deprecated by RFC 9113, section
+3.1; the field is ignored and the request served as HTTP/1.1), server push, and
+acting as a proxy (a plain CONNECT goes to a tunnel hook the application
+registers, or is answered 501). Routing, cookies, content codings and static
+files are the application's. HTTP/3 is planned once a QUIC library exists.
+
+## Where it sits
+
+The Ghoti.io network libraries are built in four layers:
+
+1. **Operating-system primitives** in
+   [cutil](https://github.com/Ghoti-io/cutil): sockets, the event loop, and the
+   system resolver.
+2. **Codecs**, one library per protocol family, with no I/O: bytes in and bytes
+   out, testable and fuzzable without a network. `http`,
+   [tls](https://github.com/Ghoti-io/tls) and
+   [dns](https://github.com/Ghoti-io/dns) are codecs.
+3. **The connection layer**, `net`: dialing, listening, byte streams,
+   deadlines, memory accounting and TLS wrapping. It holds nothing specific to
+   one protocol.
+4. **Runtimes**, one per protocol and role, each a codec joined to `net`:
+   `http-server`, [http-client](https://github.com/Ghoti-io/http-client) and
+   [dns-client](https://github.com/Ghoti-io/dns-client).
+
+A codec takes the bare protocol name, its runtimes take `<protocol>-server` and
+`<protocol>-client`, and the connection layer has the one neutral name.
+
+This library is layer 4, a runtime: the `http` codec joined to `net`. It
+carries its own revocation fetcher (one plain-HTTP GET or POST, no proxy, no
+pool, no TLS) until `http-client` exists; it then takes the fetcher from there.
+
+## Dependencies
+
+It depends on `cutil` today, for the allocator. A library is declared as a
+dependency only once code here calls into it, so each of these is added by the
+commit that first does:
+
+- [certificate](https://github.com/Ghoti-io/certificate), for matching a client
+  certificate's names and finding its OCSP responder.
+- `tls`, for TLS configuration, client certificates and early data.
+- `net`, for listening, connections, deadlines and the memory budget.
+- `http`, for the HTTP/1.1, HTTP/2 and WebSocket codecs.
+
+pkg-config is the only way the library finds another; a dependency it cannot
+find is a hard error naming the fix.
+
+## Example
+
+```c
+#include <ghoti.io/http-server/http-server.h>
+
+#include <stdio.h>
+
+int main(void) {
+  printf("Ghoti.io HTTP Server %s (0x%06x)\n", ghsrv_version_string(),
+      ghsrv_version_number());
+  return 0;
+}
+```
+
+`examples/version.c` is this program; `make examples` builds it.
+
+## The API so far
+
+- `core.h`: `GHSRV_Result`, the result vocabulary every Ghoti.io library
+  shares, and `ghsrv_result_string`; the version of the linked library
+  (`ghsrv_version_string`, `ghsrv_version_number`) beside the `GHSRV_VERSION_*`
+  macros of the headers.
+- `allocator.h`: `GHSRV_Allocator`, which is cutil's `GCU_Allocator`, and
+  `ghsrv_allocator_default`.
+- `http-server.h` includes everything.
+
+The design, and the conventions the code to come will follow, are in
+[documentation/design.md](documentation/design.md).
+
+## Building
+
+```bash
+export PKG_CONFIG_PATH="<prefix>/share/pkgconfig"
+make test PREFIX=<prefix>
+```
+
+`<prefix>` holds the dependencies, installed by the suite's `install.sh` or by
+each library's `make install PREFIX=<prefix>`. Pass `PREFIX` on every make: it
+is also what gives the built programs their run path. Once installed, a program
+links with `pkg-config --cflags --libs ghoti.io-http-server-0`.
+
+`make test` runs the unit tests and the gates: every exported symbol carries
+the version namespace (`check-symbols`), strict-aliasing warnings are armed
+(`check-aliasing`), every compile rule records its flags (`check-stamps`), the
+library includes and links nothing but its declared dependencies
+(`check-edges`), the examples build, and the ASan+UBSan test programs build
+(`check-sanitizer-build`). `make test-asan` and `make test-valgrind` run the
+tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harness
+(it needs clang). `make help` lists every target.
+
+## License
+
+LGPL-3.0-only. `COPYING` holds the GPL-3.0 and `COPYING.LESSER` the LGPL-3.0
+that is written as additional permissions on top of it. Contributions are not
+being accepted at this time; `CONTRIBUTING.md` says why. `SECURITY.md` says how
+to report a vulnerability.

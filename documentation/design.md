@@ -1,0 +1,128 @@
+# HTTP Server: design
+
+**Status:** design. The library is a scaffold: apart from *What exists*, this
+document describes what is planned, and none of it is implemented yet.
+
+## Purpose
+
+An HTTP server runtime (`GHSRV`). Its aim is that a program can listen on a
+port and serve HTTP/1.1, HTTP/2 and WebSocket, in the clear or over TLS 1.2 and
+1.3, directly or behind proxies and load balancers, without blocking a thread
+and without writing the rules in between. It joins the
+[http](https://github.com/Ghoti-io/http) codec, which does no I/O, to
+[net](https://github.com/Ghoti-io/net)'s connections, and owns what neither
+has: which protocol a connection speaks, when to read and when to stop, what to
+send when the codec refuses input, how long anything may take, how much memory
+a peer can make it hold, and how to drain and stop.
+
+## Layering
+
+The Ghoti.io network libraries are built in four layers:
+
+1. **Operating-system primitives** in
+   [cutil](https://github.com/Ghoti-io/cutil): sockets, the event loop, and the
+   system resolver.
+2. **Codecs**, one library per protocol family, with no I/O: bytes in and bytes
+   out, testable and fuzzable without a network. `http`,
+   [tls](https://github.com/Ghoti-io/tls) and
+   [dns](https://github.com/Ghoti-io/dns) are codecs.
+3. **The connection layer**, `net`: dialing, listening, byte streams,
+   deadlines, memory accounting and TLS wrapping. It holds nothing specific to
+   one protocol.
+4. **Runtimes**, one per protocol and role, each a codec joined to `net`:
+   `http-server`, [http-client](https://github.com/Ghoti-io/http-client) and
+   [dns-client](https://github.com/Ghoti-io/dns-client).
+
+A codec takes the bare protocol name, its runtimes take `<protocol>-server` and
+`<protocol>-client`, and the connection layer has the one neutral name.
+
+This library is layer 4, a runtime: the `http` codec joined to `net`. It
+carries its own revocation fetcher (one plain-HTTP GET or POST, no proxy, no
+pool, no TLS) until `http-client` exists; it then takes the fetcher from there.
+
+The layering fixes what may depend on what. A codec never depends on `net` or
+on a runtime, so it stays testable without a network. `net` never depends on a
+runtime, so a resolver such as `dns-client`, which needs `net`'s sockets, plugs
+into `net`'s resolver interface instead of being called by it. A runtime
+depends on its codec and on `net`, and never on another protocol's runtime
+except where its design says why.
+
+## Scope
+
+- **Protocols.** HTTP/1.1 as a server (RFC 9112); HTTP/2 selected by ALPN or by
+  prior knowledge (RFC 9113); WebSocket over both (RFC 6455, RFC 8441); and the
+  message rules the versions share (RFC 9110).
+- **Engines with a role.** The protocol engines do no I/O of their own, and
+  nothing in them assumes the connection was accepted, so a client can use them
+  too.
+- **Authority and proxies.** A request for an authority the connection does not
+  serve is answered 421. `Forwarded` and `X-Forwarded-*` are believed only from
+  configured proxies; the PROXY protocol comes through `net`.
+- **TLS decisions.** Client certificates and post-handshake authentication,
+  early data under RFC 8470, and revocation checking of client certificates,
+  with a fetcher for OCSP responses and CRLs.
+- **Timeouts and limits** on every quantity a peer controls, inside one memory
+  budget, including the HTTP/2-specific resource-exhaustion patterns.
+- **Operations.** Draining, stopping and reloading without dropping listening
+  sockets; request objects usable from other threads; counters and logs that
+  carry no secrets.
+
+## Outside this library
+
+Refused, each for a reason: `Upgrade: h2c` (deprecated by RFC 9113, section
+3.1; the field is ignored and the request served as HTTP/1.1), server push, and
+acting as a proxy (a plain CONNECT goes to a tunnel hook the application
+registers, or is answered 501). Routing, cookies, content codings and static
+files are the application's. HTTP/3 is planned once a QUIC library exists.
+
+## Dependencies
+
+It depends on `cutil` today, for the allocator. A library is declared as a
+dependency only once code here calls into it, so each of these is added by the
+commit that first does:
+
+- [certificate](https://github.com/Ghoti-io/certificate), for matching a client
+  certificate's names and finding its OCSP responder.
+- `tls`, for TLS configuration, client certificates and early data.
+- `net`, for listening, connections, deadlines and the memory budget.
+- `http`, for the HTTP/1.1, HTTP/2 and WebSocket codecs.
+
+`make check-edges` enforces the declared list: an `#include` of another
+Ghoti.io library, or a `NEEDED` entry for one, that is not declared fails the
+build.
+
+## What exists
+
+- The result vocabulary, `GHSRV_Result`, with `ghsrv_result_string`. It is the
+  one every Ghoti.io library shares, in the same order; nothing returns a
+  result yet, and a code this library comes to need is added before
+  `GHSRV_RESULT_COUNT`.
+- The version: `GHSRV_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `_STRING` and
+  `_NUMBER` for the headers, and `ghsrv_version_string` and
+  `ghsrv_version_number` for the linked library. The version and the symbol
+  namespace token are generated from the Makefile, so the token in every
+  exported symbol is the one that names the shared library, the pkg-config file
+  and the install directory.
+- `GHSRV_Allocator`, cutil's `GCU_Allocator` under this library's name, and
+  `ghsrv_allocator_default`.
+- Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
+  that drives the same entry points until the first function that reads input
+  brings a harness for its format; and the gates `make test` runs.
+
+## Conventions the code will follow
+
+- **Results.** A function that can fail returns `GHSRV_Result`; zero is
+  success. Output parameters come last and are written only on success, and on
+  failure nothing is left allocated for the caller to free.
+- **Allocation.** Everything allocated for a caller goes through the allocator
+  the caller gave, NULL meaning `ghsrv_allocator_default()`, and is freed by
+  the matching `_free` or `_destroy`. Nothing calls `malloc` directly.
+- **Limits.** Every quantity a peer or an input can make unbounded gets a cap
+  in a `GHSRV_Limits` structure with a `ghsrv_limits_default()` initializer,
+  added with the first code that meets such a quantity. Exceeding a cap is
+  `GHSRV_ERR_LIMIT`, never a silent truncation.
+- **Threads.** An object is used from one thread at a time unless its header
+  says otherwise.
+- **Names.** Every public type, function and macro starts with `GHSRV_` or
+  `ghsrv_`, and every exported symbol is renamed into the version namespace in
+  `namespace.h`.
