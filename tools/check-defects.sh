@@ -540,6 +540,81 @@ plant drain-deadline-missing src/engine/h1.c testH1_engine \
   '  if (h->draining && now >= h->drain_deadline) {' \
   '  if (0) {'
 
+# ---- The request object and the connection layer ------------------------------
+
+# A call made away from the connection's thread run there and then, on the
+# caller's thread, instead of being carried to the connection's loop.
+plant cross-thread-call-run-inline src/request/request.c testSession \
+  'Session.ACallFromAnotherThreadRunsOnTheConnectionsThread' \
+  '  if (gcu_thread_get_current_id() == r->loop_thread) {' \
+  '  if (1) {'
+
+# The library's letting go taking the application's references with it: the
+# request is freed while the handler still holds it.
+plant request-freed-while-held src/request/request.c testSession \
+  'Session.ARequestHeldByTheHandlerIsNotFreedUnderIt' \
+  '  request->session = NULL;
+  clear_bits(request, GHSRV_REF_LIBRARY);' \
+  '  request->session = NULL;
+  clear_bits(request, SIZE_MAX);'
+
+# A completion run inside the call that reports it, rather than posted.
+plant completion-run-inline src/request/request.c testSession \
+  'Session.ACompletionIsPostedNotRunInline' \
+  '  if (call->done.fn == NULL) {
+    call_free(call);' \
+  '  if (call->done.fn == NULL ||
+      (call->done.fn(call->request, result, call->done.user_data), 1)) {
+    call_free(call);'
+
+# A request the application let go of without a response left unanswered.
+plant release-without-response-ignored src/session/session.c testSession \
+  'Session.ReleasedWithoutAResponseIs500AndClose' \
+  '  // handler failed, and the client is told so rather than left waiting.
+  fail_exchange(s, r);' \
+  '  // handler failed, and the client is told so rather than left waiting.
+  let_go(s, r);'
+
+# The first read not asking for the content: no 100 (Continue).
+plant first-read-no-100 src/session/session.c testSession \
+  'Session.TheFirstReadSendsHundred' \
+  '    GHSRV_Result k = ghsrv_engine_consume(s->engine, now(s), r->exchange, 0);' \
+  '    GHSRV_Result k = GHSRV_OK;'
+
+# Content taken from the engine as it arrives rather than as it is read, so
+# a reader that never reads no longer holds the peer back.
+plant content-taken-on-arrival src/session/session.c testSession \
+  'Session.ContentNotTakenStopsTheReading' \
+  '  memcpy(r->body + r->body_len, ev->data, ev->len);
+  r->body_len += ev->len;' \
+  '  memcpy(r->body + r->body_len, ev->data, ev->len);
+  r->body_len += ev->len;
+  (void)ghsrv_engine_consume(s->engine, now(s), r->exchange, ev->len);' \
+  '  if (r->slice_len > 0) {
+    GHSRV_Result k =
+        ghsrv_engine_consume(s->engine, now(s), r->exchange, r->slice_len);
+    if (k != GHSRV_OK) {
+      return k;
+    }
+    r->slice_len = 0;
+  }' \
+  '  r->slice_len = 0;'
+
+# Handed-over content never given back.
+plant handover-never-released src/request/request.c testSession \
+  'Session.HandedOverContentIsReleasedOnce' \
+  '    release((void *)call->data, call->release_user);' \
+  '    (void)release;'
+
+# The allocation-failure path that leaks: the request object kept when its
+# head cannot be copied.
+plant oom-leaks-the-request src/request/request.c testSession \
+  'Session.EachAllocationRefusedLeaksNothing' \
+  '  if (block == NULL) {
+    gcu_allocator_free(allocator, r);' \
+  '  if (block == NULL) {'
+
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

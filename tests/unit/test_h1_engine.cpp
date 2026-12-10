@@ -1127,6 +1127,30 @@ TEST(H1Exchange, OutputConsumeRefusesMoreThanIsWaitingAndKeepsNoTime) {
   EXPECT_EQ(ghsrv_engine_output_consume(c.e, kStart + 3, n), GHSRV_OK);
 }
 
+// A failed handler with no head sent: 500, then close.
+TEST(H1Exchange, AFailureBeforeTheHeadIs500AndClose) {
+  Conn c;
+  c.Feed(kGet);
+  ASSERT_EQ(ghsrv_engine_fail(c.e, c.now, 1), GHSRV_OK);
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 500 Internal Server Error");
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+  EXPECT_TRUE(Has(out, kDate));
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_EQ(c.Respond(1, 200, 1), GHSRV_ERR_INVALID);
+}
+
+// After the head, a failure cuts the response off as abort does.
+TEST(H1Exchange, AFailureAfterTheHeadCutsTheResponseOff) {
+  Conn c;
+  c.Feed(kGet);
+  ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+  ASSERT_EQ(c.Send(1, "ab", 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_fail(c.e, c.now, 1), GHSRV_OK);
+  EXPECT_FALSE(Has(c.Out(), "0\r\n\r\n"));
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_CLOSED);
+}
+
 TEST(H1Exchange, AbortWithoutAResponseCloses) {
   Conn c;
   c.Feed(kGet);

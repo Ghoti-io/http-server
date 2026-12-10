@@ -21,17 +21,46 @@
 /**
  * @file
  *
- * The request object's references.
+ * The request object: its reference word, its head, and the calls that act
+ * on it, which run on the connection's thread (see request_internal.h and
+ * session_internal.h).
  */
 
 #include <ghoti.io/http-server/macros.h>
 
 #include "request_internal.h"
+#include "../session/session_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+// ---- Memory ---------------------------------------------------------------
+
+static void request_free(GHSRV_Request * r) {
+  const GHSRV_Allocator * a = r->allocator;
+  gcu_allocator_free(a, (void *)r->head.fields);
+  gcu_allocator_free(a, r->body);
+  gcu_allocator_free(a, r->slice);
+  gcu_allocator_free(a, r->trailers);
+  gcu_allocator_free(a, r);
+}
+
+// Clears bits of the word; frees the request when that brings it to zero.
+static void clear_bits(GHSRV_Request * r, size_t bits) {
+  size_t w = gcu_atomic_size_load(&r->refs);
+  size_t n;
+  do {
+    n = w & ~bits;
+  } while (!gcu_atomic_size_compare_exchange(&r->refs, &w, n));
+  if (n == 0) {
+    request_free(r);
+  }
+}
+
+// ---- References --------------------------------------------------------------
 
 GHSRV_Result ghsrv_request_new(
     const GHSRV_Allocator * allocator, GHSRV_Request ** out_request) {
@@ -46,8 +75,8 @@ GHSRV_Result ghsrv_request_new(
     return GHSRV_ERR_OOM;
   }
   r->allocator = allocator;
-  // Before the request is shared, so the plain initialisation is enough.
-  gcu_atomic_size_init(&r->refs, 1);
+  // Before the request is shared, so the plain initialization is enough.
+  gcu_atomic_size_init(&r->refs, GHSRV_REF_ONE);
   *out_request = r;
   return GHSRV_OK;
 }
@@ -59,25 +88,459 @@ GHSRV_Result ghsrv_request_retain(GHSRV_Request * request) {
   // A compare-and-swap rather than an add, so that a count at its maximum is
   // refused and left as it was instead of wrapping to zero, which would free
   // the request under every holder.
-  size_t refs = gcu_atomic_size_load(&request->refs);
+  size_t w = gcu_atomic_size_load(&request->refs);
   for (;;) {
-    if (refs == SIZE_MAX) {
+    if (w / GHSRV_REF_ONE == GHSRV_REF_MAX) {
       return GHSRV_ERR_LIMIT;
     }
-    if (gcu_atomic_size_compare_exchange(&request->refs, &refs, refs + 1)) {
+    if (gcu_atomic_size_compare_exchange(
+            &request->refs, &w, w + GHSRV_REF_ONE)) {
       return GHSRV_OK;
     }
   }
 }
 
+static void on_released(GCU_Loop_Op * op, void * user_data);
+
 void ghsrv_request_release(GHSRV_Request * request) {
   if (request == NULL) {
     return;
   }
-  // The holder of the last reference is the only one left to see the object,
-  // so it frees it. Releasing a reference not held is the caller's misuse,
-  // as request.h says, and is not detected.
-  if (gcu_atomic_size_fetch_sub(&request->refs, 1) == 1) {
-    gcu_allocator_free(request->allocator, request);
+  // One compare-and-swap decides both whether this frees the request and
+  // whether the connection must be told that the application has let go of
+  // a request the library still holds. Releasing a reference not held is
+  // the caller's misuse, as request.h says, and is not detected.
+  size_t w = gcu_atomic_size_load(&request->refs);
+  size_t n;
+  int tell;
+  do {
+    n = w - GHSRV_REF_ONE;
+    tell = n / GHSRV_REF_ONE == 0 && (n & GHSRV_REF_LIBRARY) != 0 &&
+        (n & GHSRV_REF_PENDING) == 0;
+    if (tell) {
+      n |= GHSRV_REF_PENDING;
+    }
+  } while (!gcu_atomic_size_compare_exchange(&request->refs, &w, n));
+  if (n == 0) {
+    request_free(request);
+    return;
   }
+  if (tell) {
+    gcu_loop_op_init(&request->released_op, on_released, request);
+    if (gcu_loop_post(request->loop, &request->released_op) != GCU_LOOP_OK) {
+      // The connection finds it at its next activity instead.
+      clear_bits(request, GHSRV_REF_PENDING);
+    }
+  }
+}
+
+// On the connection's thread: the application has let go.
+static void on_released(GCU_Loop_Op * op, void * user_data) {
+  GHSRV_Request * r = (GHSRV_Request *)user_data;
+  if (op->result.status == GCU_LOOP_OK && r->session != NULL) {
+    ghsrv_session_released(r->session, r);
+  }
+  clear_bits(r, GHSRV_REF_PENDING);
+}
+
+void ghsrv_request_library_release(GHSRV_Request * request) {
+  request->session = NULL;
+  clear_bits(request, GHSRV_REF_LIBRARY);
+}
+
+// ---- The head ------------------------------------------------------------------
+
+static int fields_are_valid(const GHSRV_Field * fields, size_t count) {
+  if (count > 0 && fields == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (fields[i].name == NULL || fields[i].name_len == 0 ||
+        (fields[i].value == NULL && fields[i].value_len > 0)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int add_size(size_t * total, size_t n) {
+  if (n > SIZE_MAX - *total) {
+    return 0;
+  }
+  *total += n;
+  return 1;
+}
+
+// The bytes copy_fields needs after the array.
+static int fields_size(const GHSRV_Field * f, size_t n, size_t * out) {
+  size_t total = 0;
+  if (n > SIZE_MAX / sizeof *f || !add_size(&total, n * sizeof *f)) {
+    return 0;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (!add_size(&total, f[i].name_len) || !add_size(&total, f[i].value_len)) {
+      return 0;
+    }
+  }
+  *out = total;
+  return 1;
+}
+
+// Copies the fields into dst (an array, then their bytes); returns the first
+// byte after them.
+static char * copy_fields(void * dst, const GHSRV_Field * f, size_t n) {
+  GHSRV_Field * out = (GHSRV_Field *)dst;
+  char * p = (char *)(out + n);
+  for (size_t i = 0; i < n; i++) {
+    out[i].name = p;
+    out[i].name_len = f[i].name_len;
+    memcpy(p, f[i].name, f[i].name_len);
+    p += f[i].name_len;
+    out[i].value = f[i].value_len > 0 ? p : NULL;
+    out[i].value_len = f[i].value_len;
+    if (f[i].value_len > 0) {
+      memcpy(p, f[i].value, f[i].value_len);
+    }
+    p += f[i].value_len;
+  }
+  return p;
+}
+
+static const char * copy_text(char ** p, const char * s, size_t n) {
+  if (n == 0) {
+    return NULL;
+  }
+  const char * at = *p;
+  memcpy(*p, s, n);
+  *p += n;
+  return at;
+}
+
+GHSRV_Result ghsrv_request_dispatched(GHSRV_Session * session,
+    const GHSRV_Allocator * allocator, GCU_Loop * loop, uint64_t exchange,
+    const GHSRV_RequestHead * head, unsigned major, unsigned minor,
+    GHSRV_Request ** out_request) {
+  size_t total = 0;
+  if (!fields_size(head->fields, head->field_count, &total) ||
+      !add_size(&total, head->method_len) ||
+      !add_size(&total, head->scheme_len) ||
+      !add_size(&total, head->authority_len) ||
+      !add_size(&total, head->target_len) ||
+      !add_size(&total, head->protocol_len)) {
+    return GHSRV_ERR_OOM;
+  }
+  GHSRV_Request * r = gcu_allocator_calloc(allocator, 1, sizeof *r);
+  if (r == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  // One allocation for the head: the field array, then every byte.
+  void * block = gcu_allocator_malloc(allocator, total == 0 ? 1 : total);
+  if (block == NULL) {
+    gcu_allocator_free(allocator, r);
+    return GHSRV_ERR_OOM;
+  }
+  r->allocator = allocator;
+  r->loop = loop;
+  r->loop_thread = gcu_thread_get_current_id();
+  char * p = copy_fields(block, head->fields, head->field_count);
+  r->head.fields = (const GHSRV_Field *)block;
+  r->head.field_count = head->field_count;
+  r->head.method = copy_text(&p, head->method, head->method_len);
+  r->head.method_len = head->method_len;
+  r->head.scheme = copy_text(&p, head->scheme, head->scheme_len);
+  r->head.scheme_len = head->scheme_len;
+  r->head.authority = copy_text(&p, head->authority, head->authority_len);
+  r->head.authority_len = head->authority_len;
+  r->head.target = copy_text(&p, head->target, head->target_len);
+  r->head.target_len = head->target_len;
+  r->head.protocol = copy_text(&p, head->protocol, head->protocol_len);
+  r->head.protocol_len = head->protocol_len;
+  r->version_major = major;
+  r->version_minor = minor;
+  r->session = session;
+  r->exchange = exchange;
+  r->writes_tail = &r->writes;
+  gcu_atomic_size_init(&r->refs, GHSRV_REF_ONE | GHSRV_REF_LIBRARY);
+  *out_request = r;
+  return GHSRV_OK;
+}
+
+const GHSRV_RequestHead * ghsrv_request_head(const GHSRV_Request * request) {
+  return request == NULL || request->loop == NULL ? NULL : &request->head;
+}
+
+GHSRV_Result ghsrv_request_version(const GHSRV_Request * request,
+    unsigned * out_major, unsigned * out_minor) {
+  if (request == NULL || request->loop == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (out_major != NULL) {
+    *out_major = request->version_major;
+  }
+  if (out_minor != NULL) {
+    *out_minor = request->version_minor;
+  }
+  return GHSRV_OK;
+}
+
+const GHSRV_Field * ghsrv_request_trailers(
+    const GHSRV_Request * request, size_t * out_count) {
+  size_t n = request == NULL ? 0 : request->trailer_count;
+  if (out_count != NULL) {
+    *out_count = n;
+  }
+  return n > 0 ? request->trailers : NULL;
+}
+
+// ---- Calls ------------------------------------------------------------------------
+
+static void call_free(GHSRV_Call * call) {
+  GHSRV_Request * r = call->request;
+  const GHSRV_Allocator * a = r->allocator;
+  gcu_allocator_free(a, call);
+  ghsrv_request_release(r);
+}
+
+// A call holding a reference, with @p extra bytes after it for what it
+// carries.
+static GHSRV_Result call_new(GHSRV_Request * r, GHSRV_CallKind kind,
+    const GHSRV_Completion * done, size_t extra, GHSRV_Call ** out) {
+  if (extra > SIZE_MAX - sizeof(GHSRV_Call)) {
+    return GHSRV_ERR_OOM;
+  }
+  GHSRV_Call * c =
+      gcu_allocator_calloc(r->allocator, 1, sizeof(GHSRV_Call) + extra);
+  if (c == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  GHSRV_Result held = ghsrv_request_retain(r);
+  if (held != GHSRV_OK) {
+    gcu_allocator_free(r->allocator, c);
+    return held;
+  }
+  c->request = r;
+  c->kind = kind;
+  if (done != NULL) {
+    c->done = *done;
+  }
+  *out = c;
+  return GHSRV_OK;
+}
+
+static void * call_extra(GHSRV_Call * c) {
+  return c + 1;
+}
+
+static void on_complete(GCU_Loop_Op * op, void * user_data) {
+  (void)op;
+  GHSRV_Call * c = (GHSRV_Call *)user_data;
+  c->done.fn(c->request, c->result, c->done.user_data);
+  call_free(c);
+}
+
+void ghsrv_call_complete(GHSRV_Call * call, GHSRV_Result result) {
+  // Content handed over is given back on the connection's thread, once the
+  // engine has taken it or never will.
+  if (call->release != NULL) {
+    GHSRV_ReleaseFn release = call->release;
+    call->release = NULL;
+    release((void *)call->data, call->release_user);
+  }
+  call->result = result;
+  if (call->done.fn == NULL) {
+    call_free(call);
+    return;
+  }
+  GCU_Loop * loop =
+      call->done.loop != NULL ? call->done.loop : call->request->loop;
+  gcu_loop_op_init(&call->op, on_complete, call);
+  if (gcu_loop_post(loop, &call->op) != GCU_LOOP_OK) {
+    // A loop being destroyed takes no post: there is no thread left to
+    // report on.
+    call_free(call);
+  }
+}
+
+static void on_read_complete(GCU_Loop_Op * op, void * user_data) {
+  (void)op;
+  GHSRV_Call * c = (GHSRV_Call *)user_data;
+  c->read_fn(c->request, c->result, c->slice, c->slice_len, c->slice_end,
+      c->read_user);
+  call_free(c);
+}
+
+void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,
+    const uint8_t * data, size_t len, int end) {
+  call->result = result;
+  call->slice = len > 0 ? data : NULL;
+  call->slice_len = len;
+  call->slice_end = end;
+  GCU_Loop * loop =
+      call->read_loop != NULL ? call->read_loop : call->request->loop;
+  gcu_loop_op_init(&call->op, on_read_complete, call);
+  if (gcu_loop_post(loop, &call->op) != GCU_LOOP_OK) {
+    call_free(call);
+  }
+}
+
+// On the connection's thread: carry the call out now.
+static GHSRV_Result perform(GHSRV_Call * call) {
+  GHSRV_Request * r = call->request;
+  if (r->session == NULL) {
+    // The library has let go: the request was canceled, or its response
+    // ended.
+    return r->cancelled ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID;
+  }
+  return ghsrv_session_perform(r->session, call);
+}
+
+static void on_call(GCU_Loop_Op * op, void * user_data) {
+  GHSRV_Call * c = (GHSRV_Call *)user_data;
+  GHSRV_Result r = op->result.status == GCU_LOOP_OK ? perform(c)
+                                                    : GHSRV_ERR_CANCELLED;
+  if (r != GHSRV_OK) {
+    if (c->kind == GHSRV_CALL_READ) {
+      ghsrv_call_deliver_read(c, r, NULL, 0, 0);
+    } else {
+      ghsrv_call_complete(c, r);
+    }
+  }
+}
+
+// On the connection's thread the call runs now and a failure is returned;
+// from any other it is posted, and its outcome reported.
+static GHSRV_Result submit(GHSRV_Call * call) {
+  GHSRV_Request * r = call->request;
+  if (gcu_thread_get_current_id() == r->loop_thread) {
+    GHSRV_Result result = perform(call);
+    if (result != GHSRV_OK) {
+      if (call->release != NULL) {
+        // Not taken: the content stays the caller's.
+        call->release = NULL;
+      }
+      call_free(call);
+    }
+    return result;
+  }
+  gcu_loop_op_init(&call->op, on_call, call);
+  if (gcu_loop_post(r->loop, &call->op) != GCU_LOOP_OK) {
+    call->release = NULL;
+    call_free(call);
+    return GHSRV_ERR_IO;
+  }
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_request_respond(GHSRV_Request * request,
+    const GHSRV_ResponseHead * head, int end, const GHSRV_Completion * done) {
+  size_t extra = 0;
+  if (request == NULL || request->loop == NULL || head == NULL ||
+      !fields_are_valid(head->fields, head->field_count)) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (!fields_size(head->fields, head->field_count, &extra)) {
+    return GHSRV_ERR_OOM;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_RESPOND, done, extra, &c);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  c->head = *head;
+  c->fields = (GHSRV_Field *)call_extra(c);
+  copy_fields(c->fields, head->fields, head->field_count);
+  c->head.fields = head->field_count > 0 ? c->fields : NULL;
+  c->field_count = head->field_count;
+  c->end = end != 0;
+  return submit(c);
+}
+
+static GHSRV_Result write_call(GHSRV_Request * request, const void * data,
+    size_t len, int end, int copy, GHSRV_ReleaseFn release,
+    void * release_user, const GHSRV_Completion * done) {
+  if (request == NULL || request->loop == NULL ||
+      (data == NULL && len > 0)) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r =
+      call_new(request, GHSRV_CALL_WRITE, done, copy ? len : 0, &c);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  if (copy) {
+    if (len > 0) {
+      memcpy(call_extra(c), data, len);
+    }
+    c->data = (const uint8_t *)call_extra(c);
+  } else {
+    c->data = (const uint8_t *)data;
+    c->release = release;
+    c->release_user = release_user;
+  }
+  c->len = len;
+  c->end = end != 0;
+  return submit(c);
+}
+
+GHSRV_Result ghsrv_request_write(GHSRV_Request * request, const void * data,
+    size_t len, int end, const GHSRV_Completion * done) {
+  return write_call(request, data, len, end, 1, NULL, NULL, done);
+}
+
+GHSRV_Result ghsrv_request_write_handover(GHSRV_Request * request,
+    void * data, size_t len, int end, GHSRV_ReleaseFn release,
+    void * release_user, const GHSRV_Completion * done) {
+  return write_call(
+      request, data, len, end, 0, release, release_user, done);
+}
+
+GHSRV_Result ghsrv_request_finish(GHSRV_Request * request,
+    const GHSRV_Field * trailers, size_t count, const GHSRV_Completion * done) {
+  size_t extra = 0;
+  if (request == NULL || request->loop == NULL ||
+      !fields_are_valid(trailers, count)) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (!fields_size(trailers, count, &extra)) {
+    return GHSRV_ERR_OOM;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_FINISH, done, extra, &c);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  c->fields = (GHSRV_Field *)call_extra(c);
+  copy_fields(c->fields, trailers, count);
+  c->field_count = count;
+  return submit(c);
+}
+
+GHSRV_Result ghsrv_request_abort(
+    GHSRV_Request * request, const GHSRV_Completion * done) {
+  if (request == NULL || request->loop == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_ABORT, done, 0, &c);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  return submit(c);
+}
+
+GHSRV_Result ghsrv_request_read(GHSRV_Request * request, GHSRV_ReadFn fn,
+    void * user_data, GCU_Loop * loop) {
+  if (request == NULL || request->loop == NULL || fn == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_READ, NULL, 0, &c);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  c->read_fn = fn;
+  c->read_user = user_data;
+  c->read_loop = loop;
+  return submit(c);
 }

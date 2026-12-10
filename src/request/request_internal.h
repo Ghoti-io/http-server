@@ -22,7 +22,24 @@
  * @file
  *
  * The request object as the library holds it: what lies behind the opaque
- * ::GHSRV_Request of request.h.
+ * ::GHSRV_Request of request.h, and the record each call on it travels in.
+ *
+ * **The reference word.** One atomic word holds the count and two flags, so
+ * that whether to free the request and whether to tell the connection that
+ * the application has let go are decided by one compare-and-swap, never by
+ * two reads another thread can come between:
+ *
+ * - ::GHSRV_REF_LIBRARY: the library's own reference, held from dispatch
+ *   until the response ends or the request is canceled; it is set and
+ *   cleared only on the connection's thread.
+ * - ::GHSRV_REF_PENDING: the application's last reference went while the
+ *   library held its own, and GHSRV_Request::released_op is posted to tell
+ *   the connection, which clears the flag when it has acted.
+ * - The rest, in units of ::GHSRV_REF_ONE: the application's references
+ *   (calls in flight hold one each).
+ *
+ * The request is freed when the word reaches zero, by whoever brings it
+ * there.
  */
 
 #ifndef GHOTI_IO_GHSRV_REQUEST_INTERNAL_H
@@ -31,30 +48,116 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include <ghoti.io/http-server/allocator.h>
+#include <ghoti.io/http-server/engine.h>
 #include <ghoti.io/http-server/request.h>
 
 #include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/thread.h>
+
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+/** The library's reference, in the reference word. */
+#define GHSRV_REF_LIBRARY ((size_t)1)
+/** The connection is being told that the application let go. */
+#define GHSRV_REF_PENDING ((size_t)2)
+/** One application reference. */
+#define GHSRV_REF_ONE ((size_t)4)
+/** The most application references the word can count. */
+#define GHSRV_REF_MAX (SIZE_MAX / GHSRV_REF_ONE)
+
+typedef struct GHSRV_Session GHSRV_Session;
+
+/** @brief What a call does. */
+typedef enum GHSRV_CallKind {
+  GHSRV_CALL_RESPOND = 1,
+  GHSRV_CALL_WRITE,
+  GHSRV_CALL_FINISH,
+  GHSRV_CALL_ABORT,
+  GHSRV_CALL_READ
+} GHSRV_CallKind;
+
+/**
+ * @brief One call on a request, from the moment it is made until its outcome
+ *        has been reported.
+ *
+ * Made on the caller's thread, with everything it carries copied into the
+ * same allocation; posted to the connection's loop when made from another
+ * thread; queued there while it waits for the engine (content); then posted
+ * to the completion's loop to report, and freed there. It holds an
+ * application reference to the request throughout.
+ */
+typedef struct GHSRV_Call {
+  GCU_Loop_Op op;           ///< Posts it; idle again in each callback.
+  GHSRV_Request * request;  ///< Referenced until the call is freed.
+  GHSRV_CallKind kind;
+  GHSRV_Completion done;    ///< Where the outcome goes.
+  GHSRV_Result result;      ///< The outcome, once known.
+  GHSRV_ResponseHead head;  ///< respond: the head, fields copied.
+  GHSRV_Field * fields;     ///< respond and finish: the fields, copied.
+  size_t field_count;
+  int end;                  ///< respond and write: the response ends.
+  const uint8_t * data;     ///< write: the content (copied, or handed over).
+  size_t len;
+  size_t taken;             ///< write: how much the engine has taken.
+  GHSRV_ReleaseFn release;  ///< write: releases handed-over content.
+  void * release_user;
+  GHSRV_ReadFn read_fn;     ///< read: the reader.
+  void * read_user;
+  GCU_Loop * read_loop;
+  const uint8_t * slice;    ///< read: what is delivered.
+  size_t slice_len;
+  int slice_end;
+  struct GHSRV_Call * next; ///< The request's queue of content to send.
+} GHSRV_Call;
+
 /** @brief A request. */
 struct GHSRV_Request {
-  /**
-   * The references held, the library's own among them. Atomic, because
-   * ::ghsrv_request_retain and ::ghsrv_request_release are callable from any
-   * thread.
-   */
+  /** The reference word; see the file's description. */
   GCU_Atomic_Size refs;
   const GHSRV_Allocator * allocator; ///< Where it came from; never NULL.
+
+  // Fixed when the connection makes it; any thread reads these.
+  GCU_Loop * loop;           ///< The connection's loop; NULL for ghsrv_request_new.
+  GCU_Thread loop_thread;    ///< The thread that runs it.
+  GCU_Loop_Op released_op;   ///< Tells the connection the application let go.
+  GHSRV_RequestHead head;    ///< As it arrived, in the request's own memory.
+  unsigned version_major;
+  unsigned version_minor;
+
+  // The connection's thread only.
+  GHSRV_Session * session;   ///< NULL once the library has let go.
+  uint64_t exchange;
+  int cancelled;             ///< Canceled by the library.
+  int head_sent;             ///< A final response head was sent.
+  int response_ended;        ///< Ended, failed or aborted.
+  int content_wanted;        ///< A read has been asked for.
+  int content_end;           ///< The peer's content is complete.
+  uint8_t * body;            ///< Content arrived and not yet delivered.
+  size_t body_len;
+  size_t body_cap;
+  uint8_t * slice;           ///< Content delivered by the last read.
+  size_t slice_len;
+  size_t slice_cap;
+  GHSRV_Field * trailers;    ///< The peer's trailer fields, copied.
+  size_t trailer_count;
+  GHSRV_Call * read;         ///< The read waiting for content.
+  GHSRV_Call * writes;       ///< Content and the finish waiting to be sent.
+  GHSRV_Call ** writes_tail;
+  GHSRV_Request * next_live; ///< The connection's list of held requests.
 };
 
 /**
- * @brief Make a request holding one reference, the caller's.
+ * @brief Make a request holding one reference, the caller's, that no
+ *        connection made.
  *
- * The connection code calls this when a request arrives; nothing does yet,
- * so only the tests call it.
+ * Only the tests call this, for the reference count alone; every call that
+ * acts on such a request is refused.
  *
  * @param allocator Where its memory comes from; NULL means
  *        ::ghsrv_allocator_default. Borrowed: it must outlive the request.
@@ -64,6 +167,35 @@ struct GHSRV_Request {
  */
 GHSRV_Result ghsrv_request_new(
     const GHSRV_Allocator * allocator, GHSRV_Request ** out_request);
+
+/**
+ * @brief Make the request for an exchange the engine reported, holding the
+ *        library's reference and the handler's.
+ *
+ * Called on the connection's loop thread. The head is copied.
+ *
+ * @return ::GHSRV_OK; ::GHSRV_ERR_OOM.
+ */
+GHSRV_Result ghsrv_request_dispatched(GHSRV_Session * session,
+    const GHSRV_Allocator * allocator, GCU_Loop * loop, uint64_t exchange,
+    const GHSRV_RequestHead * head, unsigned major, unsigned minor,
+    GHSRV_Request ** out_request);
+
+/**
+ * @brief Give up the library's reference, on the connection's thread; frees
+ *        the request when nothing else holds it.
+ */
+void ghsrv_request_library_release(GHSRV_Request * request);
+
+/**
+ * @brief Report a call's outcome: post its completion, or free it when it
+ *        has none. On the connection's thread.
+ */
+void ghsrv_call_complete(GHSRV_Call * call, GHSRV_Result result);
+
+/** @brief Deliver a read: post its callback. On the connection's thread. */
+void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,
+    const uint8_t * data, size_t len, int end);
 
 #ifdef __cplusplus
 }

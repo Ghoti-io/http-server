@@ -430,6 +430,19 @@ GHSRV_Result ghsrv_engine_abort(
   return engine->ops->abort(engine, now_ms, exchange);
 }
 
+GHSRV_Result ghsrv_engine_fail(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  if (engine == NULL || !exchange_is_valid(engine, exchange) ||
+      !time_is_valid(engine, now_ms)) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  if (engine->ops == NULL) {
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  return engine->ops->fail(engine, now_ms, exchange);
+}
+
 GHSRV_Result ghsrv_engine_shutdown(
     GHSRV_Engine * engine, uint64_t now_ms, uint64_t deadline_ms) {
   // A drain always ends.

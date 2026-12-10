@@ -305,6 +305,12 @@ GHSRV_Result RecAbort(GHSRV_Engine * e, uint64_t now_ms, uint64_t exchange) {
   Rec(e)->exchange = exchange;
   return Rec(e)->answer;
 }
+GHSRV_Result RecFail(GHSRV_Engine * e, uint64_t now_ms, uint64_t exchange) {
+  Note(e, "fail");
+  Rec(e)->now_ms = now_ms;
+  Rec(e)->exchange = exchange;
+  return Rec(e)->answer;
+}
 GHSRV_Result RecShutdown(
     GHSRV_Engine * e, uint64_t now_ms, uint64_t deadline_ms) {
   Note(e, "shutdown");
@@ -329,6 +335,7 @@ const GHSRV_EngineOps kRecording = {
     RecSendTrailers,
     RecConsume,
     RecAbort,
+    RecFail,
     RecShutdown,
 };
 
@@ -410,6 +417,10 @@ const TimedCall kTimedCalls[] = {
     {"abort",
         [](GHSRV_Engine * e, uint64_t t) {
           return ghsrv_engine_abort(e, t, 1);
+        }},
+    {"fail",
+        [](GHSRV_Engine * e, uint64_t t) {
+          return ghsrv_engine_fail(e, t, 1);
         }},
     {"shutdown",
         [](GHSRV_Engine * e, uint64_t t) {
@@ -995,6 +1006,7 @@ TEST(EngineArguments, ExchangeIdsAreCheckedBeforeTheProtocol) {
             << x;
         EXPECT_EQ(ghsrv_engine_consume(e, kStart, x, 1), want) << x;
         EXPECT_EQ(ghsrv_engine_abort(e, kStart, x), want) << x;
+        EXPECT_EQ(ghsrv_engine_fail(e, kStart, x), want) << x;
         if (role == GHSRV_ROLE_SERVER) {
           const GHSRV_ResponseHead head = AResponse();
           EXPECT_EQ(ghsrv_engine_respond(e, kStart, x, &head, 1), want) << x;
@@ -1022,6 +1034,7 @@ TEST(EngineArguments, ProtocolCallsRefuseNullArguments) {
       GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_engine_consume(nullptr, 0, 1, 1), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_engine_abort(nullptr, 0, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_engine_fail(nullptr, 0, 1), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_engine_shutdown(nullptr, 0, 1), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_engine_output_consume(nullptr, 0, 0), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_engine_output(nullptr, &n), nullptr);
@@ -1133,6 +1146,10 @@ TEST(EngineDispatch, EveryEntryHandsItsArgumentsOnAndReturnsTheAnswer) {
     EXPECT_EQ(srec.now_ms, 2010u);
     EXPECT_EQ(srec.exchange, 17u);
 
+    EXPECT_EQ(ghsrv_engine_fail(c, 2010, 19), crec.answer);
+    EXPECT_EQ(crec.now_ms, 2010u);
+    EXPECT_EQ(crec.exchange, 19u);
+
     EXPECT_EQ(ghsrv_engine_shutdown(c, 2011, 9000), crec.answer);
     EXPECT_EQ(crec.now_ms, 2011u);
     EXPECT_EQ(crec.deadline_ms, 9000u);
@@ -1169,6 +1186,7 @@ TEST(EngineUnbuilt, EveryProtocolCallIsUnsupportedAndWritesNothing) {
           GHSRV_ERR_UNSUPPORTED);
       EXPECT_EQ(ghsrv_engine_consume(e, 1003, 1, 3), GHSRV_ERR_UNSUPPORTED);
       EXPECT_EQ(ghsrv_engine_abort(e, 1003, 1), GHSRV_ERR_UNSUPPORTED);
+      EXPECT_EQ(ghsrv_engine_fail(e, 1003, 1), GHSRV_ERR_UNSUPPORTED);
       EXPECT_EQ(ghsrv_engine_shutdown(e, 1003, 2000), GHSRV_ERR_UNSUPPORTED);
       if (role == GHSRV_ROLE_SERVER) {
         const GHSRV_ResponseHead head = AResponse();

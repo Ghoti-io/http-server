@@ -87,6 +87,8 @@ typedef struct GHSRV_EngineOps {
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange, size_t n);
   GHSRV_Result (*abort)(
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+  GHSRV_Result (*fail)(
+      GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
   GHSRV_Result (*shutdown)(
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t deadline_ms);
 } GHSRV_EngineOps;
@@ -122,6 +124,12 @@ const GHSRV_EngineOps * ghsrv_engine_ops_for(
 
 /** The HTTP/1.1 server's table (h1.c). */
 extern const GHSRV_EngineOps ghsrv_h1_server_ops;
+
+/**
+ * @brief The minor version of the HTTP/1.x request whose head an HTTP/1.1
+ *        engine reported last: 0 or 1.
+ */
+unsigned ghsrv_h1_request_minor(const GHSRV_Engine * engine);
 
 /**
  * @brief ::ghsrv_engine_create with the protocol's table given rather than

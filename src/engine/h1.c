@@ -1784,6 +1784,34 @@ static GHSRV_Result h1_abort(
   return GHSRV_OK;
 }
 
+static GHSRV_Result h1_fail(
+    GHSRV_Engine * e, uint64_t now_ms, uint64_t exchange) {
+  (void)now_ms;
+  H1 * h = state_of(e);
+  GHSRV_Result k = known(h, exchange);
+  if (k == GHSRV_ERR_INVALID) {
+    return k;
+  }
+  if (k == GHSRV_ERR_CANCELLED) {
+    exchange_forget(h);
+    return GHSRV_ERR_CANCELLED;
+  }
+  if (h->x.wr != H1_WRITE_NONE) {
+    cut_off_response(h);
+    return GHSRV_OK;
+  }
+  // No head yet: the peer is told the server failed, and the connection,
+  // whose state the failure leaves unknown, closes after it.
+  exchange_forget(h);
+  h->rd = H1_READ_STOPPED;
+  if (!put_simple_response(h, 500)) {
+    close_now(h, GHSRV_ENGINE_CLOSED);
+    return GHSRV_OK;
+  }
+  staged_close(h);
+  return GHSRV_OK;
+}
+
 static GHSRV_Result h1_shutdown(
     GHSRV_Engine * e, uint64_t now_ms, uint64_t deadline_ms) {
   (void)now_ms;
@@ -1798,6 +1826,10 @@ static GHSRV_Result h1_shutdown(
     staged_close(h);
   }
   return GHSRV_OK;
+}
+
+unsigned ghsrv_h1_request_minor(const GHSRV_Engine * engine) {
+  return state_of(engine)->x.version_minor;
 }
 
 const GHSRV_EngineOps ghsrv_h1_server_ops = {
@@ -1816,5 +1848,6 @@ const GHSRV_EngineOps ghsrv_h1_server_ops = {
     h1_send_trailers,
     h1_consume,
     h1_abort,
+    h1_fail,
     h1_shutdown,
 };

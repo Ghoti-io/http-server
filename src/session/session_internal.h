@@ -1,0 +1,173 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * A session: one connection's engine with the requests it has handed to the
+ * application.
+ *
+ * The session is what a connection's driver talks to. The driver gives it
+ * the peer's bytes, the end of the peer's stream and the time, takes its
+ * output, and follows its close state and its deadline; the session runs the
+ * engine, makes a ::GHSRV_Request for each request head and hands it to the
+ * handler, buffers each request's content until the application reads it,
+ * and carries the application's calls into the engine. Everything here runs
+ * on the thread of the connection's loop; the application's calls from other
+ * threads reach it by being posted to that loop.
+ *
+ * A driver calls nothing back into the session from inside the `wake`
+ * callback; it flushes there (output, close state, read pause, deadline).
+ */
+
+#ifndef GHOTI_IO_GHSRV_SESSION_INTERNAL_H
+#define GHOTI_IO_GHSRV_SESSION_INTERNAL_H
+
+#include <ghoti.io/http-server/macros.h>
+
+#include <ghoti.io/http-server/engine.h>
+#include <ghoti.io/http-server/request.h>
+
+#include <ghoti.io/cutil/loop.h>
+
+#include "../request/request_internal.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** @brief How a session is made. */
+typedef struct GHSRV_SessionConfig {
+  GHSRV_EngineKind kind;             ///< The protocol.
+  const GHSRV_Limits * limits;       ///< NULL for the defaults.
+  const GHSRV_Timeouts * timeouts;   ///< NULL for the defaults.
+  /**
+   * Where the session, its requests and every call's record come from; NULL
+   * for ::ghsrv_allocator_default. Calls are made, and their records freed,
+   * on any thread, so it must be safe to use from several.
+   */
+  const GHSRV_Allocator * allocator;
+  /** The connection's loop; the session is made on its thread. Required. */
+  GCU_Loop * loop;
+  /** Runs for each request, on the loop's thread, holding one reference. */
+  void (*handler)(GHSRV_Request * request, void * user_data);
+  void * handler_user;
+  /** The monotonic clock, in milliseconds. Required. */
+  uint64_t (*now_ms)(void * clock_user);
+  /** The calendar, in seconds since 1970; NULL means none, and no `Date`. */
+  int64_t (*unix_s)(void * clock_user);
+  void * clock_user;
+  /**
+   * Called when an application call changed what the driver must follow
+   * (output, close state, reading, deadline) outside a driver call. May be
+   * NULL.
+   */
+  void (*wake)(void * wake_user);
+  void * wake_user;
+} GHSRV_SessionConfig;
+
+/** @brief A session; see the file's description. */
+struct GHSRV_Session {
+  GHSRV_Engine * engine;
+  const GHSRV_Allocator * allocator;
+  GCU_Loop * loop;
+  GHSRV_SessionConfig config;
+  uint8_t * in;            ///< Peer bytes the engine has not taken.
+  size_t in_len;
+  size_t in_cap;
+  GHSRV_Request * live;    ///< Requests the library holds.
+  int closed;              ///< The engine reported the connection over.
+  int input_ended;         ///< The peer's stream ended.
+  int finished;            ///< The engine was told so.
+  int reading;             ///< Reading events: the handler may be running.
+  int driving;             ///< Inside a driver call: no wake is needed.
+};
+
+typedef struct GHSRV_Session GHSRV_Session;
+
+/**
+ * @brief Make a session, and its engine, at the clock's time now.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a missing loop, handler or
+ *         clock, or settings the engine refuses; ::GHSRV_ERR_OOM.
+ */
+GHSRV_Result ghsrv_session_create(
+    const GHSRV_SessionConfig * config, GHSRV_Session ** out_session);
+
+/**
+ * @brief End a session: every request it holds is canceled (its waiting
+ *        calls report ::GHSRV_ERR_CANCELLED) and let go, and the engine
+ *        freed. A request the application still holds stays valid.
+ */
+void ghsrv_session_destroy(GHSRV_Session * session);
+
+/** @brief The peer's bytes; all are taken, those the engine cannot use yet
+ *         held. */
+GHSRV_Result ghsrv_session_input(
+    GHSRV_Session * session, const uint8_t * data, size_t len);
+
+/** @brief The peer has closed its sending side. */
+GHSRV_Result ghsrv_session_input_end(GHSRV_Session * session);
+
+/** @brief Time has passed: whatever was waiting for it happens. */
+GHSRV_Result ghsrv_session_tick(GHSRV_Session * session);
+
+/** @brief The bytes waiting for the peer. */
+const uint8_t * ghsrv_session_output(
+    const GHSRV_Session * session, size_t * out_len);
+
+/** @brief The first @p n bytes of the output were written. */
+GHSRV_Result ghsrv_session_output_consume(GHSRV_Session * session, size_t n);
+
+/** @brief Whether to read from the peer. */
+int ghsrv_session_wants_read(const GHSRV_Session * session);
+
+/** @brief When ::ghsrv_session_tick is next needed. */
+uint64_t ghsrv_session_next_deadline(const GHSRV_Session * session);
+
+/** @brief How far the connection is through ending. */
+GHSRV_EngineCloseState ghsrv_session_close_state(
+    const GHSRV_Session * session);
+
+/** @brief Begin a graceful end, by @p deadline_ms. */
+GHSRV_Result ghsrv_session_shutdown(
+    GHSRV_Session * session, uint64_t deadline_ms);
+
+/**
+ * @brief Carry out a call on the connection's thread.
+ * @return What the call came to now: ::GHSRV_OK when done or queued (a
+ *         queued call reports later), or its failure, in which case the
+ *         call is not used and the caller reports or returns the failure.
+ */
+GHSRV_Result ghsrv_session_perform(GHSRV_Session * session, GHSRV_Call * call);
+
+/**
+ * @brief The application has let go of a request the library still holds:
+ *        the handler failed unless the response ended.
+ */
+void ghsrv_session_released(GHSRV_Session * session, GHSRV_Request * request);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GHSRV_SESSION_INTERNAL_H

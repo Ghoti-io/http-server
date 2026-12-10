@@ -1,0 +1,731 @@
+/**
+ * @file
+ *
+ * The request object's references: counted, atomic, refused rather than
+ * wrapped at the top, and freed exactly once, by the last release.
+ *
+ * Copyright 2026 by Corey Pennycuff
+ */
+
+#include <gtest/gtest.h>
+
+#include <ghoti.io/http-server/http-server.h>
+
+#include "../../src/request/request_internal.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <thread>
+
+// The connection layer: the request object over the HTTP/1.1 engine, the
+// application's calls on the connection's thread and from others, and where
+// their outcomes are reported. Driven byte by byte, with a real event loop
+// carrying the posts.
+
+#include <gtest/gtest.h>
+
+#include <ghoti.io/http-server/http-server.h>
+
+#include "../../src/session/session_internal.h"
+
+#include <ghoti.io/cutil/thread.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+constexpr int64_t kWall = 784111777;
+
+// Counts allocations and frees, and can be told to refuse the Nth.
+struct Counting {
+  GHSRV_Allocator allocator;
+  std::atomic<size_t> allocations{0};
+  std::atomic<size_t> frees{0};
+  std::atomic<long> fail_at{-1};
+
+  bool Refuse() {
+    long at = fail_at.load();
+    if (at < 0) {
+      return false;
+    }
+    return static_cast<long>(allocations.load()) == at;
+  }
+};
+void * CountingMalloc(void * ctx, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (c->Refuse()) {
+    c->fail_at = -1;
+    return nullptr;
+  }
+  c->allocations++;
+  return std::malloc(size == 0 ? 1 : size);
+}
+void * CountingCalloc(void * ctx, size_t n, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (c->Refuse()) {
+    c->fail_at = -1;
+    return nullptr;
+  }
+  c->allocations++;
+  return std::calloc(n == 0 ? 1 : n, size == 0 ? 1 : size);
+}
+void * CountingRealloc(void * ctx, void * p, size_t size) {
+  Counting * c = static_cast<Counting *>(ctx);
+  if (c->Refuse()) {
+    c->fail_at = -1;
+    return nullptr;
+  }
+  if (p == nullptr) {
+    c->allocations++;
+  }
+  return std::realloc(p, size == 0 ? 1 : size);
+}
+void CountingFree(void * ctx, void * p) {
+  if (p != nullptr) {
+    static_cast<Counting *>(ctx)->frees++;
+  }
+  std::free(p);
+}
+
+// A connection's session over a loop, with a clock the test moves. The
+// handler keeps every request it is given, holding the reference it came
+// with, unless the test sets its own.
+struct Server {
+  Counting counting;
+  GCU_Loop * loop = nullptr;
+  GHSRV_Session * s = nullptr;
+  uint64_t now = 1000;
+  std::vector<GHSRV_Request *> got;
+  std::function<void(GHSRV_Request *)> on_request;
+  int wakes = 0;
+
+  explicit Server(GHSRV_Limits * limits = nullptr,
+      GHSRV_Timeouts * timeouts = nullptr) {
+    counting.allocator.ctx = &counting;
+    counting.allocator.malloc_fn = CountingMalloc;
+    counting.allocator.calloc_fn = CountingCalloc;
+    counting.allocator.realloc_fn = CountingRealloc;
+    counting.allocator.free_fn = CountingFree;
+    EXPECT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
+    GHSRV_SessionConfig c{};
+    c.kind = GHSRV_ENGINE_HTTP1;
+    c.limits = limits;
+    c.timeouts = timeouts;
+    c.allocator = &counting.allocator;
+    c.loop = loop;
+    c.handler = [](GHSRV_Request * r, void * u) {
+      Server * self = static_cast<Server *>(u);
+      if (self->on_request) {
+        self->on_request(r);
+      } else {
+        self->got.push_back(r);
+      }
+    };
+    c.handler_user = this;
+    c.now_ms = [](void * u) { return static_cast<Server *>(u)->now; };
+    c.unix_s = [](void *) { return kWall; };
+    c.clock_user = this;
+    c.wake = [](void * u) { static_cast<Server *>(u)->wakes++; };
+    c.wake_user = this;
+    EXPECT_EQ(ghsrv_session_create(&c, &s), GHSRV_OK);
+  }
+
+  ~Server() {
+    ghsrv_session_destroy(s);
+    Spin();
+    for (GHSRV_Request * r : got) {
+      ghsrv_request_release(r);
+    }
+    Spin();
+    gcu_loop_destroy(loop);
+  }
+
+  void In(const std::string & bytes) {
+    ASSERT_EQ(ghsrv_session_input(s,
+                  reinterpret_cast<const uint8_t *>(bytes.data()),
+                  bytes.size()),
+        GHSRV_OK);
+  }
+
+  // Everything waiting for the peer, taken.
+  std::string Out() {
+    size_t n = 0;
+    const uint8_t * p = ghsrv_session_output(s, &n);
+    std::string out(reinterpret_cast<const char *>(p), n);
+    if (n > 0) {
+      EXPECT_EQ(ghsrv_session_output_consume(s, n), GHSRV_OK);
+    }
+    return out;
+  }
+
+  // Runs what was posted to the loop until nothing is.
+  void Spin() {
+    for (int i = 0; i < 100 && gcu_loop_pending(loop) > 0; i++) {
+      gcu_loop_run_once(loop, 0);
+    }
+  }
+
+  void Tick(uint64_t to) {
+    now = to;
+    ASSERT_EQ(ghsrv_session_tick(s), GHSRV_OK);
+  }
+};
+
+void SpinLoop(GCU_Loop * loop) {
+  for (int i = 0; i < 100 && gcu_loop_pending(loop) > 0; i++) {
+    gcu_loop_run_once(loop, 0);
+  }
+}
+
+bool Has(const std::string & s, const std::string & part) {
+  return s.find(part) != std::string::npos;
+}
+
+std::string StatusLine(const std::string & out) {
+  return out.substr(0, out.find("\r\n"));
+}
+
+GHSRV_ResponseHead Head(uint16_t status) {
+  GHSRV_ResponseHead h{};
+  h.status = status;
+  return h;
+}
+
+GHSRV_ResponseHead Sized(uint16_t status, uint64_t length) {
+  GHSRV_ResponseHead h = Head(status);
+  h.declares_length = 1;
+  h.content_length = length;
+  return h;
+}
+
+// What a completion reported, and on which thread.
+struct Outcome {
+  std::atomic<int> calls{0};
+  std::atomic<int> result{-1};
+  GCU_Thread thread = 0;
+};
+
+GHSRV_Completion Report(Outcome * o, GCU_Loop * loop = nullptr) {
+  GHSRV_Completion c{};
+  c.fn = [](GHSRV_Request *, GHSRV_Result r, void * u) {
+    Outcome * o = static_cast<Outcome *>(u);
+    o->thread = gcu_thread_get_current_id();
+    o->result = r;
+    o->calls++;
+  };
+  c.user_data = o;
+  c.loop = loop;
+  return c;
+}
+
+// What reads delivered.
+struct Reads {
+  std::string content;
+  int calls = 0;
+  int ended = 0;
+  GHSRV_Result last = GHSRV_OK;
+};
+
+GHSRV_Result Read(GHSRV_Request * r, Reads * into) {
+  return ghsrv_request_read(
+      r,
+      [](GHSRV_Request *, GHSRV_Result result, const uint8_t * data,
+          size_t len, int end, void * u) {
+        Reads * reads = static_cast<Reads *>(u);
+        reads->calls++;
+        reads->last = result;
+        reads->content.append(reinterpret_cast<const char *>(data), len);
+        reads->ended += end != 0;
+      },
+      into, nullptr);
+}
+
+const char kGet[] = "GET /a?b HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+}  // namespace
+
+// ---- Requests --------------------------------------------------------------
+
+// The handler gets the request with its head, its version, and one
+// reference; the response it writes reaches the peer.
+TEST(Session, HandsEachRequestToTheHandler) {
+  Server srv;
+  srv.In(kGet);
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  const GHSRV_RequestHead * h = ghsrv_request_head(r);
+  ASSERT_NE(h, nullptr);
+  EXPECT_EQ(std::string(h->method, h->method_len), "GET");
+  EXPECT_EQ(std::string(h->target, h->target_len), "/a?b");
+  EXPECT_EQ(std::string(h->authority, h->authority_len), "example.com");
+  ASSERT_EQ(h->field_count, 1u);
+  EXPECT_EQ(std::string(h->fields[0].name, h->fields[0].name_len), "Host");
+  unsigned major = 0;
+  unsigned minor = 9;
+  EXPECT_EQ(ghsrv_request_version(r, &major, &minor), GHSRV_OK);
+  EXPECT_EQ(major, 1u);
+  EXPECT_EQ(minor, 1u);
+
+  const GHSRV_ResponseHead head = Sized(200, 2);
+  EXPECT_EQ(ghsrv_request_respond(r, &head, 0, nullptr), GHSRV_OK);
+  EXPECT_EQ(ghsrv_request_write(r, "hi", 2, 1, nullptr), GHSRV_OK);
+  std::string out = srv.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 200 OK");
+  EXPECT_TRUE(Has(out, "Content-Length: 2\r\n"));
+  EXPECT_EQ(out.substr(out.size() - 2), "hi");
+  EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_OPEN);
+}
+
+// The head stays readable however long the application holds the request,
+// even after the connection is gone.
+TEST(Session, TheHeadOutlivesTheConnection) {
+  Server srv;
+  srv.In(kGet);
+  ASSERT_EQ(srv.got.size(), 1u);
+  ghsrv_session_destroy(srv.s);
+  srv.s = nullptr;
+  const GHSRV_RequestHead * h = ghsrv_request_head(srv.got[0]);
+  ASSERT_NE(h, nullptr);
+  EXPECT_EQ(std::string(h->target, h->target_len), "/a?b");
+}
+
+// A request canceled under the handler stays valid until the handler lets
+// it go, and every call on it then reports CANCELLED.
+TEST(Session, ARequestHeldByTheHandlerIsNotFreedUnderIt) {
+  Server srv;
+  srv.In(kGet);
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  const size_t frees_before = srv.counting.frees.load();
+  ghsrv_session_destroy(srv.s);
+  srv.s = nullptr;
+  srv.Spin();
+  // The session's memory and the engine's went; the request's two blocks
+  // (the object and its head) did not. Asserted before the request is
+  // touched again, so that a request freed under its holder fails here.
+  EXPECT_GT(srv.counting.frees.load(), frees_before);
+  ASSERT_EQ(srv.counting.allocations.load() - srv.counting.frees.load(), 2u);
+  const GHSRV_ResponseHead head = Head(200);
+  EXPECT_EQ(ghsrv_request_respond(r, &head, 1, nullptr), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(ghsrv_request_write(r, "x", 1, 1, nullptr), GHSRV_ERR_CANCELLED);
+  Reads reads;
+  EXPECT_EQ(Read(r, &reads), GHSRV_ERR_CANCELLED);
+  EXPECT_NE(ghsrv_request_head(r), nullptr);
+  srv.got.clear();
+  ghsrv_request_release(r);
+  srv.Spin();
+  EXPECT_EQ(srv.counting.allocations.load(), srv.counting.frees.load());
+}
+
+// Pipelined requests reach the handler one at a time, each after the
+// response before it ended.
+TEST(Session, PipelinedRequestsAreHandedOverInTurn) {
+  Server srv;
+  srv.In(std::string(kGet) + "GET /second HTTP/1.1\r\nHost: h\r\n\r\n");
+  ASSERT_EQ(srv.got.size(), 1u);
+  EXPECT_FALSE(ghsrv_session_wants_read(srv.s));
+  const GHSRV_ResponseHead head = Sized(200, 0);
+  ASSERT_EQ(ghsrv_request_respond(srv.got[0], &head, 1, nullptr), GHSRV_OK);
+  ASSERT_EQ(srv.got.size(), 2u);
+  const GHSRV_RequestHead * h = ghsrv_request_head(srv.got[1]);
+  EXPECT_EQ(std::string(h->target, h->target_len), "/second");
+  ASSERT_EQ(ghsrv_request_respond(srv.got[1], &head, 1, nullptr), GHSRV_OK);
+  std::string out = srv.Out();
+  EXPECT_EQ(out.find("HTTP/1.1 200"), 0u);
+  EXPECT_NE(out.find("HTTP/1.1 200", 1), std::string::npos);
+  EXPECT_TRUE(ghsrv_session_wants_read(srv.s));
+}
+
+// ---- Content ---------------------------------------------------------------
+
+TEST(Session, ContentIsDeliveredToARead) {
+  Server srv;
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
+  ASSERT_EQ(srv.got.size(), 1u);
+  Reads reads;
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  // Reported on the loop, never from inside the call.
+  EXPECT_EQ(reads.calls, 0);
+  srv.Spin();
+  EXPECT_EQ(reads.calls, 1);
+  EXPECT_EQ(reads.content, "hello");
+  EXPECT_EQ(reads.ended, 1);
+}
+
+// A read waiting when content arrives gets it then, and one read at a time
+// may wait.
+TEST(Session, AWaitingReadGetsContentAsItArrives) {
+  Server srv;
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\n");
+  ASSERT_EQ(srv.got.size(), 1u);
+  Reads reads;
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  EXPECT_EQ(Read(srv.got[0], &reads), GHSRV_ERR_INVALID);
+  srv.In("abc");
+  srv.Spin();
+  EXPECT_EQ(reads.content, "abc");
+  EXPECT_EQ(reads.ended, 0);
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  srv.In("def");
+  srv.Spin();
+  EXPECT_EQ(reads.content, "abcdef");
+  EXPECT_EQ(reads.ended, 1);
+}
+
+// Chunked content with trailers: the trailers are there once the end is.
+TEST(Session, TrailersArriveWithTheEnd) {
+  Server srv;
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+         "3\r\nabc\r\n0\r\nX-Sum: 7\r\n\r\n");
+  ASSERT_EQ(srv.got.size(), 1u);
+  Reads reads;
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  srv.Spin();
+  EXPECT_EQ(reads.content, "abc");
+  EXPECT_EQ(reads.ended, 1);
+  size_t n = 0;
+  const GHSRV_Field * t = ghsrv_request_trailers(srv.got[0], &n);
+  ASSERT_EQ(n, 1u);
+  EXPECT_EQ(std::string(t[0].name, t[0].name_len), "X-Sum");
+  EXPECT_EQ(std::string(t[0].value, t[0].value_len), "7");
+}
+
+// The first read is what sends 100 (Continue) to a client waiting for it.
+TEST(Session, TheFirstReadSendsHundred) {
+  Server srv;
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n"
+         "Expect: 100-continue\r\n\r\n");
+  ASSERT_EQ(srv.got.size(), 1u);
+  EXPECT_EQ(srv.Out(), "");
+  Reads reads;
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  EXPECT_EQ(srv.Out(), "HTTP/1.1 100 Continue\r\n\r\n");
+  srv.In("ok");
+  srv.Spin();
+  EXPECT_EQ(reads.content, "ok");
+}
+
+// Content not taken holds the peer back: the session stops reading at the
+// engine's unread bound, and taking it lets the peer go on.
+TEST(Session, ContentNotTakenStopsTheReading) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.h1_max_unread_body_bytes = 4;
+  Server srv(&limits);
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n"
+         "0123456789");
+  ASSERT_EQ(srv.got.size(), 1u);
+  EXPECT_FALSE(ghsrv_session_wants_read(srv.s));
+  Reads reads;
+  for (int i = 0; i < 10 && reads.ended == 0; i++) {
+    ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+    srv.Spin();
+    EXPECT_LE(reads.content.size(), static_cast<size_t>(4 * (i + 1)));
+  }
+  EXPECT_EQ(reads.content, "0123456789");
+  EXPECT_EQ(reads.ended, 1);
+}
+
+// ---- Calls and their completions ---------------------------------------------
+
+// On the connection's thread a call runs at once, and its completion is
+// posted to the loop, not run inside the call.
+TEST(Session, ACompletionIsPostedNotRunInline) {
+  Server srv;
+  srv.In(kGet);
+  Outcome o;
+  const GHSRV_Completion done = Report(&o);
+  const GHSRV_ResponseHead head = Sized(200, 0);
+  ASSERT_EQ(ghsrv_request_respond(srv.got[0], &head, 1, &done), GHSRV_OK);
+  EXPECT_TRUE(Has(srv.Out(), "HTTP/1.1 200 OK"));
+  EXPECT_EQ(o.calls.load(), 0);
+  srv.Spin();
+  EXPECT_EQ(o.calls.load(), 1);
+  EXPECT_EQ(o.result.load(), GHSRV_OK);
+}
+
+// A completion goes to the loop the caller chose.
+TEST(Session, ACompletionRunsOnTheChosenLoop) {
+  Server srv;
+  GCU_Loop * other = nullptr;
+  ASSERT_EQ(gcu_loop_create(&other, nullptr), GCU_LOOP_OK);
+  srv.In(kGet);
+  Outcome o;
+  const GHSRV_Completion done = Report(&o, other);
+  const GHSRV_ResponseHead head = Sized(200, 0);
+  ASSERT_EQ(ghsrv_request_respond(srv.got[0], &head, 1, &done), GHSRV_OK);
+  srv.Spin();
+  EXPECT_EQ(o.calls.load(), 0);
+  SpinLoop(other);
+  EXPECT_EQ(o.calls.load(), 1);
+  gcu_loop_destroy(other);
+}
+
+// A call from another thread is carried to the connection's thread: the
+// engine is not touched until the loop runs it, and the outcome comes back
+// as a completion.
+TEST(Session, ACallFromAnotherThreadRunsOnTheConnectionsThread) {
+  Server srv;
+  srv.In(kGet);
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  Outcome responded;
+  Outcome wrote;
+  GHSRV_Result a = GHSRV_ERR_INTERNAL;
+  GHSRV_Result b = GHSRV_ERR_INTERNAL;
+  std::thread worker([&] {
+    const GHSRV_Completion d1 = Report(&responded);
+    const GHSRV_Completion d2 = Report(&wrote);
+    const GHSRV_ResponseHead head = Sized(200, 3);
+    a = ghsrv_request_respond(r, &head, 0, &d1);
+    b = ghsrv_request_write(r, "abc", 3, 1, &d2);
+  });
+  worker.join();
+  EXPECT_EQ(a, GHSRV_OK);
+  EXPECT_EQ(b, GHSRV_OK);
+  // Queued, not run: nothing has reached the engine.
+  EXPECT_EQ(srv.Out(), "");
+  EXPECT_EQ(responded.calls.load(), 0);
+  srv.Spin();
+  std::string out = srv.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 200 OK");
+  EXPECT_EQ(out.substr(out.size() - 3), "abc");
+  EXPECT_EQ(responded.result.load(), GHSRV_OK);
+  EXPECT_EQ(wrote.result.load(), GHSRV_OK);
+  EXPECT_EQ(responded.thread, gcu_thread_get_current_id());
+  EXPECT_GT(srv.wakes, 0);
+}
+
+// From another thread a call that fails still returns OK, having been
+// queued; the failure is its completion's.
+TEST(Session, AFailureFromAnotherThreadIsReportedByTheCompletion) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  const GHSRV_ResponseHead head = Sized(200, 0);
+  ASSERT_EQ(ghsrv_request_respond(r, &head, 1, nullptr), GHSRV_OK);
+  Outcome o;
+  GHSRV_Result a = GHSRV_ERR_INTERNAL;
+  std::thread worker([&] {
+    const GHSRV_Completion done = Report(&o);
+    a = ghsrv_request_write(r, "late", 4, 1, &done);
+  });
+  worker.join();
+  EXPECT_EQ(a, GHSRV_OK);
+  srv.Spin();
+  EXPECT_EQ(o.calls.load(), 1);
+  EXPECT_EQ(o.result.load(), GHSRV_ERR_INVALID);
+}
+
+// Content handed over is released once the engine has taken it, on the
+// connection's thread; content of a refused call stays the caller's.
+TEST(Session, HandedOverContentIsReleasedOnce) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  static char body[] = "handed";
+  int released = 0;
+  const GHSRV_ReleaseFn release = [](void * data, void * u) {
+    EXPECT_EQ(data, static_cast<void *>(body));
+    (*static_cast<int *>(u))++;
+  };
+  EXPECT_EQ(ghsrv_request_write_handover(
+                r, body, 6, 1, release, &released, nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(released, 0);
+  const GHSRV_ResponseHead head = Sized(200, 6);
+  ASSERT_EQ(ghsrv_request_respond(r, &head, 0, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write_handover(
+                r, body, 6, 1, release, &released, nullptr),
+      GHSRV_OK);
+  EXPECT_EQ(released, 1);
+  std::string out = srv.Out();
+  EXPECT_EQ(out.substr(out.size() - 6), "handed");
+  srv.Spin();
+  EXPECT_EQ(released, 1);
+}
+
+// Content past the output bound waits in order and is written as the peer
+// takes the output; its completion comes once all of it is taken.
+TEST(Session, ContentWaitsForRoomInTheOutput) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.output_max_bytes = 512;
+  Server srv(&limits);
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  const std::string big(2000, 'x');
+  Outcome first;
+  Outcome second;
+  const GHSRV_Completion d1 = Report(&first);
+  const GHSRV_Completion d2 = Report(&second);
+  const GHSRV_ResponseHead h1 = Sized(200, 2001);
+  ASSERT_EQ(ghsrv_request_respond(r, &h1, 0, nullptr),
+      GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(r, big.data(), big.size(), 0, &d1), GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(r, "y", 1, 1, &d2), GHSRV_OK);
+  srv.Spin();
+  EXPECT_EQ(first.calls.load(), 0);
+  std::string out;
+  for (int i = 0; i < 20; i++) {
+    out += srv.Out();
+    srv.Spin();
+  }
+  EXPECT_EQ(first.result.load(), GHSRV_OK);
+  EXPECT_EQ(second.result.load(), GHSRV_OK);
+  EXPECT_EQ(out.substr(out.size() - 2001), big + "y");
+}
+
+// The finish ends the response, after the content queued before it.
+TEST(Session, FinishSendsTrailersAfterTheContent) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  const GHSRV_ResponseHead h2 = Head(200);
+  ASSERT_EQ(ghsrv_request_respond(r, &h2, 0, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(r, "ab", 2, 0, nullptr), GHSRV_OK);
+  const GHSRV_Field sum = {"X-Sum", 5, "3", 1};
+  ASSERT_EQ(ghsrv_request_finish(r, &sum, 1, nullptr), GHSRV_OK);
+  std::string out = srv.Out();
+  EXPECT_TRUE(Has(out, "Transfer-Encoding: chunked\r\n"));
+  EXPECT_TRUE(Has(out, "2\r\nab\r\n0\r\nX-Sum: 3\r\n\r\n"));
+}
+
+// ---- The application letting go ---------------------------------------------
+
+// Released with no response: the client is told the server failed, and the
+// connection closes after it.
+TEST(Session, ReleasedWithoutAResponseIs500AndClose) {
+  Server srv;
+  srv.on_request = [](GHSRV_Request * r) { ghsrv_request_release(r); };
+  srv.In(kGet);
+  EXPECT_EQ(srv.Out(), "");
+  srv.Spin();
+  std::string out = srv.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 500 Internal Server Error");
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+  EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_WRITE_DONE);
+}
+
+// Released after the head: the response is cut off, never ended as if
+// whole.
+TEST(Session, ReleasedMidResponseCutsItOff) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  srv.got.clear();
+  const GHSRV_ResponseHead h3 = Head(200);
+  ASSERT_EQ(ghsrv_request_respond(r, &h3, 0, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(r, "ab", 2, 0, nullptr), GHSRV_OK);
+  ghsrv_request_release(r);
+  srv.Spin();
+  std::string out = srv.Out();
+  EXPECT_TRUE(Has(out, "2\r\nab\r\n"));
+  EXPECT_FALSE(Has(out, "0\r\n\r\n"));
+  EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_CLOSED);
+}
+
+// Released after the response ended: nothing more happens, and the
+// connection stays open for the next request.
+TEST(Session, ReleasedAfterTheResponseChangesNothing) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  srv.got.clear();
+  const GHSRV_ResponseHead h4 = Head(204);
+  ASSERT_EQ(ghsrv_request_respond(r, &h4, 1, nullptr), GHSRV_OK);
+  srv.Out();
+  ghsrv_request_release(r);
+  srv.Spin();
+  EXPECT_EQ(srv.Out(), "");
+  EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_OPEN);
+}
+
+// Abort ends the response with the peer seeing it incomplete.
+TEST(Session, AbortBeforeTheHeadClosesWithoutAResponse) {
+  Server srv;
+  srv.In(kGet);
+  Outcome o;
+  const GHSRV_Completion done = Report(&o);
+  ASSERT_EQ(ghsrv_request_abort(srv.got[0], &done), GHSRV_OK);
+  srv.Spin();
+  EXPECT_EQ(o.result.load(), GHSRV_OK);
+  EXPECT_EQ(srv.Out(), "");
+  EXPECT_NE(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_OPEN);
+}
+
+// A request the engine cancels (here, the body stalled) fails the read
+// waiting on it.
+TEST(Session, ACanceledRequestFailsItsWaitingRead) {
+  GHSRV_Timeouts t;
+  ghsrv_timeouts_default(&t);
+  Server srv(nullptr, &t);
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nab");
+  Reads reads;
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  srv.Spin();
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  for (uint64_t at = srv.now; at < srv.now + 600000 && reads.calls < 2;
+       at += 1000) {
+    srv.Tick(at);
+    srv.Spin();
+  }
+  EXPECT_EQ(reads.calls, 2);
+  EXPECT_EQ(reads.last, GHSRV_ERR_CANCELLED);
+  const GHSRV_ResponseHead head = Head(200);
+  EXPECT_EQ(ghsrv_request_respond(srv.got[0], &head, 1, nullptr),
+      GHSRV_ERR_CANCELLED);
+}
+
+// Every allocation a request takes, refused in turn: the request is answered
+// (by the handler, or with 503 when the request object could not be made,
+// or 500 when the engine could not keep it), or the input is refused, and
+// nothing leaks either way.
+TEST(Session, EachAllocationRefusedLeaksNothing) {
+  int busy = 0;
+  for (long n = 0; n < 40; n++) {
+    size_t allocations = 0;
+    size_t frees = 0;
+    {
+      Server srv;
+      srv.on_request = [](GHSRV_Request * r) {
+        const GHSRV_ResponseHead head = Sized(200, 2);
+        if (ghsrv_request_respond(r, &head, 0, nullptr) == GHSRV_OK) {
+          (void)ghsrv_request_write(r, "ok", 2, 1, nullptr);
+        }
+        ghsrv_request_release(r);
+      };
+      srv.counting.fail_at =
+          static_cast<long>(srv.counting.allocations.load()) + n;
+      (void)ghsrv_session_input(srv.s,
+          reinterpret_cast<const uint8_t *>(
+              "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nab"),
+          sizeof "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nab" -
+              1);
+      srv.Spin();
+      std::string out = srv.Out();
+      busy += StatusLine(out) == "HTTP/1.1 503 Service Unavailable";
+      srv.Spin();
+      ghsrv_session_destroy(srv.s);
+      srv.s = nullptr;
+      srv.Spin();
+      allocations = srv.counting.allocations.load();
+      frees = srv.counting.frees.load();
+    }
+    EXPECT_EQ(allocations, frees) << "refusing allocation " << n;
+  }
+  EXPECT_GE(busy, 1);
+}
+
+int main(int argc, char ** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

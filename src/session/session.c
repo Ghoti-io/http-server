@@ -1,0 +1,640 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * A session: an engine and the requests it handed out (session_internal.h).
+ *
+ * **Content.** A request's content is copied from the engine's events into
+ * the request's buffer as it arrives, and handed to the application a read
+ * at a time; the engine is told it was taken (::ghsrv_engine_consume) when
+ * the read after it gives the view back. The engine stops reading once
+ * GHSRV_Limits::h1_max_unread_body_bytes are reported and not taken, so the
+ * buffer is bounded by that limit.
+ *
+ * **Writes.** Content and the finish wait in the request's queue, in order,
+ * and are given to the engine as its output bound allows; each reports when
+ * the engine has taken all of it.
+ *
+ * **Re-entry.** The handler, and anything it calls, may run while the
+ * session is reading events; the session never feeds the engine from inside
+ * that, and picks up whatever the call changed when the handler returns.
+ */
+
+#include <ghoti.io/http-server/macros.h>
+
+#include "session_internal.h"
+
+#include "../engine/engine_internal.h"
+
+#include <ghoti.io/cutil/allocator.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+// How many timers one tick may run while each leaves the deadline passed.
+#define TICK_ROUNDS 16
+
+// ---- Time ----------------------------------------------------------------
+
+static uint64_t now(GHSRV_Session * s) {
+  if (s->config.unix_s != NULL) {
+    // A calendar outside what an engine takes leaves the last one standing.
+    (void)ghsrv_engine_set_wall_clock(
+        s->engine, s->config.unix_s(s->config.clock_user));
+  }
+  return s->config.now_ms(s->config.clock_user);
+}
+
+// ---- Requests ------------------------------------------------------------
+
+static GHSRV_Request * find(GHSRV_Session * s, uint64_t exchange) {
+  for (GHSRV_Request * r = s->live; r != NULL; r = r->next_live) {
+    if (r->exchange == exchange) {
+      return r;
+    }
+  }
+  return NULL;
+}
+
+static void unlink_request(GHSRV_Session * s, GHSRV_Request * r) {
+  for (GHSRV_Request ** p = &s->live; *p != NULL; p = &(*p)->next_live) {
+    if (*p == r) {
+      *p = r->next_live;
+      r->next_live = NULL;
+      return;
+    }
+  }
+}
+
+// Fails every call the request has waiting.
+static void fail_waiting(GHSRV_Request * r, GHSRV_Result result) {
+  if (r->read != NULL) {
+    GHSRV_Call * c = r->read;
+    r->read = NULL;
+    ghsrv_call_deliver_read(c, result, NULL, 0, 0);
+  }
+  while (r->writes != NULL) {
+    GHSRV_Call * c = r->writes;
+    r->writes = c->next;
+    ghsrv_call_complete(c, result);
+  }
+  r->writes_tail = &r->writes;
+}
+
+// The library is done with the request: its response ended, or it was
+// canceled. Its waiting calls are told, and the library's reference goes.
+static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
+  unlink_request(s, r);
+  r->response_ended = 1;
+  fail_waiting(r, r->cancelled ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID);
+  ghsrv_request_library_release(r);
+}
+
+static void cancel(GHSRV_Session * s, GHSRV_Request * r) {
+  r->cancelled = 1;
+  let_go(s, r);
+}
+
+static int grow(const GHSRV_Allocator * a, uint8_t ** buf, size_t * cap,
+    size_t need) {
+  if (need <= *cap) {
+    return 1;
+  }
+  size_t n = *cap < 256 ? 256 : *cap;
+  while (n < need) {
+    n = n > SIZE_MAX / 2 ? need : n * 2;
+  }
+  uint8_t * p = gcu_allocator_realloc(a, *buf, n);
+  if (p == NULL) {
+    return 0;
+  }
+  *buf = p;
+  *cap = n;
+  return 1;
+}
+
+// Hands a waiting read what has arrived, when there is something to hand.
+static void deliver(GHSRV_Request * r) {
+  if (r->read == NULL || (r->body_len == 0 && !r->content_end)) {
+    return;
+  }
+  // The arrived content becomes the delivered view, and the old view's
+  // memory takes what arrives next.
+  uint8_t * buf = r->slice;
+  size_t cap = r->slice_cap;
+  r->slice = r->body;
+  r->slice_cap = r->body_cap;
+  r->slice_len = r->body_len;
+  r->body = buf;
+  r->body_cap = cap;
+  r->body_len = 0;
+  GHSRV_Call * c = r->read;
+  r->read = NULL;
+  ghsrv_call_deliver_read(c, GHSRV_OK, r->slice, r->slice_len, r->content_end);
+}
+
+// The application failed the exchange: the engine answers 500 or cuts the
+// response off.
+static void fail_exchange(GHSRV_Session * s, GHSRV_Request * r) {
+  // An exchange the engine has already ended answers INVALID, which leaves
+  // nothing to do.
+  (void)ghsrv_engine_fail(s->engine, now(s), r->exchange);
+  let_go(s, r);
+}
+
+// ---- Events ----------------------------------------------------------------
+
+static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
+  unsigned minor = ghsrv_h1_request_minor(s->engine);
+  GHSRV_Request * r = NULL;
+  if (ghsrv_request_dispatched(s, s->allocator, s->loop, ev->exchange,
+          ev->request, 1, minor, &r) != GHSRV_OK) {
+    // No request to hand over: the client is told the server is short of
+    // memory, as the engine tells it when the engine itself is.
+    const GHSRV_ResponseHead busy = {503, NULL, 0, 0, 0};
+    if (ghsrv_engine_respond(s->engine, now(s), ev->exchange, &busy, 1) !=
+        GHSRV_OK) {
+      (void)ghsrv_engine_fail(s->engine, now(s), ev->exchange);
+    }
+    return;
+  }
+  r->next_live = s->live;
+  s->live = r;
+  s->config.handler(r, s->config.handler_user);
+}
+
+static void on_body(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
+  GHSRV_Request * r = find(s, ev->exchange);
+  if (r == NULL || ev->len == 0) {
+    return;
+  }
+  if (!grow(s->allocator, &r->body, &r->body_cap, r->body_len + ev->len)) {
+    fail_exchange(s, r);
+    return;
+  }
+  memcpy(r->body + r->body_len, ev->data, ev->len);
+  r->body_len += ev->len;
+}
+
+static void on_trailers(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
+  GHSRV_Request * r = find(s, ev->exchange);
+  if (r == NULL || ev->field_count == 0) {
+    return;
+  }
+  size_t total = ev->field_count * sizeof(GHSRV_Field);
+  for (size_t i = 0; i < ev->field_count; i++) {
+    total += ev->fields[i].name_len + ev->fields[i].value_len;
+  }
+  GHSRV_Field * f = gcu_allocator_malloc(s->allocator, total);
+  if (f == NULL) {
+    fail_exchange(s, r);
+    return;
+  }
+  char * p = (char *)(f + ev->field_count);
+  for (size_t i = 0; i < ev->field_count; i++) {
+    f[i] = ev->fields[i];
+    f[i].name = p;
+    memcpy(p, ev->fields[i].name, ev->fields[i].name_len);
+    p += ev->fields[i].name_len;
+    f[i].value = ev->fields[i].value_len > 0 ? p : NULL;
+    if (ev->fields[i].value_len > 0) {
+      memcpy(p, ev->fields[i].value, ev->fields[i].value_len);
+    }
+    p += ev->fields[i].value_len;
+  }
+  gcu_allocator_free(s->allocator, r->trailers);
+  r->trailers = f;
+  r->trailer_count = ev->field_count;
+}
+
+static void handle(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
+  GHSRV_Request * r;
+  switch (ev->type) {
+  case GHSRV_ENGINE_EVENT_HEAD:
+    on_head(s, ev);
+    break;
+  case GHSRV_ENGINE_EVENT_BODY:
+    on_body(s, ev);
+    break;
+  case GHSRV_ENGINE_EVENT_TRAILERS:
+    on_trailers(s, ev);
+    break;
+  case GHSRV_ENGINE_EVENT_END:
+    r = find(s, ev->exchange);
+    if (r != NULL) {
+      r->content_end = 1;
+    }
+    break;
+  case GHSRV_ENGINE_EVENT_CANCELLED:
+    // The engine keeps a canceled exchange until it is let go.
+    (void)ghsrv_engine_abort(s->engine, now(s), ev->exchange);
+    r = find(s, ev->exchange);
+    if (r != NULL) {
+      cancel(s, r);
+    }
+    break;
+  case GHSRV_ENGINE_EVENT_CLOSE:
+    s->closed = 1;
+    while (s->live != NULL) {
+      cancel(s, s->live);
+    }
+    break;
+  case GHSRV_ENGINE_EVENT_NONE:
+  default:
+    break;
+  }
+}
+
+// Reads events until there are none: from the held input, then the end of
+// the peer's stream once the input is used up.
+static void read_events(GHSRV_Session * s) {
+  if (s->reading || s->closed) {
+    return;
+  }
+  s->reading = 1;
+  for (;;) {
+    GHSRV_EngineEvent ev;
+    size_t used = 0;
+    if (ghsrv_engine_feed(s->engine, now(s), s->in_len > 0 ? s->in : NULL,
+            s->in_len, &used, &ev) != GHSRV_OK) {
+      break;
+    }
+    if (used > 0) {
+      // The event may point into the bytes, so they move only after it is
+      // handled; nothing below reads them.
+      handle(s, &ev);
+      memmove(s->in, s->in + used, s->in_len - used);
+      s->in_len -= used;
+    } else {
+      handle(s, &ev);
+    }
+    if (s->closed) {
+      break;
+    }
+    if (ev.type != GHSRV_ENGINE_EVENT_NONE) {
+      continue;
+    }
+    if (s->in_len > 0 || !s->input_ended || s->finished) {
+      break;
+    }
+    s->finished = 1;
+    for (;;) {
+      if (ghsrv_engine_finish(s->engine, now(s), &ev) != GHSRV_OK) {
+        break;
+      }
+      handle(s, &ev);
+      if (ev.type == GHSRV_ENGINE_EVENT_NONE || s->closed) {
+        break;
+      }
+    }
+    // What finishing reported may have queued more for feed to report.
+  }
+  s->reading = 0;
+}
+
+// ---- Writes ---------------------------------------------------------------------
+
+// Gives the engine what it will take of the request's queue; returns
+// non-zero when anything moved.
+static int write_queue(GHSRV_Session * s, GHSRV_Request * r) {
+  int moved = 0;
+  while (r->writes != NULL) {
+    GHSRV_Call * c = r->writes;
+    GHSRV_Result result;
+    int done = 0;
+    if (c->kind == GHSRV_CALL_FINISH) {
+      result = ghsrv_engine_send_trailers(
+          s->engine, now(s), r->exchange, c->fields, c->field_count);
+      done = 1;
+    } else {
+      size_t took = 0;
+      result = ghsrv_engine_send_body(s->engine, now(s), r->exchange,
+          c->data + c->taken, c->len - c->taken, c->end, &took);
+      c->taken += took;
+      moved |= took > 0;
+      done = result != GHSRV_OK || c->taken == c->len;
+    }
+    if (!done) {
+      break;
+    }
+    moved = 1;
+    r->writes = c->next;
+    if (r->writes == NULL) {
+      r->writes_tail = &r->writes;
+    }
+    int ends = c->kind == GHSRV_CALL_FINISH || c->end;
+    ghsrv_call_complete(c, result);
+    if (result == GHSRV_OK && ends) {
+      let_go(s, r);
+      break;
+    }
+  }
+  return moved;
+}
+
+static int write_all(GHSRV_Session * s) {
+  int moved = 0;
+  GHSRV_Request * r = s->live;
+  while (r != NULL) {
+    // write_queue may let the request go, which unlinks it.
+    GHSRV_Request * next = r->next_live;
+    moved |= write_queue(s, r);
+    r = next;
+  }
+  return moved;
+}
+
+// Hands each waiting read what has arrived. Done once the events are read
+// rather than at each one, so that content and the end that follows it go
+// in one delivery.
+static void deliver_all(GHSRV_Session * s) {
+  for (GHSRV_Request * r = s->live; r != NULL; r = r->next_live) {
+    deliver(r);
+  }
+}
+
+// Brings everything up to date after any change: events read, queued
+// content written, until neither moves; then reads delivered.
+static void settle(GHSRV_Session * s) {
+  if (s->reading) {
+    // Inside the handler: the reading loop picks the change up.
+    write_all(s);
+    return;
+  }
+  do {
+    read_events(s);
+  } while (write_all(s) && !s->closed);
+  read_events(s);
+  deliver_all(s);
+}
+
+static void woken(GHSRV_Session * s) {
+  if (!s->driving && s->config.wake != NULL) {
+    s->config.wake(s->config.wake_user);
+  }
+}
+
+// ---- Calls --------------------------------------------------------------------
+
+static GHSRV_Result do_read(GHSRV_Session * s, GHSRV_Request * r,
+    GHSRV_Call * c) {
+  if (r->read != NULL || r->response_ended) {
+    return GHSRV_ERR_INVALID;
+  }
+  // The view the last read delivered is given back, which lets the engine
+  // read on.
+  if (r->slice_len > 0) {
+    GHSRV_Result k =
+        ghsrv_engine_consume(s->engine, now(s), r->exchange, r->slice_len);
+    if (k != GHSRV_OK) {
+      return k;
+    }
+    r->slice_len = 0;
+  }
+  if (!r->content_wanted && !r->content_end) {
+    // The first read is the application asking for the content: the engine
+    // sends 100 (Continue) when the client waits for one.
+    GHSRV_Result k = ghsrv_engine_consume(s->engine, now(s), r->exchange, 0);
+    if (k != GHSRV_OK) {
+      return k;
+    }
+  }
+  r->content_wanted = 1;
+  r->read = c;
+  deliver(r);
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_session_perform(GHSRV_Session * s, GHSRV_Call * c) {
+  GHSRV_Request * r = c->request;
+  GHSRV_Result result = GHSRV_OK;
+  switch (c->kind) {
+  case GHSRV_CALL_RESPOND:
+    if (r->writes != NULL) {
+      // Content is still queued, so a final head is already out.
+      return GHSRV_ERR_INVALID;
+    }
+    result = ghsrv_engine_respond(s->engine, now(s), r->exchange, &c->head,
+        c->end);
+    if (result != GHSRV_OK) {
+      return result;
+    }
+    if (c->head.status >= 200) {
+      r->head_sent = 1;
+    }
+    ghsrv_call_complete(c, GHSRV_OK);
+    if (c->end && c->head.status >= 200) {
+      let_go(s, r);
+    }
+    break;
+  case GHSRV_CALL_WRITE:
+  case GHSRV_CALL_FINISH:
+    if (!r->head_sent) {
+      return GHSRV_ERR_INVALID;
+    }
+    c->next = NULL;
+    *r->writes_tail = c;
+    r->writes_tail = &c->next;
+    break;
+  case GHSRV_CALL_ABORT:
+    result = ghsrv_engine_abort(s->engine, now(s), r->exchange);
+    if (result != GHSRV_OK) {
+      return result;
+    }
+    ghsrv_call_complete(c, GHSRV_OK);
+    let_go(s, r);
+    break;
+  case GHSRV_CALL_READ:
+    result = do_read(s, r, c);
+    if (result != GHSRV_OK) {
+      return result;
+    }
+    break;
+  default:
+    return GHSRV_ERR_INVALID;
+  }
+  settle(s);
+  woken(s);
+  return GHSRV_OK;
+}
+
+void ghsrv_session_released(GHSRV_Session * s, GHSRV_Request * r) {
+  if (r->response_ended) {
+    return;
+  }
+  // The application let go of a request whose response it never ended: the
+  // handler failed, and the client is told so rather than left waiting.
+  fail_exchange(s, r);
+  settle(s);
+  woken(s);
+}
+
+// ---- The session --------------------------------------------------------------
+
+GHSRV_Result ghsrv_session_create(
+    const GHSRV_SessionConfig * config, GHSRV_Session ** out_session) {
+  if (config == NULL || out_session == NULL || config->loop == NULL ||
+      config->handler == NULL || config->now_ms == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (config->kind != GHSRV_ENGINE_HTTP1) {
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  const GHSRV_Allocator * a = config->allocator != NULL
+      ? config->allocator
+      : ghsrv_allocator_default();
+  GHSRV_Session * s = gcu_allocator_calloc(a, 1, sizeof *s);
+  if (s == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  s->allocator = a;
+  s->loop = config->loop;
+  s->config = *config;
+  GHSRV_Result r = ghsrv_engine_create(GHSRV_ROLE_SERVER, config->kind,
+      config->limits, config->timeouts,
+      config->now_ms(config->clock_user), a, &s->engine);
+  if (r != GHSRV_OK) {
+    gcu_allocator_free(a, s);
+    return r;
+  }
+  *out_session = s;
+  return GHSRV_OK;
+}
+
+void ghsrv_session_destroy(GHSRV_Session * s) {
+  if (s == NULL) {
+    return;
+  }
+  while (s->live != NULL) {
+    cancel(s, s->live);
+  }
+  ghsrv_engine_destroy(s->engine);
+  gcu_allocator_free(s->allocator, s->in);
+  gcu_allocator_free(s->allocator, s);
+}
+
+GHSRV_Result ghsrv_session_input(
+    GHSRV_Session * s, const uint8_t * data, size_t len) {
+  if (s == NULL || (data == NULL && len > 0)) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (!grow(s->allocator, &s->in, &s->in_cap, s->in_len + len)) {
+    return GHSRV_ERR_OOM;
+  }
+  if (len > 0) {
+    memcpy(s->in + s->in_len, data, len);
+    s->in_len += len;
+  }
+  s->driving = 1;
+  settle(s);
+  s->driving = 0;
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_session_input_end(GHSRV_Session * s) {
+  if (s == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  s->input_ended = 1;
+  s->driving = 1;
+  settle(s);
+  s->driving = 0;
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_session_tick(GHSRV_Session * s) {
+  if (s == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  s->driving = 1;
+  for (int i = 0; i < TICK_ROUNDS && !s->closed; i++) {
+    uint64_t t = now(s);
+    if (ghsrv_engine_next_deadline(s->engine) > t) {
+      break;
+    }
+    GHSRV_EngineEvent ev;
+    if (ghsrv_engine_tick(s->engine, t, &ev) != GHSRV_OK) {
+      break;
+    }
+    handle(s, &ev);
+  }
+  settle(s);
+  s->driving = 0;
+  return GHSRV_OK;
+}
+
+const uint8_t * ghsrv_session_output(
+    const GHSRV_Session * s, size_t * out_len) {
+  if (s == NULL) {
+    if (out_len != NULL) {
+      *out_len = 0;
+    }
+    return NULL;
+  }
+  return ghsrv_engine_output(s->engine, out_len);
+}
+
+GHSRV_Result ghsrv_session_output_consume(GHSRV_Session * s, size_t n) {
+  if (s == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Result r = ghsrv_engine_output_consume(s->engine, now(s), n);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  s->driving = 1;
+  settle(s);
+  s->driving = 0;
+  return GHSRV_OK;
+}
+
+int ghsrv_session_wants_read(const GHSRV_Session * s) {
+  // Bytes the engine has not taken yet are read first; reading more would
+  // only grow them.
+  return s != NULL && !s->closed && !s->input_ended && s->in_len == 0 &&
+      ghsrv_engine_wants_read(s->engine);
+}
+
+uint64_t ghsrv_session_next_deadline(const GHSRV_Session * s) {
+  return s == NULL ? GHSRV_DEADLINE_NONE
+                   : ghsrv_engine_next_deadline(s->engine);
+}
+
+GHSRV_EngineCloseState ghsrv_session_close_state(const GHSRV_Session * s) {
+  return s == NULL ? GHSRV_ENGINE_ABORTED
+                   : ghsrv_engine_close_state(s->engine);
+}
+
+GHSRV_Result ghsrv_session_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
+  if (s == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Result r = ghsrv_engine_shutdown(s->engine, now(s), deadline_ms);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  s->driving = 1;
+  settle(s);
+  s->driving = 0;
+  return GHSRV_OK;
+}

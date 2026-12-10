@@ -59,6 +59,9 @@
  * library's buffer, valid until the next read on that request; code that keeps
  * it copies it.
  *
+ * **The connection's thread.** Each request belongs to its connection's
+ * event loop, and is made on that loop's thread.
+ *
  * **Any thread.** ::ghsrv_request_retain and ::ghsrv_request_release may be
  * called from any thread. So may the calls that act on a request: called away
  * from the thread of the request's connection, the call is queued to that
@@ -72,9 +75,16 @@
  * server is refused, reporting how many references are outstanding, while
  * any is.
  *
- * **What is built.** The object and its reference count. No call creates a
- * request yet; the calls that act on a request, and the server that refuses
- * its destruction, are declared when they are built.
+ * **Order.** Calls on one request take effect in the order they are made
+ * from one thread (queued calls run in the order they were queued). Content
+ * written is sent in order, after the response head; the call that ends the
+ * response (an `end` flag, ::ghsrv_request_finish) comes last.
+ *
+ * **What is built.** The object, its reference count, and every call that
+ * acts on it, over the HTTP/1.1 engine. The server that hands requests to a
+ * handler, and refuses its own destruction while references are
+ * outstanding, is built with the listeners; until then a request comes from
+ * the library's connection layer, which the tests drive.
  */
 
 #ifndef GHOTI_IO_GHSRV_REQUEST_H
@@ -83,6 +93,11 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include <ghoti.io/http-server/core.h>
+#include <ghoti.io/http-server/engine.h>
+
+#include <ghoti.io/cutil/loop.h>
+
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,6 +107,217 @@ extern "C" {
 typedef struct GHSRV_Request GHSRV_Request;
 
 /**
+ * @brief The outcome of a call on a request, delivered as its completion.
+ *
+ * @param request The request; valid for the call, which holds a reference.
+ * @param result What the call came to: ::GHSRV_OK, or as the call's own
+ *        result would have said on the connection's thread
+ *        (::GHSRV_ERR_CANCELLED, ::GHSRV_ERR_INVALID, ::GHSRV_ERR_OOM).
+ * @param user_data As given in the ::GHSRV_Completion.
+ */
+typedef void (*GHSRV_CompletionFn)(
+    GHSRV_Request * request, GHSRV_Result result, void * user_data);
+
+/**
+ * @brief Where and how a call's outcome is reported.
+ *
+ * A call that acts on a request returns at once; its outcome is reported
+ * later by `fn`, posted to `loop` and run on that loop's thread, never from
+ * inside the call. A call made on the connection's thread that fails there
+ * returns its failure instead, and no completion follows. With `fn` NULL
+ * nothing is reported.
+ */
+typedef struct GHSRV_Completion {
+  GHSRV_CompletionFn fn; ///< Called with the outcome; NULL for none.
+  void * user_data;      ///< Passed to `fn`.
+  /**
+   * The loop whose thread runs `fn`; NULL means the request's connection's
+   * loop. It must outlive the call's completion.
+   */
+  GCU_Loop * loop;
+} GHSRV_Completion;
+
+/**
+ * @brief Content read from a request, delivered by ::ghsrv_request_read.
+ *
+ * @param request The request; valid for the call, which holds a reference.
+ * @param result ::GHSRV_OK; ::GHSRV_ERR_CANCELLED when the request was
+ *        canceled; ::GHSRV_ERR_INVALID when the request can no longer be
+ *        read (its response has ended).
+ * @param data The next content, a view into the library's memory valid until
+ *        the next ::ghsrv_request_read on this request; NULL when @p len is
+ *        zero.
+ * @param len How many bytes; zero only with @p end, or with a failure.
+ * @param end Non-zero when the content is complete: @p data holds its last
+ *        bytes, if any, and ::ghsrv_request_trailers its trailer fields.
+ * @param user_data As given to ::ghsrv_request_read.
+ */
+typedef void (*GHSRV_ReadFn)(GHSRV_Request * request, GHSRV_Result result,
+    const uint8_t * data, size_t len, int end, void * user_data);
+
+/**
+ * @brief Releases content handed over to ::ghsrv_request_write_handover.
+ *
+ * @param data The content as given.
+ * @param user_data As given.
+ */
+typedef void (*GHSRV_ReleaseFn)(void * data, void * user_data);
+
+/**
+ * @brief The request's head, as it arrived.
+ *
+ * The method, scheme, authority, target and fields, as
+ * ::GHSRV_RequestHead describes them; the authority and scheme are those the
+ * server reconstructed (the target's authority for an absolute-form target,
+ * the connection's scheme). It never changes, so any thread may read it.
+ *
+ * @param request The request.
+ * @return The head, valid until the last reference is released; NULL for
+ *         NULL, and for a request no connection made.
+ */
+GHSRV_API const GHSRV_RequestHead * ghsrv_request_head(
+    const GHSRV_Request * request);
+
+/**
+ * @brief The HTTP version the request arrived with.
+ *
+ * @param request The request.
+ * @param[out] out_major 1 or 2; may be NULL.
+ * @param[out] out_minor 0 or 1 for HTTP/1.x, 0 for HTTP/2; may be NULL.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL and for a request no
+ *         connection made.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_version(const GHSRV_Request * request,
+    unsigned * out_major, unsigned * out_minor);
+
+/**
+ * @brief The request's trailer fields.
+ *
+ * Complete once a read has reported the end of the content; read them after
+ * that.
+ *
+ * @param request The request.
+ * @param[out] out_count How many; may be NULL.
+ * @return The fields, valid until the last reference is released; NULL when
+ *         there are none.
+ */
+GHSRV_API const GHSRV_Field * ghsrv_request_trailers(
+    const GHSRV_Request * request, size_t * out_count);
+
+/**
+ * @brief Send the response head.
+ *
+ * An interim status (100 to 199, but neither 100, which the library sends
+ * when the content is first read, nor 101) may come before the final one.
+ * With @p end the response ends at its head.
+ *
+ * @param request The request.
+ * @param head The status and fields, copied. The library writes `Date` and
+ *        every framing field; see ::GHSRV_ResponseHead for a declared length.
+ * @param end Non-zero when no content follows.
+ * @param done Where the outcome is reported; NULL for nowhere. Copied.
+ * @return ::GHSRV_OK when done or queued; ::GHSRV_ERR_INVALID for NULL
+ *         arguments, a field array that is NULL with a non-zero count, a
+ *         request no connection made, or (on the connection's thread) a head
+ *         the protocol refuses or a final head already sent;
+ *         ::GHSRV_ERR_CANCELLED (on the connection's thread) for a canceled
+ *         request; ::GHSRV_ERR_UNSUPPORTED (on the connection's thread) for a
+ *         2xx to CONNECT; ::GHSRV_ERR_OOM; ::GHSRV_ERR_IO when the call could
+ *         not be queued to the connection's loop.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_respond(GHSRV_Request * request,
+    const GHSRV_ResponseHead * head, int end, const GHSRV_Completion * done);
+
+/**
+ * @brief Send content of the response, copying it.
+ *
+ * The content is sent as the peer takes it; the completion reports when all
+ * of it has been taken into the connection's output, which is when the next
+ * write should follow, so that the content held for a slow peer stays
+ * bounded.
+ *
+ * @param request The request.
+ * @param data The content; may be NULL when @p len is zero.
+ * @param len How many bytes.
+ * @param end Non-zero when this ends the response.
+ * @param done Where the outcome is reported; NULL for nowhere.
+ * @return As ::ghsrv_request_respond; ::GHSRV_ERR_INVALID also (on the
+ *         connection's thread) before a final head or after the end.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_write(GHSRV_Request * request,
+    const void * data, size_t len, int end, const GHSRV_Completion * done);
+
+/**
+ * @brief Send content of the response without copying it.
+ *
+ * As ::ghsrv_request_write, except that @p data is the library's until
+ * @p release is called with it, on the connection's thread, once the content
+ * has been taken into the output or will never be (the request canceled, or
+ * the call refused after it was queued). A call that returns a failure has
+ * not taken it, and does not call @p release.
+ *
+ * @param request The request.
+ * @param data The content; may be NULL when @p len is zero.
+ * @param len How many bytes.
+ * @param end Non-zero when this ends the response.
+ * @param release Called once with @p data and @p release_user; may be NULL.
+ * @param release_user Passed to @p release.
+ * @param done Where the outcome is reported; NULL for nowhere.
+ * @return As ::ghsrv_request_write.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_write_handover(GHSRV_Request * request,
+    void * data, size_t len, int end, GHSRV_ReleaseFn release,
+    void * release_user, const GHSRV_Completion * done);
+
+/**
+ * @brief End the response's content with a trailer section.
+ *
+ * HTTP/1.1 sends trailers only with chunked content; with a declared length,
+ * or to HTTP/1.0, the response ends and the fields are dropped, as a
+ * recipient may drop them anyway (RFC 9110 section 6.5.1).
+ *
+ * @param request The request.
+ * @param trailers The fields, copied; NULL when @p count is zero.
+ * @param count How many.
+ * @param done Where the outcome is reported; NULL for nowhere.
+ * @return As ::ghsrv_request_write.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_finish(GHSRV_Request * request,
+    const GHSRV_Field * trailers, size_t count, const GHSRV_Completion * done);
+
+/**
+ * @brief End the response without finishing it: the peer sees no response or
+ *        an incomplete one, never a complete wrong one.
+ *
+ * @param request The request.
+ * @param done Where the outcome is reported; NULL for nowhere.
+ * @return As ::ghsrv_request_respond.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_abort(
+    GHSRV_Request * request, const GHSRV_Completion * done);
+
+/**
+ * @brief Ask for the next content of the request.
+ *
+ * @p fn is posted to @p loop with the content that has arrived (as much as
+ * is waiting), or with the end, once there is some. One read waits at a
+ * time. The first read is what tells a client that expects `100-continue`
+ * to send the content (RFC 9110 section 10.1.1); each later one gives back
+ * the view the last one delivered, which is when more is read from the peer.
+ * Read the content before ending the response: what is still unread then is
+ * discarded or the connection closed.
+ *
+ * @param request The request.
+ * @param fn Called once; required.
+ * @param user_data Passed to @p fn.
+ * @param loop The loop whose thread runs @p fn; NULL means the connection's.
+ * @return As ::ghsrv_request_respond; ::GHSRV_ERR_INVALID also (on the
+ *         connection's thread) while another read waits.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_read(GHSRV_Request * request,
+    GHSRV_ReadFn fn, void * user_data, GCU_Loop * loop);
+
+/**
  * @brief Take another reference to a request.
  *
  * Works the same before and after the request is canceled. Callable from any
@@ -99,8 +325,8 @@ typedef struct GHSRV_Request GHSRV_Request;
  *
  * @param request The request; the caller must already hold a reference.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL; ::GHSRV_ERR_LIMIT when
- *         the count already holds `SIZE_MAX` references, leaving it as it
- *         was.
+ *         the count already holds `SIZE_MAX / 4` references (two bits of the
+ *         word are the library's), leaving it as it was.
  */
 GHSRV_API GHSRV_Result ghsrv_request_retain(GHSRV_Request * request);
 

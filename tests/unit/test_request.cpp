@@ -61,8 +61,9 @@ void MakeCounting(Counting * c) {
   c->allocator.free_fn = CountingFree;
 }
 
+// The application's references, without the library's two flag bits.
 size_t Refs(GHSRV_Request * r) {
-  return gcu_atomic_size_load(&r->refs);
+  return gcu_atomic_size_load(&r->refs) / GHSRV_REF_ONE;
 }
 
 }  // namespace
@@ -106,13 +107,13 @@ TEST(Request, RetainAtTheTopIsALimitAndChangesNothing) {
   MakeCounting(&c);
   GHSRV_Request * r = nullptr;
   ASSERT_EQ(ghsrv_request_new(&c.allocator, &r), GHSRV_OK);
-  gcu_atomic_size_store(&r->refs, SIZE_MAX - 1);
+  gcu_atomic_size_store(&r->refs, (GHSRV_REF_MAX - 1) * GHSRV_REF_ONE);
   EXPECT_EQ(ghsrv_request_retain(r), GHSRV_OK);
-  EXPECT_EQ(Refs(r), SIZE_MAX);
+  EXPECT_EQ(Refs(r), GHSRV_REF_MAX);
   EXPECT_EQ(ghsrv_request_retain(r), GHSRV_ERR_LIMIT);
-  EXPECT_EQ(Refs(r), SIZE_MAX);
+  EXPECT_EQ(Refs(r), GHSRV_REF_MAX);
   EXPECT_EQ(c.frees.load(), 0u);
-  gcu_atomic_size_store(&r->refs, 1);
+  gcu_atomic_size_store(&r->refs, GHSRV_REF_ONE);
   ghsrv_request_release(r);
   EXPECT_EQ(c.frees.load(), 1u);
 }

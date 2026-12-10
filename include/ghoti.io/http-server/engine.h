@@ -633,6 +633,24 @@ GHSRV_API GHSRV_Result ghsrv_engine_abort(
     GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
 
 /**
+ * @brief Say that the application failed on an exchange, and end it so.
+ *
+ * At a server, with no final response head sent, HTTP/1.1 answers 500 with
+ * `Connection: close` and closes the connection after it, and HTTP/2 resets
+ * the stream with `INTERNAL_ERROR`; with a head sent, the response is left
+ * incomplete, as ::ghsrv_engine_abort leaves it. Either way the peer is never
+ * given a cut-short response for a whole one. At a client it is
+ * ::ghsrv_engine_abort.
+ *
+ * @param engine The engine.
+ * @param now_ms The monotonic clock, in milliseconds.
+ * @param exchange The exchange.
+ * @return As ::ghsrv_engine_abort.
+ */
+GHSRV_API GHSRV_Result ghsrv_engine_fail(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+
+/**
  * @brief Begin a graceful end of the connection: finish the exchanges in
  *        progress and start no new one, by a deadline.
  *
