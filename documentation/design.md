@@ -143,6 +143,10 @@ build.
 - `GHSRV_Limits` and `GHSRV_Timeouts`, with `ghsrv_limits_default`,
   `ghsrv_limits_validate`, `ghsrv_timeouts_default` and
   `ghsrv_timeouts_validate` (*Limits and timeouts* below).
+- The engine interface, `engine.h`: `GHSRV_Engine` with its role
+  (`GHSRV_Role`) and protocol (`GHSRV_EngineKind`), bytes in and out, the time
+  and one deadline, the application's calls, and the events
+  (*The engines* below). No protocol is built yet.
 - Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
   that drives the same entry points until the first function that reads input
   brings a harness for its format; and the gates `make test` runs.
@@ -248,6 +252,54 @@ before its pong can arrive).
 `ws_max_message_bytes` and `revocation_max_crl_bytes` not above
 `revocation_max_bytes_in_flight` (a CRL larger than everything allowed in
 flight could never be held).
+
+## The engines
+
+Each protocol is an engine: a state machine with no socket, clock or thread
+of its own (`engine.h`). Bytes from the peer go in (`ghsrv_engine_feed`,
+`ghsrv_engine_finish`), bytes for the peer come out (`ghsrv_engine_output`,
+`ghsrv_engine_output_consume`), the time is told with every call that can
+depend on it and with `ghsrv_engine_tick`, and the application's calls come in
+by exchange (`respond`, `request`, `send_body`, `send_trailers`, `consume`,
+`abort`, `shutdown`). Each call reports at most one event. The connection layer
+drives an engine in the server; a test drives it with a scripted peer and a
+virtual clock. The engines take this shape because the rules have to be tested
+byte for byte, at every cut of the input and every tick of the clock, and
+repeatably, which real sockets and a real clock cannot give.
+
+**One deadline per connection.** `ghsrv_engine_next_deadline` is the earliest
+of everything the engine is waiting for, whatever the protocol and however many
+streams, so a driver keeps one timer per connection.
+
+**The role is part of the interface.** An engine is made as a server or as a
+client and nothing in it assumes the connection was accepted. The server comes
+first, but a client needs the same engines: this library's own revocation
+fetcher sends a request on the HTTP/1.1 engine, and the HTTP client runtime
+will need both protocols. Where the RFCs' rules are the same in both
+directions they are written once and shared, so a client role does not get a
+second, less tested copy; and because the role is chosen, never defaulted, a
+piece of code that quietly assumes it is serving is a test failure now rather
+than a bug found when the client role arrives. To make that hold:
+
+- the role is an argument of `ghsrv_engine_create`, with no default; zero is
+  not a role, so a zeroed variable cannot select one;
+- the calls only one role can make (`ghsrv_engine_respond` for a server,
+  `ghsrv_engine_request` for a client) check the role before anything else and
+  return `GHSRV_ERR_INVALID` in the other role, in code every protocol shares,
+  so no protocol can leave the check out;
+- each protocol reads the role from the engine.
+
+The tests make every engine in both roles and require each to report the role
+it was given and to refuse the other role's call; a create that stored the
+server role whatever it was given, and a respond or request without its check,
+were each planted and each failed those tests.
+
+**What is built.** The interface is complete and the protocols are not yet:
+`ghsrv_engine_create` succeeds for either protocol and role and reports them,
+an engine has no output, no deadline and no wish to read, and every call that
+would run a protocol checks its arguments and role and then returns
+`GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. Each protocol, when it is
+built, fills in one table of entry points behind the shared checks.
 
 ## Conventions the code will follow
 

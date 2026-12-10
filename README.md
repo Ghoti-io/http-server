@@ -114,6 +114,11 @@ int main(void) {
 - `limits.h` and `timeouts.h`: `GHSRV_Limits` and `GHSRV_Timeouts`, every cap
   and every wait the server owns, each with a `_default()` holding the values
   the design gives reasons for and a `_validate()`.
+- `engine.h`: the protocol engines' interface, sans-I/O (bytes in, bytes out,
+  the time told, one deadline per connection) and made with an explicit role,
+  server or client. The interface is complete; the HTTP/1.1 and HTTP/2
+  protocols behind it are not built yet, and every call that would run one
+  returns `GHSRV_ERR_UNSUPPORTED`.
 - `http-server.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in
