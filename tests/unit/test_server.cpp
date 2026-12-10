@@ -10,11 +10,20 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#include "counting_allocator.h"
 #include "loopback.h"
+
+#include "../../src/driver/driver_internal.h"
+#include "../../src/request/request_internal.h"
+#include "../../src/session/session_internal.h"
 
 #include <ghoti.io/net/budget.h>
 
 #include <atomic>
+#include <cstring>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <string>
 #include <thread>
 
@@ -262,6 +271,120 @@ TEST(Budget, SessionsAndRequestsAreChargedToTheServerBudget) {
   EXPECT_EQ(srv.Stats().requests, 0u);
 }
 
+// One connection and the request it carries, run to its end: in use, read
+// with the request held and again once all of it is gone.
+struct ConnectionCost {
+  size_t held = 0;
+  size_t after = 0;
+  size_t least = 0; // the driver, session, request and head
+};
+ConnectionCost RunOneConnection(loopback::Server & srv, GNIO_Budget * b) {
+  ConnectionCost cost;
+  Client c;
+  EXPECT_TRUE(c.Connect(srv.port));
+  EXPECT_TRUE(c.Send(kGet));
+  GHSRV_Request * r = srv.inbox.Take();
+  EXPECT_NE(r, nullptr);
+  if (r == nullptr) {
+    return cost;
+  }
+  const GHSRV_RequestHead * h = ghsrv_request_head(r);
+  size_t head = h->field_count * sizeof(GHSRV_Field) + h->method_len +
+      h->target_len;
+  for (size_t i = 0; i < h->field_count; i++) {
+    head += h->fields[i].name_len + h->fields[i].value_len;
+  }
+  cost.least = sizeof(GHSRV_Driver) + sizeof(GHSRV_Session) +
+      sizeof(GHSRV_Request) + head;
+  cost.held = gnio_budget_in_use(b);
+  c.Close();
+  ghsrv_request_release(r);
+  for (int i = 0; i < 1000 && (srv.Stats().connections != 0 ||
+                                  srv.Stats().requests != 0);
+       i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(srv.Stats().connections, 0u);
+  EXPECT_EQ(srv.Stats().requests, 0u);
+  cost.after = gnio_budget_in_use(b);
+  return cost;
+}
+
+// What one connection and its request cost is charged to the server's
+// budget. The budget allocates each block it counts from the allocator it
+// forwards to (here a counting one), as the size asked for plus
+// gnio_budget_overhead(); so while a request is held, that allocator holds
+// a block of the driver's size, one of the session's and one of the
+// request's, each charged, and what is in use has risen by at least those
+// and the head (net's buffers come on top). Once the connection has ended
+// and the request is released, in use returns exactly to what it was
+// before the connection. The baseline is taken after one connection has
+// come and gone, because net re-arms its accept after the first one with an
+// operation it holds while it listens (120 bytes here), which is the
+// listener's and not the connection's.
+TEST(Budget, AConnectionsDriverSessionAndHeadAreChargedThenGivenBack) {
+  counting_allocator::Counting base;
+  loopback::Server srv;
+  srv.config.allocator = &base.allocator;
+  srv.Start();
+  GNIO_Budget * b = gnio_server_budget(ghsrv_server_net(srv.server));
+  ASSERT_NE(b, nullptr);
+  const size_t ov = gnio_budget_overhead();
+  struct Part {
+    const char * check;
+    size_t size;
+    size_t idle;
+  };
+  Part parts[] = {
+      {"[check: driver-charged-to-budget]", sizeof(GHSRV_Driver) + ov, 0},
+      {"[check: session-charged-to-budget]", sizeof(GHSRV_Session) + ov, 0},
+      {"[check: request-charged-to-budget]", sizeof(GHSRV_Request) + ov, 0},
+  };
+  {
+    // The blocks of each size held with no connection: only the
+    // connection's own are counted below.
+    for (Part & p : parts) {
+      p.idle = base.LiveOfSize(p.size);
+    }
+    const size_t before_first = gnio_budget_in_use(b);
+    Client c;
+    ASSERT_TRUE(c.Connect(srv.port));
+    ASSERT_TRUE(c.Send(kGet));
+    GHSRV_Request * r = srv.inbox.Take();
+    ASSERT_NE(r, nullptr);
+    for (const Part & p : parts) {
+      EXPECT_EQ(base.LiveOfSize(p.size), p.idle + 1)
+          << p.check << " no block of this size (" << p.size
+          << " bytes, the budget's overhead included) is held through the "
+             "budget";
+    }
+    const GHSRV_RequestHead * h = ghsrv_request_head(r);
+    size_t head = h->field_count * sizeof(GHSRV_Field) + h->method_len +
+        h->target_len;
+    for (size_t i = 0; i < h->field_count; i++) {
+      head += h->fields[i].name_len + h->fields[i].value_len;
+    }
+    const size_t least = sizeof(GHSRV_Driver) + sizeof(GHSRV_Session) +
+        sizeof(GHSRV_Request) + head;
+    EXPECT_GE(gnio_budget_in_use(b), before_first + least);
+    c.Close();
+    ghsrv_request_release(r);
+    for (int i = 0; i < 1000 && (srv.Stats().connections != 0 ||
+                                    srv.Stats().requests != 0);
+         i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(srv.Stats().connections, 0u);
+    ASSERT_EQ(srv.Stats().requests, 0u);
+  }
+  const size_t baseline = gnio_budget_in_use(b);
+  ConnectionCost second = RunOneConnection(srv, b);
+  EXPECT_GE(second.held, baseline + second.least);
+  EXPECT_EQ(second.after, baseline)
+      << "[check: connection-cost-given-back] what one connection cost was "
+         "not all given back";
+}
+
 // A request the application holds after its connection is gone is memory of
 // the server's budget: destroying the server is refused, naming it, until
 // the request is released.
@@ -298,6 +421,210 @@ TEST(Server, DestroyIsRefusedWhileTheApplicationHoldsARequest) {
   EXPECT_EQ(outstanding, 1u);
   ghsrv_request_release(r);
   EXPECT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_OK);
+}
+
+// A loop of the application's own, run on a thread of the test's: made and
+// attached there (an attach must come from the loop's thread), run until a
+// posted record stops it, then destroyed and detached there.
+struct AppLoop {
+  GCU_Loop * loop = nullptr;
+  GNIO_Loop * handle = nullptr;
+  std::thread thread;
+  std::mutex lock;
+  std::condition_variable cv;
+  bool attached = false;
+  GHSRV_Result attach_result = GHSRV_ERR_INTERNAL;
+  GCU_Loop_Op stop_op;
+  GNIO_Result detach_result = GNIO_ERR_INTERNAL;
+
+  void Start(GHSRV_Server * s) {
+    thread = std::thread([this, s] {
+      GCU_Loop * l = nullptr;
+      GHSRV_Result r = GHSRV_ERR_INTERNAL;
+      if (gcu_loop_create(&l, nullptr) == GCU_LOOP_OK) {
+        r = ghsrv_server_attach_loop(s, l, &handle);
+      }
+      {
+        std::lock_guard<std::mutex> g(lock);
+        loop = l;
+        attach_result = r;
+        attached = true;
+      }
+      cv.notify_all();
+      if (l == nullptr) {
+        return;
+      }
+      (void)gcu_loop_run(l);
+      (void)gcu_loop_destroy(l);
+      detach_result = gnio_server_detach_loop(handle);
+    });
+    std::unique_lock<std::mutex> g(lock);
+    cv.wait(g, [this] { return attached; });
+  }
+
+  // Stops the loop from this thread, and waits for its thread.
+  void StopAndJoin() {
+    if (!thread.joinable()) {
+      return;
+    }
+    if (loop != nullptr) {
+      gcu_loop_op_init(&stop_op, [](GCU_Loop_Op *, void * u) {
+        (void)gcu_loop_stop(static_cast<GCU_Loop *>(u));
+      }, loop);
+      EXPECT_EQ(gcu_loop_post(loop, &stop_op), GCU_LOOP_OK);
+    }
+    thread.join();
+  }
+
+  ~AppLoop() {
+    StopAndJoin();
+  }
+};
+
+GHSRV_Server * MakeInboxServer(loopback::Inbox * inbox) {
+  GHSRV_ServerConfig c;
+  ghsrv_server_config_default(&c);
+  c.handler = [](GHSRV_Request * r, void * u) {
+    static_cast<loopback::Inbox *>(u)->Put(r);
+  };
+  c.handler_user = inbox;
+  GHSRV_Server * s = nullptr;
+  EXPECT_EQ(ghsrv_server_create(&c, &s), GHSRV_OK);
+  return s;
+}
+
+// Sends a GET to @p port and answers the request it brings, from @p inbox.
+bool Exchange(uint16_t port, loopback::Inbox & inbox) {
+  Client c;
+  if (!c.Connect(port) || !c.Send(kGet)) {
+    return false;
+  }
+  GHSRV_Request * r = inbox.Take();
+  if (r == nullptr) {
+    return false;
+  }
+  Answer(r, "hello");
+  ghsrv_request_release(r);
+  return c.ReadUntil([](const std::string & s) {
+    return loopback::HasResponses(s, 1);
+  }, 5000) && c.got.find("\r\n\r\nhello") != std::string::npos;
+}
+
+// A loop the application runs: attaching it is refused for NULL, from a
+// thread other than the loop's, and once the server is stopping; attached
+// from its own thread, it accepts and serves (the first loop attached
+// accepts, and a listen before any loop is attached is refused). Destroying
+// the server is refused while the loop is attached, and succeeds once the
+// loop is destroyed and detached.
+TEST(Server, AnAttachedLoopServesAndIsWaitedForByDestroy) {
+  loopback::Inbox inbox;
+  GHSRV_Server * s = MakeInboxServer(&inbox);
+  ASSERT_NE(s, nullptr);
+  GCU_Socket_Address a;
+  ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
+      GCU_SOCKET_OK);
+  GNIO_Listener * l = nullptr;
+  EXPECT_EQ(ghsrv_server_listen(s, &a, nullptr, &l), GHSRV_ERR_INVALID);
+  AppLoop app;
+  app.Start(s);
+  ASSERT_NE(app.loop, nullptr);
+  ASSERT_EQ(app.attach_result, GHSRV_OK);
+  EXPECT_NE(app.handle, nullptr);
+  EXPECT_EQ(ghsrv_server_attach_loop(nullptr, app.loop, nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_server_attach_loop(s, nullptr, nullptr), GHSRV_ERR_INVALID);
+  // This thread is not the loop's.
+  EXPECT_EQ(ghsrv_server_attach_loop(s, app.loop, nullptr), GHSRV_ERR_INVALID);
+  ASSERT_EQ(ghsrv_server_listen(s, &a, nullptr, &l), GHSRV_OK)
+      << "[check: attached-loop-listens] a listen after a loop was attached "
+         "was refused";
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+  EXPECT_TRUE(Exchange(bound.port, inbox));
+  ASSERT_EQ(ghsrv_server_stop(s, 0), GHSRV_OK);
+  {
+    GCU_Loop * late = nullptr;
+    ASSERT_EQ(gcu_loop_create(&late, nullptr), GCU_LOOP_OK);
+    EXPECT_EQ(ghsrv_server_attach_loop(s, late, nullptr), GHSRV_ERR_REFUSED);
+    EXPECT_EQ(gcu_loop_destroy(late), GCU_LOOP_OK);
+  }
+  // The stop has drained (the loop keeps running), but the loop is still
+  // attached: the server must not be freed under it.
+  size_t outstanding = 0;
+  for (int i = 0; i < 1000; i++) {
+    GHSRV_ServerStats st;
+    ASSERT_EQ(ghsrv_server_stats(s, &st), GHSRV_OK);
+    if (st.connections == 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_ERR_REFUSED)
+      << "[check: destroy-waits-for-attached-loop]";
+  EXPECT_GE(outstanding, 1u);
+  app.StopAndJoin();
+  EXPECT_EQ(app.detach_result, GNIO_OK);
+  EXPECT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_OK);
+}
+
+// A listening socket made outside the server: adopting it is refused for a
+// socket that is not listening and for the wrong family, and once the
+// server is stopping, each time leaving the socket the caller's and open;
+// adopted, the server accepts on it and serves.
+TEST(Server, AnAdoptedListenerServes) {
+  auto listening = [](bool listen_on_it, uint16_t * port) {
+    loopback::Fd fd = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_NE(fd, loopback::kNoFd);
+    struct sockaddr_in sin;
+    std::memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    EXPECT_EQ(bind(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin), 0);
+    if (listen_on_it) {
+      EXPECT_EQ(listen(fd, 16), 0);
+    }
+    socklen_t len = sizeof sin;
+    EXPECT_EQ(getsockname(fd, reinterpret_cast<struct sockaddr *>(&sin), &len), 0);
+    *port = ntohs(sin.sin_port);
+    return fd;
+  };
+  auto still_open = [](loopback::Fd fd) {
+    int type = 0;
+    socklen_t len = sizeof type;
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE,
+               reinterpret_cast<char *>(&type), &len) == 0;
+  };
+  loopback::Inbox inbox;
+  GHSRV_Server * s = MakeInboxServer(&inbox);
+  ASSERT_NE(s, nullptr);
+  ASSERT_EQ(ghsrv_server_run_threads(s, 1), GHSRV_OK);
+  uint16_t port = 0;
+  EXPECT_EQ(ghsrv_server_adopt_listener(nullptr, 0, GCU_SOCKET_IPV4, nullptr,
+                nullptr), GHSRV_ERR_INVALID);
+  loopback::Fd bound_only = listening(false, &port);
+  EXPECT_EQ(ghsrv_server_adopt_listener(s,
+                static_cast<GCU_Socket_Native>(bound_only), GCU_SOCKET_IPV4,
+                nullptr, nullptr), GHSRV_ERR_INVALID);
+  EXPECT_TRUE(still_open(bound_only));
+  loopback::CloseFd(bound_only);
+  loopback::Fd fd = listening(true, &port);
+  EXPECT_EQ(ghsrv_server_adopt_listener(s, static_cast<GCU_Socket_Native>(fd),
+                GCU_SOCKET_IPV6, nullptr, nullptr), GHSRV_ERR_INVALID);
+  EXPECT_TRUE(still_open(fd));
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(ghsrv_server_adopt_listener(s, static_cast<GCU_Socket_Native>(fd),
+                GCU_SOCKET_IPV4, nullptr, &l), GHSRV_OK);
+  EXPECT_NE(l, nullptr);
+  EXPECT_TRUE(Exchange(port, inbox))
+      << "[check: adopted-listener-serves] no answer on the adopted socket";
+  ASSERT_EQ(ghsrv_server_stop(s, 0), GHSRV_OK);
+  loopback::Fd late = listening(true, &port);
+  EXPECT_EQ(ghsrv_server_adopt_listener(s, static_cast<GCU_Socket_Native>(late),
+                GCU_SOCKET_IPV4, nullptr, nullptr), GHSRV_ERR_REFUSED);
+  EXPECT_TRUE(still_open(late));
+  loopback::CloseFd(late);
+  ASSERT_EQ(ghsrv_server_join(s), GHSRV_OK);
+  EXPECT_EQ(ghsrv_server_destroy(s, nullptr), GHSRV_OK);
 }
 
 TEST(Server, StatsCountWhatIsHeld) {

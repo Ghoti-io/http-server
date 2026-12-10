@@ -1228,6 +1228,33 @@ plant budget-not-charged src/server/server.c testServer \
   '  c.allocator = gnio_budget_allocator(gnio_server_budget(s->net));' \
   '  c.allocator = s->base;'
 
+# The driver made on the default allocator instead of the one it is given
+# (the server's budget), so its memory is never charged.
+plant driver-not-charged src/driver/driver.c testServer \
+  'Budget.AConnectionsDriverSessionAndHeadAreChargedThenGivenBack @ driver-charged-to-budget' \
+  '  GHSRV_Driver * d = gcu_allocator_calloc(a, 1, sizeof *d);' \
+  '  GHSRV_Driver * d = gcu_allocator_calloc(ghsrv_allocator_default(), 1, sizeof *d);' \
+  '  gcu_allocator_free(d->allocator, d);' \
+  '  gcu_allocator_free(ghsrv_allocator_default(), d);'
+
+# Attaching a loop that does nothing, so the server has no loop to accept
+# on.
+plant attach-loop-stubbed src/server/server.c testServer \
+  'Server.AnAttachedLoopServesAndIsWaitedForByDestroy @ attached-loop-listens' \
+  '  GNIO_Result r = gnio_server_attach_loop(server->net, loop, &l);' \
+  '  GNIO_Result r = GNIO_OK;'
+
+# Adopting a listener that does nothing, so nothing accepts on it.
+plant adopt-listener-stubbed src/server/server.c testServer \
+  'Server.AnAdoptedListenerServes @ adopted-listener-serves' \
+  '  GNIO_Result r = gnio_server_adopt_listener(
+      server->net, native, family, &lc, out_listener);' \
+  '  GNIO_Result r = GNIO_OK;
+  (void)native;
+  (void)family;
+  (void)lc;
+  (void)out_listener;'
+
 # The destroy refusal blind to requests the application holds, and to open
 # connections.
 plant destroy-ignores-held-requests src/server/server.c testServer \

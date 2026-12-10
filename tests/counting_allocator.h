@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -39,6 +40,13 @@ struct Counting {
   std::atomic<long> fail_at{-1};
   // The bytes held now, freed blocks not counted.
   std::atomic<size_t> in_use{0};
+
+  // How many blocks of exactly @p n bytes are held now.
+  size_t LiveOfSize(size_t n) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto it = live_sizes.find(n);
+    return it == live_sizes.end() ? 0 : it->second;
+  }
 
   static constexpr size_t kHeader = alignof(std::max_align_t) > 16
       ? alignof(std::max_align_t)
@@ -113,6 +121,10 @@ private:
     }
     allocations++;
     in_use += n;
+    {
+      std::lock_guard<std::mutex> hold(lock);
+      live_sizes[n]++;
+    }
     std::memcpy(b, &n, sizeof n);
     // Fresh memory is not zero unless asked for, so nothing relies on it.
     std::memset(b + kHeader, zero ? 0 : 0x5A, n);
@@ -129,10 +141,14 @@ private:
     std::memset(p, kPoison, n);
     unsigned char * b = static_cast<unsigned char *>(p) - kHeader;
     std::lock_guard<std::mutex> hold(lock);
+    if (--live_sizes[n] == 0) {
+      live_sizes.erase(n);
+    }
     quarantine.push_back(b);
   }
 
   std::mutex lock;
+  std::map<size_t, size_t> live_sizes;
   std::vector<void *> quarantine;
 };
 
