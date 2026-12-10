@@ -411,6 +411,29 @@ static void * call_extra(GHSRV_Call * c) {
   return c + 1;
 }
 
+// A completion whose post was refused. The loop it is for refuses posts
+// once it has begun to be destroyed, and a call queued to the connection's
+// loop just before the library let go is cancelled by that destroy, on the
+// loop's own thread, with its completion due on the same loop: that
+// completion is run here and now, on the thread it was due on, rather than
+// lost. A completion due on a loop that is not the one this thread runs
+// cannot be delivered at all (its loop is gone, which the caller was to
+// prevent: GHSRV_Completion.loop must outlive the call's completion), and
+// a post refused for want of memory is the same loss; both are freed
+// unreported. Only a loop being destroyed is answered here: a post refused
+// for memory on the loop's thread may come from inside an application call,
+// and a completion never runs inside the call that started it.
+static void report_unposted(GHSRV_Call * call, GCU_Loop * loop,
+    GCU_Loop_Op * op, GCU_Loop_Result refused) {
+  if (refused == GCU_LOOP_ERR_STATE && loop == call->request->loop &&
+      gcu_thread_get_current_id() == call->request->loop_thread) {
+    op->result.status = GCU_LOOP_CANCELLED;
+    op->callback(op, op->user_data);
+    return;
+  }
+  call_free(call);
+}
+
 static void on_complete(GCU_Loop_Op * op, void * user_data) {
   (void)op;
   GHSRV_Call * c = (GHSRV_Call *)user_data;
@@ -434,10 +457,9 @@ void ghsrv_call_complete(GHSRV_Call * call, GHSRV_Result result) {
   GCU_Loop * loop =
       call->done.loop != NULL ? call->done.loop : call->request->loop;
   gcu_loop_op_init(&call->op, on_complete, call);
-  if (post(loop, &call->op) != GCU_LOOP_OK) {
-    // A loop being destroyed takes no post: there is no thread left to
-    // report on.
-    call_free(call);
+  GCU_Loop_Result posted = post(loop, &call->op);
+  if (posted != GCU_LOOP_OK) {
+    report_unposted(call, loop, &call->op, posted);
   }
 }
 
@@ -458,8 +480,9 @@ void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,
   GCU_Loop * loop =
       call->read_loop != NULL ? call->read_loop : call->request->loop;
   gcu_loop_op_init(&call->op, on_read_complete, call);
-  if (post(loop, &call->op) != GCU_LOOP_OK) {
-    call_free(call);
+  GCU_Loop_Result posted = post(loop, &call->op);
+  if (posted != GCU_LOOP_OK) {
+    report_unposted(call, loop, &call->op, posted);
   }
 }
 

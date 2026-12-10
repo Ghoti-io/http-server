@@ -13,6 +13,7 @@
 #include "counting_allocator.h"
 #include "script_rig.h"
 
+#include <atomic>
 #include <thread>
 
 namespace {
@@ -832,6 +833,59 @@ TEST(H1Socket, SyncEndInsideAHandlerWaitsForTheOutermostCall) {
 // memory checker (which the counting allocator's quarantine would blind).
 TEST(H1Socket, SyncEndInsideAHandlerOnTheDefaultAllocator) {
   SyncEndUnderTheHandler(SyncEnd::Discard, true, false);
+}
+
+// ---- Calls queued as the connection's loop goes -----------------------------------
+
+// A write and a read queued from another thread while the library still
+// holds the request, then the connection ended and its loop destroyed before
+// the loop ran either: each is reported, with GHSRV_ERR_CANCELLED, on the
+// loop's thread as the loop is destroyed (its completion was due on that
+// loop, which by then takes no posts), and nothing leaks.
+TEST(H1Socket, ACallQueuedAsTheLoopIsDestroyedIsStillReported) {
+  Rig rig;
+  rig.Start();
+  rig.Send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n");
+  rig.Run();
+  ASSERT_EQ(rig.got.size(), 1u);
+  GHSRV_Request * r = rig.got[0];
+  struct Seen {
+    std::atomic<int> writes{0};
+    std::atomic<int> reads{0};
+    GHSRV_Result write_result = GHSRV_OK;
+    GHSRV_Result read_result = GHSRV_OK;
+    std::thread::id on;
+  } seen;
+  GHSRV_Completion done{};
+  done.fn = [](GHSRV_Request *, GHSRV_Result result, void * u) {
+    Seen * s = static_cast<Seen *>(u);
+    s->write_result = result;
+    s->on = std::this_thread::get_id();
+    s->writes++;
+  };
+  done.user_data = &seen;
+  auto read_fn = [](GHSRV_Request *, GHSRV_Result result, const uint8_t *,
+                     size_t, int, void * u) {
+    Seen * s = static_cast<Seen *>(u);
+    s->read_result = result;
+    s->reads++;
+  };
+  std::thread other([&] {
+    GHSRV_ResponseHead h = Sized(200, 4);
+    EXPECT_EQ(ghsrv_request_respond(r, &h, 0, nullptr), GHSRV_OK);
+    EXPECT_EQ(ghsrv_request_write(r, "abcd", 4, 1, &done), GHSRV_OK);
+    EXPECT_EQ(ghsrv_request_read(r, read_fn, &seen, nullptr), GHSRV_OK);
+  });
+  other.join();
+  ASSERT_GT(gcu_loop_pending(rig.loop), 0u) << "nothing was queued";
+  rig.DestroyLoopNow();
+  EXPECT_EQ(seen.writes.load(), 1)
+      << "[check: queued-call-reported-at-loop-destroy] the write's "
+         "completion was lost";
+  EXPECT_EQ(seen.write_result, GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(seen.on, std::this_thread::get_id());
+  EXPECT_EQ(seen.reads.load(), 1) << "the read's completion was lost";
+  EXPECT_EQ(seen.read_result, GHSRV_ERR_CANCELLED);
 }
 
 // ---- Allocation failure --------------------------------------------------------

@@ -11,6 +11,7 @@
 
 #include "loopback.h"
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <string>
@@ -271,6 +272,66 @@ TEST(ServerStop, AnEndlessDrainStillDrains) {
     EXPECT_EQ(srv.Stats().internal_errors, 0u)
         << "[check: endless-drain-no-internal-error]";
     srv.StopAndJoin();
+  }
+}
+
+// A writer on another thread queues writes as fast as they are taken while
+// the server stops with no drain time and is destroyed: the exchange is
+// cancelled, the connection ends, its loop is destroyed, and calls queued
+// to it just before are cancelled with it. Every write the library accepted
+// (GHSRV_OK) is reported through its completion, exactly once, by the time
+// the server is destroyed. A hundred rounds, since the order of the
+// writer's posts and the loop's end differs from one to the next.
+TEST(ServerStop, NoAcceptedCallLosesItsCompletionToAStop) {
+  for (int round = 0; round < 100; round++) {
+    SCOPED_TRACE("round " + std::to_string(round));
+    std::atomic<uint64_t> accepted{0};
+    std::atomic<uint64_t> completed{0};
+    {
+      loopback::Server srv;
+      srv.Start();
+      Client c;
+      ASSERT_TRUE(c.Connect(srv.port));
+      ASSERT_TRUE(c.Send(kGet));
+      GHSRV_Request * r = srv.inbox.Take();
+      ASSERT_NE(r, nullptr);
+      GHSRV_ResponseHead h{};
+      h.status = 200;
+      h.declares_length = 1;
+      h.content_length = 1u << 30;
+      ASSERT_EQ(ghsrv_request_respond(r, &h, 0, nullptr), GHSRV_OK);
+      GHSRV_Completion done{};
+      done.fn = [](GHSRV_Request *, GHSRV_Result, void * u) {
+        (*static_cast<std::atomic<uint64_t> *>(u))++;
+      };
+      done.user_data = &completed;
+      std::atomic<bool> go{false};
+      std::thread writer([&] {
+        static const char piece[16] = {};
+        go = true;
+        for (int i = 0; i < 200000; i++) {
+          if (ghsrv_request_write(r, piece, sizeof piece, 0, &done) !=
+              GHSRV_OK) {
+            break;
+          }
+          accepted++;
+        }
+      });
+      while (!go) {
+        std::this_thread::yield();
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(50 * (round % 20)));
+      srv.StopAndJoin(0);
+      writer.join();
+      ghsrv_request_release(r);
+      // The server is destroyed here, which requires nothing to be held.
+    }
+    EXPECT_EQ(completed.load(), accepted.load())
+        << "[check: no-completion-lost-to-stop] of " << accepted.load()
+        << " writes accepted, " << completed.load() << " were reported";
+    if (completed.load() != accepted.load()) {
+      break;
+    }
   }
 }
 

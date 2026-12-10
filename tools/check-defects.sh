@@ -1341,6 +1341,14 @@ plant driver-timeouts-unchecked src/driver/driver.c testDriver \
       ghsrv_timeouts_validate(&timeouts) != GHSRV_OK) {' \
   '  if (ghsrv_limits_validate(&limits) != GHSRV_OK) {'
 
+# A call queued to the connection's loop just before the library let go,
+# cancelled when that loop is destroyed: its completion, due on the same
+# loop, which takes no more posts, is dropped instead of run there.
+plant completion-lost-at-loop-destroy src/request/request.c testDriver \
+  'H1Socket.ACallQueuedAsTheLoopIsDestroyedIsStillReported @ queued-call-reported-at-loop-destroy' \
+  '  if (refused == GCU_LOOP_ERR_STATE && loop == call->request->loop &&' \
+  '  if (refused == GCU_LOOP_ERR_STATE && 0 && loop == call->request->loop &&'
+
 # ---- Budget pressure ----------------------------------------------------------
 
 # The pressure refusal answering 503 but keeping the connection: the

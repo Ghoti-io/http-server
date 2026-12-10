@@ -821,6 +821,20 @@ stage after this one depends on it:
   finds the request at its next activity (a request only the library holds,
   its response not ended) and fails it as the notice would have, 500 and
   close.
+- **A call queued as its loop goes.** A call posted from another thread just
+  before the library let go may still be waiting when the connection's loop
+  is destroyed (`net` destroys a server thread's loop once its connections
+  are gone). cutil cancels it then, on the loop's thread, and the call
+  fails with `GHSRV_ERR_CANCELLED`; its completion, due on that same loop,
+  which by then refuses posts, is run there and then, on that thread, rather
+  than dropped. A completion due on a loop of the caller's that is already
+  gone cannot be delivered; that loop must outlive the call's completion,
+  as `GHSRV_Completion` says. `H1Socket.ACallQueuedAsTheLoopIsDestroyedIsStillReported`
+  makes the race certain, with a write and a read queued and the loop
+  destroyed before it runs them; `ServerStop.NoAcceptedCallLosesItsCompletionToAStop`
+  runs a writer thread against a stop and a destroy a hundred times and
+  requires every accepted write to be reported, though its window is too
+  narrow to have been seen to fail without the fix.
 - **Memory, and the server's destruction.** A request's memory is charged to
   the server's budget until it is freed, so a parked handler holding requests
   keeps them counted. Destroying the server is refused while any request

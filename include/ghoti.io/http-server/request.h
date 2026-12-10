@@ -79,7 +79,12 @@
  * failure at once (::GHSRV_ERR_CANCELLED for a canceled request,
  * ::GHSRV_ERR_INVALID for one whose response ended), and no completion
  * follows. A call queued just before the library let go is reported
- * through its completion, as any queued call.
+ * through its completion, as any queued call; when the connection's loop
+ * is destroyed before the call runs, the call fails with
+ * ::GHSRV_ERR_CANCELLED and a completion due on that loop runs on its
+ * thread as the loop is destroyed. A completion due on another loop
+ * (GHSRV_Completion::loop) is delivered only if that loop still takes
+ * posts.
  *
  * **Outstanding references hold the server.** A request's memory stays
  * charged to the server's memory budget until it is freed, and destroying the

@@ -195,6 +195,17 @@ struct Rig {
     return t;
   }
 
+  // Ends the connection and destroys the loop at once, with whatever was
+  // posted to it still waiting: cutil cancels each, on this thread.
+  void DestroyLoopNow() {
+    if (conn != nullptr) {
+      gnio_conn_destroy(conn);
+      conn = nullptr;
+    }
+    gcu_loop_destroy(loop);
+    loop = nullptr;
+  }
+
   ~Rig() {
     if (conn != nullptr) {
       gnio_conn_destroy(conn);
@@ -206,7 +217,9 @@ struct Rig {
     Spin();
     EXPECT_EQ(gcu_atomic_size_load(&live), 0u);
     gnio_script_destroy(script);
-    gcu_loop_destroy(loop);
+    if (loop != nullptr) {
+      gcu_loop_destroy(loop);
+    }
     gnio_virtual_clock_destroy(vc);
   }
 
@@ -245,7 +258,8 @@ struct Rig {
 
   // Runs what was posted to the loop until nothing is.
   void Spin() {
-    for (int i = 0; i < 1000 && gcu_loop_pending(loop) > 0; i++) {
+    for (int i = 0; loop != nullptr && i < 1000 && gcu_loop_pending(loop) > 0;
+         i++) {
       gcu_loop_run_once(loop, 0);
     }
   }
