@@ -13,10 +13,12 @@ suite](https://github.com/Ghoti-io/suite).
 
 ## Status
 
-**Scaffold only.** Nothing under *Scope* is implemented yet. The library
-builds, installs, reports its version, and carries the suite's result
-vocabulary and allocator, and its gates and test harnesses are in place for the
-code to come. No interface is stable until the suite's first release.
+**Interfaces only.** Nothing under *Scope* serves a request yet. The library
+builds, installs and reports its version; it carries its result vocabulary,
+allocator, limits and timeouts with their defaults, the protocol engines'
+interface (no protocol is built behind it yet) and the request object's
+ownership model, and its gates and test harnesses are in place for the code to
+come. No interface is stable until the suite's first release.
 
 ## Scope
 
@@ -119,6 +121,10 @@ int main(void) {
   server or client. The interface is complete; the HTTP/1.1 and HTTP/2
   protocols behind it are not built yet, and every call that would run one
   returns `GHSRV_ERR_UNSUPPORTED`.
+- `request.h`: `GHSRV_Request`, reference counted (`ghsrv_request_retain`,
+  `ghsrv_request_release`), valid until its last reference is released, and
+  answering `GHSRV_ERR_CANCELLED` to every call once it is canceled. No
+  request is created yet.
 - `http-server.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in

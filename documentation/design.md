@@ -1,7 +1,8 @@
 # HTTP Server: design
 
-**Status:** design. The library is a scaffold: apart from *What exists*, this
-document describes what is planned, and none of it is implemented yet.
+**Status:** in progress. The interfaces are in place and no protocol is
+built: *What exists* says what is implemented and what is declared, and the
+rest of this document describes what is planned.
 
 ## Purpose
 
@@ -147,6 +148,12 @@ build.
   (`GHSRV_Role`) and protocol (`GHSRV_EngineKind`), bytes in and out, the time
   and one deadline, the application's calls, and the events
   (*The engines* below). No protocol is built yet.
+- The shared message layer, internal to the library: every rule's entry point
+  declared, each returning `GHSRV_ERR_UNSUPPORTED` until built
+  (*The shared message layer* below).
+- `GHSRV_Request` with `ghsrv_request_retain` and `ghsrv_request_release`, and
+  the ownership model they belong to (*The request object* below). No request
+  is created yet.
 - Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
   that drives the same entry points until the first function that reads input
   brings a harness for its format; and the gates `make test` runs.
@@ -170,7 +177,8 @@ nine cannot say, and an application must tell each from a fault:
 - **`GHSRV_ERR_CANCELLED`**: the request a call acts on was canceled, once,
   because the peer reset it, the connection was lost, a timeout fired, or a
   drain reached its deadline. From then on every call on that request returns
-  it, and the request object stays valid until the application releases it.
+  it, and the request object stays valid until the application releases it
+  (*The request object*).
 
 Both are appended before `GHSRV_RESULT_COUNT`, in the order the shared
 vocabulary gives them, so the nine keep their numbers and 9 and 10 mean the
@@ -327,6 +335,48 @@ declared with what it decides, and none is built yet: each returns
 `GHSRV_ERR_UNSUPPORTED` and writes nothing until the engine that first needs it
 is built, and a unit test calls each, in both roles and versions and for every
 refusal cause and timeout, and requires exactly that.
+
+## The request object
+
+A request reaches the application as a `GHSRV_Request` (`request.h`), and its
+lifetime is fixed before the code that creates one exists, because every
+stage after this one depends on it:
+
+- **Reference counted.** The handler is given the request holding one
+  reference and is done with it when it calls `ghsrv_request_release`;
+  `ghsrv_request_retain` takes another, to hand the request on. The library
+  keeps its own reference until the response has ended or the request is
+  canceled. The request is freed at the last release, so it outlives both the
+  handler's interest and the library's, and neither has to know when the other
+  is done.
+- **Canceled once, and still valid.** A request is canceled at most once: the
+  peer reset it, the connection was lost, a timeout fired, or a drain reached
+  its deadline. Every call that acts on the exchange then returns
+  `GHSRV_ERR_CANCELLED` and does nothing, and the object stays valid until
+  released, so a handler running on another thread or parked in a fiber never
+  touches freed memory. Retain and release act on the object, not the
+  exchange, and work the same after cancellation: a reference can always be
+  handed on and always given back, which a count that refused either could not
+  promise.
+- **Content as views.** What a read returns is a view valid until the next
+  read on that request; a handler that keeps it copies it.
+- **From any thread.** Retain and release are callable from any thread, and
+  so are the calls that act on a request (respond, write content, finish,
+  abort, read). Called away from the connection's event loop, such a call is
+  posted to it, returns `GHSRV_OK` once queued, and reports its outcome as a
+  completion on the caller's choice of loop or through the fiber scheduler;
+  data passed in is copied or handed over with a release function. A server
+  whose handlers run on their own scheduler, as an application framework's do,
+  needs that as core interface rather than a layer above it.
+- **Memory.** A request's memory is charged to the server's budget until it is
+  freed, so a parked handler holding requests keeps them counted, and a server
+  is not destroyed while any reference is outstanding.
+
+What exists now is the type and its two reference calls. No call creates a
+request yet, so `ghsrv_request_retain` returns `GHSRV_ERR_INVALID` for NULL and
+`GHSRV_ERR_UNSUPPORTED` otherwise, and `ghsrv_request_release` has nothing to
+give back; the calls that act on a request are declared with the request when
+it is built.
 
 ## Conventions the code will follow
 
