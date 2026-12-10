@@ -222,11 +222,12 @@ LIBOBJECTS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SOURCES))
 
 TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cflags gtest`
 
-# Nothing here reads input yet, so the one fuzz harness drives the entry points
-# that exist (see tests/fuzz/fuzz_core.cpp). `make fuzz` is a campaign, not a
-# gate: it needs clang. `fuzz-replay`, which feeds the committed corpus through
-# each harness built with the ordinary compiler, is the gate. The first
-# function that reads input brings its own harness and corpus.
+# Two fuzz harnesses: fuzz_core drives the settings and the engine's creation,
+# and fuzz_h1_engine drives the HTTP/1.1 engine with a peer's bytes, time and
+# an application's calls, checking its promises after every step. `make fuzz`
+# is a campaign, not a gate: it needs clang. `fuzz-replay`, which feeds the
+# committed corpus through each harness built with the ordinary compiler, is
+# the gate. Each harness has a corpus of its own under tests/fuzz/corpus.
 #
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
@@ -353,7 +354,8 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
-.PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core fuzz-replay
+.PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core fuzz-h1_engine \
+	fuzz-run-h1_engine fuzz-replay
 
 watch: ## Watch sources and rebuild
 	@while true; do \
@@ -745,8 +747,9 @@ fuzz-run-$2: $$(FUZZ_APP_DIR)/$1
 endef
 
 $(eval $(call fuzz-rule,fuzz_core,core))
+$(eval $(call fuzz-rule,fuzz_h1_engine,h1_engine))
 
-fuzz: fuzz-run-core ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+fuzz: fuzz-run-core fuzz-run-h1_engine ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
 
 fuzz-clean: ## Remove the fuzz build (keeps the corpus)
 	-@rm -rf $(FUZZ_DIR)

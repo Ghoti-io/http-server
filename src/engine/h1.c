@@ -517,7 +517,7 @@ static void staged_close(H1 * h) {
   }
 }
 
-// A response cut off mid-content (E42, E43): the peer must see it
+// A response cut off mid-content: the peer must see it
 // incomplete. Content that ends with the connection would read as complete
 // if the connection ended in order, so that one is reset instead.
 static void cut_off_response(H1 * h) {

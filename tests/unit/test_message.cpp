@@ -523,7 +523,7 @@ TEST(MessageRefusal, Http2AndTheClientAreBuiltWithTheirEngines) {
       GHSRV_ERR_INVALID);
 }
 
-// ---- Timeouts (D10's outcomes, HTTP/1.1) -------------------------------------------
+// ---- Timeouts (their outcomes, HTTP/1.1) ----------------------------------------
 
 namespace {
 

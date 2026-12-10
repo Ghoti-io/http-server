@@ -90,11 +90,27 @@ struct Failing {
   GHSRV_Allocator allocator;
   bool fail = false;
   size_t live = 0;
+  // When not negative, the request that number (counting from 0) is refused,
+  // and only that one.
+  long refuse_at = -1;
+  long requests = 0;
+  bool refused = false;
+
+  bool Refuse() {
+    if (fail) {
+      return true;
+    }
+    if (requests++ == refuse_at) {
+      refused = true;
+      return true;
+    }
+    return false;
+  }
 };
 
 void * FMalloc(void * ctx, size_t size) {
   auto * f = static_cast<Failing *>(ctx);
-  if (f->fail) {
+  if (f->Refuse()) {
     return nullptr;
   }
   f->live++;
@@ -102,7 +118,7 @@ void * FMalloc(void * ctx, size_t size) {
 }
 void * FCalloc(void * ctx, size_t n, size_t size) {
   auto * f = static_cast<Failing *>(ctx);
-  if (f->fail) {
+  if (f->Refuse()) {
     return nullptr;
   }
   f->live++;
@@ -110,7 +126,7 @@ void * FCalloc(void * ctx, size_t n, size_t size) {
 }
 void * FRealloc(void * ctx, void * p, size_t size) {
   auto * f = static_cast<Failing *>(ctx);
-  if (f->fail) {
+  if (f->Refuse()) {
     return nullptr;
   }
   if (p == nullptr) {
@@ -495,7 +511,7 @@ TEST(H1Continue, NoHundredToHttp10) {
   EXPECT_EQ(c.Out(), "");
 }
 
-// E41: a final response without a 100 leaves the connection's next bytes
+// A final response without a 100 leaves the connection's next bytes
 // unknowable, so it closes.
 TEST(H1Continue, ClosesAfterAFinalResponseWithoutHundred) {
   Conn c;
@@ -639,6 +655,77 @@ TEST(H1Refusal, OutOfMemoryIs503) {
   EXPECT_EQ(f.live, 0u);
 }
 
+// Each allocation an engine asks for over a connection's life (creation,
+// pipelined requests, chunked content with trailers, responses of both
+// framings), refused in turn: whatever the engine does about it, it never
+// reports an internal error, and destroying it frees everything it held.
+TEST(H1Refusal, EachAllocationRefusedLeaksNothing) {
+  const std::string input =
+      "POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n"
+      "X-Many: 1\r\nX-Many: 2\r\nX-Many: 3\r\n\r\n"
+      "5\r\nhello\r\n0\r\nX-Sum: 5\r\n\r\n"
+      "GET http://example.com/b?c HTTP/1.1\r\nHost: example.com\r\n\r\n";
+  const GHSRV_Field trailer = {"X-Done", 6, "1", 1};
+  bool completed = false;
+  for (long n = 0; n < 200 && !completed; n++) {
+    Failing f;
+    f.allocator = {&f, FMalloc, FCalloc, FRealloc, FFree};
+    f.refuse_at = n;
+    GHSRV_Engine * e = nullptr;
+    if (ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, nullptr,
+            nullptr, kStart, &f.allocator, &e) == GHSRV_OK) {
+      (void)ghsrv_engine_set_wall_clock(e, kWall);
+      size_t at = 0;
+      for (int round = 0; round < 40; round++) {
+        size_t used = 0;
+        GHSRV_EngineEvent ev{};
+        if (ghsrv_engine_feed(e, kStart, input.data() + at, input.size() - at,
+                &used, &ev) != GHSRV_OK) {
+          break;
+        }
+        at += used;
+        if (ev.type == GHSRV_ENGINE_EVENT_BODY) {
+          (void)ghsrv_engine_consume(e, kStart, ev.exchange, ev.len);
+        } else if (ev.type == GHSRV_ENGINE_EVENT_END) {
+          GHSRV_ResponseHead head{};
+          head.status = 200;
+          size_t took = 0;
+          if (ev.exchange == 1) {
+            (void)ghsrv_engine_respond(e, kStart, 1, &head, 0);
+            (void)ghsrv_engine_send_body(e, kStart, 1, "abc", 3, 0, &took);
+            (void)ghsrv_engine_send_trailers(e, kStart, 1, &trailer, 1);
+          } else {
+            head.declares_length = 1;
+            head.content_length = 2;
+            (void)ghsrv_engine_respond(e, kStart, ev.exchange, &head, 0);
+            (void)ghsrv_engine_send_body(
+                e, kStart, ev.exchange, "ok", 2, 1, &took);
+          }
+        } else if (ev.type == GHSRV_ENGINE_EVENT_CANCELLED) {
+          (void)ghsrv_engine_abort(e, kStart, ev.exchange);
+        } else if (ev.type == GHSRV_ENGINE_EVENT_NONE ||
+            ev.type == GHSRV_ENGINE_EVENT_CLOSE) {
+          size_t out = 0;
+          (void)ghsrv_engine_output(e, &out);
+          (void)ghsrv_engine_output_consume(e, kStart, out);
+          if (ev.type == GHSRV_ENGINE_EVENT_CLOSE || used == 0) {
+            if (at == input.size() || ev.type == GHSRV_ENGINE_EVENT_CLOSE) {
+              break;
+            }
+          }
+        }
+      }
+      EXPECT_EQ(ghsrv_engine_internal_errors(e), 0u) << "refusing " << n;
+      ghsrv_engine_destroy(e);
+    }
+    EXPECT_EQ(f.live, 0u) << "refusing allocation " << n;
+    completed = !f.refused;
+  }
+  // The sweep reached a run in which nothing was refused, so every
+  // allocation the scenario makes was refused once.
+  EXPECT_TRUE(completed);
+}
+
 // The HTTP/2 preface is not a request: closed without a response.
 TEST(H1Refusal, TheHttp2PrefaceIsClosedSilently) {
   Conn c;
@@ -680,7 +767,7 @@ TEST(H1Refusal, AResponseStillGoesToAPeerThatClosedItsSide) {
   EXPECT_EQ(c.State(), GHSRV_ENGINE_CLOSED);
 }
 
-// ---- Mid-body failures (E42, E43) -------------------------------------------
+// ---- Mid-body failures ------------------------------------------------------
 
 TEST(H1MidBody, ACutChunkedResponseHasNoLastChunk) {
   Conn c;
@@ -912,7 +999,7 @@ TEST(H1Framing, TrailersEndAChunkedResponse) {
   EXPECT_EQ(c.State(), GHSRV_ENGINE_OPEN);
 }
 
-// ---- Timeouts (D10's HTTP/1.1 rows) -----------------------------------------
+// ---- Timeouts ---------------------------------------------------------------
 
 // The defaults with both rate floors' grace past every test's end, so that
 // a stall is seen alone: the floors (20 s by default) come before the stalls

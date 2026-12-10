@@ -206,7 +206,7 @@ plant expect-100-to-http10 src/message/message.c testMessage \
   '  if (request->kind == GHSRV_ENGINE_HTTP1 && request->version_minor == 0) {' \
   '  if (0) {'
 
-# A final response without a 100 does not close (E41).
+# A final response without a 100 does not close.
 plant expect-no-close-after src/message/message.c testMessage \
   'MessageExpect.AFinalResponseWithoutAHundredClosesHttp1' \
   '      a = GHSRV_EXPECT_CLOSE_AFTER;' \
@@ -232,7 +232,7 @@ plant handler-content-length-honored src/message/message.c testMessage \
   '  static const char * const always[] = {
       "transfer-encoding",'
 
-# Each limit's status mapped wrong (V6, E45).
+# Each limit's status mapped wrong.
 plant status-414-wrong src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
   '  case GHSRV_REFUSE_TARGET:
@@ -365,7 +365,7 @@ plant drain-bound-ignored src/engine/h1.c testH1_engine \
   '  return remaining > (uint64_t)h->e->limits.h1_max_drain_bytes;' \
   '  return remaining > UINT64_MAX - 1;'
 
-# The last chunk written after a mid-body failure (E42, E43).
+# The last chunk written after a mid-body failure.
 plant last-chunk-after-failure src/engine/h1.c testH1_engine \
   'H1MidBody.ACutChunkedResponseHasNoLastChunk' \
   '  // The peer sees no response, or an incomplete one.
@@ -614,6 +614,65 @@ plant oom-leaks-the-request src/request/request.c testSession \
     gcu_allocator_free(allocator, r);' \
   '  if (block == NULL) {'
 
+
+# ---- The HTTP/1.1 engine's invariants, through its fuzz harness -----------------
+
+# A cancel reported twice for one exchange.
+plant fuzz-cancel-twice src/engine/h1.c fuzz-replay \
+  'a cancel delivered twice' \
+  '    h->x.cancelled = 1;
+    push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);' \
+  '    h->x.cancelled = 1;
+    push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);
+    push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);'
+
+# The exchange kept after a failure was answered with 500 and close, so the
+# application can still write a response after the engine said it would
+# write nothing more.
+plant fuzz-write-after-close src/engine/h1.c fuzz-replay \
+  'a write after close' \
+  '  // whose state the failure leaves unknown, closes after it.
+  exchange_forget(h);' \
+  '  // whose state the failure leaves unknown, closes after it.'
+
+# A request refused with 417 handed to the application as well.
+plant fuzz-handler-for-refused src/engine/h1.c fuzz-replay \
+  'a handler run for a refused request' \
+  '    if (!put_simple_response(h, 417)) {
+      close_now(h, GHSRV_ENGINE_CLOSED);
+      return;
+    }
+    staged_close(h);
+    return;
+  }' \
+  '    if (!put_simple_response(h, 417)) {
+      close_now(h, GHSRV_ENGINE_CLOSED);
+      return;
+    }
+    staged_close(h);
+  }'
+
+# Content reported past the unread bound.
+plant fuzz-unread-bound src/engine/h1.c fuzz-replay \
+  'limit exceeded' \
+  '    if (cap > lim - h->x.unread) {' \
+  '    if (0) {'
+
+# The next request read before the one ahead of it is answered.
+plant fuzz-responses-out-of-order src/engine/h1.c fuzz-replay \
+  'responses out of order' \
+  '  h->x.st.content_complete = 1;
+  h->rd = H1_READ_WAIT;' \
+  '  h->x.st.content_complete = 1;
+  h->rd = H1_READ_IDLE;'
+
+# The allocation-failure path that leaks: the parser kept when the output
+# buffer cannot be reserved.
+plant oom-leaks-the-parser src/engine/h1.c testH1_engine \
+  'H1Refusal.EachAllocationRefusedLeaksNothing' \
+  '  if (!out_reserve(h, H1_OUTPUT_RESERVE)) {
+    ghttp_parser_destroy(h->parser);' \
+  '  if (!out_reserve(h, H1_OUTPUT_RESERVE)) {'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
