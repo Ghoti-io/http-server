@@ -154,9 +154,12 @@ build.
 - `GHSRV_Request` with `ghsrv_request_retain` and `ghsrv_request_release`, and
   the ownership model they belong to (*The request object* below). No request
   is created yet.
+- The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
 - Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
-  that drives the same entry points until the first function that reads input
-  brings a harness for its format; and the gates `make test` runs.
+  that drives the result strings, both settings at every value and engine
+  creation in every role and protocol, until the first function that reads a
+  peer's bytes brings a harness for its format; and the gates `make test`
+  runs.
 
 ## Results
 

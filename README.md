@@ -151,6 +151,9 @@ library includes and links nothing but its declared dependencies
 tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harness
 (it needs clang). `make help` lists every target.
 
+`tools/specs/fetch.sh` downloads the specifications the design cites into
+`.specs/` and checks each against the SHA-256 pinned for it.
+
 ## License
 
 LGPL-3.0-only. `COPYING` holds the GPL-3.0 and `COPYING.LESSER` the LGPL-3.0
