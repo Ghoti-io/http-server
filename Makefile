@@ -431,8 +431,17 @@ check-specs: ## Check $GHSRV_SPECS_FROM against tools/specs/SHA256SUMS (skipped 
 # Symbols
 ####################################################################
 
-check-symbols: $(APP_DIR)/$(TARGET) ## Fail if any exported symbol lacks the version namespace
+check-symbols: $(APP_DIR)/$(TARGET) $(APP_DIR)/$(STATIC_TARGET) ## Fail if any exported or archived symbol lacks the version namespace
 ifeq ($(OS_NAME), Linux)
+	@archived=$$(nm --defined-only $(APP_DIR)/$(STATIC_TARGET) 2>/dev/null \
+		| awk 'NF == 3 && $$2 ~ /^[TDBR]$$/ {print $$3}' \
+		| grep -v '^$(LIBVER_SYMBOL)_' | grep -v '^_' || true); \
+	if [ -n "$$archived" ]; then \
+		printf '### Archive symbols missing the $(LIBVER_SYMBOL)_ namespace ###\n%s\n' "$$archived" >&2; \
+		printf 'Internal names are hidden from the shared library, but in the archive they\n' >&2; \
+		printf 'meet a second version linked into the same program: rename them in namespace.h.\n' >&2; \
+		exit 1; \
+	fi
 	@leaked=$$(nm -D --defined-only $(APP_DIR)/$(TARGET) \
 		| awk '$$2 ~ /^[TDBR]$$/ {print $$3}' \
 		| grep -v '^$(LIBVER_SYMBOL)_' | grep -v '^_' || true); \
@@ -471,7 +480,7 @@ ifeq ($(OS_NAME), Linux)
 		printf '### Headers sharing an include guard ###\n%s\n' "$$dupguards" >&2; \
 		exit 1; \
 	fi
-	@printf 'Every exported symbol carries the %s_ namespace.\n' "$(LIBVER_SYMBOL)"
+	@printf 'Every exported and archived symbol carries the %s_ namespace.\n' "$(LIBVER_SYMBOL)"
 else
 	@printf 'check-symbols: skipped (Linux only)\n'
 endif

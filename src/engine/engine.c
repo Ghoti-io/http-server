@@ -23,6 +23,10 @@
  *
  * The engine entry points: everything every protocol shares, then the
  * protocol's table.
+ *
+ * Each entry point checks, in this order: the engine and, for a call only one
+ * role may make, the role; then its other arguments and the time. Only a call
+ * that passes every check keeps its time and reaches the protocol.
  */
 
 #include <ghoti.io/http-server/macros.h>
@@ -30,6 +34,8 @@
 #include "engine_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
+
+#include <string.h>
 
 const GHSRV_EngineOps * ghsrv_engine_ops_for(GHSRV_EngineKind kind) {
   switch (kind) {
@@ -49,14 +55,92 @@ static int kind_is_valid(GHSRV_EngineKind kind) {
   return kind == GHSRV_ENGINE_HTTP1 || kind == GHSRV_ENGINE_HTTP2;
 }
 
-static int fields_are_valid(const GHSRV_Field * fields, size_t count) {
-  return fields != NULL || count == 0;
+// The clock never goes back, and stays where a deadline cannot wrap.
+static int time_is_valid(const GHSRV_Engine * engine, uint64_t now_ms) {
+  return now_ms >= engine->now_ms && now_ms <= GHSRV_TIME_MAX;
 }
 
-GHSRV_Result ghsrv_engine_create(GHSRV_Role role, GHSRV_EngineKind kind,
-    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
-    uint64_t now_ms, const GHSRV_Allocator * allocator, GHSRV_Engine ** out) {
-  if (out == NULL || !role_is_valid(role) || !kind_is_valid(kind)) {
+// Bytes with a length: NULL only when there are none.
+static int bytes_are_valid(const void * bytes, size_t len) {
+  return bytes != NULL || len == 0;
+}
+
+static int text_is_set(const char * text, size_t len) {
+  return text != NULL && len != 0;
+}
+
+static int fields_are_valid(const GHSRV_Field * fields, size_t count) {
+  if (fields == NULL) {
+    return count == 0;
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (!text_is_set(fields[i].name, fields[i].name_len) ||
+        !bytes_are_valid(fields[i].value, fields[i].value_len)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+// 0 is no exchange, and an HTTP/2 exchange is a stream identifier, which has
+// 31 bits. Whether the engine knows the exchange is the protocol's to say.
+static int exchange_is_valid(const GHSRV_Engine * engine, uint64_t exchange) {
+  if (exchange == 0) {
+    return 0;
+  }
+  return engine->kind != GHSRV_ENGINE_HTTP2 || exchange <= GHSRV_H2_STREAM_MAX;
+}
+
+// What a request head carries depends on its form (RFC 9110 section 7.1,
+// RFC 9113 sections 8.3.1 and 8.5, RFC 8441 section 4).
+static int request_head_is_valid(
+    const GHSRV_Engine * engine, const GHSRV_RequestHead * head) {
+  if (!text_is_set(head->method, head->method_len) ||
+      !text_is_set(head->authority, head->authority_len) ||
+      !bytes_are_valid(head->scheme, head->scheme_len) ||
+      !bytes_are_valid(head->target, head->target_len) ||
+      !bytes_are_valid(head->protocol, head->protocol_len) ||
+      !fields_are_valid(head->fields, head->field_count)) {
+    return 0;
+  }
+  // Methods are case-sensitive (RFC 9110 section 9.1).
+  const int connect = head->method_len == 7 &&
+      memcmp(head->method, "CONNECT", 7) == 0;
+  const int scheme_and_target = head->scheme_len != 0 && head->target_len != 0;
+  if (head->protocol_len != 0) {
+    // Extended CONNECT exists only in HTTP/2, and carries both.
+    return connect && engine->kind == GHSRV_ENGINE_HTTP2 && scheme_and_target;
+  }
+  if (connect) {
+    // CONNECT names only the authority it connects to.
+    return head->scheme_len == 0 && head->target_len == 0;
+  }
+  return scheme_and_target;
+}
+
+static int response_head_is_valid(
+    const GHSRV_Engine * engine, const GHSRV_ResponseHead * head, int end) {
+  if (head->status < 100 || head->status > 599) {
+    return 0;
+  }
+  const int interim = head->status < 200;
+  // An interim response is always followed by the final one.
+  if (interim && end) {
+    return 0;
+  }
+  // HTTP/2 has no 101 (RFC 9113 section 8.6).
+  if (head->status == 101 && engine->kind == GHSRV_ENGINE_HTTP2) {
+    return 0;
+  }
+  return fields_are_valid(head->fields, head->field_count);
+}
+
+GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
+    const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
+    const GHSRV_Timeouts * timeouts, uint64_t now_ms,
+    const GHSRV_Allocator * allocator, GHSRV_Engine ** out_engine) {
+  if (out_engine == NULL || !role_is_valid(role) || !kind_is_valid(kind) ||
+      now_ms > GHSRV_TIME_MAX) {
     return GHSRV_ERR_INVALID;
   }
   GHSRV_Limits l;
@@ -87,8 +171,9 @@ GHSRV_Result ghsrv_engine_create(GHSRV_Role role, GHSRV_EngineKind kind,
   e->limits = l;
   e->timeouts = t;
   e->start_ms = now_ms;
+  e->now_ms = now_ms;
   e->allocator = allocator;
-  e->ops = ghsrv_engine_ops_for(kind);
+  e->ops = ops;
   e->state = NULL;
   if (e->ops != NULL) {
     GHSRV_Result r = e->ops->start(e);
@@ -97,8 +182,19 @@ GHSRV_Result ghsrv_engine_create(GHSRV_Role role, GHSRV_EngineKind kind,
       return r;
     }
   }
-  *out = e;
+  *out_engine = e;
   return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_engine_create(GHSRV_Role role, GHSRV_EngineKind kind,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
+    uint64_t now_ms, const GHSRV_Allocator * allocator,
+    GHSRV_Engine ** out_engine) {
+  // An invalid kind finds no table; create_with refuses it anyway.
+  const GHSRV_EngineOps * ops =
+      kind_is_valid(kind) ? ghsrv_engine_ops_for(kind) : NULL;
+  return ghsrv_engine_create_with(role, kind, ops, limits, timeouts, now_ms,
+      allocator, out_engine);
 }
 
 void ghsrv_engine_destroy(GHSRV_Engine * engine) {
@@ -120,28 +216,30 @@ GHSRV_EngineKind ghsrv_engine_kind(const GHSRV_Engine * engine) {
 }
 
 GHSRV_Result ghsrv_engine_feed(GHSRV_Engine * engine, uint64_t now_ms,
-    const void * data, size_t len, size_t * consumed,
-    GHSRV_EngineEvent * event) {
-  if (engine == NULL || (data == NULL && len != 0) || consumed == NULL ||
-      event == NULL) {
+    const void * data, size_t len, size_t * out_consumed,
+    GHSRV_EngineEvent * out_event) {
+  if (engine == NULL || !bytes_are_valid(data, len) || out_consumed == NULL ||
+      out_event == NULL || !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
   return engine->ops->feed(
-      engine, now_ms, (const uint8_t *)data, len, consumed, event);
+      engine, now_ms, (const uint8_t *)data, len, out_consumed, out_event);
 }
 
 GHSRV_Result ghsrv_engine_finish(
-    GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * event) {
-  if (engine == NULL || event == NULL) {
+    GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * out_event) {
+  if (engine == NULL || out_event == NULL || !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->finish(engine, now_ms, event);
+  return engine->ops->finish(engine, now_ms, out_event);
 }
 
 int ghsrv_engine_wants_read(const GHSRV_Engine * engine) {
@@ -151,36 +249,46 @@ int ghsrv_engine_wants_read(const GHSRV_Engine * engine) {
   return engine->ops->wants_read(engine);
 }
 
-const uint8_t * ghsrv_engine_output(const GHSRV_Engine * engine, size_t * len) {
+const uint8_t * ghsrv_engine_output(
+    const GHSRV_Engine * engine, size_t * out_len) {
+  size_t ignored;
+  if (out_len == NULL) {
+    out_len = &ignored;
+  }
   if (engine == NULL || engine->ops == NULL) {
-    if (len != NULL) {
-      *len = 0;
-    }
+    *out_len = 0;
     return NULL;
   }
-  return engine->ops->output(engine, len);
+  return engine->ops->output(engine, out_len);
 }
 
-GHSRV_Result ghsrv_engine_output_consume(GHSRV_Engine * engine, size_t n) {
-  if (engine == NULL) {
+GHSRV_Result ghsrv_engine_output_consume(
+    GHSRV_Engine * engine, uint64_t now_ms, size_t n) {
+  if (engine == NULL || !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
   if (engine->ops == NULL) {
     // Nothing is ever waiting, so only "none of it" can be true.
-    return n == 0 ? GHSRV_OK : GHSRV_ERR_INVALID;
+    if (n != 0) {
+      return GHSRV_ERR_INVALID;
+    }
+    engine->now_ms = now_ms;
+    return GHSRV_OK;
   }
-  return engine->ops->output_consume(engine, n);
+  engine->now_ms = now_ms;
+  return engine->ops->output_consume(engine, now_ms, n);
 }
 
 GHSRV_Result ghsrv_engine_tick(
-    GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * event) {
-  if (engine == NULL || event == NULL) {
+    GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * out_event) {
+  if (engine == NULL || out_event == NULL || !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->tick(engine, now_ms, event);
+  return engine->ops->tick(engine, now_ms, out_event);
 }
 
 uint64_t ghsrv_engine_next_deadline(const GHSRV_Engine * engine) {
@@ -190,101 +298,112 @@ uint64_t ghsrv_engine_next_deadline(const GHSRV_Engine * engine) {
   return engine->ops->next_deadline(engine);
 }
 
-GHSRV_Result ghsrv_engine_respond(GHSRV_Engine * engine, uint64_t exchange,
-    const GHSRV_ResponseHead * head, int end) {
+GHSRV_Result ghsrv_engine_respond(GHSRV_Engine * engine, uint64_t now_ms,
+    uint64_t exchange, const GHSRV_ResponseHead * head, int end) {
   // The role first: a client has no response to send, whatever else is
   // wrong with the call.
   if (engine == NULL || engine->role != GHSRV_ROLE_SERVER) {
     return GHSRV_ERR_INVALID;
   }
-  if (exchange == 0 || head == NULL || head->status < 100 ||
-      head->status > 599 ||
-      !fields_are_valid(head->fields, head->field_count)) {
+  if (!exchange_is_valid(engine, exchange) || head == NULL ||
+      !response_head_is_valid(engine, head, end) ||
+      !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->respond(engine, exchange, head, end);
+  return engine->ops->respond(engine, now_ms, exchange, head, end);
 }
 
-static int text_is_set(const char * text, size_t len) {
-  return text != NULL && len != 0;
-}
-
-GHSRV_Result ghsrv_engine_request(GHSRV_Engine * engine,
-    const GHSRV_RequestHead * head, int end, uint64_t * exchange) {
+GHSRV_Result ghsrv_engine_request(GHSRV_Engine * engine, uint64_t now_ms,
+    const GHSRV_RequestHead * head, int end, uint64_t * out_exchange) {
   // The role first: a server starts no exchange, whatever else is wrong with
   // the call.
   if (engine == NULL || engine->role != GHSRV_ROLE_CLIENT) {
     return GHSRV_ERR_INVALID;
   }
-  if (head == NULL || exchange == NULL ||
-      !text_is_set(head->method, head->method_len) ||
-      !text_is_set(head->scheme, head->scheme_len) ||
-      !text_is_set(head->authority, head->authority_len) ||
-      !text_is_set(head->target, head->target_len) ||
-      !fields_are_valid(head->fields, head->field_count)) {
+  if (head == NULL || out_exchange == NULL ||
+      !request_head_is_valid(engine, head) ||
+      !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->request(engine, head, end, exchange);
+  return engine->ops->request(engine, now_ms, head, end, out_exchange);
 }
 
-GHSRV_Result ghsrv_engine_send_body(GHSRV_Engine * engine, uint64_t exchange,
-    const void * data, size_t len, int end, size_t * accepted) {
-  if (engine == NULL || exchange == 0 || (data == NULL && len != 0) ||
-      accepted == NULL) {
+GHSRV_Result ghsrv_engine_send_body(GHSRV_Engine * engine, uint64_t now_ms,
+    uint64_t exchange, const void * data, size_t len, int end,
+    size_t * out_accepted) {
+  if (engine == NULL || !exchange_is_valid(engine, exchange) ||
+      !bytes_are_valid(data, len) || out_accepted == NULL ||
+      !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->send_body(
-      engine, exchange, (const uint8_t *)data, len, end, accepted);
+  return engine->ops->send_body(engine, now_ms, exchange,
+      (const uint8_t *)data, len, end, out_accepted);
 }
 
 GHSRV_Result ghsrv_engine_send_trailers(GHSRV_Engine * engine,
-    uint64_t exchange, const GHSRV_Field * fields, size_t field_count) {
-  if (engine == NULL || exchange == 0 ||
-      !fields_are_valid(fields, field_count)) {
+    uint64_t now_ms, uint64_t exchange, const GHSRV_Field * fields,
+    size_t field_count) {
+  if (engine == NULL || !exchange_is_valid(engine, exchange) ||
+      !fields_are_valid(fields, field_count) ||
+      !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->send_trailers(engine, exchange, fields, field_count);
+  return engine->ops->send_trailers(
+      engine, now_ms, exchange, fields, field_count);
 }
 
-GHSRV_Result ghsrv_engine_consume(
-    GHSRV_Engine * engine, uint64_t exchange, size_t n) {
-  if (engine == NULL || exchange == 0) {
+GHSRV_Result ghsrv_engine_consume(GHSRV_Engine * engine, uint64_t now_ms,
+    uint64_t exchange, size_t n) {
+  if (engine == NULL || !exchange_is_valid(engine, exchange) ||
+      !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->consume(engine, exchange, n);
+  return engine->ops->consume(engine, now_ms, exchange, n);
 }
 
-GHSRV_Result ghsrv_engine_abort(GHSRV_Engine * engine, uint64_t exchange) {
-  if (engine == NULL || exchange == 0) {
+GHSRV_Result ghsrv_engine_abort(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  if (engine == NULL || !exchange_is_valid(engine, exchange) ||
+      !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->abort(engine, exchange);
+  return engine->ops->abort(engine, now_ms, exchange);
 }
 
-GHSRV_Result ghsrv_engine_shutdown(GHSRV_Engine * engine) {
-  if (engine == NULL) {
+GHSRV_Result ghsrv_engine_shutdown(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t deadline_ms) {
+  // A drain always ends.
+  if (engine == NULL || deadline_ms == GHSRV_DEADLINE_NONE ||
+      !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
+  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->shutdown(engine);
+  return engine->ops->shutdown(engine, now_ms, deadline_ms);
 }

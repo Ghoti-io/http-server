@@ -25,9 +25,10 @@
  *
  * The public entry points of engine.h live in engine.c and do everything that
  * is the same for every protocol: the argument checks, the role checks (so no
- * protocol can forget one), and the settings. A protocol supplies the rest
- * through a ::GHSRV_EngineOps table; an engine whose protocol has no table yet
- * reports ::GHSRV_ERR_UNSUPPORTED from every call that would run it.
+ * protocol can forget one), the time checks, and the settings. A protocol
+ * supplies the rest through a ::GHSRV_EngineOps table; an engine whose
+ * protocol has no table yet reports ::GHSRV_ERR_UNSUPPORTED from every call
+ * that would run it.
  */
 
 #ifndef GHOTI_IO_GHSRV_ENGINE_INTERNAL_H
@@ -41,12 +42,17 @@
 extern "C" {
 #endif
 
+/** The largest HTTP/2 stream identifier (RFC 9113, section 5.1.1). */
+#define GHSRV_H2_STREAM_MAX UINT64_C(0x7FFFFFFF)
+
 /**
  * @brief One protocol's half of an engine.
  *
- * Each entry is called only after engine.c has checked its arguments and the
- * engine's role, so a protocol sees only calls its role may make. Each
- * protocol reads the role from the engine and assumes none.
+ * Each entry is called only after engine.c has checked its arguments, the
+ * engine's role and the time, and has kept the time in
+ * GHSRV_Engine::now_ms, so a protocol sees only calls its role may make. Each
+ * protocol reads the role from the engine and assumes none. Every entry must
+ * be set.
  */
 typedef struct GHSRV_EngineOps {
   /** Make the protocol's state (GHSRV_Engine::state). */
@@ -54,30 +60,35 @@ typedef struct GHSRV_EngineOps {
   /** Free it. */
   void (*stop)(GHSRV_Engine * engine);
   GHSRV_Result (*feed)(GHSRV_Engine * engine, uint64_t now_ms,
-      const uint8_t * data, size_t len, size_t * consumed,
-      GHSRV_EngineEvent * event);
+      const uint8_t * data, size_t len, size_t * out_consumed,
+      GHSRV_EngineEvent * out_event);
   GHSRV_Result (*finish)(
-      GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * event);
+      GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * out_event);
   int (*wants_read)(const GHSRV_Engine * engine);
-  const uint8_t * (*output)(const GHSRV_Engine * engine, size_t * len);
-  GHSRV_Result (*output_consume)(GHSRV_Engine * engine, size_t n);
+  /** @p out_len is never NULL here. */
+  const uint8_t * (*output)(const GHSRV_Engine * engine, size_t * out_len);
+  GHSRV_Result (*output_consume)(
+      GHSRV_Engine * engine, uint64_t now_ms, size_t n);
   GHSRV_Result (*tick)(
-      GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * event);
+      GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * out_event);
   uint64_t (*next_deadline)(const GHSRV_Engine * engine);
   /** Server role only. */
-  GHSRV_Result (*respond)(GHSRV_Engine * engine, uint64_t exchange,
-      const GHSRV_ResponseHead * head, int end);
+  GHSRV_Result (*respond)(GHSRV_Engine * engine, uint64_t now_ms,
+      uint64_t exchange, const GHSRV_ResponseHead * head, int end);
   /** Client role only. */
-  GHSRV_Result (*request)(GHSRV_Engine * engine,
-      const GHSRV_RequestHead * head, int end, uint64_t * exchange);
-  GHSRV_Result (*send_body)(GHSRV_Engine * engine, uint64_t exchange,
-      const uint8_t * data, size_t len, int end, size_t * accepted);
-  GHSRV_Result (*send_trailers)(GHSRV_Engine * engine, uint64_t exchange,
-      const GHSRV_Field * fields, size_t field_count);
+  GHSRV_Result (*request)(GHSRV_Engine * engine, uint64_t now_ms,
+      const GHSRV_RequestHead * head, int end, uint64_t * out_exchange);
+  GHSRV_Result (*send_body)(GHSRV_Engine * engine, uint64_t now_ms,
+      uint64_t exchange, const uint8_t * data, size_t len, int end,
+      size_t * out_accepted);
+  GHSRV_Result (*send_trailers)(GHSRV_Engine * engine, uint64_t now_ms,
+      uint64_t exchange, const GHSRV_Field * fields, size_t field_count);
   GHSRV_Result (*consume)(
-      GHSRV_Engine * engine, uint64_t exchange, size_t n);
-  GHSRV_Result (*abort)(GHSRV_Engine * engine, uint64_t exchange);
-  GHSRV_Result (*shutdown)(GHSRV_Engine * engine);
+      GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange, size_t n);
+  GHSRV_Result (*abort)(
+      GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+  GHSRV_Result (*shutdown)(
+      GHSRV_Engine * engine, uint64_t now_ms, uint64_t deadline_ms);
 } GHSRV_EngineOps;
 
 /** @brief An engine: what every protocol shares, then the protocol's own. */
@@ -87,6 +98,7 @@ struct GHSRV_Engine {
   GHSRV_Limits limits;               ///< Copied at create, validated.
   GHSRV_Timeouts timeouts;           ///< Copied at create, validated.
   uint64_t start_ms;                 ///< The clock at create.
+  uint64_t now_ms;                   ///< The last time told; never goes back.
   const GHSRV_Allocator * allocator; ///< Borrowed; never NULL.
   const GHSRV_EngineOps * ops;       ///< NULL while the protocol is not built.
   void * state;                      ///< The protocol's own.
@@ -99,6 +111,24 @@ struct GHSRV_Engine {
  * @return The table, or NULL while that protocol is not built.
  */
 const GHSRV_EngineOps * ghsrv_engine_ops_for(GHSRV_EngineKind kind);
+
+/**
+ * @brief ::ghsrv_engine_create with the protocol's table given rather than
+ *        looked up.
+ *
+ * ::ghsrv_engine_create is this with ::ghsrv_engine_ops_for. The tests call
+ * it with a table of their own, which records what reaches it, so that every
+ * line of the shared layer that hands a call to a protocol runs before any
+ * protocol is built. Not exported.
+ *
+ * @param ops The table; NULL for a protocol that is not built.
+ * @return As ::ghsrv_engine_create, plus whatever @p ops' start returns,
+ *         after which nothing is left allocated.
+ */
+GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
+    const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
+    const GHSRV_Timeouts * timeouts, uint64_t now_ms,
+    const GHSRV_Allocator * allocator, GHSRV_Engine ** out_engine);
 
 #ifdef __cplusplus
 }

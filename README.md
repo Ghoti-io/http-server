@@ -117,10 +117,12 @@ int main(void) {
   and every wait the server owns, each with a `_default()` holding the values
   the design gives reasons for and a `_validate()`.
 - `engine.h`: the protocol engines' interface, sans-I/O (bytes in, bytes out,
-  the time told, one deadline per connection) and made with an explicit role,
-  server or client. The interface is complete; the HTTP/1.1 and HTTP/2
-  protocols behind it are not built yet, and every call that would run one
-  returns `GHSRV_ERR_UNSUPPORTED`.
+  the time told with every call that can start a wait and never allowed to go
+  back, one deadline per connection) and made with an explicit role, server or
+  client. Events carry the head, the content or the trailer fields they
+  report. Every call checks its arguments, role and time; the HTTP/1.1 and
+  HTTP/2 protocols behind them are not built yet, and every call that would
+  run one returns `GHSRV_ERR_UNSUPPORTED`.
 - `request.h`: `GHSRV_Request`, reference counted (`ghsrv_request_retain`,
   `ghsrv_request_release`), valid until its last reference is released, and
   answering `GHSRV_ERR_CANCELLED` to every call once it is canceled. No

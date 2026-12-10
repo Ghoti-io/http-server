@@ -152,8 +152,9 @@ build.
   `ghsrv_timeouts_validate` (*Limits and timeouts* below).
 - The engine interface, `engine.h`: `GHSRV_Engine` with its role
   (`GHSRV_Role`) and protocol (`GHSRV_EngineKind`), bytes in and out, the time
-  and one deadline, the application's calls, and the events
-  (*The engines* below). No protocol is built yet.
+  and one deadline, the application's calls, the events and what they carry,
+  and every check the protocols share (*The engines* below). No protocol is
+  built yet.
 - The shared message layer, internal to the library: every rule's entry point
   declared, each returning `GHSRV_ERR_UNSUPPORTED` until built
   (*The shared message layer* below).
@@ -275,18 +276,75 @@ flight could never be held).
 Each protocol is an engine: a state machine with no socket, clock or thread
 of its own (`engine.h`). Bytes from the peer go in (`ghsrv_engine_feed`,
 `ghsrv_engine_finish`), bytes for the peer come out (`ghsrv_engine_output`,
-`ghsrv_engine_output_consume`), the time is told with every call that can
-depend on it and with `ghsrv_engine_tick`, and the application's calls come in
-by exchange (`respond`, `request`, `send_body`, `send_trailers`, `consume`,
-`abort`, `shutdown`). Each call reports at most one event. The connection layer
-drives an engine in the server; a test drives it with a scripted peer and a
-virtual clock. The engines take this shape because the rules have to be tested
-byte for byte, at every cut of the input and every tick of the clock, and
-repeatably, which real sockets and a real clock cannot give.
+`ghsrv_engine_output_consume`), the time is told (below), and the application's
+calls come in by exchange (`respond`, `request`, `send_body`, `send_trailers`,
+`consume`, `abort`, `shutdown`). Each call reports at most one event. The
+connection layer drives an engine in the server; a test drives it with a
+scripted peer and a virtual clock. The engines take this shape because the
+rules have to be tested byte for byte, at every cut of the input and every
+tick of the clock, and repeatably, which real sockets and a real clock cannot
+give.
+
+**Events carry what they report.** A head event carries the head
+(`GHSRV_RequestHead` at a server, `GHSRV_ResponseHead` with its status at a
+client, interim when the status is 1xx), a body event its bytes, and a trailers
+event its fields. Every pointer in an event is the engine's and is valid until
+the next call into the engine, which is the codecs' own rule and lets an engine
+report a head without copying it; code that keeps any of it copies it.
+
+**Time is told, and kept.** Every call that can start, advance or end a wait
+takes `now_ms`: creation, `feed`, `finish`, `output_consume` (writing is what
+the write-progress floor measures), `tick`, and every application call
+(responding starts the write timers, consuming restarts the body timers,
+aborting can start the staged close, and `shutdown` starts the drain). The
+engine keeps the last time it was told, and every call refuses an earlier one
+with `GHSRV_ERR_INVALID`: a clock that goes back would move deadlines already
+reported to the driver, and an engine that accepted it could not keep its one
+deadline consistent. A refused call keeps nothing. `now_ms` is also refused
+above `GHSRV_TIME_MAX`, `UINT64_MAX - UINT32_MAX - 1`: every timeout is a
+`uint32_t`, so a time no later than that plus one timeout is always a deadline
+below `GHSRV_DEADLINE_NONE` and never wraps. Refusing the time was chosen over
+saturating each deadline because a saturated deadline is silently a different
+one; the bound is about 584 million years of milliseconds, so no real
+monotonic clock reaches it. `ghsrv_engine_shutdown` takes the drain's deadline
+as well as the time, because HTTP/2's two-step GOAWAY waits for its PING at
+most for the time left in the drain; a drain always ends, so
+`GHSRV_DEADLINE_NONE` is refused there, and a deadline already passed ends it
+at once.
 
 **One deadline per connection.** `ghsrv_engine_next_deadline` is the earliest
 of everything the engine is waiting for, whatever the protocol and however many
 streams, so a driver keeps one timer per connection.
+
+**Exchanges.** An exchange is a request and its response: numbered from 1 in
+HTTP/1.1, the stream identifier in HTTP/2, which has 31 bits (RFC 9113 section
+5.1.1), so the shared layer refuses a larger HTTP/2 exchange before a protocol
+sees it. A call naming an exchange the engine does not know (0, one never
+started, one complete in both directions) is `GHSRV_ERR_INVALID`. An exchange
+the engine cancels stays known, and keeps counting against the limits on
+exchanges in progress, until the application lets it go with
+`ghsrv_engine_abort`, which returns `GHSRV_ERR_CANCELLED`; every other call
+naming it returns `GHSRV_ERR_CANCELLED` until then. Keeping it counted is the
+answer to CVE-2023-44487: a peer that resets its own streams frees a slot in
+the protocol's concurrency, but not the work it started, so the work is what is
+counted. Requiring the application to let a canceled exchange go is what keeps
+the engine's memory of canceled exchanges bounded without guessing when the
+application has stopped naming one.
+
+**The checks every protocol shares** are in the shared layer, before any
+protocol is asked, so none can leave one out:
+
+- a field array is NULL only with a count of zero, and inside it every name is
+  non-NULL and non-empty and every value is NULL only when it is empty;
+- a response's status is 100 to 599; an interim (1xx) response never ends the
+  response, because the final one follows it (RFC 9110 section 15.2); HTTP/2
+  has no 101 (RFC 9113 section 8.6);
+- a request head is in one of three forms: method, scheme, authority and target
+  for most requests; method and authority only for CONNECT (RFC 9110 section
+  9.3.6, RFC 9113 section 8.5); and, in HTTP/2 only, CONNECT with a protocol
+  plus scheme, authority and target for extended CONNECT (RFC 8441 section 4).
+  Methods are case-sensitive (RFC 9110 section 9.1), so "connect" is an
+  ordinary method.
 
 **The role is part of the interface.** An engine is made as a server or as a
 client and nothing in it assumes the connection was accepted. The server comes
@@ -303,20 +361,35 @@ than a bug found when the client role arrives. To make that hold:
 - the calls only one role can make (`ghsrv_engine_respond` for a server,
   `ghsrv_engine_request` for a client) check the role before anything else and
   return `GHSRV_ERR_INVALID` in the other role, in code every protocol shares,
-  so no protocol can leave the check out;
+  so no protocol can leave the check out, and keep no time when they do;
 - each protocol reads the role from the engine.
 
-The tests make every engine in both roles and require each to report the role
-it was given and to refuse the other role's call; a create that stored the
-server role whatever it was given, and a respond or request without its check,
-were each planted and each failed those tests.
+**Tested before any protocol exists.** The shared layer hands each call to a
+protocol's table of entry points. The tests make engines with a recording
+table of their own (an internal entry point, not exported), so every line that
+hands a call on runs now: each entry receives its arguments unchanged and its
+answer comes back unchanged; every entry, the protocol's start included, sees
+the role the engine was made with; the role-restricted entries are never
+reached in the other role; and a start that fails leaves nothing allocated.
+Planted and seen to fail: a start that sees a server whatever the role was; a
+respond, and a request, without its role check; a clock allowed to go back; a
+create that takes a time past `GHSRV_TIME_MAX`; field arrays not looked inside;
+101 allowed over HTTP/2; HTTP/2 exchanges not capped at 31 bits; a dispatch
+that changes an argument; a failed start that leaks the engine. A protocol's
+own role assumptions are inside its engine, where this table cannot see them,
+so each engine owes role plants of its own when it is built: HTTP/1.1,
+HTTP/2, and the WebSocket and client paths that use them.
 
-**What is built.** The interface is complete and the protocols are not yet:
-`ghsrv_engine_create` succeeds for either protocol and role and reports them,
-an engine has no output, no deadline and no wish to read, and every call that
-would run a protocol checks its arguments and role and then returns
+**What is built.** Every call is declared, with its arguments, its checks and
+its results. The protocols behind them are not built yet: `ghsrv_engine_create`
+succeeds for either protocol and role and reports them, an engine has no
+output, no deadline and no wish to read, and every call that would run a
+protocol checks its arguments, role and time, keeps the time, and returns
 `GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. Each protocol, when it is
 built, fills in one table of entry points behind the shared checks.
+
+**Output parameters** follow the suite's convention: they come last, are named
+`out_*`, and are written only on success.
 
 ## The shared message layer
 

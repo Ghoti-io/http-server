@@ -28,7 +28,12 @@
  * header may define such a tag without including the public header that
  * declares the typedef.
  *
- * `make check-symbols` fails if an exported symbol is missing from this list.
+ * Internal names are here too. They are hidden from the shared library, but
+ * the static archive carries them, and a program that links two versions'
+ * archives would otherwise get one version's internals for both.
+ *
+ * `make check-symbols` fails if an exported symbol, or a global symbol of the
+ * archive, is missing from this list.
  */
 
 #ifndef GHOTI_IO_GHSRV_NAMESPACE_H
@@ -82,6 +87,31 @@
 #define ghsrv_timeouts_validate GHOTIIO_HTTP_SERVER(ghsrv_timeouts_validate)
 #define ghsrv_version_number GHOTIIO_HTTP_SERVER(ghsrv_version_number)
 #define ghsrv_version_string GHOTIIO_HTTP_SERVER(ghsrv_version_string)
+
+/* Internal types. */
+#define GHSRV_ContentRule GHOTIIO_HTTP_SERVER(GHSRV_ContentRule)
+#define GHSRV_EngineOps GHOTIIO_HTTP_SERVER(GHSRV_EngineOps)
+#define GHSRV_ExchangeState GHOTIIO_HTTP_SERVER(GHSRV_ExchangeState)
+#define GHSRV_ExpectAction GHOTIIO_HTTP_SERVER(GHSRV_ExpectAction)
+#define GHSRV_MessageInfo GHOTIIO_HTTP_SERVER(GHSRV_MessageInfo)
+#define GHSRV_Outcome GHOTIIO_HTTP_SERVER(GHSRV_Outcome)
+#define GHSRV_OutcomeAction GHOTIIO_HTTP_SERVER(GHSRV_OutcomeAction)
+#define GHSRV_RefusalCause GHOTIIO_HTTP_SERVER(GHSRV_RefusalCause)
+#define GHSRV_SentLength GHOTIIO_HTTP_SERVER(GHSRV_SentLength)
+#define GHSRV_TimeoutKind GHOTIIO_HTTP_SERVER(GHSRV_TimeoutKind)
+
+/* Internal functions. */
+#define ghsrv_engine_create_with GHOTIIO_HTTP_SERVER(ghsrv_engine_create_with)
+#define ghsrv_engine_ops_for GHOTIIO_HTTP_SERVER(ghsrv_engine_ops_for)
+#define ghsrv_message_check_fields GHOTIIO_HTTP_SERVER(ghsrv_message_check_fields)
+#define ghsrv_message_content_rule GHOTIIO_HTTP_SERVER(ghsrv_message_content_rule)
+#define ghsrv_message_date GHOTIIO_HTTP_SERVER(ghsrv_message_date)
+#define ghsrv_message_expect GHOTIIO_HTTP_SERVER(ghsrv_message_expect)
+#define ghsrv_message_length_add GHOTIIO_HTTP_SERVER(ghsrv_message_length_add)
+#define ghsrv_message_length_end GHOTIIO_HTTP_SERVER(ghsrv_message_length_end)
+#define ghsrv_message_length_start GHOTIIO_HTTP_SERVER(ghsrv_message_length_start)
+#define ghsrv_message_refusal_outcome GHOTIIO_HTTP_SERVER(ghsrv_message_refusal_outcome)
+#define ghsrv_message_timeout_outcome GHOTIIO_HTTP_SERVER(ghsrv_message_timeout_outcome)
 
 /// @endcond
 
