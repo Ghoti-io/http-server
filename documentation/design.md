@@ -174,8 +174,11 @@ build.
 - The request's connection facts: `ghsrv_request_protocol`,
   `ghsrv_request_scheme`, `ghsrv_request_peer_address` and
   `ghsrv_request_local_address`.
-- Internal to the library, the connection driver, which serves the
-  connection layer over a `net` connection (*Serving on sockets* below).
+- The server, `server.h`: `GHSRV_Server` with `ghsrv_server_config_default`,
+  `_create`, `_attach_loop`, `_run_threads`, `_join`, `_listen`,
+  `_adopt_listener`, `_stop`, `_destroy`, `_stats` and `_net`; and, internal
+  to the library, the connection driver that serves the connection layer
+  over each `net` connection (*Serving on sockets* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
 - Unit tests of all of the above; two fuzz harnesses, `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, NULL settings, and
@@ -821,9 +824,10 @@ at once, and at the top of the count), its head and every call that acts on
 it, over the HTTP/1.1 engine. The connection layer that makes requests
 (`src/session/`) is internal: it takes a connection's bytes and time, runs
 the engine, hands each request to a handler, and carries the calls into the
-engine. It is exported when the listeners are built, and the server whose
-destruction the references hold, with the memory budget a request is charged
-to, is built with them. Its tests drive it with bytes and a real event loop,
+engine. It stays internal: what an application uses is the server
+(*Serving on sockets*), which makes one for each connection its listeners
+accept, and whose destruction the references hold. Its tests drive it with
+bytes and a real event loop,
 calls made from another thread included, and refuse each allocation of a
 request's life in turn to require that nothing leaks.
 
@@ -898,6 +902,67 @@ application call that the session acts on at once can end the connection
 inside a flush: the end is recorded, and the driver frees itself when the
 outermost driver call returns. A flush that a connection call re-enters runs
 again once, after the one in hand.
+
+### The server
+
+`GHSRV_Server` owns a `net` server. Its listeners are `net`'s, given the
+server's own `on_accept`, which makes a driver for each connection, so a
+listener configuration is `net`'s `GNIO_ListenerConfig` with `on_accept` and
+`ctx` left NULL (set, they are refused): one struct, with no copy of `net`'s
+to drift from it. Each driver, its session and every request are allocated
+from the `net` server's budget, so one limit bounds what the whole server
+holds; a driver that cannot be allocated is a refusal, which `net` closes
+and counts. A connection's handler runs on the loop the connection was
+handed to (`gnio_loop_cutil` of its `GNIO_ConnInfo.loop`), with the clock
+`net` gives every listener's connection.
+
+A request's addresses are the connection's: `ghsrv_request_peer_address` is
+the client, which on a PROXY listener is the client the PROXY header names,
+not the proxy that connected, and `ghsrv_request_local_address` is where the
+client connected to, likewise. `ghsrv_request_scheme` is the listener's
+(`http`; `https` comes with TLS listeners), and `ghsrv_request_protocol` is
+`HTTP/1.1` or `HTTP/1.0` from the head. Fields a trusted forwarding proxy
+sends (`Forwarded`) are a separate value, added with that stage.
+
+**Destroying.** `net` destroys its budget with its server, and refuses to if
+a block of the budget is live. So this library counts what it holds itself
+(drivers, and requests not yet freed, a request the application holds after
+its connection has ended included) and refuses on those counts first, adding
+what `net` reports it holds (`gnio_server_outstanding`). The count a refusal
+reports is the sum. A request's count is lowered only after its last byte
+is freed, and a driver's after it is, so a count of zero means nothing of
+this library is left in the budget. If `net` still finds a live block, which
+would be a defect here, the destroy reports `GHSRV_ERR_INTERNAL` and the
+server must not be destroyed again, because `net` has already freed part of
+itself.
+
+### Stopping
+
+`ghsrv_server_stop(drain_ms)` sets two deadlines:
+
+- **The engine's**, now plus `drain_ms` on the clock the connections use,
+  given to every session when the stop reaches its connection. A connection
+  between requests closes at once; one with an exchange under way finishes
+  it, the response saying `Connection: close`, and reads no further request;
+  a head still arriving is read to its end and refused, 503 with close; at
+  the deadline whatever is left is canceled and the connection reset.
+- **`net`'s backstop**, `drain_ms` plus `linger_ms`, given to
+  `gnio_server_stop`: anything `net` still holds then is ended. The linger is
+  added because a connection the engine closed in stages just before its
+  deadline is still lingering, and cutting that short could turn the close
+  into a reset that destroys the response. A connection that reaches the
+  backstop is counted in `stopped_at_deadline`, which the tests require to
+  stay at zero.
+
+The stop reaches each connection on the connection's loop, after the call
+returns; a head completed before then is an exchange like any other.
+
+A second stop changes nothing, and the first deadline stands: `net` ignores
+a second stop, so a deadline moved here would reach only the connections
+that had not yet been told, and two connections of one server would drain
+to different deadlines. Listening, attaching a loop and starting threads are
+refused with `GHSRV_ERR_REFUSED` once a stop has been asked for, as `net`
+declines new work while draining.
 
 ## Plants
 
@@ -980,6 +1045,16 @@ plant breaks:
   its output was taken when the connection took part; the lingering close's
   two bounds passed in each other's places; the session kept past the
   connection's end; and a staged close's tail left without the write rule.
+- **The server**: the session's wake ignored; the request's peer taken from
+  the socket on a PROXY listener; connections and requests allocated outside
+  the budget; the destroy refusal blind to held requests, or to open
+  connections; a listener made once stopping; this library's settings not
+  checked at creation.
+- **Stopping**: the sessions given no drain deadline, so a handler that never
+  answers holds its connection until `net`'s backstop; the drain deadline
+  replaced by the moment of the stop; the stop never reaching the sessions,
+  so a head completed during the drain is served; and a second stop moving
+  the deadline.
 
 ## Conventions the code will follow
 

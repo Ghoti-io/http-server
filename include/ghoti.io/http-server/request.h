@@ -88,11 +88,9 @@
  * written is sent in order, after the response head; the call that ends the
  * response (an `end` flag, ::ghsrv_request_finish) comes last.
  *
- * **What is built.** The object, its reference count, and every call that
- * acts on it, over the HTTP/1.1 engine. The server that hands requests to a
- * handler, and refuses its own destruction while references are
- * outstanding, is built with the listeners; until then a request comes from
- * the library's connection layer, which the tests drive.
+ * **Where requests come from.** A server (`server.h`) hands each request
+ * its listeners receive to its handler, and refuses its own destruction
+ * while references are outstanding.
  */
 
 #ifndef GHOTI_IO_GHSRV_REQUEST_H

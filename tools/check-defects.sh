@@ -1161,6 +1161,104 @@ plant staged-tail-unbounded src/driver/driver.c testDriver \
   '  (void)gnio_conn_set_write_progress(c, &rule);' \
   '  (void)rule;'
 
+# ---- The server -----------------------------------------------------------------
+
+# The session's wake ignored, so what a call from another thread produces
+# waits for the next connection event.
+plant wake-ignored src/driver/driver.c testServer \
+  'Server.ResponseFromAnotherThreadIsWritten' \
+  '  GHSRV_Driver * d = (GHSRV_Driver *)user;
+  if (d->ended || d->session == NULL) {
+    return;
+  }
+  enter(d);
+  flush(d);' \
+  '  GHSRV_Driver * d = (GHSRV_Driver *)user;
+  if (d != NULL) {
+    return;
+  }
+  enter(d);
+  flush(d);'
+
+# The request's peer taken from the socket, so a PROXY listener reports the
+# proxy as the client.
+plant peer-address-from-socket src/driver/driver.c testServer \
+  'Server.RequestPeerIsTheProxyClientOnAProxyListener' \
+  '    d->peer = config->info->peer;
+    d->local = config->info->local;' \
+  '    d->peer = config->info->socket_peer;
+    d->local = config->info->socket_local;'
+
+# Connections and requests allocated outside the server's budget.
+plant budget-not-charged src/server/server.c testServer \
+  'Budget.SessionsAndRequestsAreChargedToTheServerBudget' \
+  '  c.allocator = gnio_budget_allocator(gnio_server_budget(s->net));' \
+  '  c.allocator = s->base;'
+
+# The destroy refusal blind to requests the application holds, and to open
+# connections.
+plant destroy-ignores-held-requests src/server/server.c testServer \
+  'Server.DestroyIsRefusedWhileTheApplicationHoldsARequest' \
+  '      gcu_atomic_size_load(&server->requests) +' \
+  '      0 +'
+plant destroy-ignores-connections src/server/server.c testServer \
+  'Server.DestroyIsRefusedWhileConnectionsRun' \
+  '  return gcu_atomic_size_load(&server->connections) +' \
+  '  return 0 +'
+
+# A listener made once the server is stopping.
+plant listen-after-stop src/server/server.c testServer \
+  'Server.ListenAfterStopIsRefused' \
+  '  if (stopping(server)) {
+    return GHSRV_ERR_REFUSED;
+  }
+  GNIO_Result r = gnio_server_listen(server->net, address, &lc, out_listener);
+  if (r != GNIO_OK && stopping(server)) {
+    return GHSRV_ERR_REFUSED;
+  }' \
+  '  GNIO_Result r = gnio_server_listen(server->net, address, &lc, out_listener);'
+
+# This library's limits and timeouts not checked when the server is made.
+plant config-unchecked src/server/server.c testServer \
+  'Server.ConfigIsValidatedByBothLayers' \
+  '  if (config == NULL || out_server == NULL || config->handler == NULL ||
+      ghsrv_limits_validate(&config->limits) != GHSRV_OK ||
+      ghsrv_timeouts_validate(&config->timeouts) != GHSRV_OK) {' \
+  '  if (config == NULL || out_server == NULL || config->handler == NULL) {'
+
+# ---- Stopping ----------------------------------------------------------------------
+
+# The sessions told to drain with no deadline, so a handler that never
+# answers holds its connection until net's backstop.
+plant stop-waits-on-handler src/driver/driver.c testServer_stop \
+  'ServerStop.FinishesAtTheDrainDeadlineWithAHandlerThatNeverResponds' \
+  '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {' \
+  '  (void)deadline;
+  if (ghsrv_session_shutdown(d->session, UINT64_MAX / 2) != GHSRV_OK) {'
+
+# The drain deadline never reaching the sessions: they cancel at the stop.
+plant drain-deadline-ignored src/driver/driver.c testServer_stop \
+  'ServerStop.EngineDrainDeadlineCancelsBeforeNetsBackstop' \
+  '  uint64_t deadline = d->config.hooks.drain_deadline != NULL' \
+  '  uint64_t deadline = 0 != 0' 
+
+# The stop never reaching the sessions, so a head that completes during
+# the drain is served.
+plant drain-serves-new-head src/driver/driver.c testServer_stop \
+  'ServerStop.HeadDuringDrainGets503AndClose' \
+  '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {
+    internal_error(d);
+  }' \
+  '  (void)deadline;'
+
+# A second stop moving the drain deadline.
+plant second-stop-extends src/server/server.c testServer_stop \
+  'ServerStop.SecondStopKeepsTheEarlierDeadline' \
+  '  int first = !server->stopping;
+  if (first) {' \
+  '  int first = !server->stopping;
+  if (1) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

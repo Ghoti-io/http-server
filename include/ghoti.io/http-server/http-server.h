@@ -35,6 +35,7 @@
 #include <ghoti.io/http-server/libver.h>
 #include <ghoti.io/http-server/limits.h>
 #include <ghoti.io/http-server/request.h>
+#include <ghoti.io/http-server/server.h>
 #include <ghoti.io/http-server/timeouts.h>
 
 #endif // GHOTI_IO_GHSRV_HTTP_SERVER_H

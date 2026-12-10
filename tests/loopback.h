@@ -1,0 +1,340 @@
+/**
+ * @file
+ *
+ * For the loopback tests: a blocking TCP client on 127.0.0.1 with a
+ * deadline on every read, a server running on threads of its own, and an
+ * inbox that carries the requests the handler is given to the test's
+ * thread.
+ *
+ * Copyright 2026 by Corey Pennycuff
+ */
+
+#ifndef GHSRV_TESTS_LOOPBACK_H
+#define GHSRV_TESTS_LOOPBACK_H
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <gtest/gtest.h>
+
+#include <ghoti.io/http-server/http-server.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+
+namespace loopback {
+
+#ifdef _WIN32
+using Fd = SOCKET;
+constexpr Fd kNoFd = INVALID_SOCKET;
+inline void CloseFd(Fd fd) {
+  closesocket(fd);
+}
+inline int PollFd(WSAPOLLFD * p, int ms) {
+  return WSAPoll(p, 1, ms);
+}
+using PollStruct = WSAPOLLFD;
+inline bool ResetError() {
+  int e = WSAGetLastError();
+  return e == WSAECONNRESET || e == WSAECONNABORTED;
+}
+#else
+using Fd = int;
+constexpr Fd kNoFd = -1;
+inline void CloseFd(Fd fd) {
+  close(fd);
+}
+inline int PollFd(struct pollfd * p, int ms) {
+  return poll(p, 1, ms);
+}
+using PollStruct = struct pollfd;
+inline bool ResetError() {
+  return errno == ECONNRESET || errno == EPIPE;
+}
+#endif
+
+// How a read ended.
+enum class End { kData, kClosed, kReset, kTimeout };
+
+// A blocking client. Every read has a deadline, so a server that never
+// answers fails the test instead of hanging it.
+struct Client {
+  Fd fd = kNoFd;
+  std::string got; // every byte read so far
+  bool closed = false;
+  bool reset = false;
+
+  Client() = default;
+  Client(const Client &) = delete;
+  Client & operator=(const Client &) = delete;
+  ~Client() {
+    Close();
+  }
+
+  bool Connect(uint16_t port) {
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == kNoFd) {
+      return false;
+    }
+    struct sockaddr_in sin;
+    std::memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return connect(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin)
+        == 0;
+  }
+
+  // The client's own address, as the server sees it.
+  bool LocalAddress(GCU_Socket_Address * out) const {
+    struct sockaddr_in sin;
+    socklen_t len = sizeof sin;
+    if (getsockname(fd, reinterpret_cast<struct sockaddr *>(&sin), &len)
+        != 0) {
+      return false;
+    }
+    std::memset(out, 0, sizeof *out);
+    out->family = GCU_SOCKET_IPV4;
+    out->port = ntohs(sin.sin_port);
+    std::memcpy(out->bytes, &sin.sin_addr, 4);
+    return true;
+  }
+
+  bool Send(const std::string & text) {
+    size_t at = 0;
+    while (at < text.size()) {
+      int n = static_cast<int>(
+          send(fd, text.data() + at, static_cast<int>(text.size() - at), 0));
+      if (n <= 0) {
+        return false;
+      }
+      at += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  void ShutWrite() {
+#ifdef _WIN32
+    shutdown(fd, SD_SEND);
+#else
+    shutdown(fd, SHUT_WR);
+#endif
+  }
+
+  void Close() {
+    if (fd != kNoFd) {
+      CloseFd(fd);
+      fd = kNoFd;
+    }
+  }
+
+  // Reads what is there, waiting up to @p ms for the first byte.
+  End ReadSome(int ms) {
+    PollStruct p;
+    p.fd = fd;
+    p.events = POLLIN;
+    p.revents = 0;
+    if (PollFd(&p, ms) <= 0) {
+      return End::kTimeout;
+    }
+    char buf[65536];
+    int n = static_cast<int>(recv(fd, buf, sizeof buf, 0));
+    if (n > 0) {
+      got.append(buf, static_cast<size_t>(n));
+      return End::kData;
+    }
+    if (n == 0) {
+      closed = true;
+      return End::kClosed;
+    }
+    if (ResetError()) {
+      reset = true;
+      return End::kReset;
+    }
+    closed = true;
+    return End::kClosed;
+  }
+
+  // Reads until @p done says the bytes so far are enough, the server
+  // closes, or @p ms passes in all.
+  bool ReadUntil(const std::function<bool(const std::string &)> & done,
+      int ms = 10000) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (!done(got)) {
+      auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          end - std::chrono::steady_clock::now())
+                      .count();
+      if (left <= 0) {
+        return false;
+      }
+      End e = ReadSome(static_cast<int>(left));
+      if (e != End::kData) {
+        return done(got);
+      }
+    }
+    return true;
+  }
+
+  // Reads until the server closes (or resets) the connection.
+  bool ReadToEnd(int ms = 10000) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    for (;;) {
+      auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          end - std::chrono::steady_clock::now())
+                      .count();
+      if (left <= 0) {
+        return false;
+      }
+      End e = ReadSome(static_cast<int>(left));
+      if (e == End::kClosed || e == End::kReset) {
+        return true;
+      }
+      if (e == End::kTimeout) {
+        return false;
+      }
+    }
+  }
+};
+
+// The number of complete responses in @p s that declare their length.
+inline size_t CompleteResponses(const std::string & s) {
+  size_t count = 0;
+  size_t at = 0;
+  for (;;) {
+    size_t head_end = s.find("\r\n\r\n", at);
+    if (head_end == std::string::npos) {
+      return count;
+    }
+    size_t length = 0;
+    size_t cl = s.find("Content-Length: ", at);
+    if (cl != std::string::npos && cl < head_end) {
+      length = std::stoul(s.substr(cl + 16));
+    }
+    size_t end = head_end + 4 + length;
+    if (end > s.size()) {
+      return count;
+    }
+    count++;
+    at = end;
+  }
+}
+
+inline bool HasResponses(const std::string & s, size_t n) {
+  return CompleteResponses(s) >= n;
+}
+
+// The requests the handler is given, carried to the test's thread.
+struct Inbox {
+  std::mutex lock;
+  std::condition_variable cv;
+  std::deque<GHSRV_Request *> requests;
+
+  void Put(GHSRV_Request * r) {
+    std::lock_guard<std::mutex> g(lock);
+    requests.push_back(r);
+    cv.notify_all();
+  }
+
+  GHSRV_Request * Take(int ms = 10000) {
+    std::unique_lock<std::mutex> g(lock);
+    if (!cv.wait_for(g, std::chrono::milliseconds(ms),
+            [&] { return !requests.empty(); })) {
+      return nullptr;
+    }
+    GHSRV_Request * r = requests.front();
+    requests.pop_front();
+    return r;
+  }
+};
+
+// A server on one thread of its own, listening on 127.0.0.1. The handler
+// is @p on_request when set, and otherwise puts each request in the inbox.
+struct Server {
+  GHSRV_ServerConfig config;
+  GHSRV_Server * server = nullptr;
+  GNIO_Listener * listener = nullptr;
+  uint16_t port = 0;
+  Inbox inbox;
+  std::function<void(GHSRV_Request *)> on_request;
+  bool stopped = false;
+
+  Server() {
+    ghsrv_server_config_default(&config);
+    config.handler = [](GHSRV_Request * r, void * u) {
+      Server * self = static_cast<Server *>(u);
+      if (self->on_request) {
+        self->on_request(r);
+      } else {
+        self->inbox.Put(r);
+      }
+    };
+    config.handler_user = this;
+  }
+
+  // Makes it, runs it and listens; @p listener_config may be NULL.
+  void Start(const GNIO_ListenerConfig * listener_config = nullptr) {
+    ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
+    ASSERT_EQ(ghsrv_server_run_threads(server, 1), GHSRV_OK);
+    GCU_Socket_Address a;
+    ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
+        GCU_SOCKET_OK);
+    ASSERT_EQ(ghsrv_server_listen(server, &a, listener_config, &listener),
+        GHSRV_OK);
+    GCU_Socket_Address bound;
+    ASSERT_EQ(gnio_listener_address(listener, &bound), GNIO_OK);
+    port = bound.port;
+  }
+
+  GHSRV_ServerStats Stats() {
+    GHSRV_ServerStats st;
+    std::memset(&st, 0, sizeof st);
+    EXPECT_EQ(ghsrv_server_stats(server, &st), GHSRV_OK);
+    return st;
+  }
+
+  // Stops (once) and waits for the server's thread.
+  void StopAndJoin(uint64_t drain_ms = 0) {
+    if (!stopped) {
+      EXPECT_EQ(ghsrv_server_stop(server, drain_ms), GHSRV_OK);
+      EXPECT_EQ(ghsrv_server_join(server), GHSRV_OK);
+      stopped = true;
+    }
+  }
+
+  ~Server() {
+    if (server == nullptr) {
+      return;
+    }
+    StopAndJoin();
+    std::deque<GHSRV_Request *> left;
+    {
+      std::lock_guard<std::mutex> g(inbox.lock);
+      left.swap(inbox.requests);
+    }
+    for (GHSRV_Request * r : left) {
+      ghsrv_request_release(r);
+    }
+    size_t outstanding = 0;
+    EXPECT_EQ(ghsrv_server_destroy(server, &outstanding), GHSRV_OK)
+        << outstanding << " still held";
+  }
+};
+
+} // namespace loopback
+
+#endif // GHSRV_TESTS_LOOPBACK_H

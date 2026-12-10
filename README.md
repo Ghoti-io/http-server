@@ -13,15 +13,15 @@ suite](https://github.com/Ghoti-io/suite).
 
 ## Status
 
-**The HTTP/1.1 engine and the request object, with no listener yet.** The
-HTTP/1.1 server engine is built: it reads requests and writes responses by RFC
-9112 and RFC 9110, with its timeouts, its limits, pipelining in order, the
-staged close and a drain. The request object carries a request's head and
-content to an application and its response back, from the connection's thread
-or any other. Nothing listens on a port yet, so nothing under *Scope* serves a
-request over a network: the engine is driven with bytes, and the connection
-layer between it and the request object is internal until the listeners are
-built. No interface is stable until the suite's first release.
+**HTTP/1.1 over plain TCP.** A server listens through `net`, serves HTTP/1.1
+by RFC 9112 and RFC 9110 on each connection it accepts (its timeouts, its
+limits, pipelining in order, the staged close), hands each request to the
+application's handler, and stops by draining to a deadline. The request object
+carries a request's head and content to the application and its response back,
+from the connection's thread or any other, and everything a connection or a
+request holds is charged to one memory budget. TLS, HTTP/2 and WebSocket,
+under *Scope*, are not built yet. No interface is stable until the suite's
+first release.
 
 ## Scope
 
@@ -78,15 +78,15 @@ pool, no TLS) until `http-client` exists; it then takes the fetcher from there.
 
 ## Dependencies
 
-It depends on `cutil`, for the allocator, the atomics and the event loop, and
-on `http`, whose HTTP/1.1 parser reads requests. A library is declared as a
+It depends on `cutil`, for the allocator, the atomics and the event loop, on
+`http`, whose HTTP/1.1 parser reads requests, and on `net`, for listening,
+connections, deadlines and the memory budget. A library is declared as a
 dependency only once code here calls into it, so each of these is added by the
 commit that first does:
 
 - [certificate](https://github.com/Ghoti-io/certificate), for matching a client
   certificate's names and finding its OCSP responder.
 - `tls`, for TLS configuration, client certificates and early data.
-- `net`, for listening, connections, deadlines and the memory budget.
 
 pkg-config is the only way the library finds another; a dependency it cannot
 find is a hard error naming the fix.
@@ -142,7 +142,17 @@ int main(void) {
   completion on the loop the caller names. Once a request is canceled, every
   call that acts on it reports `GHSRV_ERR_CANCELLED`; retain and release are
   exempt and work the same. A request released with no response is answered
-  500, or cut off if its response had begun.
+  500, or cut off if its response had begun. Its connection's facts:
+  `ghsrv_request_protocol`, `ghsrv_request_scheme`,
+  `ghsrv_request_peer_address` (the PROXY header's client, on a listener
+  that takes one) and `ghsrv_request_local_address`.
+- `server.h`: `GHSRV_Server`, a `net` server whose listeners speak HTTP/1.1
+  (`ghsrv_server_create`, `_listen`, `_adopt_listener`), run on loops the
+  application attaches or on threads of its own (`_attach_loop`,
+  `_run_threads`, `_join`); `ghsrv_server_stop`, which drains to a deadline
+  and is never refused; `ghsrv_server_destroy`, refused, with a count, while
+  anything is held, a request the application still holds included; and
+  `ghsrv_server_stats`.
 - `http-server.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in
