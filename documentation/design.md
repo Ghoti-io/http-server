@@ -155,9 +155,10 @@ build.
   and one deadline, the application's calls, the events and what they carry,
   and every check the protocols share (*The engines* below). No protocol is
   built yet.
-- The shared message layer, internal to the library: every rule's entry point
-  declared, each returning `GHSRV_ERR_UNSUPPORTED` until built
-  (*The shared message layer* below).
+- The shared message layer, internal to the library: `Expect`, the content
+  rule, the fields the library owns, `Date`, the content-length count, and the
+  HTTP/1.1 server's refusal and timeout outcomes (*The shared message layer*
+  below).
 - `GHSRV_Request` with `ghsrv_request_retain` and `ghsrv_request_release`, and
   the ownership model they belong to (*The request object* below). No request
   is created yet.
@@ -459,13 +460,40 @@ Each rule takes the role, because the same rule binds the server sending a
 response and the client reading one.
 
 The layer is internal: it is the engines' shared code, not a promise to an
-application, which sees its effects through the engines. Every entry point is
-declared with what it decides. The content-length count is built, because it
-needs nothing from either engine, and is tested for each content rule; the
-date refuses a time outside its range. Every other entry returns
-`GHSRV_ERR_UNSUPPORTED` and writes nothing until the engine that first needs it
-is built, and a unit test calls each, in both roles and versions and for every
-refusal cause, `Expect` point and timeout, and requires exactly that.
+application, which sees its effects through the engines. Every rule that does
+not depend on the version is built for both versions and both roles: `Expect`,
+the content rule, the fields the library owns, the date and the content-length
+count. The two outcome tables, a refusal's and a timeout's, are built for the
+HTTP/1.1 server, whose engine exists; for HTTP/2 and for the client role they
+return `GHSRV_ERR_UNSUPPORTED` and write nothing until the engine that first
+needs them is built, which a unit test requires for every cause and timeout.
+
+How each rule reads its RFC, where the text leaves a choice:
+
+- **`Expect`** is a list (RFC 9110 section 5.6.1): every member of every
+  `Expect` line counts, empty members are skipped, case is ignored. A member
+  other than `100-continue` is answered 417, the MAY of section 10.1.1 taken.
+  An HTTP/1.0 request's expectations are all ignored: the MUST covers
+  `100-continue`, and the HTTP/1.1 rules for any other do not bind an HTTP/1.0
+  client. No 100 is sent once any of the content has arrived (the server MAY
+  omit it, and a client that is sending is not waiting) or after the response
+  has started. A final response sent with no 100 to an HTTP/1.1 request that is
+  not yet complete closes the connection after it; a complete request needs no
+  close, since its next bytes are the next request.
+- **The fields the library owns** are refused, not rewritten: `Content-Length`
+  and `Transfer-Encoding` (the library frames every message, so a handler's
+  value could only disagree with the real length), `Connection`, `Keep-Alive`,
+  `Proxy-Connection` and `Upgrade` (persistence and upgrades are the
+  library's), `TE` in HTTP/2 (RFC 9113 section 8.2.2), `Date` from a server and
+  `Host` from a client. Every
+  name must be a token and every value free of control characters other than a
+  tab, so nothing an application passes can end a line and split the head.
+- **The date** is written for any second in years 1 to 9999 by the civil-date
+  computation of the proleptic Gregorian calendar.
+- **A refusal in HTTP/1.1** always ends the connection, because the parser never
+  resynchronizes (RFC 9112 section 11.2): before the response head, the cause's
+  status with `Connection: close`; after it, a close that leaves the response
+  incomplete.
 
 ## The request object
 
@@ -528,6 +556,24 @@ threads at once, and at the top of the count). No call creates a request yet:
 the connection code will, and the tests do through an internal constructor.
 The calls that act on a request, and the server whose destruction the
 references hold, are declared when they are built.
+
+## Plants
+
+The tests are a gate only once they have been seen to fail. `make
+check-defects` (one of `make test`'s gates, `tools/check-defects.sh`) copies
+the tree, builds the unpatched copy (which must pass), then plants each listed
+defect by an exact textual edit, one at a time, and requires that the test
+written for it fails, naming that test. An edit whose anchor no longer matches
+exactly once is an error of its own, never a pass. The list, by the rule each
+plant breaks:
+
+- **`Expect`**: a 100 after content has arrived; a 100 to HTTP/1.0; no close
+  after a final response sent without a 100.
+- **Content and framing**: a 204 given content (and so a `Content-Length`); a
+  2xx to CONNECT given content (and so `Transfer-Encoding`); a handler's
+  `Content-Length` let through.
+- **Refusal statuses**: 414, 501 (method), 431, 413, 505, the chunk-line 400,
+  the trailer section's 431, and out-of-memory's 503, each mapped wrong.
 
 ## Conventions the code will follow
 

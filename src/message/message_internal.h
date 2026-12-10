@@ -30,10 +30,12 @@
  * a response and a client reading one: the role says which side of it the
  * caller is on.
  *
- * Every entry point is declared here with what it decides. The content-length
- * count is built, and the date checks the range of its input; every other
- * entry returns ::GHSRV_ERR_UNSUPPORTED and writes none of its outputs until
- * the engine that first needs it is built.
+ * Every entry point is declared here with what it decides, and every rule
+ * that does not depend on the version is built for both. The two outcome
+ * tables (a refusal's and a timeout's) are built for the HTTP/1.1 server,
+ * whose engine exists; for HTTP/2, and for the client role, they return
+ * ::GHSRV_ERR_UNSUPPORTED and write nothing until the engine that first needs
+ * them is built.
  *
  * References: RFC 9110 sections 5.6.7 (dates), 6.4.1 and 6.6.1 (content and
  * `Date`), 8.6 (`Content-Length`), 10.1.1 (`Expect`), 15 (status codes);
@@ -223,8 +225,15 @@ typedef struct GHSRV_ExchangeState {
    * no processing happened, so the client may retry).
    */
   int dispatched;
-  /** A 100 (Continue) was sent for the request's `Expect: 100-continue`. */
+  /**
+   * A 100 (Continue) was sent for the request's `Expect: 100-continue` (at a
+   * client: one was received).
+   */
   int continue_sent;
+  /** Some of the request's content has arrived (server) or been sent (client). */
+  int content_received;
+  /** The request is complete, its content included. */
+  int content_complete;
   int response_started;    ///< The response head has been sent.
   int any_stream_progress; ///< HTTP/2: some stream of the connection made progress.
   unsigned urls_left;      ///< Revocation: URLs not yet tried.
@@ -235,9 +244,15 @@ typedef struct GHSRV_ExchangeState {
  *        9110, section 10.1.1).
  *
  * Asked at each point in turn: at the head (417 for an expectation that
- * cannot be met), when the content is wanted (100 if none was sent), and
- * before a final response (::GHSRV_EXPECT_CLOSE_AFTER when 100-continue was
- * expected and no 100 sent, HTTP/1.1 only).
+ * cannot be met), when the content is wanted (100 if none was sent and none
+ * of the content has arrived: RFC 9110 lets a server omit the 100 once it
+ * has content, and a client that has started sending is not waiting for
+ * one), and before a final response (::GHSRV_EXPECT_CLOSE_AFTER when
+ * 100-continue was expected, no 100 was sent and the request is not
+ * complete; HTTP/1.1 only). The field is a list (RFC 9110 section 5.6.1):
+ * every member of every `Expect` line counts, empty members are skipped, and
+ * the comparison ignores ASCII case. Any `Expect` in an HTTP/1.0 request is
+ * ignored.
  *
  * @param role Which side of the request the caller is: the server receiving
  *        it or the client sending it.
@@ -245,7 +260,8 @@ typedef struct GHSRV_ExchangeState {
  * @param at Where the exchange is.
  * @param state The exchange; GHSRV_ExchangeState::continue_sent is read.
  * @param[out] out_action What to do.
- * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument or a role or
+ *         point outside its enum.
  */
 GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
     const GHSRV_MessageInfo * request, GHSRV_ExpectPoint at,
@@ -259,21 +275,31 @@ GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
  *        or the client reading it.
  * @param response The response, with the method it answers.
  * @param[out] out_rule The rule.
- * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, a role outside
+ *         its enum, or a status outside 100 to 599.
  */
 GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
     const GHSRV_MessageInfo * response, GHSRV_ContentRule * out_rule);
 
 /**
- * @brief Check that the fields an application gave leave the framing to the
- *        library: `Content-Length`, `Transfer-Encoding` and, in HTTP/2, the
- *        connection-specific fields are the library's to write, and `Date`
- *        is written by the library.
+ * @brief Check that the fields an application gave leave the framing and the
+ *        connection to the library, and could not split a message.
+ *
+ * The library writes `Content-Length` and `Transfer-Encoding` (RFC 9110
+ * section 8.6, RFC 9112 section 6), decides the connection's persistence
+ * (`Connection`, and the obsolete `Keep-Alive` and `Proxy-Connection`, RFC
+ * 9110 section 7.6.1), performs any upgrade itself (`Upgrade`), and in
+ * HTTP/2 refuses `TE` too (RFC 9113 section 8.2.2). A server writes `Date`;
+ * a client writes `Host` from the authority. Every name must be a token and
+ * every value free of control characters other than a tab (RFC 9110 sections
+ * 5.1 and 5.5), so no field can carry a line break that would end the head
+ * early. Names compare ignoring ASCII case.
  *
  * @param role The side sending the message.
  * @param message The message as the application gave it.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a field the library owns;
- *         ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, a role outside
+ *         its enum, a field the library owns, or a name or value that is not
+ *         allowed.
  */
 GHSRV_Result ghsrv_message_check_fields(
     GHSRV_Role role, const GHSRV_MessageInfo * message);
@@ -293,8 +319,7 @@ GHSRV_Result ghsrv_message_check_fields(
  * @param unix_seconds The time, in seconds since 1970-01-01T00:00:00Z.
  * @param[out] out_date ::GHSRV_DATE_LENGTH characters and a NUL.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL @p out_date or a time
- *         outside ::GHSRV_DATE_MIN to ::GHSRV_DATE_MAX;
- *         ::GHSRV_ERR_UNSUPPORTED while not built.
+ *         outside ::GHSRV_DATE_MIN to ::GHSRV_DATE_MAX.
  */
 GHSRV_Result ghsrv_message_date(
     int64_t unix_seconds, char out_date[GHSRV_DATE_LENGTH + 1]);
@@ -347,7 +372,9 @@ GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
  *        status can be sent; a dispatched HTTP/2 stream is never refused
  *        with `REFUSED_STREAM`).
  * @param[out] out_outcome What to do.
- * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument or an enum
+ *         outside its range; ::GHSRV_ERR_UNSUPPORTED for HTTP/2 or the client
+ *         role, whose tables are built with their engines.
  */
 GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
     GHSRV_EngineKind kind, GHSRV_RefusalCause cause,
@@ -361,7 +388,10 @@ GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
  * @param which The timeout.
  * @param state Where the exchange is.
  * @param[out] out_outcome What to do.
- * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, an enum
+ *         outside its range, or an HTTP/2 timeout asked of HTTP/1.1;
+ *         ::GHSRV_ERR_UNSUPPORTED for HTTP/2 or the client role, whose tables
+ *         are built with their engines.
  */
 GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
     GHSRV_EngineKind kind, GHSRV_TimeoutKind which,

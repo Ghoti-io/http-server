@@ -23,6 +23,9 @@ DEPS := cutil
 EDGES_ALLOWED := cutil
 
 BUILD ?= release
+# The build as given (release or debug), before the platform is prefixed to it
+# below; check-defects passes it to its nested makes.
+BUILD_TYPE := $(BUILD)
 MAJOR_VERSION := 0
 MINOR_VERSION := 0.0
 VERSION_MINOR_ONLY := $(word 1,$(subst ., ,$(MINOR_VERSION)))
@@ -229,7 +232,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-specs needs a copy of the pinned texts (GHSRV_SPECS_FROM) and says it
 # was skipped when there is none, so it can sit here without the network.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build \
-	check-specs fuzz-replay
+	check-specs fuzz-replay check-defects
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -345,7 +348,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs check-defects
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -407,6 +410,17 @@ check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a
 check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside EDGES_ALLOWED
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --includes .
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --links $(APP_DIR)
+
+# The tests are a gate only if they are seen to fail. tools/check-defects.sh
+# copies the tree, plants each defect it lists, and requires that the test
+# written for it fails (and that the unpatched copy passes). It builds its
+# copies itself, so it works on a tree nobody has built. The nested makes get
+# this make's own -j (none given means 1), so that the gate never runs more
+# jobs than its caller asked for, and the same BUILD.
+check-defects: ## Fail unless the tests catch each planted defect
+	@GHOTI_CHECK_JOBS=$(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1) \
+		tools/check-defects.sh "$(MAKE)" "$(BUILD_DIR)" "$(EXE_EXTENSION)" \
+		BUILD=$(BUILD_TYPE) $(if $(PREFIX),PREFIX=$(PREFIX))
 
 # Every fuzz harness, built with the ordinary compiler and flags and no
 # libFuzzer, fed each file of its own corpus once. A harness aborts when an
