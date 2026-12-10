@@ -75,6 +75,40 @@ acting as a proxy (a plain CONNECT goes to a tunnel hook the application
 registers, or is answered 501). Routing, cookies, content codings and static
 files are the application's. HTTP/3 is planned once a QUIC library exists.
 
+## Standards
+
+The texts this design cites, each pinned by SHA-256 in
+`tools/specs/SHA256SUMS` with its URL in `tools/specs/SOURCES`.
+`tools/specs/fetch.sh` puts them in `.specs/` (untracked) and fails on any byte
+that differs from the pin, so a clause cited here is read in the text it was
+cited from.
+
+| Text | What it decides here |
+| --- | --- |
+| RFC 9110 | HTTP semantics: the rules every version shares (`100-continue`, content after HEAD, 1xx, 204 and 304, the framing fields, `Date`, `Upgrade`, 421) |
+| RFC 9111 | HTTP caching, which RFC 9110's rules for 304 refer to; the server itself caches nothing |
+| RFC 9112 | HTTP/1.1 message syntax and connection management (persistence, pipelining, the staged close) |
+| RFC 9113 | HTTP/2, including the cleartext start by prior knowledge, the TLS requirements and the abuse limits |
+| RFC 7540 | the earlier HTTP/2 text, whose section numbers HTTP/2 conformance suites still use |
+| RFC 7541 | HPACK, whose table and header-list sizes the server advertises |
+| RFC 9218 | extensible priorities, read for the scheduler's per-stream weight |
+| RFC 6455 | WebSocket, including the `Origin` check and the close order |
+| RFC 8441 | WebSocket over HTTP/2 (extended CONNECT) |
+| RFC 7301 | ALPN, which selects HTTP/2 or HTTP/1.1 over TLS |
+| RFC 8470 | early data in HTTP, `Early-Data` and 425 |
+| RFC 8740 | HTTP/2 with TLS 1.3: post-handshake authentication is not used under HTTP/2 |
+| RFC 8737 | the TLS-ALPN-01 challenge, the use the raw-connection hook leaves room for |
+| RFC 9325 | recommendations for TLS, among them HSTS support and ticket-key handling |
+| RFC 6585 | 429 and 431 |
+| RFC 7239 | `Forwarded`, believed only from configured proxies |
+| RFC 6797 | HSTS, sent only over TLS |
+| RFC 3986 | URI syntax: the authority a request names, normalized before it is checked |
+| RFC 9525 | service identity: matching an authority to the names a certificate carries |
+| RFC 9651 | structured fields, the syntax of the `priority` field |
+| RFC 6960, RFC 5019 | OCSP and its lightweight HTTP profile, for the revocation fetcher |
+| NIST SP 800-52r2 | TLS configuration guidance: client-certificate revocation checking, early data |
+| CVE-2019-9511 to CVE-2019-9518, CVE-2023-44487, CVE-2025-8671 | the HTTP/2 resource-exhaustion patterns, each answered by a limit and a test |
+
 ## Dependencies
 
 It depends on `cutil` today, for the allocator. A library is declared as a

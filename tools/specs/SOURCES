@@ -1,0 +1,35 @@
+# Where each text in SHA256SUMS comes from: its path under .specs/, a tab,
+# and the URL fetched.
+rfc/rfc3986.txt	https://www.rfc-editor.org/rfc/rfc3986.txt
+rfc/rfc5019.txt	https://www.rfc-editor.org/rfc/rfc5019.txt
+rfc/rfc6455.txt	https://www.rfc-editor.org/rfc/rfc6455.txt
+rfc/rfc6585.txt	https://www.rfc-editor.org/rfc/rfc6585.txt
+rfc/rfc6797.txt	https://www.rfc-editor.org/rfc/rfc6797.txt
+rfc/rfc6960.txt	https://www.rfc-editor.org/rfc/rfc6960.txt
+rfc/rfc7239.txt	https://www.rfc-editor.org/rfc/rfc7239.txt
+rfc/rfc7301.txt	https://www.rfc-editor.org/rfc/rfc7301.txt
+rfc/rfc7540.txt	https://www.rfc-editor.org/rfc/rfc7540.txt
+rfc/rfc7541.txt	https://www.rfc-editor.org/rfc/rfc7541.txt
+rfc/rfc8441.txt	https://www.rfc-editor.org/rfc/rfc8441.txt
+rfc/rfc8470.txt	https://www.rfc-editor.org/rfc/rfc8470.txt
+rfc/rfc8737.txt	https://www.rfc-editor.org/rfc/rfc8737.txt
+rfc/rfc8740.txt	https://www.rfc-editor.org/rfc/rfc8740.txt
+rfc/rfc9110.txt	https://www.rfc-editor.org/rfc/rfc9110.txt
+rfc/rfc9111.txt	https://www.rfc-editor.org/rfc/rfc9111.txt
+rfc/rfc9112.txt	https://www.rfc-editor.org/rfc/rfc9112.txt
+rfc/rfc9113.txt	https://www.rfc-editor.org/rfc/rfc9113.txt
+rfc/rfc9218.txt	https://www.rfc-editor.org/rfc/rfc9218.txt
+rfc/rfc9325.txt	https://www.rfc-editor.org/rfc/rfc9325.txt
+rfc/rfc9525.txt	https://www.rfc-editor.org/rfc/rfc9525.txt
+rfc/rfc9651.txt	https://www.rfc-editor.org/rfc/rfc9651.txt
+other/sp800-52r2.pdf	https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-52r2.pdf
+cve/CVE-2019-9511.json	https://cveawg.mitre.org/api/cve/CVE-2019-9511
+cve/CVE-2019-9512.json	https://cveawg.mitre.org/api/cve/CVE-2019-9512
+cve/CVE-2019-9513.json	https://cveawg.mitre.org/api/cve/CVE-2019-9513
+cve/CVE-2019-9514.json	https://cveawg.mitre.org/api/cve/CVE-2019-9514
+cve/CVE-2019-9515.json	https://cveawg.mitre.org/api/cve/CVE-2019-9515
+cve/CVE-2019-9516.json	https://cveawg.mitre.org/api/cve/CVE-2019-9516
+cve/CVE-2019-9517.json	https://cveawg.mitre.org/api/cve/CVE-2019-9517
+cve/CVE-2019-9518.json	https://cveawg.mitre.org/api/cve/CVE-2019-9518
+cve/CVE-2023-44487.json	https://cveawg.mitre.org/api/cve/CVE-2023-44487
+cve/CVE-2025-8671.json	https://cveawg.mitre.org/api/cve/CVE-2025-8671

@@ -12,3 +12,6 @@ docs
 # Python
 **/__pycache__
 *.pyc
+
+# Pinned specification texts (tools/specs/fetch.sh); only the pins are tracked
+.specs
