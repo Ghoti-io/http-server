@@ -21,8 +21,10 @@
 #include "../../examples/echo.h"
 
 #include <chrono>
+#include <cstdio>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -162,54 +164,255 @@ TEST_F(Budget, AnUploadUnderWayFinishesWhilePressed) {
       GNIO_OK);
 }
 
-// Every allocation of one connection's life refused in turn, through the
-// allocator the server's budget forwards to: `net`'s buffers, the accept,
-// the driver, the session, the request and the handler's calls. Whatever was
-// refused, no response is 500, a 503 says close, the server is destroyed
-// (nothing is left held), and every allocation is freed. The sweep runs
-// until a refusal is never reached, so it covers the whole exchange.
-TEST_F(Budget, EveryAllocationOfAConnectionRefusedInTurn) {
-  bool complete = false;
-  int busy = 0;
-  long n = 0;
-  for (; n < 400 && !complete; n++) {
-    counting_allocator::Counting counting;
-    {
-      loopback::Server one;
-      EchoConfig e{};
-      one.config.allocator = &counting.allocator;
-      one.config.handler = echo_handler;
-      one.config.handler_user = &e;
-      one.Start();
-      counting.fail_at = static_cast<long>(counting.allocations.load()) + n;
-      Client c;
-      // A connection `net` refuses for want of memory is reset, which can
-      // reach the client before its connect returns.
-      if (c.Connect(one.port)) {
-        (void)c.Send("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi");
-        (void)c.ReadUntil([](const std::string & s) {
-          return loopback::HasResponses(s, 1);
-        }, 5000);
-      }
-      EXPECT_EQ(c.got.find(" 500 "), std::string::npos)
-          << "refusing allocation " << n << ":\n" << c.got;
-      if (c.got.find(" 503 ") != std::string::npos) {
-        busy++;
-        EXPECT_NE(c.got.find("Connection: close\r\n"), std::string::npos) << n;
-      }
-      complete = counting.fail_at.load() >= 0;
-      if (complete) {
-        EXPECT_EQ(c.got.substr(0, 13), "HTTP/1.1 200 ") << "nothing refused";
-      }
-      counting.fail_at = -1;
-      c.Close();
-      // The server's destructor stops it and requires the destroy to succeed.
+// A response that is whole: one that declares its length, read to its
+// end, or a chunked one, read to its last chunk.
+bool ResponseDone(const std::string & s) {
+  size_t head_end = s.find("\r\n\r\n");
+  if (head_end == std::string::npos) {
+    return false;
+  }
+  if (s.find("Transfer-Encoding: chunked\r\n") < head_end) {
+    return s.find("\r\n0\r\n", head_end) != std::string::npos &&
+        s.size() >= 4 && s.compare(s.size() - 4, 4, "\r\n\r\n") == 0;
+  }
+  return loopback::HasResponses(s, 1);
+}
+
+// One shape of exchange for the loopback sweep: the bytes sent before and
+// after an optional stop, and the drain that stop is given.
+struct Shape {
+  const char * name;
+  std::string first;
+  std::string rest;
+  bool stop_between = false;
+};
+
+std::vector<Shape> Shapes() {
+  std::string fields = "GET /" + std::string(4000, 'p') + " HTTP/1.1\r\nHost: x\r\n";
+  for (int i = 0; i < 60; i++) {
+    fields += "X-Field-" + std::to_string(i) + ": " + std::string(40, 'v') + "\r\n";
+  }
+  fields += "\r\n";
+  std::string big(40000, 'b');
+  return {
+      {"upload", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi", ""},
+      {"chunked content with trailers",
+          "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+          "5\r\nhello\r\n3\r\nabc\r\n0\r\nX-Sum: 8\r\n\r\n",
+          ""},
+      {"content that grows the buffers",
+          "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+              std::to_string(big.size()) + "\r\n\r\n" + big,
+          ""},
+      {"a long target and many fields", fields, ""},
+      {"Expect: 100-continue",
+          "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
+          "Expect: 100-continue\r\n\r\n",
+          "hi"},
+      {"HEAD", "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n", ""},
+      {"a stop with a drain in the middle of an upload",
+          "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nab", "cd",
+          true},
+  };
+}
+
+// How one arm of a sweep ended.
+struct Tally {
+  int refused_connect = 0; // reset before connect returned; the server saw it
+  int answered = 0;        // a whole response
+  int closed = 0;          // closed or reset with no whole response
+  int answered_503 = 0;
+};
+
+// Runs one arm: connects, sends the shape, and requires that the arm ends
+// in a connect the server saw and ended, a whole response, or a close; a
+// connection left open and silent is a failure.
+//
+// A connect can fail at the client because the reset that ends the
+// connection arrives before connect returns. That happens when `net`
+// refuses the connection for memory or pressure (counted in
+// `refused_memory` or `refused_pressure`), and also when `net` accepts it
+// and the connection is then ended at once because nothing more could be
+// allocated for it (counted in `accepted`, and then no longer open). Either
+// way the server saw the connection and ended it.
+void Arm(loopback::Server & one, const Shape & shape, long n, Tally & tally,
+    bool * silent) {
+  Client c;
+  *silent = false;
+  if (!c.Connect(one.port)) {
+    GHSRV_ServerStats st = one.Stats();
+    for (int i = 0; i < 1000 && st.net.connections != 0; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      st = one.Stats();
     }
-    EXPECT_EQ(counting.allocations.load(), counting.frees.load())
-        << "refusing allocation " << n;
+    EXPECT_GE(st.net.refused_memory + st.net.refused_pressure +
+                  st.net.accepted,
+        1u)
+        << "[check: sweep-refused-connect-counted] refusing allocation " << n
+        << ": the connect failed and net saw no connection";
+    EXPECT_EQ(st.net.connections, 0u)
+        << "refusing allocation " << n
+        << ": the connect failed but the connection is still open";
+    tally.refused_connect++;
+    return;
+  }
+  (void)c.Send(shape.first);
+  if (shape.stop_between) {
+    // Stopped once the connection is running and its head has had time to
+    // be read, so that the stop finds an exchange under way; a stop before
+    // the accept would refuse the connection instead. An arm whose
+    // refusal ended the connection first is let be.
+    for (int i = 0; i < 500 && one.Stats().connections == 0 && !c.closed;
+         i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(ghsrv_server_stop(one.server, 5000), GHSRV_OK);
+  }
+  if (!shape.rest.empty()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    (void)c.Send(shape.rest);
+  }
+  bool done = c.ReadUntil(ResponseDone, 5000);
+  if (!done && !c.closed && !c.reset) {
+    // Neither whole nor ended yet: it must end soon after.
+    (void)c.ReadToEnd(2000);
+  }
+  EXPECT_FALSE(c.got.find(" 500 ") != std::string::npos)
+      << "refusing allocation " << n << ":\n" << c.got;
+  if (c.got.find(" 503 ") != std::string::npos) {
+    tally.answered_503++;
+    EXPECT_NE(c.got.find("Connection: close\r\n"), std::string::npos) << n;
+  }
+  if (ResponseDone(c.got)) {
+    tally.answered++;
+  } else if (c.closed || c.reset) {
+    tally.closed++;
+  } else {
+    *silent = true;
+  }
+  c.Close();
+}
+
+// Every allocation of one connection's life refused in turn, for each shape
+// of exchange, through the allocator the server's budget forwards to:
+// `net`'s buffers, the accept, the driver, the session, the request and the
+// handler's calls. Each arm ends in a connect reset before it returned by a
+// server that saw it, a whole response, or a close; no response is 500, a
+// 503 says close, the server is destroyed (nothing is left held), and every
+// allocation is freed. Each shape's sweep runs until a refusal is never
+// reached, so it covers the whole exchange. The sweep stops at the first
+// arm left silent: that arm is the failure, and each further one would
+// wait out its own bound.
+TEST_F(Budget, EveryAllocationOfAConnectionRefusedInTurn) {
+  for (const Shape & shape : Shapes()) {
+    SCOPED_TRACE(shape.name);
+    bool complete = false;
+    bool left_silent = false;
+    Tally tally;
+    long n = 0;
+    for (; n < 1000 && !complete && !left_silent; n++) {
+      counting_allocator::Counting counting;
+      {
+        loopback::Server one;
+        EchoConfig e{};
+        one.config.allocator = &counting.allocator;
+        one.config.handler = echo_handler;
+        one.config.handler_user = &e;
+        one.Start();
+        counting.fail_at = static_cast<long>(counting.allocations.load()) + n;
+        bool silent = false;
+        Arm(one, shape, n, tally, &silent);
+        EXPECT_FALSE(silent)
+            << "[check: sweep-arm-silent] refusing allocation " << n
+            << ": the connection was left open, with no response and no close";
+        left_silent = silent;
+        complete = counting.fail_at.load() >= 0;
+        counting.fail_at = -1;
+        // The server's destructor stops it and requires the destroy to
+        // succeed.
+      }
+      EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+          << "refusing allocation " << n;
+    }
+    if (left_silent) {
+      return;
+    }
+    EXPECT_TRUE(complete) << "stopped at " << n;
+    EXPECT_GE(tally.answered, 1);
+    fprintf(stderr,
+        "sweep %s: %ld arms; %d answered (%d with a 503), %d closed, "
+        "%d connects reset\n",
+        shape.name, n, tally.answered, tally.answered_503, tally.closed,
+        tally.refused_connect);
+  }
+}
+
+// Every allocation refused from the Nth on, for each N, as when memory has
+// run out: the same outcomes are required. Arm 0, every allocation from the
+// server's first after it is listening refused, is the one where nothing at
+// all can be allocated for the connection, not even its accept: `net` then
+// accepts it with no allocation and resets it, counting it in
+// `refused_memory` first. The client must see that reset (or a close)
+// within the bound, which is `net`'s accept back-off ceiling (1 s) away at
+// most, plus slack; a connection left waiting in the backlog is a failure.
+TEST_F(Budget, EveryAllocationRefusedFromOneOnward) {
+  const Shape shape = Shapes()[0];
+  constexpr long kResetBoundMs = 3000;
+  Tally tally;
+  long n = 0;
+  bool complete = false;
+  for (; n < 1000 && !complete; n++) {
+    counting_allocator::Counting counting;
+    loopback::Server one;
+    EchoConfig e{};
+    one.config.allocator = &counting.allocator;
+    one.config.handler = echo_handler;
+    one.config.handler_user = &e;
+    one.Start();
+    counting.sticky = true;
+    counting.fail_at = static_cast<long>(counting.allocations.load()) + n;
+    bool silent = false;
+    const int closed_before = tally.closed + tally.refused_connect;
+    const auto began = std::chrono::steady_clock::now();
+    Arm(one, shape, n, tally, &silent);
+    const long took = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - began).count());
+    EXPECT_FALSE(silent)
+        << "[check: sticky-sweep-arm-silent] refusing allocations from " << n
+        << " on: the connection was left open, with no response and no "
+           "close";
+    if (n == 0) {
+      const GHSRV_ServerStats st = one.Stats();
+      EXPECT_EQ(tally.closed + tally.refused_connect, closed_before + 1)
+          << "[check: sticky-oom-arm-zero-reset] with nothing allocatable the "
+             "connection was not reset or closed (silent " << silent << ")";
+      EXPECT_LT(took, kResetBoundMs)
+          << "[check: sticky-oom-reset-in-bound] the reset took " << took
+          << " ms";
+      EXPECT_GE(st.net.refused_memory, 1u)
+          << "[check: sticky-oom-reset-counted] net counted no refusal for "
+             "memory";
+      EXPECT_EQ(st.net.accepted, 0u);
+    }
+    if (silent) {
+      // That arm is the failure, and each further one would wait out its
+      // own bound.
+      counting.sticky = false;
+      counting.fail_at = -1;
+      return;
+    }
+    complete = counting.fail_at.load() >= 0 &&
+        static_cast<long>(counting.allocations.load()) < counting.fail_at.load();
+    counting.sticky = false;
+    counting.fail_at = -1;
   }
   EXPECT_TRUE(complete) << "stopped at " << n;
-  EXPECT_GE(busy, 1);
+  fprintf(stderr,
+      "sweep refused from one onward: %ld arms; %d answered (%d with a 503), "
+      "%d closed, %d connects reset\n",
+      n, tally.answered, tally.answered_503, tally.closed, tally.refused_connect);
 }
 
 } // namespace

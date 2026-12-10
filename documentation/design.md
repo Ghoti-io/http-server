@@ -1155,7 +1155,20 @@ behind it; and over loopback, through the allocator the server's budget
 forwards to, so that `net`'s own buffers and the accept are among them. Each
 requires that nothing leaks, that no refusal is answered 500, and that every
 503 says close; the second also that the server is then destroyed with
-nothing held.
+nothing held. Each runs over seven shapes of exchange (an upload, with a
+pipelined request behind it over the scripted connection; chunked content
+with trailers; content large enough to grow the buffers; a long target with
+sixty fields; `Expect: 100-continue`; a HEAD; and a stop that drains in the
+middle of an upload), and every arm must end in one of three outcomes: a
+whole response, a close or reset, or (over loopback) a connect reset before
+it returned, by a server that saw the connection (`net` refused it, or
+accepted it and ended it at once) and holds it no longer. An arm left open
+and silent fails. A third sweep refuses every allocation from the Nth on,
+for each N, as when memory has run out and stays out. Its first arm leaves
+nothing allocatable for the connection, not even its accept: `net` then
+accepts it without allocating, resets it and counts it in `refused_memory`,
+and the test requires that reset at the client within 3 s (`net`'s accept
+back-off is at most 1 s) and the count.
 
 ### Interoperability
 

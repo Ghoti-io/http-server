@@ -38,6 +38,9 @@ struct Counting {
   std::atomic<size_t> allocations{0};
   std::atomic<size_t> frees{0};
   std::atomic<long> fail_at{-1};
+  // With sticky set, the refusal at `fail_at` is not the only one: every
+  // allocation after it is refused too, as when memory has run out.
+  std::atomic<bool> sticky{false};
   // The bytes held now, freed blocks not counted.
   std::atomic<size_t> in_use{0};
 
@@ -94,8 +97,10 @@ struct Counting {
 
   bool Refuse() {
     long at = fail_at.load();
-    if (at >= 0 && static_cast<long>(allocations.load()) == at) {
-      fail_at = -1;
+    if (at >= 0 && static_cast<long>(allocations.load()) >= at) {
+      if (!sticky.load()) {
+        fail_at = -1;
+      }
       return true;
     }
     return false;

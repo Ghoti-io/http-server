@@ -14,6 +14,9 @@
 #include "script_rig.h"
 
 #include <atomic>
+#include <cstdio>
+#include <vector>
+#include <functional>
 #include <thread>
 
 namespace {
@@ -948,69 +951,154 @@ TEST(H1Socket, ACallQueuedAsTheLoopIsDestroyedIsStillReported) {
 
 // ---- Allocation failure --------------------------------------------------------
 
-// Every allocation the driver, its session and its requests make, refused in
-// turn, over a connection that sends an upload and a pipelined request
-// behind it and then closes its side: whatever was
-// refused, nothing leaks once the connection has ended, a refusal is never
-// answered 500, and a 503 says close. The sweep runs until a refusal is
-// never reached, so it covers every allocation of the exchange.
-TEST(H1Socket, EveryAllocationRefusedInTurnLeaksNothing) {
-  static const char kInput[] =
-      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nab"
-      "GET /2 HTTP/1.1\r\nHost: a\r\n\r\n";
-  bool complete = false;
-  int busy = 0;
-  int answered = 0;
-  int refused_calls = 0;
-  long n = 0;
-  for (; n < 400 && !complete; n++) {
-    counting_allocator::Counting counting;
-    {
-      Rig rig;
-      rig.allocator = &counting.allocator;
-      counting.fail_at = n;
-      rig.on_request = [&](GHSRV_Request * r) {
-        GHSRV_ResponseHead h = Sized(200, 2);
-        GHSRV_Result rr = ghsrv_request_respond(r, &h, 0, nullptr);
-        GHSRV_Result wr = GHSRV_OK;
-        if (rr == GHSRV_OK) {
-          wr = ghsrv_request_write(r, "ok", 2, 1, nullptr);
-        }
-        if (rr == GHSRV_ERR_OOM || wr == GHSRV_ERR_OOM) {
-          refused_calls++;
-        }
-        ghsrv_request_release(r);
-      };
-      rig.Start(true);
-      if (rig.d != nullptr) {
-        rig.Send(kInput);
-        ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
-        rig.Run();
-        rig.Advance(10000);
-        rig.Run();
-        std::string out = rig.Received();
-        EXPECT_FALSE(Has(out, " 500 ")) << "refusing allocation " << n << ":\n" << out;
-        if (Has(out, " 503 ")) {
-          busy++;
-          EXPECT_TRUE(Has(out, "Connection: close\r\n")) << n;
-        }
-        if (Count(out, "HTTP/1.1 200 ") == 2) {
-          answered++;
-        }
-        EXPECT_TRUE(rig.Ended()) << "refusing allocation " << n;
-      }
-      complete = counting.fail_at.load() >= 0;
-      counting.fail_at = -1;
-    }
-    EXPECT_EQ(counting.allocations.load(), counting.frees.load())
-        << "refusing allocation " << n;
+// One shape of exchange for the allocation sweeps: what the peer does, and
+// how many requests a run with nothing refused answers.
+struct Shape {
+  const char * name;
+  std::function<void(Rig &)> drive;
+  int answers;
+};
+
+std::string ManyFields() {
+  std::string s = "GET /" + std::string(4000, 'p') + " HTTP/1.1\r\nHost: a\r\n";
+  for (int i = 0; i < 60; i++) {
+    s += "X-Field-" + std::to_string(i) + ": " + std::string(40, 'v') + "\r\n";
   }
-  EXPECT_TRUE(complete) << "stopped at " << n;
-  EXPECT_GE(busy, 1);
-  EXPECT_GE(answered, 1);
-  // The handler's own calls were among those refused, and it gave up on
-  // them: answered 503, as above, never 500.
-  EXPECT_GE(refused_calls, 1);
+  return s + "\r\n";
+}
+
+std::vector<Shape> Shapes() {
+  return {
+      {"upload then a pipelined request",
+          [](Rig & rig) {
+            rig.Send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nab"
+                     "GET /2 HTTP/1.1\r\nHost: a\r\n\r\n");
+            ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+            rig.Run();
+          },
+          2},
+      {"chunked content with trailers",
+          [](Rig & rig) {
+            rig.Send("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked"
+                     "\r\n\r\n5\r\nhello\r\n3\r\nabc\r\n0\r\nX-Sum: 8\r\n\r\n");
+            ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+            rig.Run();
+          },
+          1},
+      {"content that grows the buffers",
+          [](Rig & rig) {
+            std::string body = Pattern(200000);
+            rig.Send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body);
+            ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+            rig.Run();
+          },
+          1},
+      {"a long target and many fields",
+          [](Rig & rig) {
+            rig.Send(ManyFields());
+            ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+            rig.Run();
+          },
+          1},
+      {"Expect: 100-continue",
+          [](Rig & rig) {
+            rig.Send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n"
+                     "Expect: 100-continue\r\n\r\n");
+            rig.Run();
+            rig.Send("ab");
+            ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+            rig.Run();
+          },
+          1},
+      {"HEAD",
+          [](Rig & rig) {
+            rig.Send("HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
+            ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+            rig.Run();
+          },
+          1},
+      {"a stop with a drain in the middle of an upload",
+          [](Rig & rig) {
+            rig.drain_at = kStart + 5000;
+            rig.Send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nab");
+            rig.Call([&rig] {
+              if (rig.d != nullptr) {
+                rig.wrapped.on_stop(rig.conn, rig.d);
+              }
+            });
+            rig.Send("cd");
+            ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+            rig.Run();
+          },
+          1},
+  };
+}
+
+// Every allocation the driver, its session and its requests make, refused in
+// turn, for each shape of exchange: whatever was refused, nothing leaks once
+// the connection has ended, the connection does end, a refusal is never
+// answered 500, and a 503 says close. A realloc counts as an allocation, so
+// growing a buffer is among those refused. Each shape's sweep runs until a
+// refusal is never reached, so it covers every allocation of that exchange.
+TEST(H1Socket, EveryAllocationRefusedInTurnLeaksNothing) {
+  for (const Shape & shape : Shapes()) {
+    SCOPED_TRACE(shape.name);
+    bool complete = false;
+    int busy = 0;
+    int answered = 0;
+    int refused_calls = 0;
+    long n = 0;
+    for (; n < 2000 && !complete; n++) {
+      counting_allocator::Counting counting;
+      {
+        Rig rig;
+        rig.allocator = &counting.allocator;
+        counting.fail_at = n;
+        int answers = 0;
+        rig.on_request = [&](GHSRV_Request * r) {
+          GHSRV_ResponseHead h = Sized(200, 2);
+          GHSRV_Result rr = ghsrv_request_respond(r, &h, 0, nullptr);
+          GHSRV_Result wr = GHSRV_OK;
+          if (rr == GHSRV_OK) {
+            wr = ghsrv_request_write(r, "ok", 2, 1, nullptr);
+          }
+          if (rr == GHSRV_ERR_OOM || wr == GHSRV_ERR_OOM) {
+            refused_calls++;
+          }
+          answers++;
+          ghsrv_request_release(r);
+        };
+        rig.Start(true);
+        if (rig.d != nullptr) {
+          shape.drive(rig);
+          rig.Advance(10000);
+          rig.Run();
+          std::string out = rig.Received();
+          EXPECT_FALSE(Has(out, " 500 "))
+              << "refusing allocation " << n << ":\n" << out;
+          if (Has(out, " 503 ")) {
+            busy++;
+            EXPECT_TRUE(Has(out, "Connection: close\r\n")) << n;
+          }
+          if (Count(out, "HTTP/1.1 200 ") == static_cast<size_t>(shape.answers)) {
+            answered++;
+          }
+          EXPECT_TRUE(rig.Ended()) << "refusing allocation " << n;
+        }
+        complete = counting.fail_at.load() >= 0;
+        counting.fail_at = -1;
+      }
+      EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+          << "refusing allocation " << n;
+    }
+    EXPECT_TRUE(complete) << "stopped at " << n;
+    EXPECT_GE(busy + refused_calls, 1);
+    EXPECT_GE(answered, 1) << "no run answered every request";
+    fprintf(stderr, "sweep %s: %ld allocations refused in turn, %d answered "
+                    "whole, %d with a 503, %d handler calls refused\n",
+        shape.name, n - 1, answered, busy, refused_calls);
+  }
 }
 
 } // namespace

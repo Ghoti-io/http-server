@@ -1481,6 +1481,14 @@ plant completion-lost-at-loop-destroy src/request/request.c testDriver \
   '  if (refused == GCU_LOOP_ERR_STATE && loop == call->request->loop &&' \
   '  if (refused == GCU_LOOP_ERR_STATE && 0 && loop == call->request->loop &&'
 
+# A connection whose session cannot be made for want of memory left open
+# and silent, with neither a response nor a close.
+plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
+  'Budget.EveryAllocationOfAConnectionRefusedInTurn @ sweep-arm-silent' \
+  '    (void)gone(d, gnio_conn_close(conn,
+                      r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));' \
+  '    (void)conn;'
+
 # ---- Budget pressure ----------------------------------------------------------
 
 # The pressure refusal answering 503 but keeping the connection: the
