@@ -120,21 +120,19 @@ the same copy with one byte changed and fails unless that is refused; without
 ## Dependencies
 
 It depends on `cutil` (the allocator, atomics, the event loop that carries
-calls between threads) and on `http`, whose HTTP/1.1 parser reads requests. A
-library is declared as a dependency only once code here calls into it, so each
-of these is added by the commit that first does:
+calls between threads), on `http`, whose HTTP/1.1 parser reads requests, and
+on `net`, for connections, their deadlines and, with the server, listening
+and the memory budget. A library is declared as a dependency only once code
+here calls into it, so each of these is added by the commit that first does:
 
 - [certificate](https://github.com/Ghoti-io/certificate), for matching a client
   certificate's names and finding its OCSP responder.
 - `tls`, for TLS configuration, client certificates and early data.
-- `net`, for listening, connections, deadlines and the memory budget.
 
-`net` is not a dependency yet, not even of the tests. The tests drive the
-HTTP/1.1 engine and the connection layer with bytes and a cutil event loop,
-which is everything those layers touch; `net`'s scripted transport is the
-natural harness once code here calls `net`, and arrives with that code as an
-ordinary dependency. A test-only dependency was not added in between, because
-it would be an edge that the declared list (`DEPS`, the pkg-config file, the
+The tests of the connection driver use `net`'s scripted transport, a peer
+that sends, reads and closes on command under a virtual clock, which is part
+of `net`'s own interface; no test-only dependency is declared, because each
+would be an edge that the declared list (`DEPS`, the pkg-config file, the
 suite's manifest) does not show and `check-edges`, which reads the library's
 own sources and binary, does not see.
 
@@ -173,6 +171,11 @@ build.
   its content and answer it from any thread (*The request object* below); and,
   internal to the library, the connection layer that makes requests from an
   engine's events and carries the calls into it.
+- The request's connection facts: `ghsrv_request_protocol`,
+  `ghsrv_request_scheme`, `ghsrv_request_peer_address` and
+  `ghsrv_request_local_address`.
+- Internal to the library, the connection driver, which serves the
+  connection layer over a `net` connection (*Serving on sockets* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
 - Unit tests of all of the above; two fuzz harnesses, `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, NULL settings, and
@@ -813,6 +816,78 @@ to, is built with them. Its tests drive it with bytes and a real event loop,
 calls made from another thread included, and refuse each allocation of a
 request's life in turn to require that nothing leaks.
 
+## Serving on sockets
+
+An HTTP/1.1 connection is served by a driver (`src/driver/`, internal): one
+per `net` connection, holding the connection layer's session for it. The
+driver is the connection's handler, and every one of the connection's
+callbacks is mapped to the session in one place:
+
+| Connection callback | What the driver does |
+|---|---|
+| open | makes the session; a session that cannot be made closes the connection (`GNIO_END_OOM` for want of memory) |
+| data | gives the bytes to the session, then flushes; bytes that cannot be kept close the connection, since a stream with bytes missing is unusable |
+| end of the peer's stream | tells the session, then flushes |
+| hang-up while reading is paused | nothing: a client may send several requests and close its side while it still reads every response (RFC 9112 section 9.3.2); the held bytes and then the end of the stream arrive when reading resumes |
+| room to write | flushes |
+| the connection's deadline | ticks the session, then flushes |
+| the write rule, on a staged close's tail | closes |
+| the server stopping | tells the session to shut down by the drain deadline, then flushes |
+| end | ends the session (a read the application has waiting is told the request was canceled, and every later call on it is refused as canceled), and frees the driver once no driver call is on the stack |
+
+**The flush.** After every callback, and whenever an application call made
+outside a callback changes what the session has to say, the driver flushes,
+in this order:
+
+1. The session's output, as far as the connection has room for it: each
+   write is sized by `gnio_conn_output_room` and the session gives up
+   exactly what the connection took. When there is no room, the
+   connection's room-to-write callback brings the next flush.
+2. Reading, paused or resumed as the session wants it. The session wants no
+   more input while a response is outstanding (RFC 9112 section 9.3.2), so a
+   pipelined request waits in the connection's holding buffer, which bounds
+   what a peer that sends without end can make this server keep.
+3. The connection's deadline, set to the session's next deadline every
+   time. The HTTP/1.1 timers are the engine's and only the engine decides
+   when one has fired; the connection's single deadline is the alarm that
+   calls the engine back. A deadline already passed when it is set fires at
+   the end of the connection call in hand, or, set from an application call
+   on the loop, at the loop's next turn, never inside the flush: the lag is
+   at most one turn of the loop.
+4. The close state.
+
+**The close states.** The engine says how the connection ends, and the
+driver carries it out:
+
+| Engine close state | Connection |
+|---|---|
+| open | nothing |
+| write-done (the response said close; the peer may still be sending) | once the session's output is all handed on, a staged close: the FIN once the connection's own buffer is written, then reading and discarding until the peer closes, within 2 s and 64 KiB (`linger_ms`, `linger_max_discard_bytes`; RFC 9112 section 9.6) |
+| closed (the peer closed its side, or the engine is done reading) | the same: the output first, then the staged close. Closing with the peer's bytes unread resets the connection (RFC 9293 section 3.6), and the reset can destroy the response before the peer reads it |
+| aborted (the response is cut off, or none can be sent) | closed at once and abortively, so the peer cannot take part of a response for all of it |
+
+The lingering close's end is the connection's: `GNIO_END_LINGER_TIMEOUT` at
+2 s and `GNIO_END_LINGER_LIMIT` past 64 KiB, the second a reset.
+
+**The tail of a staged close.** Once the session's output is all handed on,
+up to the connection's output bound may still be waiting in the connection
+when the close is staged, and from then on the session has nothing to time.
+The driver hands the session's write rule to the connection for that tail:
+the same grace, window, floor and stall (`write_rate_grace_ms`,
+`write_rate_window_ms`, `write_min_bytes_per_second`, `write_stall_ms`). A
+peer that half-closes its side and then reads nothing is ended by that rule,
+never kept for as long as it likes.
+
+**A session whose connection has closed** goes on ticking while it has
+output still to write: the write timers bound that output, and a timer runs
+only when the session is ticked.
+
+**Re-entry.** No connection callback is nested inside another, but an
+application call that the session acts on at once can end the connection
+inside a flush: the end is recorded, and the driver frees itself when the
+outermost driver call returns. A flush that a connection call re-enters runs
+again once, after the one in hand.
+
 ## Plants
 
 The tests are a gate only once they have been seen to fail. `make
@@ -880,7 +955,19 @@ plant breaks:
   be posted never made up for; content written from another thread not
   copied at the call; handed-over content whose call failed after it was
   accepted never released; a request released mid-response ended with its
-  last chunk; and the content buffer grown past the unread bound.
+  last chunk; the content buffer grown past the unread bound; and a session
+  that stops ticking once its connection has closed, so the output it still
+  has to write is never bounded.
+- **The connection driver**: reading on while a response is outstanding,
+  seen both as a pipelined request read early and as the holding read left
+  unbounded; a response that says close followed by an abortive close; a
+  closed connection's output dropped; an aborted response closed in order;
+  the deadline set once and never again; a deadline already passed ticked
+  inside the flush; the hang-up notice taken as the end of the connection;
+  more handed to the connection than it has room for; the session told all
+  its output was taken when the connection took part; the lingering close's
+  two bounds passed in each other's places; the session kept past the
+  connection's end; and a staged close's tail left without the write rule.
 
 ## Conventions the code will follow
 

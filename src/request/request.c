@@ -41,11 +41,17 @@
 
 static void request_free(GHSRV_Request * r) {
   const GHSRV_Allocator * a = r->allocator;
+  GCU_Atomic_Size * live = r->live_count;
   gcu_allocator_free(a, (void *)r->head.fields);
   gcu_allocator_free(a, r->body);
   gcu_allocator_free(a, r->slice);
   gcu_allocator_free(a, r->trailers);
   gcu_allocator_free(a, r);
+  // Last, once nothing of the request is left: the count is what lets a
+  // server be destroyed, and the allocator with it.
+  if (live != NULL) {
+    (void)gcu_atomic_size_fetch_sub(live, 1);
+  }
 }
 
 // Clears bits of the word; frees the request when that brings it to zero.
@@ -305,6 +311,35 @@ GHSRV_Result ghsrv_request_version(const GHSRV_Request * request,
   if (out_minor != NULL) {
     *out_minor = request->version_minor;
   }
+  return GHSRV_OK;
+}
+
+const char * ghsrv_request_protocol(const GHSRV_Request * request) {
+  if (request == NULL || request->loop == NULL) {
+    return NULL;
+  }
+  return request->version_minor == 0 ? "HTTP/1.0" : "HTTP/1.1";
+}
+
+const char * ghsrv_request_scheme(const GHSRV_Request * request) {
+  return request == NULL ? NULL : request->scheme;
+}
+
+GHSRV_Result ghsrv_request_peer_address(
+    const GHSRV_Request * request, GCU_Socket_Address * out) {
+  if (request == NULL || out == NULL || !request->has_addresses) {
+    return GHSRV_ERR_INVALID;
+  }
+  *out = request->peer;
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_request_local_address(
+    const GHSRV_Request * request, GCU_Socket_Address * out) {
+  if (request == NULL || out == NULL || !request->has_addresses) {
+    return GHSRV_ERR_INVALID;
+  }
+  *out = request->local;
   return GHSRV_OK;
 }
 

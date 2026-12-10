@@ -47,6 +47,9 @@
 #                         failure of this gate, never a pass: a plant that
 #                         makes the code hang has not been shown to turn the
 #                         tests red, and a hung control proves nothing.
+#   GHOTI_PLANT_ONLY      shell patterns, separated by spaces: only the plants
+#                         whose names match one are run, and the gate says how many it skipped.
+#                         For trying new plants; the gate is the full list.
 
 set -u
 
@@ -123,9 +126,23 @@ printf 'check-defects: control passes\n'
 # program is run: `make test` stops at the first executable that fails, so a
 # defect that breaks an earlier one as well would otherwise never reach the
 # test named for it.
+skipped=0
 plant() {
   name=$1 file=$2 exe=$3 expect=$4
   shift 4
+  if [ -n "${GHOTI_PLANT_ONLY:-}" ]; then
+    wanted=0
+    for only in $GHOTI_PLANT_ONLY; do
+      # shellcheck disable=SC2254
+      case $name in
+        $only) wanted=1 ;;
+      esac
+    done
+    if [ $wanted -eq 0 ]; then
+      skipped=$((skipped + 1))
+      return
+    fi
+  fi
   dir="$SCRATCH/$name"
   cp -a "$SCRATCH/control" "$dir"
   python3 - "$dir/$file" "$@" <<'PY'
@@ -1020,8 +1037,126 @@ plant session-tick-stops-at-close src/session/session.c testSession \
   '  for (int i = 0; i < TICK_ROUNDS; i++) {' \
   '  for (int i = 0; i < TICK_ROUNDS && !s->closed; i++) {'
 
+# ---- The connection driver ---------------------------------------------------
+
+# Reading on while a response is outstanding, so a pipelined request is
+# parsed before the one ahead of it is answered, and a peer that sends
+# without end is read without end.
+plant read-during-pipelined-response src/driver/driver.c testDriver \
+  'H1Socket.PipelinedRequestIsNotReadWhileAResponseIsOutstanding' \
+  '    int want = ghsrv_session_wants_read(s);' \
+  '    int want = 1;
+    (void)ghsrv_session_wants_read;'
+plant paused-read-unbounded src/driver/driver.c testDriver \
+  'H1Socket.PausedReadIsBoundedByTheHoldBuffer' \
+  '    int want = ghsrv_session_wants_read(s);' \
+  '    int want = 1;
+    (void)ghsrv_session_wants_read;'
+
+# A response that says close, followed by an abortive close: unread bytes
+# from the peer turn it into a reset that can destroy the response.
+plant write-done-closes-at-once src/driver/driver.c testDriver \
+  'H1Socket.WriteDoneHalfClosesThenLingers' \
+  '    // stages once it is written.
+    if (pending == 0) {
+      close_in_stages(d);
+    }' \
+  '    // stages once it is written.
+    if (pending == 0) {
+      (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));
+    }'
+
+# The peer closed its side and the connection is closed before the
+# response has been handed on.
+plant closed-drops-output src/driver/driver.c testDriver \
+  'H1Socket.ClosedWritesTheResponseFirst' \
+  '    // side is let go as soon as the FIN is out.
+    if (pending == 0) {' \
+  '    // side is let go as soon as the FIN is out.
+    if (pending == 0 || pending > 0) {'
+
+# A response the engine abandoned, closed as if it were whole: the FIN
+# lets the peer take the part sent for all of it.
+plant aborted-closes-orderly src/driver/driver.c testDriver \
+  'H1Socket.AbortedResetsAtOnce' \
+  '    // unread resets the connection.
+    (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));' \
+  '    // unread resets the connection.
+    close_in_stages(d);'
+
+# The connection's deadline set once and never again, so every timer after
+# the first fires at the wrong time.
+plant deadline-not-rearmed src/driver/driver.c testDriver \
+  'H1Socket.DeadlineFollowsTheSessionAfterEveryFlush' \
+  '  (void)gnio_conn_set_deadline(c, at == GHSRV_DEADLINE_NONE ? GNIO_NEVER : at);' \
+  '  if (d->ticks == 0 && gnio_conn_deadline(c) == GNIO_NEVER) {
+    (void)gnio_conn_set_deadline(c, at == GHSRV_DEADLINE_NONE ? GNIO_NEVER : at);
+  }'
+
+# A deadline already passed, ticked inside the flush instead of left to the
+# connection's next call.
+plant deadline-fires-in-flush src/driver/driver.c testDriver \
+  'H1Socket.PastDeadlineFiresAtTheNextCall' \
+  '  uint64_t at = ghsrv_session_next_deadline(s);' \
+  '  uint64_t at = ghsrv_session_next_deadline(s);
+  if (at != GHSRV_DEADLINE_NONE && at <= clock_ms(d)) {
+    (void)ghsrv_session_tick(s);
+    at = ghsrv_session_next_deadline(s);
+  }'
+
+# The early notice of the peer's half-close taken as the end, so pipelined
+# requests sent before a half-close go unanswered.
+plant hangup-cancels src/driver/driver.c testDriver \
+  'H1Socket.PipelinedRequestsThenHalfCloseGetEveryResponse' \
+  '  (void)conn;
+  (void)ctx;
+  (void)held;' \
+  '  (void)ctx;
+  (void)held;
+  (void)gnio_conn_close(conn, GNIO_END_LOCAL);'
+
+# More handed to the connection than it has room for.
+plant output-past-room src/driver/driver.c testDriver \
+  'H1Socket.FlushNeverExceedsTheOutputRoom' \
+  '    size_t n = len < room ? len : room;' \
+  '    size_t n = room > 0 ? len : 0;'
+
+# The session told that all of its output was taken when the connection
+# took only part of it.
+plant consume-more-than-written src/driver/driver.c testDriver \
+  'H1Socket.ConsumeIsExactlyWhatNetTook' \
+  '    if (ghsrv_session_output_consume(s, n) != GHSRV_OK) {' \
+  '    if (ghsrv_session_output_consume(s, len) != GHSRV_OK) {'
+
+# The lingering close's two bounds passed in each other's places.
+plant linger-bounds-swapped src/driver/driver.c testDriver \
+  'H1Socket.LingeringCloseIsBoundedAtTwoSecondsAndSixtyFourKiB' \
+  '  (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
+                    d->limits.linger_max_discard_bytes));' \
+  '  (void)gone(d, gnio_conn_close_staged(c, d->limits.linger_max_discard_bytes,
+                    d->timeouts.linger_ms));'
+
+# The session kept past the connection's end, so a read the application
+# has waiting is never told and later calls are taken as if it were live.
+plant session-after-end src/driver/driver.c testDriver \
+  'H1Socket.NothingRunsAfterTheConnectionEnds' \
+  '  d->session = NULL;
+  ghsrv_session_destroy(s);' \
+  '  d->session = NULL;
+  (void)s;'
+
+# The tail of a staged close left without the write rule, so a peer that
+# takes none of it holds the closing connection for ever.
+plant staged-tail-unbounded src/driver/driver.c testDriver \
+  'H1Socket.StagedCloseTailIsBoundedByTheWriteRule' \
+  '  (void)gnio_conn_set_write_progress(c, &rule);' \
+  '  (void)rule;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
+fi
+if [ $skipped -gt 0 ]; then
+  printf 'check-defects: %d plants skipped by GHOTI_PLANT_ONLY; this is not the gate\n' "$skipped"
 fi
 printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'

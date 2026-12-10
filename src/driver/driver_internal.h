@@ -1,0 +1,145 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * The driver: one HTTP/1.1 connection's session run over a `net`
+ * connection.
+ *
+ * A driver is the protocol `net` is given for an accepted connection. It
+ * owns one session (session_internal.h), gives it the peer's bytes, the end
+ * of the peer's stream and the time, and after every change it *flushes*:
+ *
+ * 1. the session's output is written into the connection, never more than
+ *    the connection has room for, and exactly what the connection took is
+ *    consumed;
+ * 2. reading is paused or resumed as the session wants;
+ * 3. the connection's deadline is set to the session's next one;
+ * 4. the session's close state is followed: a connection that will write
+ *    nothing more is closed in stages (`gnio_conn_close_staged`, with the
+ *    lingering close's bounds) once its output is written, and one the
+ *    session aborted is ended at once, which resets it.
+ *
+ * Everything runs on the connection's loop thread. The driver is owned by
+ * its connection from the moment the connection takes it until `on_end`,
+ * when it ends its session (canceling every request the library holds;
+ * those the application holds stay valid) and frees itself; it is never
+ * touched after that.
+ */
+
+#ifndef GHOTI_IO_GHSRV_DRIVER_INTERNAL_H
+#define GHOTI_IO_GHSRV_DRIVER_INTERNAL_H
+
+#include <ghoti.io/http-server/macros.h>
+
+#include <ghoti.io/http-server/allocator.h>
+#include <ghoti.io/http-server/limits.h>
+#include <ghoti.io/http-server/request.h>
+#include <ghoti.io/http-server/timeouts.h>
+
+#include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/net/clock.h>
+#include <ghoti.io/net/conn.h>
+#include <ghoti.io/net/server.h>
+
+#include "../session/session_internal.h"
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** @brief What a driver asks of the server it belongs to. Every member may
+ *         be NULL. */
+typedef struct GHSRV_DriverHooks {
+  /** When a stopping connection must have ended, on the driver's monotonic
+   *  clock; read in `on_stop`. NULL means at once. */
+  uint64_t (*drain_deadline)(void * user);
+  /** The driver has been freed. */
+  void (*ended)(void * user);
+  void * user;
+  /** Counts the requests not yet freed (see GHSRV_SessionConfig). */
+  GCU_Atomic_Size * requests_live;
+  /** Counts the library's own errors the driver met. */
+  GCU_Atomic_Size * internal_errors;
+} GHSRV_DriverHooks;
+
+/** @brief How a driver is made. */
+typedef struct GHSRV_DriverConfig {
+  const GHSRV_Limits * limits;     ///< Copied; NULL for the defaults.
+  const GHSRV_Timeouts * timeouts; ///< Copied; NULL for the defaults.
+  /** The driver, its session and requests; NULL for the default. */
+  const GHSRV_Allocator * allocator;
+  GCU_Loop * loop;                 ///< The connection's loop. Required.
+  const GNIO_Clock * clock;        ///< The connection's clock. Required.
+  void (*handler)(GHSRV_Request * request, void * user_data); ///< Required.
+  void * handler_user;
+  const char * scheme;             ///< Static; NULL for none.
+  /** Who the connection is with; the addresses are copied. NULL for a
+   *  connection no listener made. */
+  const GNIO_ConnInfo * info;
+  GHSRV_DriverHooks hooks;
+} GHSRV_DriverConfig;
+
+/** @brief A driver. */
+typedef struct GHSRV_Driver {
+  GHSRV_DriverConfig config;
+  GHSRV_Limits limits;
+  GHSRV_Timeouts timeouts;
+  const GHSRV_Allocator * allocator;
+  int has_addresses;
+  GCU_Socket_Address peer;
+  GCU_Socket_Address local;
+  GNIO_Conn * conn;           ///< Set at `on_open`; NULL after `on_end`.
+  GHSRV_Session * session;    ///< NULL until `on_open` and after `on_end`.
+  int depth;                  ///< Driver calls on the stack.
+  int ended;                  ///< `on_end` has run.
+  int flushing;               ///< Inside a flush.
+  int again;                  ///< Something changed during the flush.
+  int staged;                 ///< The staged close was begun.
+  int read_eof;               ///< The peer's end of stream was delivered.
+  uint64_t ticks;             ///< Session ticks, for the tests.
+} GHSRV_Driver;
+
+/**
+ * @brief Make a driver, and the callbacks to give the connection with it as
+ *        their `ctx`.
+ *
+ * Nothing else is allocated until the connection starts (`on_open`), when
+ * the session is made; a connection that never starts is let go with
+ * ::ghsrv_driver_discard.
+ *
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a missing loop, clock or
+ *         handler, or settings the session would refuse; ::GHSRV_ERR_OOM.
+ */
+GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
+    GNIO_ConnHandler * out_handler, GHSRV_Driver ** out_driver);
+
+/** @brief Free a driver whose connection never started. */
+void ghsrv_driver_discard(GHSRV_Driver * driver);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GHSRV_DRIVER_INTERNAL_H

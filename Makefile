@@ -14,14 +14,14 @@ PROJECT := http-server
 # Planned:
 #   certificate - matching a client certificate's names and finding its OCSP responder.
 #   tls - TLS configuration, client certificates and early data.
-#   net - listening, connections, deadlines and the memory budget.
 # http - the HTTP/1.1, HTTP/2 and WebSocket codecs - is used from the HTTP/1.1
-# engine on.
-DEPS := cutil http
+# engine on; net - listening, connections, deadlines and the memory budget -
+# from the connection driver on.
+DEPS := cutil http net
 
 # The Ghoti libraries this one may include or link (check-edges): exactly DEPS,
 # so an edge is allowed only once the suite manifest declares it.
-EDGES_ALLOWED := cutil|http
+EDGES_ALLOWED := cutil|http|net
 
 BUILD ?= release
 # The build as given (release or debug), before the platform is prefixed to it

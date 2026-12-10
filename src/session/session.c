@@ -199,6 +199,16 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     out_of_memory(s, NULL, ev->exchange);
     return;
   }
+  r->scheme = s->config.scheme;
+  if (s->has_addresses) {
+    r->has_addresses = 1;
+    r->peer = s->peer;
+    r->local = s->local;
+  }
+  if (s->config.requests_live != NULL) {
+    r->live_count = s->config.requests_live;
+    (void)gcu_atomic_size_fetch_add(r->live_count, 1);
+  }
   r->next_live = s->live;
   s->live = r;
   const uint64_t exchange = ev->exchange;
@@ -566,6 +576,13 @@ GHSRV_Result ghsrv_session_create(
     return r;
   }
   s->unread_max = s->engine->limits.h1_max_unread_body_bytes;
+  if (config->peer != NULL && config->local != NULL) {
+    s->has_addresses = 1;
+    s->peer = *config->peer;
+    s->local = *config->local;
+  }
+  s->config.peer = NULL;
+  s->config.local = NULL;
   *out_session = s;
   return GHSRV_OK;
 }

@@ -98,6 +98,10 @@
 #define ghsrv_request_retain GHOTIIO_HTTP_SERVER(ghsrv_request_retain)
 #define ghsrv_request_trailers GHOTIIO_HTTP_SERVER(ghsrv_request_trailers)
 #define ghsrv_request_version GHOTIIO_HTTP_SERVER(ghsrv_request_version)
+#define ghsrv_request_protocol GHOTIIO_HTTP_SERVER(ghsrv_request_protocol)
+#define ghsrv_request_scheme GHOTIIO_HTTP_SERVER(ghsrv_request_scheme)
+#define ghsrv_request_peer_address GHOTIIO_HTTP_SERVER(ghsrv_request_peer_address)
+#define ghsrv_request_local_address GHOTIIO_HTTP_SERVER(ghsrv_request_local_address)
 #define ghsrv_request_write GHOTIIO_HTTP_SERVER(ghsrv_request_write)
 #define ghsrv_request_write_handover GHOTIIO_HTTP_SERVER(ghsrv_request_write_handover)
 #define ghsrv_result_string GHOTIIO_HTTP_SERVER(ghsrv_result_string)
@@ -108,6 +112,9 @@
 
 /* Internal types. */
 #define GHSRV_Call GHOTIIO_HTTP_SERVER(GHSRV_Call)
+#define GHSRV_Driver GHOTIIO_HTTP_SERVER(GHSRV_Driver)
+#define GHSRV_DriverConfig GHOTIIO_HTTP_SERVER(GHSRV_DriverConfig)
+#define GHSRV_DriverHooks GHOTIIO_HTTP_SERVER(GHSRV_DriverHooks)
 #define GHSRV_CallKind GHOTIIO_HTTP_SERVER(GHSRV_CallKind)
 #define GHSRV_ContentRule GHOTIIO_HTTP_SERVER(GHSRV_ContentRule)
 #define GHSRV_EngineOps GHOTIIO_HTTP_SERVER(GHSRV_EngineOps)
@@ -126,6 +133,8 @@
 /* Internal functions. */
 #define ghsrv_call_complete GHOTIIO_HTTP_SERVER(ghsrv_call_complete)
 #define ghsrv_call_deliver_read GHOTIIO_HTTP_SERVER(ghsrv_call_deliver_read)
+#define ghsrv_driver_create GHOTIIO_HTTP_SERVER(ghsrv_driver_create)
+#define ghsrv_driver_discard GHOTIIO_HTTP_SERVER(ghsrv_driver_discard)
 #define ghsrv_engine_create_with GHOTIIO_HTTP_SERVER(ghsrv_engine_create_with)
 #define ghsrv_engine_ops_for GHOTIIO_HTTP_SERVER(ghsrv_engine_ops_for)
 #define ghsrv_h1_request_minor GHOTIIO_HTTP_SERVER(ghsrv_h1_request_minor)

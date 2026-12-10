@@ -45,7 +45,9 @@
 #include <ghoti.io/http-server/engine.h>
 #include <ghoti.io/http-server/request.h>
 
+#include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/socket.h>
 
 #include "../request/request_internal.h"
 
@@ -84,6 +86,18 @@ typedef struct GHSRV_SessionConfig {
    */
   void (*wake)(void * wake_user);
   void * wake_user;
+  /**
+   * Counts the requests this session has made that are not yet freed: one
+   * more at each dispatch, one less when the request's memory is freed, on
+   * whatever thread does it. May be NULL. It must outlive every request.
+   */
+  GCU_Atomic_Size * requests_live;
+  /** The connection's scheme ("http"), static; NULL for none. */
+  const char * scheme;
+  /** The client and the address it reached, copied into each request;
+   *  NULL when the connection has none. */
+  const GCU_Socket_Address * peer;
+  const GCU_Socket_Address * local;
 } GHSRV_SessionConfig;
 
 /** @brief A session; see the file's description. */
@@ -102,6 +116,9 @@ struct GHSRV_Session {
   int finished;            ///< The engine was told so.
   int reading;             ///< Reading events: the handler may be running.
   int driving;             ///< Inside a driver call: no wake is needed.
+  int has_addresses;       ///< peer and local were given.
+  GCU_Socket_Address peer;
+  GCU_Socket_Address local;
 };
 
 typedef struct GHSRV_Session GHSRV_Session;

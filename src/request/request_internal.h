@@ -53,6 +53,7 @@
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/socket.h>
 #include <ghoti.io/cutil/thread.h>
 
 #include <stddef.h>
@@ -129,6 +130,12 @@ struct GHSRV_Request {
   GHSRV_RequestHead head;    ///< As it arrived, in the request's own memory.
   unsigned version_major;
   unsigned version_minor;
+  const char * scheme;       ///< The connection's; NULL for none.
+  int has_addresses;         ///< peer and local hold the connection's.
+  GCU_Socket_Address peer;   ///< The client.
+  GCU_Socket_Address local;  ///< The address the client reached.
+  /** Lowered when the request is freed; NULL for none. */
+  GCU_Atomic_Size * live_count;
 
   // The connection's thread only.
   GHSRV_Session * session;   ///< NULL once the library has let go.

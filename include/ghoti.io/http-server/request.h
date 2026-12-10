@@ -96,6 +96,7 @@
 #include <ghoti.io/http-server/engine.h>
 
 #include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/socket.h>
 
 #include <stddef.h>
 
@@ -191,6 +192,58 @@ GHSRV_API const GHSRV_RequestHead * ghsrv_request_head(
  */
 GHSRV_API GHSRV_Result ghsrv_request_version(const GHSRV_Request * request,
     unsigned * out_major, unsigned * out_minor);
+
+/**
+ * @brief The version the request arrived with, as its protocol name.
+ *
+ * @param request The request.
+ * @return "HTTP/1.1" or "HTTP/1.0", static; NULL for NULL and for a request
+ *         no connection made.
+ */
+GHSRV_API const char * ghsrv_request_protocol(const GHSRV_Request * request);
+
+/**
+ * @brief The scheme of the connection the request arrived on: its
+ *        listener's, "http" for a plaintext HTTP/1.1 listener.
+ *
+ * This is the connection's, which is not always the scheme of the target:
+ * an absolute-form target names its own (::ghsrv_request_head gives it).
+ * Listeners that wrap their connections in TLS report "https"; they are
+ * built with TLS support.
+ *
+ * @param request The request.
+ * @return The scheme, static; NULL for NULL and for a request no listener
+ *         made.
+ */
+GHSRV_API const char * ghsrv_request_scheme(const GHSRV_Request * request);
+
+/**
+ * @brief The client's address: the peer of the connection, or, on a listener
+ *        that takes a PROXY header, the client the header names.
+ *
+ * The client named by a trusted proxy inside HTTP (the `Forwarded` field) is
+ * a separate value, given once that support is built; this one never
+ * changes meaning.
+ *
+ * @param request The request.
+ * @param[out] out The address.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL arguments and for a
+ *         request no listener made.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_peer_address(
+    const GHSRV_Request * request, GCU_Socket_Address * out);
+
+/**
+ * @brief The address the client reached: the connection's own, or, on a
+ *        listener that takes a PROXY header, the destination the header
+ *        names.
+ *
+ * @param request The request.
+ * @param[out] out The address.
+ * @return As ::ghsrv_request_peer_address.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_local_address(
+    const GHSRV_Request * request, GCU_Socket_Address * out);
 
 /**
  * @brief The request's trailer fields.
