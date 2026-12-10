@@ -1268,6 +1268,19 @@ plant second-stop-extends src/server/server.c testServer_stop \
   '  int first = !server->stopping;
   if (1) {'
 
+# ---- The echo example -----------------------------------------------------------
+
+# The echo answering before it reads, so a client that sent
+# Expect: 100-continue is never asked for its content.
+plant echo-answers-before-reading examples/echo.h testEcho \
+  'EchoLoopback.ExpectContinueIsAskedForTheContent' \
+  '  x->head = h;
+  if (ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK) {' \
+  '  x->head = h;
+  x->responded = 1;
+  if (ghsrv_request_respond(request, &h, 0, NULL) != GHSRV_OK ||
+      ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

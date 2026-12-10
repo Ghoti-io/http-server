@@ -179,6 +179,8 @@ build.
   `_adopt_listener`, `_stop`, `_destroy`, `_stats` and `_net`; and, internal
   to the library, the connection driver that serves the connection layer
   over each `net` connection (*Serving on sockets* below).
+- The echo example, `examples/echo.h` and `examples/echo_server.c` (*The
+  echo example* below), which the loopback tests serve.
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
 - Unit tests of all of the above; two fuzz harnesses, `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, NULL settings, and
@@ -968,6 +970,43 @@ to different deadlines. Listening, attaching a loop and starting threads are
 refused with `GHSRV_ERR_REFUSED` once a stop has been asked for, as `net`
 declines new work while draining.
 
+### The echo example
+
+`examples/echo.h` is a handler that answers every request with its own
+content, and `examples/echo_server.c` a program that serves it (`--address`,
+`--port`, `--threads`, `--size`, `--max-per-address`; it prints `listening
+on <address>:<port>`, and stops, drains for five seconds and destroys its
+server on SIGINT or SIGTERM, or a console event on Windows). The tests link
+the same handler.
+
+- The content is read with `ghsrv_request_read` and written back with
+  `ghsrv_request_write` one piece at a time, the next piece read only once
+  the last has been taken: a client that sends faster than it reads is
+  slowed by its own connection, and what the server holds for it stays
+  bounded.
+- The response is begun with the first piece, never before the first read.
+  Reading is what asks a client that sent `Expect: 100-continue` for its
+  content; a response begun first would answer it instead (RFC 9110 section
+  10.1.1), and the client would wait out its own timeout before sending.
+- It declares `Content-Length` when the request did, and is otherwise framed
+  by the server (chunked). `HEAD` and a request with no content get an empty
+  200; with `--size N`, a `GET` gets N bytes of a fixed pattern
+  (`echo_pattern`), which is what the slow-read client reads.
+- A response begun while more than `h1_max_drain_bytes` of a request's
+  declared content is still to come says `Connection: close` (*The HTTP/1.1
+  server engine*: the server cannot know the handler will read the rest), so
+  a large echo is the last on its connection. That is the engine's rule, not
+  the example's.
+- It checks nothing. The tests compare what comes back by SHA-256, computed
+  in the test (`tests/sha256.h`, FIPS 180-4, checked against the standard's
+  own three examples), so the example has nothing a client must trust.
+
+The loopback tests run the server with it: two hundred requests in turn on
+one connection, a hundred pipelined in one write, thirty-two clients over
+four of the server's threads with every response matched to its own
+request, and a stop while sixteen clients are busy, after which every
+response a client holds is whole and its own and none was cut off.
+
 ## Plants
 
 The tests are a gate only once they have been seen to fail. `make
@@ -1061,6 +1100,8 @@ plant breaks:
   replaced by the moment of the stop; the stop never reaching the sessions,
   so a head completed during the drain is served; and a second stop moving
   the deadline.
+- **The echo example**: answering before reading, so a client that sent
+  `Expect: 100-continue` is never asked for its content.
 
 ## Conventions the code will follow
 

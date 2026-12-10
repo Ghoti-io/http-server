@@ -36,6 +36,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace loopback {
 
@@ -238,6 +239,34 @@ inline bool HasResponses(const std::string & s, size_t n) {
   return CompleteResponses(s) >= n;
 }
 
+// The complete responses in @p s that declare their length, as head and
+// body; an incomplete one at the end is left out.
+struct Response {
+  std::string head;
+  std::string body;
+};
+inline std::vector<Response> SplitResponses(const std::string & s) {
+  std::vector<Response> out;
+  size_t at = 0;
+  for (;;) {
+    size_t head_end = s.find("\r\n\r\n", at);
+    if (head_end == std::string::npos) {
+      return out;
+    }
+    size_t length = 0;
+    size_t cl = s.find("Content-Length: ", at);
+    if (cl != std::string::npos && cl < head_end) {
+      length = std::stoul(s.substr(cl + 16));
+    }
+    size_t end = head_end + 4 + length;
+    if (end > s.size()) {
+      return out;
+    }
+    out.push_back({s.substr(at, head_end - at), s.substr(head_end + 4, length)});
+    at = end;
+  }
+}
+
 // The requests the handler is given, carried to the test's thread.
 struct Inbox {
   std::mutex lock;
@@ -272,6 +301,7 @@ struct Server {
   Inbox inbox;
   std::function<void(GHSRV_Request *)> on_request;
   bool stopped = false;
+  int threads = 1; // the server's own threads, each with a loop
 
   Server() {
     ghsrv_server_config_default(&config);
@@ -289,7 +319,7 @@ struct Server {
   // Makes it, runs it and listens; @p listener_config may be NULL.
   void Start(const GNIO_ListenerConfig * listener_config = nullptr) {
     ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
-    ASSERT_EQ(ghsrv_server_run_threads(server, 1), GHSRV_OK);
+    ASSERT_EQ(ghsrv_server_run_threads(server, threads), GHSRV_OK);
     GCU_Socket_Address a;
     ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
         GCU_SOCKET_OK);
