@@ -128,7 +128,19 @@ static void close_in_stages(GHSRV_Driver * d) {
     rule.min_bytes = 1;
   }
   rule.stall_ms = t->write_stall_ms;
-  (void)gnio_conn_set_write_progress(c, &rule);
+  // `net` refuses a rule with neither a window nor a stall time, which
+  // ghsrv_timeouts_validate() never lets through (no timeout may be zero),
+  // so a refusal here is this library's own error. Without the rule the
+  // tail would be unbounded, so the connection is closed instead.
+  GNIO_Result ruled = gnio_conn_set_write_progress(c, &rule);
+  if (gone(d, ruled)) {
+    return;
+  }
+  if (ruled != GNIO_OK) {
+    internal_error(d);
+    (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));
+    return;
+  }
   (void)gnio_conn_set_deadline(c, GNIO_NEVER);
   (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
                     d->limits.linger_max_discard_bytes));

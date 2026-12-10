@@ -1190,8 +1190,9 @@ plant session-after-end src/driver/driver.c testDriver \
 # takes none of it holds the closing connection for ever.
 plant staged-tail-unbounded src/driver/driver.c testDriver \
   'H1Socket.StagedCloseTailIsBoundedByTheWriteRule' \
-  '  (void)gnio_conn_set_write_progress(c, &rule);' \
-  '  (void)rule;'
+  '  GNIO_Result ruled = gnio_conn_set_write_progress(c, &rule);' \
+  '  GNIO_Result ruled = GNIO_OK;
+  (void)rule;'
 
 # ---- The server -----------------------------------------------------------------
 
@@ -1330,6 +1331,15 @@ plant drain-deadline-unclamped src/server/server.c testServer_stop \
   '    server->drain_deadline = now + (drain_ms < room ? drain_ms : room);' \
   '    server->drain_deadline =
         drain_ms > UINT64_MAX - now ? UINT64_MAX : now + drain_ms;'
+
+# A driver made without checking its timeouts: a zero write window and stall
+# would reach the staged close, whose write rule `net` then refuses, leaving
+# the closing connection's tail unbounded.
+plant driver-timeouts-unchecked src/driver/driver.c testDriver \
+  'H1Socket.NoDriverIsMadeWithAWriteRuleTheConnectionRefuses @ write-rule-zero-refused' \
+  '  if (ghsrv_limits_validate(&limits) != GHSRV_OK ||
+      ghsrv_timeouts_validate(&timeouts) != GHSRV_OK) {' \
+  '  if (ghsrv_limits_validate(&limits) != GHSRV_OK) {'
 
 # ---- Budget pressure ----------------------------------------------------------
 

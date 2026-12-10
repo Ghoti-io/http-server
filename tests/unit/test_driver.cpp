@@ -639,6 +639,37 @@ TEST(H1Socket, NothingRunsAfterTheConnectionEnds) {
   EXPECT_EQ(gcu_atomic_size_load(&rig.live), 1u);
 }
 
+// ---- The staged close's write rule ------------------------------------------------
+
+// The staged close hands the session's write rule to the connection, which
+// refuses a rule with neither a window nor a stall time; a driver is never
+// made with timeouts that would ask for one, since none of them may be zero.
+TEST(H1Socket, NoDriverIsMadeWithAWriteRuleTheConnectionRefuses) {
+  struct Case {
+    const char * what;
+    uint32_t window_ms;
+    uint32_t stall_ms;
+  } cases[] = {{"no window", 0, 30000}, {"no stall", 10000, 0},
+      {"neither", 0, 0}};
+  for (const Case & k : cases) {
+    Rig rig;
+    rig.timeouts.write_rate_window_ms = k.window_ms;
+    rig.timeouts.write_stall_ms = k.stall_ms;
+    GHSRV_DriverConfig c{};
+    c.timeouts = &rig.timeouts;
+    c.loop = rig.loop;
+    c.clock = gnio_virtual_clock_clock(rig.vc);
+    c.handler = [](GHSRV_Request *, void *) {};
+    GNIO_ConnHandler h;
+    GHSRV_Driver * d = nullptr;
+    EXPECT_EQ(ghsrv_driver_create(&c, &h, &d), GHSRV_ERR_INVALID)
+        << "[check: write-rule-zero-refused] " << k.what;
+    if (d != nullptr) {
+      ghsrv_driver_discard(d);
+    }
+  }
+}
+
 // ---- Re-entry ---------------------------------------------------------------------
 
 // The routes by which a connection call ends the connection inside the call
