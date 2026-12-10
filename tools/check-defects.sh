@@ -1013,6 +1013,13 @@ plant split-loses-prefix src/engine/h1.c testH1_engine \
   }
   size_t room = H1_PREFIX_BYTES - h->prefix_len;'
 
+# A session that stops ticking once the connection has closed, so the
+# output a closed connection still has to write is never bounded.
+plant session-tick-stops-at-close src/session/session.c testSession \
+  'Session.AClosedConnectionsOutputIsStillBoundedByTheWriteRule' \
+  '  for (int i = 0; i < TICK_ROUNDS; i++) {' \
+  '  for (int i = 0; i < TICK_ROUNDS && !s->closed; i++) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

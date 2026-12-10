@@ -616,7 +616,10 @@ GHSRV_Result ghsrv_session_tick(GHSRV_Session * s) {
     return GHSRV_ERR_INVALID;
   }
   s->driving = 1;
-  for (int i = 0; i < TICK_ROUNDS && !s->closed; i++) {
+  // Not stopped by the connection's close: an engine that has closed with
+  // output still to write keeps that output's write timers (a peer that
+  // stops reading must not hold it forever), and only a tick runs them.
+  for (int i = 0; i < TICK_ROUNDS; i++) {
     uint64_t t = now(s);
     if (ghsrv_engine_next_deadline(s->engine) > t) {
       break;

@@ -830,6 +830,33 @@ TEST(Session, ContentWaitsForRoomInTheOutput) {
   EXPECT_EQ(out.substr(out.size() - 2001), big + "y");
 }
 
+// The peer closed its side and then stopped reading: the engine has closed
+// with the response still to write, and the write rule still ends it when
+// time passes. Before, a session that had seen the close stopped ticking, so
+// the timer never ran and the connection's deadline stayed in the past.
+TEST(Session, AClosedConnectionsOutputIsStillBoundedByTheWriteRule) {
+  Server srv;
+  srv.In(kGet);
+  ASSERT_EQ(srv.got.size(), 1u);
+  ASSERT_EQ(ghsrv_session_input_end(srv.s), GHSRV_OK);
+  const std::string big(5000, 'x');
+  const GHSRV_ResponseHead h = Sized(200, big.size());
+  ASSERT_EQ(ghsrv_request_respond(srv.got[0], &h, 0, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(srv.got[0], big.data(), big.size(), 1,
+                nullptr),
+      GHSRV_OK);
+  srv.Spin();
+  ASSERT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_CLOSED);
+  size_t pending = 0;
+  (void)ghsrv_session_output(srv.s, &pending);
+  ASSERT_GT(pending, 0u);
+  const uint64_t at = ghsrv_session_next_deadline(srv.s);
+  ASSERT_NE(at, GHSRV_DEADLINE_NONE);
+  srv.Tick(at);
+  EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_ABORTED);
+  EXPECT_EQ(ghsrv_session_next_deadline(srv.s), GHSRV_DEADLINE_NONE);
+}
+
 // The finish ends the response, after the content queued before it.
 TEST(Session, FinishSendsTrailersAfterTheContent) {
   Server srv;
