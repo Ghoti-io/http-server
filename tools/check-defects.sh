@@ -975,6 +975,25 @@ plant close-outcome-not-abortive src/engine/h1.c testH1_engine \
   '    if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY && h->x.close_delimited) {
       close_now(h, GHSRV_ENGINE_CLOSED);'
 
+# A failure with no head answered 500 and Connection: close, but neither
+# the staged close nor the exchange's end follow: the engine reads on and
+# the application may still write. Seen from outside, on the wire.
+plant fuzz-fail-keeps-exchange src/engine/h1.c fuzz-replay \
+  'a write after close\|a handler run after the connection said it closes' \
+  '  exchange_forget(h);
+  h->rd = H1_READ_STOPPED;
+  if (!put_simple_response(h, 500)) {
+    close_now(h, GHSRV_ENGINE_CLOSED);
+    return GHSRV_OK;
+  }
+  staged_close(h);
+  return GHSRV_OK;' \
+  '  if (!put_simple_response(h, 500)) {
+    close_now(h, GHSRV_ENGINE_CLOSED);
+    return GHSRV_OK;
+  }
+  return GHSRV_OK;'
+
 # A session whose content buffer grows by doubling past the unread bound.
 plant content-buffer-past-bound src/session/session.c testSession \
   'Session.ContentBuffersStayWithinTheUnreadBound' \

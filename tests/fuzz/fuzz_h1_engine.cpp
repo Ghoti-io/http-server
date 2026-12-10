@@ -48,14 +48,25 @@
  * After every call into the engine, and every event it reports, these hold
  * or the harness prints `invariant: <what>` and aborts:
  *
- * - every result is a known one, and the engine reports no internal error;
+ * - every result is a known one, and the engine reports no internal error
+ *   (a count kept as a second check: the checks below read only what the
+ *   engine reports and writes);
+ * - every tick that reports nothing leaves the next deadline after now, or
+ *   none, so a driver ticking at each deadline never spins;
+ * - what the engine writes, read by the `http` codec's response parser as
+ *   a client would read it, is well formed: the final responses the
+ *   application made come in the order it made them, each one whole once
+ *   the output is all read (unless the connection was ended abortively),
+ *   and at most one response the engine wrote itself (a refusal, a timeout,
+ *   a failed handler's 500) follows them, saying `Connection: close`;
  * - exchanges are numbered 1, 2, 3... in order;
  * - a request head is reported only once every earlier exchange's response
  *   has ended (responses go out in request order), and a response is
  *   accepted only for the latest request;
  * - no exchange is reported canceled twice;
- * - once the engine has said it will write nothing more (write-done,
- *   closed, aborted), its output never grows;
+ * - once the engine has said it is closing, by reporting the close or by
+ *   writing a whole response that says `Connection: close`, its output
+ *   never grows (both read from outside, not from the engine's state);
  * - no request head is reported after the engine answered a request itself
  *   (a refusal, which ends the connection): no handler runs for a refused
  *   request;
@@ -67,12 +78,17 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include <ghoti.io/http/headers.h>
+#include <ghoti.io/http/parser.h>
+#include <ghoti.io/http/response.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -83,7 +99,7 @@ namespace {
 
 constexpr size_t kUnread[] = {65536, 16, 64, 1024};
 constexpr size_t kOutput[] = {65536, 512, 1024, 4096};
-constexpr size_t kDrain[] = {65536, 0, 16, 1024};
+constexpr size_t kDrain[] = {65536, 1, 16, 1024};
 constexpr uint64_t kStep[] = {1, 100, 1000, 5000, 15000, 31000, 61000, 301000};
 constexpr uint16_t kStatus[] = {100, 103, 200, 204, 304, 400, 404, 500};
 constexpr int64_t kWall = 784111777;
@@ -101,9 +117,122 @@ struct Run {
   std::set<uint64_t> cancelled; // Exchanges reported canceled.
   std::set<uint64_t> head_sent; // Exchanges given a final head.
   size_t finals_made = 0;  // Final responses the application caused.
+  size_t ended_by_app = 0; // Responses the application ended whole.
   bool closed = false;
-  GHSRV_EngineCloseState state = GHSRV_ENGINE_OPEN;
-  size_t out_len = 0;
+
+  // The output as a client reads it: what the peer has read, then what
+  // waits. It only grows at its end, except when the engine drops what
+  // waits, which is an abortive close.
+  GHTTP_Parser * client = nullptr;
+  size_t parsed = 0;         // Bytes of wire-then-waiting given to client.
+  std::string unparsed;      // Bytes given to client and not yet taken.
+  std::vector<std::string> methods;  // Each exchange's method, in order.
+  std::vector<int> app_finals;       // Final statuses the application made.
+  size_t wire_finals = 0;    // Final responses read whole.
+  size_t heads_seen = 0;     // Final response heads read.
+  bool engine_final = false; // A whole response the engine wrote itself.
+  bool closing = false;      // Seen closing, from outside.
+  size_t closing_at = 0;     // The output's length then.
+  bool dropped = false;      // Output was dropped: an abortive close.
+  bool final_closes = false; // The response being read says close.
+  bool in_final = false;     // A final response is being read.
+  int final_status = 0;
+
+  void ExpectNextMethod() {
+    const char * m = heads_seen < methods.size()
+        ? methods[heads_seen].c_str()
+        : "GET";
+    (void)ghttp_parser_expect_response_to(client, m);
+  }
+
+  // Everything written so far, wire then waiting.
+  std::string Produced() const {
+    size_t len = 0;
+    const uint8_t * p = ghsrv_engine_output(e, &len);
+    std::string all = wire;
+    if (len > 0) {
+      all.append(reinterpret_cast<const char *>(p), len);
+    }
+    return all;
+  }
+
+  void OnClientEvent(GHTTP_Event ev) {
+    if (ev == GHTTP_EVENT_HEAD) {
+      const GHTTP_Response * res = ghttp_parser_response(client);
+      final_status = ghttp_response_status(res);
+      if (final_status >= 200) {
+        final_closes = false;
+        const GHTTP_Headers * h = ghttp_response_headers_const(res);
+        for (size_t at = ghttp_headers_find(h, "connection", 0);
+             at != GHTTP_HEADERS_NPOS;
+             at = ghttp_headers_find(h, "connection", at + 1)) {
+          GHTTP_Field f;
+          if (ghttp_headers_at(h, at, &f) == GHTTP_OK &&
+              std::string(f.value, f.value_len) == "close") {
+            final_closes = true;
+          }
+        }
+        if (heads_seen < app_finals.size()) {
+          if (final_status != app_finals[heads_seen]) {
+            Broken("responses out of order: a status not the one made");
+          }
+        } else if (heads_seen > app_finals.size() || engine_final) {
+          Broken("a response no exchange made");
+        } else if (!final_closes) {
+          Broken("a response of the engine's own that does not close");
+        }
+        heads_seen++;
+        in_final = true;
+      }
+    } else if (ev == GHTTP_EVENT_END && final_status >= 200) {
+      wire_finals++;
+      in_final = false;
+      if (heads_seen > app_finals.size()) {
+        engine_final = true;
+      }
+      if (final_closes && !closing) {
+        closing = true;
+        closing_at = Produced().size();
+      }
+      ExpectNextMethod();
+    }
+  }
+
+  // Reads what is new in the output as a client would.
+  void ReadAsClient() {
+    std::string all = Produced();
+    if (all.size() < parsed) {
+      // What waited was dropped: the connection ended abortively.
+      dropped = true;
+      closing = true;
+      closing_at = all.size();
+      parsed = all.size();
+      unparsed.clear();
+      return;
+    }
+    if (closing && all.size() > closing_at) {
+      Broken("a write after close");
+    }
+    if (dropped) {
+      return;
+    }
+    unparsed.append(all, parsed, std::string::npos);
+    parsed = all.size();
+    for (int i = 0; i < 4096; i++) {
+      size_t used = 0;
+      GHTTP_Event ev = GHTTP_EVENT_NEED_MORE;
+      GHTTP_Result r = ghttp_parser_feed(
+          client, unparsed.data(), unparsed.size(), &used, &ev);
+      if (r != GHTTP_OK) {
+        Broken("a malformed response on the wire");
+      }
+      unparsed.erase(0, used);
+      if (ev == GHTTP_EVENT_NEED_MORE) {
+        return;
+      }
+      OnClientEvent(ev);
+    }
+  }
 
   void Check(GHSRV_Result r) {
     if (static_cast<unsigned>(r) >= static_cast<unsigned>(GHSRV_RESULT_COUNT)) {
@@ -112,13 +241,28 @@ struct Run {
     if (ghsrv_engine_internal_errors(e) != 0) {
       Broken("internal error");
     }
+    ReadAsClient();
+  }
+
+  // At the end: the peer reads everything; every response the application
+  // ended is whole on the wire, unless the connection was ended abortively.
+  void Finally(size_t ended_by_app) {
     size_t len = 0;
-    (void)ghsrv_engine_output(e, &len);
-    if (state != GHSRV_ENGINE_OPEN && len > out_len) {
-      Broken("a write after close");
+    const uint8_t * p = ghsrv_engine_output(e, &len);
+    if (len > 0) {
+      wire.append(reinterpret_cast<const char *>(p), len);
+      Check(ghsrv_engine_output_consume(e, now, len));
     }
-    state = ghsrv_engine_close_state(e);
-    out_len = len;
+    if (closed && !dropped && unparsed.empty()) {
+      GHTTP_Event ev = GHTTP_EVENT_NEED_MORE;
+      if (ghttp_parser_finish(client, &ev) == GHTTP_OK &&
+          ev == GHTTP_EVENT_END) {
+        OnClientEvent(ev);
+      }
+    }
+    if (!dropped && !closed && wire_finals < ended_by_app) {
+      Broken("a response ended but not whole on the wire");
+    }
   }
 
   // Final status lines the peer has been sent or will be.
@@ -155,6 +299,17 @@ struct Run {
       }
       last = ev.exchange;
       unread = 0;
+      if (closing) {
+        Broken("a handler run after the connection said it closes");
+      }
+      if (ev.request != nullptr) {
+        methods.emplace_back(ev.request->method, ev.request->method_len);
+        // The client's parser learns the method of the response it reads
+        // next; one already being read learns it at its end.
+        if (!in_final && heads_seen + 1 == methods.size()) {
+          ExpectNextMethod();
+        }
+      }
       break;
     case GHSRV_ENGINE_EVENT_BODY:
       if (ev.exchange == last) {
@@ -249,6 +404,10 @@ struct Run {
       x = last - 1;
     }
     GHSRV_Result r = ghsrv_engine_respond(e, now, x, &head, end);
+    // The status is recorded before the output is read, which may hold it.
+    if (r == GHSRV_OK && head.status >= 200 && x == last) {
+      app_finals.push_back(head.status);
+    }
     Check(r);
     if (r == GHSRV_OK) {
       if (x != last) {
@@ -259,6 +418,7 @@ struct Run {
         head_sent.insert(x);
         if (end) {
           done.insert(x);
+          ended_by_app++;
         }
       }
     }
@@ -297,6 +457,7 @@ struct Run {
       }
       if (r == GHSRV_OK && end && took == len) {
         done.insert(last);
+        ended_by_app++;
       }
       break;
     }
@@ -306,6 +467,7 @@ struct Run {
       Check(r);
       if (r == GHSRV_OK) {
         done.insert(last);
+        ended_by_app++;
       }
       break;
     }
@@ -373,11 +535,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   limits.h1_max_unread_body_bytes = kUnread[settings & 3];
   limits.output_max_bytes = kOutput[(settings >> 2) & 3];
   limits.h1_max_drain_bytes = kDrain[(settings >> 4) & 3];
+  // Every entry of the tables is valid: a fallback to the defaults would
+  // quietly test something other than the input named.
   if (ghsrv_limits_validate(&limits) != GHSRV_OK) {
-    ghsrv_limits_default(&limits);
+    Broken("settings from the tables that do not validate");
   }
   Run run;
   run.unread_bound = limits.h1_max_unread_body_bytes;
+  if (ghttp_parser_create(GHTTP_PARSE_RESPONSE, nullptr, nullptr,
+          &run.client) != GHTTP_OK) {
+    Broken("no client parser");
+  }
+  run.ExpectNextMethod();
   if (ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, &limits,
           nullptr, kStart, nullptr, &run.e) != GHSRV_OK) {
     Broken("an engine with valid settings not made");
@@ -391,6 +560,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     uint8_t op = *at++;
     run.Op(op, at, stop);
   }
+  run.Finally(run.ended_by_app);
   ghsrv_engine_destroy(run.e);
+  ghttp_parser_destroy(run.client);
   return 0;
 }

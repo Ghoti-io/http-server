@@ -598,10 +598,18 @@ response is accepted only for the latest request, no exchange is canceled
 twice, nothing is written once the engine has said it will write nothing more,
 no request is reported after the engine refused one, unread content stays
 within its bound, every result is a known one, and no internal error is
-counted. A broken promise prints `invariant: <what>` and aborts. Each of those
-has a plant, caught by the replay of the committed corpus. An allocation sweep
-in the unit tests refuses each allocation of a whole connection's life in turn
-and requires no internal error and no leak.
+counted. The promises about what is written are read from outside, as a
+client would: the output goes through the `http` codec's response parser,
+which must find it well formed, with the application's final responses in
+the order it made them, each whole once the output is read (unless the
+connection was reset), and after them at most one response the engine wrote
+itself, saying `Connection: close`. "Closing" is what the outside sees, the
+close event or a whole response saying `Connection: close`, not the
+engine's own state; the internal-error count stays as a second check, not
+the only one. A broken promise prints `invariant: <what>` and aborts. Each
+of those has a plant, caught by the replay of the committed corpus. An
+allocation sweep in the unit tests refuses each allocation of a whole
+connection's life in turn and requires no internal error and no leak.
 
 **Splits.** Where a peer's bytes are cut never changes what happens.
 `H1Split.EveryCutGivesTheUncutResult` feeds each of a set of fixtures (the
@@ -858,7 +866,9 @@ plant breaks:
   head only (caught by feeding fixtures cut at every byte).
 - **The fuzz harness's invariants**: a cancel reported twice; a write after
   the engine said it would write nothing more; a handler run for a refused
-  request; unread content past its bound; responses out of order.
+  request; unread content past its bound; responses out of order; and a
+  failure with no head answered 500 without its close or its exchange's end,
+  which only the wire shows.
 - **The request object and the connection layer**: a call from another
   thread run on the caller's thread; the request freed while the handler
   holds it; a completion run inside the call; a request released without a
