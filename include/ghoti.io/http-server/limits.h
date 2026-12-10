@@ -1,0 +1,148 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file limits.h
+ *
+ * Caps on the quantities a peer can make the server hold, beyond the ones the
+ * codecs and the connection layer cap themselves.
+ *
+ * Each default is the value the design proposed and accepted; the reason for
+ * each number is in `documentation/design.md`, *Limits and timeouts*.
+ */
+
+#ifndef GHOTI_IO_GHSRV_LIMITS_H
+#define GHOTI_IO_GHSRV_LIMITS_H
+
+#include <ghoti.io/http-server/macros.h>
+
+#include <ghoti.io/http-server/core.h>
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief Caps on what a peer can make the server hold.
+ *
+ * Every field is a hard cap and none may be zero: there is no "unlimited" and
+ * no value that means "the default", so a caller that wants a different cap
+ * says which. ::ghsrv_limits_default fills in every field, and
+ * ::ghsrv_limits_validate says whether a set of caps can be used.
+ *
+ * Every field has the same type, so the struct has no padding and a test can
+ * see a field that ::ghsrv_limits_default leaves unset.
+ *
+ * The caps of the connection layer (connections in total and per client
+ * address, TLS handshakes in progress, the memory budget) are not here: they
+ * are the connection layer's settings. Neither are the HTTP codec's caps on
+ * one message's head and body, which the server takes from the codec.
+ */
+typedef struct GHSRV_Limits {
+  /**
+   * The largest WebSocket message, in bytes, after reassembly. A message is
+   * held whole before it is delivered, so this is memory per connection. Over
+   * it the connection is closed with status 1009.
+   */
+  size_t ws_max_message_bytes;
+  /**
+   * The largest payload of one WebSocket frame, in bytes. Not above
+   * ::GHSRV_Limits::ws_max_message_bytes, which ::ghsrv_limits_validate
+   * checks: an unfragmented message is one frame.
+   */
+  size_t ws_max_frame_payload;
+  /**
+   * HTTP/2: request content buffered for one stream that its handler has not
+   * read, in bytes. Up to this, connection-level flow-control credit is
+   * returned as bytes are buffered, so one unread body cannot stall the other
+   * streams; past it the stream gets no more credit.
+   */
+  size_t h2_max_stream_buffered_bytes;
+  /**
+   * HTTP/1.1 over TLS 1.3: plaintext buffered behind a request that waits for
+   * post-handshake authentication, in bytes. Past it, reading stops until
+   * the client's answer completes.
+   */
+  size_t pha_max_buffered_bytes;
+  /**
+   * The staged close: bytes read and discarded after the response, so that
+   * the client sees the response rather than a reset, before the connection
+   * is closed anyway.
+   */
+  size_t linger_max_discard_bytes;
+  /**
+   * Revocation answers (OCSP responses and CRLs) being fetched at once, in
+   * bytes, across the whole server. They count against the memory budget.
+   */
+  size_t revocation_max_bytes_in_flight;
+  /**
+   * The largest CRL fetched, in bytes. Not above
+   * ::GHSRV_Limits::revocation_max_bytes_in_flight, which
+   * ::ghsrv_limits_validate checks: a larger one could never be held.
+   */
+  size_t revocation_max_crl_bytes;
+  /**
+   * Revocation fetches in progress at once on one event loop. A further one
+   * waits for a free slot within its own deadline.
+   */
+  size_t revocation_max_fetches_per_loop;
+} GHSRV_Limits;
+
+/** Default for GHSRV_Limits::ws_max_message_bytes: 1 MiB. */
+#define GHSRV_DEFAULT_WS_MAX_MESSAGE_BYTES ((size_t)1 << 20)
+/** Default for GHSRV_Limits::ws_max_frame_payload: 1 MiB. */
+#define GHSRV_DEFAULT_WS_MAX_FRAME_PAYLOAD ((size_t)1 << 20)
+/** Default for GHSRV_Limits::h2_max_stream_buffered_bytes: 256 KiB. */
+#define GHSRV_DEFAULT_H2_MAX_STREAM_BUFFERED_BYTES ((size_t)256 << 10)
+/** Default for GHSRV_Limits::pha_max_buffered_bytes: 64 KiB. */
+#define GHSRV_DEFAULT_PHA_MAX_BUFFERED_BYTES ((size_t)64 << 10)
+/** Default for GHSRV_Limits::linger_max_discard_bytes: 64 KiB. */
+#define GHSRV_DEFAULT_LINGER_MAX_DISCARD_BYTES ((size_t)64 << 10)
+/** Default for GHSRV_Limits::revocation_max_bytes_in_flight: 32 MiB. */
+#define GHSRV_DEFAULT_REVOCATION_MAX_BYTES_IN_FLIGHT ((size_t)32 << 20)
+/** Default for GHSRV_Limits::revocation_max_crl_bytes: 8 MiB. */
+#define GHSRV_DEFAULT_REVOCATION_MAX_CRL_BYTES ((size_t)8 << 20)
+/** Default for GHSRV_Limits::revocation_max_fetches_per_loop. */
+#define GHSRV_DEFAULT_REVOCATION_MAX_FETCHES_PER_LOOP ((size_t)64)
+
+/**
+ * @brief Set every field of a caller-owned limits struct to its default.
+ *
+ * @param limits The struct to fill; NULL is ignored.
+ */
+GHSRV_API void ghsrv_limits_default(GHSRV_Limits * limits);
+
+/**
+ * @brief Say whether a set of caps can be used.
+ *
+ * @param limits The caps.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, for a field that is
+ *         zero, for a WebSocket frame cap above the message cap, or for a CRL
+ *         cap above the revocation bytes in flight.
+ */
+GHSRV_API GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GHSRV_LIMITS_H

@@ -111,6 +111,9 @@ int main(void) {
   macros of the headers.
 - `allocator.h`: `GHSRV_Allocator`, which is cutil's `GCU_Allocator`, and
   `ghsrv_allocator_default`.
+- `limits.h` and `timeouts.h`: `GHSRV_Limits` and `GHSRV_Timeouts`, every cap
+  and every wait the server owns, each with a `_default()` holding the values
+  the design gives reasons for and a `_validate()`.
 - `http-server.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in

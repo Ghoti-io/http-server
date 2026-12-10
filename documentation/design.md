@@ -140,6 +140,9 @@ build.
   and the install directory.
 - `GHSRV_Allocator`, cutil's `GCU_Allocator` under this library's name, and
   `ghsrv_allocator_default`.
+- `GHSRV_Limits` and `GHSRV_Timeouts`, with `ghsrv_limits_default`,
+  `ghsrv_limits_validate`, `ghsrv_timeouts_default` and
+  `ghsrv_timeouts_validate` (*Limits and timeouts* below).
 - Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
   that drives the same entry points until the first function that reads input
   brings a harness for its format; and the gates `make test` runs.
@@ -169,15 +172,93 @@ Both are appended before `GHSRV_RESULT_COUNT`, in the order the shared
 vocabulary gives them, so the nine keep their numbers and 9 and 10 mean the
 same here as in every other Ghoti.io library that uses them.
 
+## Limits and timeouts
+
+`GHSRV_Limits` (`limits.h`) and `GHSRV_Timeouts` (`timeouts.h`) hold every cap
+and every wait of the HTTP protocols that the server owns. Each has a
+`_default()` that sets every field and a `_validate()` that says whether a set
+can be used. The defaults are tight enough that holding a connection open
+slowly costs an attacker a connection for a bounded time, and loose enough for
+real clients on slow links; each remains a setting. New connections take new
+values; a connection keeps the values it started with.
+
+**No field is zero.** There is no "unlimited", no "never" and no value that
+means "the default": a zero would make one number say two things, and a wait
+that never ends is the shape every slow-client attack has. `_validate()`
+refuses a zero in any field, and two orderings that could never work (below).
+
+**Every field is set.** Each struct has one field type throughout, so it has
+no padding; the unit tests fill a struct with two different bytes, call
+`_default()` on each, and require the two results to be identical, which a
+field `_default()` skips cannot be. A field added to either struct changes its
+size and stops the tests compiling until the field is listed with its default.
+
+**Not here.** The connection layer's settings are its own: connections in
+total (10,000) and per client address (256, and 10,000 for a proxy that
+forwards with `Forwarded`), TLS handshakes in progress per event loop (256),
+the TLS handshake timeout (10 s), the read kept posted while reading is paused
+(16 KiB), and the memory budget (512 MiB). So are the HTTP codec's caps on one
+message (head, fields, body, chunks, header lists, frames). A drain's deadline
+is given to each stop.
+
+### Timeouts
+
+When one fires, the outcome is the one in the last column; every row is a test
+and a planted defect in the stage that builds its protocol.
+
+| Field | Default | Bounds | When it fires | Why this number |
+| --- | --- | --- | --- | --- |
+| `h1_head_ms` | 10 s | an HTTP/1.1 request's first byte to the end of its head, however slowly it arrives | 408 and close if any byte of a head arrived, else a silent close | a real client sends its head in one round trip, so 10 s covers the slowest links many times over, while a client that drips a head a byte at a time is closed after 10 s however it paces the bytes |
+| `h1_idle_ms` | 15 s | between one response and the next request | the staged close | a page's follow-up requests come within seconds, and reopening an HTTP/1.1 connection is cheap; an idle connection holds memory and a connection slot for nothing |
+| `h2_header_block_ms` | 10 s | a HEADERS frame to the end of its CONTINUATION frames | GOAWAY `ENHANCE_YOUR_CALM`, because no other frame may be sent on the connection until the block ends (RFC 9113, section 6.10) | the same as a request head |
+| `h2_stream_head_ms` | 10 s | a stream's opening to the end of its request head | `RST_STREAM CANCEL` | the same as a request head, per stream |
+| `h2_idle_ms` | 120 s | an HTTP/2 connection with no open stream | two-step GOAWAY `NO_ERROR`, then close | one HTTP/2 connection carries all of a client's requests and reopening it costs a TLS handshake, so it is kept through the pauses of a browsing session |
+| `h2_settings_ack_ms` | 10 s | the server's SETTINGS to their acknowledgment | GOAWAY `SETTINGS_TIMEOUT` (RFC 9113, section 6.5.3) | an acknowledgment is one round trip |
+| `body_stall_ms` | 30 s | request content: no byte at all | the handler is canceled; HTTP/1.1: 408 and close if no response has started, else close; HTTP/2: `RST_STREAM CANCEL` | longer than a head's bound, because an upload may pause for a reason of the client's (reading a file, a network handover) |
+| `body_min_bytes_per_second`, `body_rate_window_ms`, `body_rate_grace_ms` | 1 KiB/s over 10 s, after 10 s | request content arriving too slowly to finish | as for the stall | 1 KiB/s (8 kbit/s) is below the throughput of the slowest data links in ordinary use, so a client falls under it by sending slowly on purpose or over a link too poor to finish anyway; the grace period lets a transfer start (TCP slow start, the client opening its source) before the floor applies |
+| `write_stall_ms` | 30 s | response writing: no byte taken by the client (a client that does not read, an HTTP/2 window held shut) | the handler is canceled; HTTP/1.1: close; HTTP/2: `RST_STREAM CANCEL`, and when no stream of the connection makes progress, GOAWAY `ENHANCE_YOUR_CALM` and close | the same as request content, in the other direction: a client that will not read holds the server's output buffers |
+| `write_min_bytes_per_second`, `write_rate_window_ms`, `write_rate_grace_ms` | 1 KiB/s over 10 s, after 10 s | a client reading too slowly to finish | as for the write stall | the same as request content |
+| `pha_answer_ms` | 10 s | HTTP/1.1 over TLS 1.3: a CertificateRequest after the handshake to the client's answer | the waiting request is canceled and the connection closed with `close_notify` | the request waits and plaintext behind it is buffered, so the wait is bounded like a head; a deployment that expects a person to choose a certificate in a prompt raises it |
+| `revocation_fetch_ms` | 4 s | all of one suspended handshake's revocation fetches | the want is answered "unavailable" | the fetches run inside the connection layer's 10 s handshake bound, and 4 s leaves the rest of the handshake its round trips |
+| `revocation_url_ms` | 2 s | one URL's fetch | the next URL is tried; after the last, "unavailable" | two URLs fit in one suspension; a responder slower than that is treated as unavailable, which is an outcome the TLS policy already decides |
+| `ws_close_ms` | 5 s | the server's WebSocket Close to the client's | HTTP/1.1: the TCP connection is closed; HTTP/2: `RST_STREAM CANCEL`, never the connection | the Close exchange is one round trip |
+| `ws_ping_interval_ms` | 30 s | the time between the server's pings on an open WebSocket | a ping is sent | it keeps middleboxes that drop idle mappings from closing a quiet connection, and gives a dead peer a frame to fail to answer |
+| `ws_idle_ms` | 120 s | no frame from the client, pongs included | Close 1000, then the close timeout | four pings unanswered: a peer that is alive has answered one of them |
+| `linger_ms` | 2 s | the staged close: reading and discarding after the response (RFC 9112, section 9.6) | the connection is closed | long enough for the client to read the response and stop sending, so that the response is not lost to a reset |
+
+`_validate()` also requires `revocation_url_ms` not above
+`revocation_fetch_ms` (otherwise the per-URL bound never fires) and
+`ws_ping_interval_ms` below `ws_idle_ms` (otherwise a live peer is closed
+before its pong can arrive).
+
+### Limits
+
+| Field | Default | Bounds | Why this number |
+| --- | --- | --- | --- |
+| `ws_max_message_bytes` | 1 MiB | one WebSocket message, held whole before delivery (over it: Close 1009) | the codec delivers a message whole, so this is memory per connection; 1 MiB holds any ordinary text or JSON message |
+| `ws_max_frame_payload` | 1 MiB | one WebSocket frame's payload | equal to the message cap: the codec refuses a frame cap above the message cap, and an unfragmented message is one frame |
+| `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes |
+| `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer | four TLS records of the largest size (16 KiB of plaintext each) |
+| `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read |
+| `revocation_max_bytes_in_flight` | 32 MiB | revocation answers being fetched at once, server-wide, counted against the memory budget | four CRLs at the per-CRL cap at once, one sixteenth of the default budget |
+| `revocation_max_crl_bytes` | 8 MiB | one CRL | room for about two hundred thousand revoked certificates at some forty bytes an entry |
+| `revocation_max_fetches_per_loop` | 64 | revocation fetches in progress on one event loop; a further one waits for a slot within its own deadline | bounds the sockets and memory the fetcher holds per loop |
+
+`_validate()` also requires `ws_max_frame_payload` not above
+`ws_max_message_bytes` and `revocation_max_crl_bytes` not above
+`revocation_max_bytes_in_flight` (a CRL larger than everything allowed in
+flight could never be held).
+
 ## Conventions the code will follow
 
 - **Allocation.** Everything allocated for a caller goes through the allocator
   the caller gave, NULL meaning `ghsrv_allocator_default()`, and is freed by
   the matching `_free` or `_destroy`. Nothing calls `malloc` directly.
-- **Limits.** Every quantity a peer or an input can make unbounded gets a cap
-  in a `GHSRV_Limits` structure with a `ghsrv_limits_default()` initializer,
-  added with the first code that meets such a quantity. Exceeding a cap is
-  `GHSRV_ERR_LIMIT`, never a silent truncation.
+- **Limits.** Every quantity a peer or an input can make unbounded has a cap
+  in `GHSRV_Limits`, or in the codec's or the connection layer's settings, and
+  every wait has a bound in `GHSRV_Timeouts`. Exceeding a cap is
+  `GHSRV_ERR_LIMIT` or the protocol's response for it, never a silent
+  truncation.
 - **Threads.** An object is used from one thread at a time unless its header
   says otherwise.
 - **Names.** Every public type, function and macro starts with `GHSRV_` or

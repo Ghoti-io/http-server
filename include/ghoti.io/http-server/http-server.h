@@ -32,5 +32,7 @@
 #include <ghoti.io/http-server/allocator.h>
 #include <ghoti.io/http-server/core.h>
 #include <ghoti.io/http-server/libver.h>
+#include <ghoti.io/http-server/limits.h>
+#include <ghoti.io/http-server/timeouts.h>
 
 #endif // GHOTI_IO_GHSRV_HTTP_SERVER_H

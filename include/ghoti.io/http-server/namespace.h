@@ -40,11 +40,17 @@
 
 /* Public types. GCU_* names are cutil's, and cutil has already renamed them. */
 #define GHSRV_Allocator GHOTIIO_HTTP_SERVER(GHSRV_Allocator)
+#define GHSRV_Limits GHOTIIO_HTTP_SERVER(GHSRV_Limits)
 #define GHSRV_Result GHOTIIO_HTTP_SERVER(GHSRV_Result)
+#define GHSRV_Timeouts GHOTIIO_HTTP_SERVER(GHSRV_Timeouts)
 
 /* Public functions. */
 #define ghsrv_allocator_default GHOTIIO_HTTP_SERVER(ghsrv_allocator_default)
+#define ghsrv_limits_default GHOTIIO_HTTP_SERVER(ghsrv_limits_default)
+#define ghsrv_limits_validate GHOTIIO_HTTP_SERVER(ghsrv_limits_validate)
 #define ghsrv_result_string GHOTIIO_HTTP_SERVER(ghsrv_result_string)
+#define ghsrv_timeouts_default GHOTIIO_HTTP_SERVER(ghsrv_timeouts_default)
+#define ghsrv_timeouts_validate GHOTIIO_HTTP_SERVER(ghsrv_timeouts_validate)
 #define ghsrv_version_number GHOTIIO_HTTP_SERVER(ghsrv_version_number)
 #define ghsrv_version_string GHOTIIO_HTTP_SERVER(ghsrv_version_string)
 
