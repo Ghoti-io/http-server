@@ -1101,11 +1101,25 @@ SHA-256), `Expect: 100-continue` (a 100 before the final response, with
 curl's own wait set to 20 s so a missing 100 cannot hide behind it), three
 requests on one connection, and HTTP/1.0 (answered with `Connection:
 close`, and the connection closed). Every response is checked for its
-status, a `Date` field, its `Connection` field, and no `Server` field.
+status, a `Date` field, its `Connection` field, and no `Server` field. A
+response on a kept connection must carry no `Connection` field at all. An
+upload of half the drain bound (32 KiB) must keep its connection; one of
+300 KB, and chunked content of 200 KB, may keep it or say `close` and close
+it, since a response begun with more than the drain bound still to come
+says close (*The echo example*), and whichever happened is checked for
+what it claims. Four cases stop the example with SIGINT or SIGTERM, idle
+and with a 2 MB download at 1 MB a second under way: idle, it exits 0
+within 5 s; busy, it exits 0 no sooner than a second after the signal, and
+the download arrives whole. `interop.py --repeat N` runs the chosen cases N
+times, which is how their stability is measured.
 
-slowhttptest's three cases each open 200 connections at once and must end
-with "no open connections left" within a bound, with every connection seen
-held at once and the probe finding the server available throughout:
+slowhttptest's three cases each open 200 connections at once, with the
+example's per-address cap raised to five times that so the cap refuses
+none, and must end with "no open connections left" within a bound, with
+every connection seen held at once and the probe finding the server
+available throughout. No connection may close before 80% of the timeout
+being tested, so a server that ended them early for some other reason
+cannot pass:
 
 | Case | Attack | Bound |
 | --- | --- | --- |
@@ -1125,10 +1139,12 @@ each connection at 30 s, inside the bound; with it raised, the rate floor
 is the only rule that can. Without that, a server missing the floor passed
 the case, which `make interop-plants` showed.
 
-`make interop-plants` copies the tree once for each of four defects (the
-100 never sent, the head timer never armed, the body rate floor removed,
-the write rate floor removed), builds the example in the copy, and requires
-the case written for it to fail.
+`make interop-plants` copies the tree once for each of six defects (the
+100 never sent, the head timer never armed, the head timer at a quarter of
+its time, the body rate floor removed, the write rate floor removed, the
+example stopping with no drain), builds the example in the copy, and
+requires the case written for it to fail. The early head timer is there for
+the lower bound: every connection still closes inside the upper one.
 
 ## Plants
 

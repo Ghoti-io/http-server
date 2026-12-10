@@ -12,12 +12,12 @@
 #
 """Interoperability: curl and slowhttptest against the echo example.
 
-    interop.py check  --tree DIR --prefix DIR [--app-dir DIR] [--only CASE]...
+    interop.py check  --tree DIR --prefix DIR [--app-dir DIR] [--only CASE]... [--repeat N]
     interop.py plants --tree DIR --prefix DIR [--app-dir DIR] [--only PLANT]...
 
 `check` builds the tree's echo example in the build image (`make examples`,
 into --app-dir, by default build/linux/release/apps), runs every case once
-against it, and fails if any case does. `plants` copies the tree once per plant,
+(--repeat N times) against it, and fails if any run of any case does. `plants` copies the tree once per plant,
 plants one defect by an exact textual edit, builds the example in the copy,
 and requires that the case written for that defect fail; an anchor that does
 not match exactly once is an error of its own, never a pass. `--only` runs
@@ -41,6 +41,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -129,7 +130,22 @@ class EchoServer:
     def url(self, path="/"):
         return "http://127.0.0.1:%d%s" % (self.port, path)
 
+    def stop(self, sig):
+        """Sends @p sig (through the engine, to the example) and returns its
+        exit status and the seconds it took to exit."""
+        t0 = time.monotonic()
+        self.proc.send_signal(sig)
+        try:
+            rc = self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            raise Failure("the echo example did not stop on signal %d" % sig)
+        return rc, time.monotonic() - t0
+
     def __exit__(self, *exc):
+        if self.proc.poll() is not None:
+            return
         # SIGTERM reaches the example through the engine; it stops, drains
         # and destroys its server, and must exit 0.
         self.proc.terminate()
@@ -169,9 +185,15 @@ def responses(headers):
     return [b for b in blocks if not re.match(r"HTTP/1\.[01] 1\d\d ", b)]
 
 
-def expect_common(name, block, status=200):
+def expect_common(name, block, status=200, kept=True):
+    """The status, a Date and no Server; and, for a response on a connection
+    that is kept (every case but HTTP/1.0 and a stop), no Connection field:
+    persistence is HTTP/1.1's default and the server says nothing of it."""
     if not block.startswith("HTTP/1.1 %d " % status):
         raise Failure("%s: status line %r" % (name, block.split("\r\n")[0]))
+    if kept and field(block, "connection") is not None:
+        raise Failure("%s: Connection: %s on a kept connection"
+                      % (name, field(block, "connection")))
     lines = [l.lower() for l in block.split("\r\n")[1:]]
     if not any(l.startswith("date: ") for l in lines):
         raise Failure("%s: no Date" % name)
@@ -204,8 +226,6 @@ def case_get(server, work):
     expect_common("GET", block)
     if body != b"" or field(block, "content-length") != "0":
         raise Failure("GET: body %r" % body[:40])
-    if field(block, "connection") is not None:
-        raise Failure("GET: a Connection field on a kept connection")
 
 
 def case_head(server, work):
@@ -222,12 +242,42 @@ def case_head(server, work):
         raise Failure("HEAD: curl connected more than once")
 
 
+# The drain bound (GHSRV_DEFAULT_H1_MAX_DRAIN_BYTES): the echo begins its
+# response at its first read, and a response begun with more content than
+# this still to come says close, in case the handler never reads it. An
+# upload below it is answered on a kept connection; one well above it may or
+# may not be, by how much has arrived when the echo begins, so its response
+# may say close and, when it does, the connection must close. Chunked
+# content still to come has no length to set against the bound, so a
+# chunked upload's response may say close at any size.
+DRAIN_BOUND = 64 << 10
+
+
+def kept_or_closed(name, block, err):
+    connection = field(block, "connection")
+    if connection is None:
+        return
+    if connection.lower() != "close":
+        raise Failure("%s: Connection: %s" % (name, connection))
+    if "Closing connection" not in err and "shutting down connection" not in err:
+        raise Failure("%s: Connection: close, and the connection was kept"
+                      % name)
+
+
 def case_post_length(server, work):
-    data = body_file(work, 300000, 1)
+    small = body_file(work, DRAIN_BOUND // 2, 4)
     headers, body, _ = curl(work, "--data-binary", "@payload",
                             "-H", "Expect:", server.url("/post"))
     [block] = responses(headers)
-    expect_common("POST", block)
+    expect_common("POST below the drain bound", block)
+    if sha(body) != sha(small):
+        raise Failure("POST below the drain bound: the body came back changed")
+    data = body_file(work, 300000, 1)
+    headers, body, err = curl(work, "--data-binary", "@payload",
+                              "-H", "Expect:", server.url("/post"))
+    [block] = responses(headers)
+    expect_common("POST", block, kept=False)
+    kept_or_closed("POST", block, err)
     if field(block, "content-length") != str(len(data)):
         raise Failure("POST: Content-Length %r" % field(block, "content-length"))
     if sha(body) != sha(data):
@@ -235,12 +285,16 @@ def case_post_length(server, work):
 
 
 def case_chunked(server, work):
+    # Chunked content still to come when the echo begins has no length to
+    # set against the drain bound, so that response says close whatever the
+    # size; kept_or_closed then requires the close.
     data = body_file(work, 200000, 2)
-    headers, body, _ = curl(work, "--data-binary", "@payload", "-H", "Expect:",
-                            "-H", "Transfer-Encoding: chunked",
-                            server.url("/chunked"))
+    headers, body, err = curl(work, "--data-binary", "@payload", "-H", "Expect:",
+                              "-H", "Transfer-Encoding: chunked",
+                              server.url("/chunked"))
     [block] = responses(headers)
-    expect_common("chunked", block)
+    expect_common("chunked", block, kept=False)
+    kept_or_closed("chunked", block, err)
     if (field(block, "transfer-encoding") or "").lower() != "chunked":
         raise Failure("chunked: response not chunked")
     if sha(body) != sha(data):
@@ -278,11 +332,84 @@ def case_reuse(server, work):
 def case_http10(server, work):
     headers, _body, err = curl(work, "--http1.0", server.url())
     [block] = responses(headers)
-    expect_common("HTTP/1.0", block)
+    expect_common("HTTP/1.0", block, kept=False)
     if (field(block, "connection") or "").lower() != "close":
         raise Failure("HTTP/1.0: no Connection: close")
     if "Closing connection" not in err and "shutting down connection" not in err:
         raise Failure("HTTP/1.0: the connection was kept")
+
+
+def stop_case(sig, busy):
+    """The example stopped by @p sig, idle or with a download under way. It
+    stops with five seconds for exchanges under way: idle, it exits 0 at
+    once; busy, the download (STOP_SIZE at STOP_RATE, about two seconds)
+    finishes whole and the example then exits 0, having waited for it. The
+    download's head went out before the stop, as a kept connection's, so it
+    carries no Connection field; the stop's close follows it."""
+    def run(tree, prefix, app_dir):
+        work = tempfile.mkdtemp(prefix="ghsrv-stop-")
+        label = "%s %s" % ({signal.SIGINT: "SIGINT", signal.SIGTERM: "SIGTERM"}[sig],
+                           "busy" if busy else "idle")
+        try:
+            with EchoServer(tree, prefix, app_dir,
+                            ["--size", str(STOP_SIZE)]) as server:
+                dl = None
+                if busy:
+                    dl = subprocess.Popen(
+                        [ENGINE, "run", "--rm", "--network", "host",
+                         "-v", "%s:/work:z" % work, "-w", "/work",
+                         peers_image(), "curl", "-sS", "-D", "/work/headers",
+                         "-o", "/work/body", "--limit-rate", STOP_RATE,
+                         "--max-time", "30", server.url("/big")],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    # Under way: the first bytes are in.
+                    deadline = time.monotonic() + 20
+                    body = os.path.join(work, "body")
+                    while time.monotonic() < deadline and (
+                            not os.path.exists(body) or
+                            os.path.getsize(body) == 0):
+                        time.sleep(0.05)
+                    if not os.path.exists(body) or os.path.getsize(body) == 0:
+                        dl.kill()
+                        raise Failure("%s: the download never began" % label)
+                rc, took = server.stop(sig)
+                if busy and took < 1.0:
+                    raise Failure("%s: the example exited %.1f s after the "
+                                  "signal, before a download of about two "
+                                  "seconds could finish" % (label, took))
+                if rc != 0:
+                    raise Failure("%s: the example exited %d" % (label, rc))
+                if not busy and took > 5:
+                    raise Failure("%s: an idle example took %.1f s to stop"
+                                  % (label, took))
+                if busy:
+                    _out, err = dl.communicate(timeout=60)
+                    if dl.returncode != 0:
+                        raise Failure("%s: curl exited %d: %s" % (
+                            label, dl.returncode, err.decode(errors="replace")))
+                    with open(os.path.join(work, "headers"), "rb") as f:
+                        [block] = responses(f.read().decode("latin-1"))
+                    expect_common(label, block)
+                    if os.path.getsize(os.path.join(work, "body")) != STOP_SIZE:
+                        raise Failure("%s: %d of %d bytes" % (
+                            label, os.path.getsize(os.path.join(work, "body")),
+                            STOP_SIZE))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    return run
+
+
+# 2 MB at 1 MB a second: long enough that an example which does not wait
+# for it exits well before it could finish.
+STOP_SIZE = 2000000
+STOP_RATE = "1M"
+
+STOP_CASES = [
+    ("stop-sigint-idle", stop_case(signal.SIGINT, False)),
+    ("stop-sigterm-idle", stop_case(signal.SIGTERM, False)),
+    ("stop-sigint-busy", stop_case(signal.SIGINT, True)),
+    ("stop-sigterm-busy", stop_case(signal.SIGTERM, True)),
+]
 
 
 CURL_CASES = [
@@ -297,7 +424,22 @@ CURL_CASES = [
 
 
 def case_names():
-    return [n for n, _ in CURL_CASES] + [n for n, _ in slowhttp.CASES]
+    return ([n for n, _ in CURL_CASES] + [n for n, _ in STOP_CASES] +
+            [n for n, _ in slowhttp.CASES])
+
+
+def run_stop(tree, prefix, app_dir, only=None):
+    failed = []
+    for name, fn in STOP_CASES:
+        if only is not None and name != only:
+            continue
+        try:
+            fn(tree, prefix, app_dir)
+            print("interop: %s: ok" % name)
+        except Failure as why:
+            print("interop: %s: FAILED: %s" % (name, why))
+            failed.append(name)
+    return failed
 
 
 def run_curl(tree, prefix, app_dir, only=None):
@@ -330,7 +472,10 @@ def run_slow(tree, prefix, app_dir, only=None):
         try:
             with EchoServer(tree, prefix, app_dir, case.server_args) as srv:
                 case.run(ENGINE, peers_image(), srv.url(), work)
-            print("interop: %s: ok" % name)
+            print("interop: %s: ok (first close on second %d, last on %d; "
+                  "timeout %d s, bound %d s)" % (
+                      name, case.first_close, case.last_close,
+                      case.timeout_s, case.bound_s))
         except (Failure, slowhttp.Failure) as why:
             print("interop: %s: FAILED: %s" % (name, why))
             failed.append(name)
@@ -356,6 +501,17 @@ PLANTS = [
     ("interop-slow-read-write-timeout-removed", "src/engine/h1.c", "slow-read",
      [("      if (h->write_win_bytes * 1000u <\n          (uint64_t)t->write_min_bytes_per_second * t->write_rate_window_ms) {",
        "      if (0) {")]),
+    # The head timer at a quarter of its time: every connection is closed
+    # well inside the upper bound, so only the lower bound can catch it.
+    ("interop-head-timeout-early", "src/engine/h1.c", "slow-head",
+     [("    d = min_u64(d, add_sat(h->head_start, t->h1_head_ms));",
+       "    d = min_u64(d, add_sat(h->head_start, t->h1_head_ms / 4));"),
+      ("  if (h->rd == H1_READ_HEAD && now >= add_sat(h->head_start, t->h1_head_ms)) {",
+       "  if (h->rd == H1_READ_HEAD && now >= add_sat(h->head_start, t->h1_head_ms / 4)) {")]),
+    # The example stopping with no drain: the download under way is cut off.
+    ("interop-stop-without-drain", "examples/echo_server.c", "stop-sigterm-busy",
+     [("  (void)ghsrv_server_stop(server, 5000);",
+       "  (void)ghsrv_server_stop(server, 0);")]),
 ]
 
 
@@ -401,10 +557,12 @@ def run_plants(tree, prefix, app_dir, only=None):
                 text = text.replace(old, new)
             open(target, "w").write(text)
             build_example(copy, prefix)
-            if case.startswith("curl-"):
-                failed = run_curl(copy, prefix, app_dir, only=case)
-            else:
-                failed = run_slow(copy, prefix, app_dir, only=case)
+            runner = {n: run_curl for n, _ in CURL_CASES}
+            runner.update({n: run_stop for n, _ in STOP_CASES})
+            runner.update({n: run_slow for n, _ in slowhttp.CASES})
+            if case not in runner:
+                raise Failure("no case named %s, nothing was tested" % case)
+            failed = runner[case](copy, prefix, app_dir, only=case)
             if case in failed:
                 print("interop-plants: %s: caught by %s" % (name, case))
             else:
@@ -429,7 +587,12 @@ def main():
                     help="run only this case (check) or plant (plants); "
                          "may be repeated. A name that matches nothing is "
                          "an error, never an empty pass")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="run the cases this many times (check), to see "
+                         "whether a timing case flakes; each failure counts")
     a = ap.parse_args()
+    if a.repeat < 1:
+        ap.error("--repeat must be at least 1")
     tree = os.path.abspath(a.tree)
     prefix = os.path.abspath(a.prefix)
     try:
@@ -444,13 +607,19 @@ def main():
             build_example(tree, prefix)
             failed = []
             curl_only = [n for n in a.only or [] if n.startswith("curl-")]
-            slow_only = [n for n in a.only or [] if not n.startswith("curl-")]
-            if a.only is None or curl_only:
-                for n in curl_only or [None]:
-                    failed += run_curl(tree, prefix, a.app_dir, only=n)
-            if a.only is None or slow_only:
-                for n in slow_only or [None]:
-                    failed += run_slow(tree, prefix, a.app_dir, only=n)
+            stop_only = [n for n in a.only or [] if n.startswith("stop-")]
+            slow_only = [n for n in a.only or []
+                         if not n.startswith(("curl-", "stop-"))]
+            for _ in range(a.repeat):
+                if a.only is None or curl_only:
+                    for n in curl_only or [None]:
+                        failed += run_curl(tree, prefix, a.app_dir, only=n)
+                if a.only is None or stop_only:
+                    for n in stop_only or [None]:
+                        failed += run_stop(tree, prefix, a.app_dir, only=n)
+                if a.only is None or slow_only:
+                    for n in slow_only or [None]:
+                        failed += run_slow(tree, prefix, a.app_dir, only=n)
             if failed:
                 print("interop: FAILED: " + ", ".join(failed))
                 return 1

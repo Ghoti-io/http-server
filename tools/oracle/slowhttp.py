@@ -13,10 +13,14 @@
 timeouts.
 
 A case opens 200 connections at once (the example's per-address cap is
-raised to 1000 so none is refused for that) and passes when:
+raised above that, to MAX_PER_ADDRESS, so none is refused for it) and
+passes when:
 
 - all 200 were connected at some second (a run that never held them would
   pass every bound and say nothing);
+- no connection closed before LOWER_SHARE (80%) of the server's timeout for
+  that attack: a server that closed them early, for another reason, would
+  pass the upper bound and say nothing about the timeout;
 - slowhttptest ends with "No open connections left", not by its own time
   limit, and on or before the case's bound: the server's timeout for that
   attack, as the defaults set it, plus SLACK seconds;
@@ -31,7 +35,9 @@ The bounds, from the defaults (timeouts.h):
   of a 50 MB response): the write rate floor, the same 20 s. The server
   resets each connection then, but slowhttptest learns of it only once it has
   read what its own receive buffer already held, which at 400 bytes a second
-  is up to CLIENT_BUFFER_S more. This case runs the server with the write
+  is up to CLIENT_BUFFER_S more. Its bound is therefore 20 + CLIENT_BUFFER_S
+  + SLACK = 33 s: the server's floor, the client's buffer, and the slack
+  every case has. This case runs the server with the write
   stall (output with no progress at all, 30 s by default) raised to 120 s:
   once the kernel's send buffer is full the server's writes stop, and the
   stall rule would end each connection at 30 s, inside this bound, so the
@@ -47,6 +53,9 @@ import subprocess
 SLACK = int(os.environ.get("GHSRV_INTEROP_SLACK_S", "3"))
 CLIENT_BUFFER_S = 10
 CONNECTIONS = 200
+MAX_PER_ADDRESS = CONNECTIONS * 5
+LOWER_SHARE = 0.8
+assert MAX_PER_ADDRESS > CONNECTIONS, "the cap would refuse the attack itself"
 
 
 class Failure(Exception):
@@ -57,11 +66,13 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 class Case:
-    def __init__(self, mode_args, bound_s, limit_s, server_args=()):
+    def __init__(self, mode_args, timeout_s, bound_s, limit_s, server_args=()):
         self.mode_args = list(mode_args)
+        self.timeout_s = timeout_s
         self.bound_s = bound_s
         self.limit_s = limit_s
-        self.server_args = ["--max-per-address", "1000"] + list(server_args)
+        self.server_args = (["--max-per-address", str(MAX_PER_ADDRESS)] +
+                            list(server_args))
 
     def run(self, engine, image, url, work):
         cmd = [engine, "run", "--rm", "--network", "host",
@@ -78,13 +89,19 @@ class Case:
         if r.returncode != 0 or not ended or not status:
             raise Failure("slowhttptest did not finish (exit %d): %s"
                           % (r.returncode, out[-800:]))
+        # run.csv: seconds, closed, pending, connected, service available.
         peak = 0
+        first_close = None
         with open(os.path.join(work, "run.csv")) as f:
             next(f)
             for line in f:
                 cols = line.strip().split(",")
                 if len(cols) >= 4 and cols[3].isdigit():
                     peak = max(peak, int(cols[3]))
+                if (first_close is None and len(cols) >= 2 and
+                        cols[0].isdigit() and cols[1].isdigit() and
+                        int(cols[1]) > 0):
+                    first_close = int(cols[0])
         if peak != CONNECTIONS:
             raise Failure("at most %d of %d connections were held at once"
                           % (peak, CONNECTIONS))
@@ -92,23 +109,31 @@ class Case:
         if not avail or any(a != "YES" for a in avail):
             raise Failure("the probe found the server unavailable: %s"
                           % ", ".join(avail))
+        floor_s = LOWER_SHARE * self.timeout_s
+        if first_close is None or first_close < floor_s:
+            raise Failure("the first connection closed on second %s, before "
+                          "%.0f s (%d%% of the %d s timeout)"
+                          % (first_close, floor_s, LOWER_SHARE * 100,
+                             self.timeout_s))
+        self.first_close = first_close
         why = status.group(1).strip()
         second = int(ended.group(1))
         if why != "No open connections left":
             raise Failure("the connections were still open at the %d s "
                           "limit (%s); the bound is %d s"
                           % (self.limit_s, why, self.bound_s))
+        self.last_close = second
         if second > self.bound_s:
             raise Failure("the last connection closed on second %d, past "
                           "the %d s bound" % (second, self.bound_s))
 
 
 CASES = [
-    ("slow-head", Case(["-H", "-i", "2"], 10 + SLACK, 40)),
+    ("slow-head", Case(["-H", "-i", "2"], 10, 10 + SLACK, 40)),
     ("slow-body", Case(["-B", "-i", "2", "-s", "100000", "-x", "10"],
-                       20 + SLACK, 60)),
+                       20, 20 + SLACK, 60)),
     ("slow-read", Case(["-X", "-k", "1", "-n", "1", "-w", "1", "-y", "512",
-                        "-z", "400"], 20 + CLIENT_BUFFER_S + SLACK, 90,
+                        "-z", "400"], 20, 20 + CLIENT_BUFFER_S + SLACK, 90,
                        server_args=["--size", "50000000",
                                     "--write-stall-ms", "120000"])),
 ]
