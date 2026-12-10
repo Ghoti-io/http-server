@@ -58,13 +58,22 @@
 /** Bytes of a request head kept to recognize the HTTP/2 preface. */
 #define H1_PREFIX_BYTES 16
 
+/**
+ * What the shortest request line has around its target: "GET", two spaces
+ * and "HTTP/1.1".
+ */
+static const size_t kShortestLineAround = 13;
+
 /** The start of the HTTP/2 connection preface (RFC 9113 section 3.4). */
 static const char kH2Preface[] = "PRI * HTTP/2.0\r\n";
 
 /**
- * Output kept allocated from the start: the longest response the engine
- * writes itself (a status line, `Date`, `Content-Length: 0` and
- * `Connection: close`) is about 120 bytes.
+ * Output kept free for the engine's own responses: the longest it writes
+ * itself (a status line, `Date`, `Content-Length: 0` and
+ * `Connection: close`) is about 120 bytes. It is allocated at the start, and
+ * every other write leaves it free after itself, so a refusal (503 for want
+ * of memory above all) never needs an allocation to be written, however full
+ * the output is.
  */
 #define H1_OUTPUT_RESERVE 256
 
@@ -104,6 +113,7 @@ typedef struct H1Exchange {
   GHSRV_RequestHead head;   ///< As reported; points into the codec's request.
   unsigned version_minor;   ///< 0 for HTTP/1.0, 1 for HTTP/1.1.
   int is_head;              ///< The method is HEAD.
+  int no_response_content;  ///< The response may carry none (205).
   int request_close;        ///< HTTP/1.0, or `Connection: close`.
   GHSRV_ExchangeState st;   ///< What the message layer's rules read.
   GHTTP_Framing framing;    ///< The request content's framing.
@@ -137,6 +147,8 @@ typedef struct H1 {
   // Events to report before anything else, oldest first.
   GHSRV_EngineEvent pending[H1_PENDING_MAX];
   size_t pending_count;
+  int own_write;             ///< Writing the engine's own response.
+  GHSRV_H1Fault fault;       ///< A fault the tests asked for.
 
   // What a reported head and trailer section point at.
   GHSRV_Field * fields;
@@ -149,6 +161,14 @@ typedef struct H1 {
 
   uint8_t prefix[H1_PREFIX_BYTES];
   size_t prefix_len;
+  /**
+   * The request line as read so far: where it is (0 the method or the empty
+   * lines before it, 1 the target, 2 the rest, 3 ended) and the target's
+   * length, so that a line too long can be told apart by its target.
+   */
+  int line_part;
+  size_t line_target_len;
+  size_t max_line;           ///< The codec's line limit, CRLF excluded.
 
   // Timers: each a start, measured against the clock.
   uint64_t idle_start;
@@ -250,6 +270,13 @@ static int count_coding(const char * m, size_t len, void * user) {
 // ---- Output -----------------------------------------------------------------
 
 static int out_reserve(H1 * h, size_t more) {
+  // Everything but the engine's own response leaves the reserve free.
+  if (!h->own_write) {
+    if (more > SIZE_MAX / 2) {
+      return 0;
+    }
+    more += H1_OUTPUT_RESERVE;
+  }
   size_t used = h->out_off + h->out_len;
   if (more <= h->out_cap - used) {
     return 1;
@@ -321,8 +348,15 @@ static void event_clear(GHSRV_EngineEvent * ev) {
 
 static void push_event(H1 * h, GHSRV_EngineEventType type, uint64_t exchange) {
   if (h->pending_count == H1_PENDING_MAX) {
-    // Never reached: at most a cancellation, an end and a close wait.
+    // Never reached: at most a cancellation, an end and a close wait. An
+    // event that cannot be reported leaves the application's picture wrong,
+    // so the connection is ended at once; its state says so, as there is no
+    // room to report the close either.
     h->e->internal_errors++;
+    h->e->close_state = GHSRV_ENGINE_ABORTED;
+    h->rd = H1_READ_STOPPED;
+    h->linger_running = 0;
+    output_discard(h);
     return;
   }
   GHSRV_EngineEvent * ev = &h->pending[h->pending_count++];
@@ -457,8 +491,11 @@ static int put_u64_field(H1 * h, const char * name, uint64_t v) {
 // content, and the connection closed after it (RFC 9112 section 9.6).
 static int put_simple_response(H1 * h, unsigned status) {
   size_t before = h->out_len;
-  if (!put_status_line(h, status) || !put_date(h) ||
-      !out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n")) {
+  h->own_write = 1;
+  int ok = put_status_line(h, status) && put_date(h) &&
+      out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n");
+  h->own_write = 0;
+  if (!ok) {
     h->out_len = before;
     return 0;
   }
@@ -535,6 +572,34 @@ static void cancel_exchange(H1 * h) {
   }
 }
 
+// This library got something wrong: counted, then answered 500 and closed
+// when no response has begun, or the response begun cut off. The exchange is
+// cancelled, as nothing more of it can be trusted.
+static void internal_failure(H1 * h) {
+  h->e->internal_errors++;
+  cancel_exchange(h);
+  GHSRV_EngineCloseState cs = h->e->close_state;
+  if (cs == GHSRV_ENGINE_CLOSED || cs == GHSRV_ENGINE_ABORTED) {
+    return;
+  }
+  if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY) {
+    close_now(h,
+        h->x.close_delimited ? GHSRV_ENGINE_ABORTED : GHSRV_ENGINE_CLOSED);
+    return;
+  }
+  h->rd = H1_READ_STOPPED;
+  if (cs != GHSRV_ENGINE_OPEN || !put_simple_response(h, 500)) {
+    close_now(h, GHSRV_ENGINE_CLOSED);
+    return;
+  }
+  staged_close(h);
+}
+
+// A result of the shared message layer, or the fault a test asked for.
+static GHSRV_Result rule_result(const H1 * h, GHSRV_Result r) {
+  return h->fault == GHSRV_H1_FAULT_RULES ? GHSRV_ERR_INVALID : r;
+}
+
 // ---- Refusals ---------------------------------------------------------------
 
 // The exchange state the rules read; with no exchange, the request head
@@ -577,8 +642,7 @@ static void apply_outcome(H1 * h, const GHSRV_Outcome * o) {
     return;
   default:
     // No other outcome is an HTTP/1.1 server's.
-    h->e->internal_errors++;
-    close_now(h, GHSRV_ENGINE_CLOSED);
+    internal_failure(h);
     return;
   }
 }
@@ -586,11 +650,9 @@ static void apply_outcome(H1 * h, const GHSRV_Outcome * o) {
 static void refuse(H1 * h, GHSRV_RefusalCause cause) {
   GHSRV_ExchangeState st = rule_state(h);
   GHSRV_Outcome o;
-  if (ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1,
-          cause, &st, &o) != GHSRV_OK) {
-    h->e->internal_errors++;
-    cancel_exchange(h);
-    close_now(h, GHSRV_ENGINE_CLOSED);
+  if (rule_result(h, ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
+                 GHSRV_ENGINE_HTTP1, cause, &st, &o)) != GHSRV_OK) {
+    internal_failure(h);
     return;
   }
   apply_outcome(h, &o);
@@ -599,11 +661,9 @@ static void refuse(H1 * h, GHSRV_RefusalCause cause) {
 static void on_timeout(H1 * h, GHSRV_TimeoutKind which) {
   GHSRV_ExchangeState st = rule_state(h);
   GHSRV_Outcome o;
-  if (ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1,
-          which, &st, &o) != GHSRV_OK) {
-    h->e->internal_errors++;
-    cancel_exchange(h);
-    close_now(h, GHSRV_ENGINE_CLOSED);
+  if (rule_result(h, ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
+                 GHSRV_ENGINE_HTTP1, which, &st, &o)) != GHSRV_OK) {
+    internal_failure(h);
     return;
   }
   if (which == GHSRV_TIMEOUT_WRITE_PROGRESS || which == GHSRV_TIMEOUT_DRAIN) {
@@ -645,7 +705,16 @@ static void refuse_codec(H1 * h, GHTTP_Result r) {
       refuse(h, GHSRV_REFUSE_TARGET);
       return;
     case GHTTP_LIMIT_PART_START_LINE:
-      refuse(h, GHSRV_REFUSE_MALFORMED);
+      // A line too long for its version is the target's fault when the
+      // target alone leaves no room for the shortest line that could carry
+      // it, "GET", two spaces and "HTTP/1.1": 414, as for a target cut off
+      // (RFC 9112 section 3). Otherwise the line is malformed.
+      if (h->line_part >= 1 &&
+          h->line_target_len + kShortestLineAround > h->max_line) {
+        refuse(h, GHSRV_REFUSE_TARGET);
+      } else {
+        refuse(h, GHSRV_REFUSE_MALFORMED);
+      }
       return;
     case GHTTP_LIMIT_PART_FIELD_SECTION:
       refuse(h, GHSRV_REFUSE_FIELDS);
@@ -733,15 +802,26 @@ static void fill_info(const H1 * h, GHSRV_MessageInfo * info) {
 }
 
 // An absolute-form target: the authority is the target's and `Host` is
-// ignored (RFC 9112 section 3.2.2); the path and query become the target.
-// An "http" or "https" URI with user information or an empty host is refused
-// (RFC 9110 sections 4.2.1 and 4.2.4).
+// ignored (RFC 9112 section 3.2.2); the path and query become the target,
+// and the scheme is the target's. Only "http" and "https" name an origin
+// this server can be (RFC 9110 section 4.2); any other scheme is refused,
+// as is an "http" or "https" URI with user information or an empty host
+// (sections 4.2.1 and 4.2.4).
 static int absolute_target(H1 * h, const char * t, size_t n) {
   size_t i = 0;
   while (i < n && t[i] != ':') {
     i++;
   }
   if (i + 3 > n || t[i + 1] != '/' || t[i + 2] != '/') {
+    return 0;
+  }
+  if (name_is(t, i, "http")) {
+    h->x.head.scheme = "http";
+    h->x.head.scheme_len = 4;
+  } else if (name_is(t, i, "https")) {
+    h->x.head.scheme = "https";
+    h->x.head.scheme_len = 5;
+  } else {
     return 0;
   }
   size_t a = i + 3;
@@ -826,13 +906,8 @@ static int head_target(H1 * h, const GHTTP_Request * req) {
     h->x.head.authority = host != NULL ? host : "";
     h->x.head.authority_len = host_len;
     break;
-  case GHTTP_TARGET_ABSOLUTE: {
-    int r = absolute_target(h, t, tn);
-    if (r <= 0) {
-      return r;
-    }
-    break;
-  }
+  case GHTTP_TARGET_ABSOLUTE:
+    return absolute_target(h, t, tn);
   case GHTTP_TARGET_AUTHORITY:
     h->x.head.authority = t;
     h->x.head.authority_len = tn;
@@ -1176,6 +1251,7 @@ static GHSRV_Result h1_start(GHSRV_Engine * e) {
   // cap is the content's limit (413), not the chunk line's (400).
   cl.max_body_bytes = e->limits.body_max_bytes;
   cl.max_chunk_size = e->limits.body_max_bytes;
+  h->max_line = cl.max_line_length;
   if (ghttp_parser_create(GHTTP_PARSE_REQUEST, &cl, e->allocator, &h->parser) !=
       GHTTP_OK) {
     gcu_allocator_free(e->allocator, h);
@@ -1183,7 +1259,8 @@ static GHSRV_Result h1_start(GHSRV_Engine * e) {
   }
   // Room for any response the engine writes itself, so that a refusal for
   // want of memory can still be answered.
-  if (!out_reserve(h, H1_OUTPUT_RESERVE)) {
+  // The reserve itself, kept free from the start.
+  if (!out_reserve(h, 0)) {
     ghttp_parser_destroy(h->parser);
     gcu_allocator_free(e->allocator, h);
     return GHSRV_ERR_OOM;
@@ -1221,6 +1298,32 @@ static void body_progress(H1 * h, size_t n) {
   h->body_last = now;
   if (now >= h->body_win_start) {
     h->body_win_bytes += n;
+  }
+}
+
+// Follows the request line through bytes the parser has taken.
+static void scan_line(H1 * h, const uint8_t * data, size_t n) {
+  for (size_t i = 0; i < n && h->line_part < 3; i++) {
+    uint8_t b = data[i];
+    if (b == '\r' || b == '\n') {
+      // Empty lines before the request line are skipped (RFC 9112 section
+      // 2.2); otherwise the line has ended.
+      if (h->line_part != 0 || h->line_target_len != 0) {
+        h->line_part = 3;
+      }
+    } else if (b == ' ') {
+      if (h->line_part == 0) {
+        h->line_target_len = 0;
+      }
+      if (h->line_part < 2) {
+        h->line_part++;
+      }
+    } else if (h->line_part == 0) {
+      // A method byte: its length is not needed, only that one came.
+      h->line_target_len = 1;
+    } else if (h->line_part == 1) {
+      h->line_target_len++;
+    }
   }
 }
 
@@ -1278,6 +1381,8 @@ static GHSRV_Result h1_feed(GHSRV_Engine * e, uint64_t now_ms,
     h->rd = H1_READ_HEAD;
     h->head_start = now_ms;
     h->prefix_len = 0;
+    h->line_part = 0;
+    h->line_target_len = 0;
     break;
   case H1_READ_HEAD:
   case H1_READ_DISCARD:
@@ -1303,6 +1408,15 @@ static GHSRV_Result h1_feed(GHSRV_Engine * e, uint64_t now_ms,
     }
     GHTTP_Result r = ghttp_parser_feed(
         h->parser, data + used_total, cap - used_total, &used, &cev);
+    if (h->fault == GHSRV_H1_FAULT_CODEC) {
+      used = 0;
+      r = GHTTP_ERR_INVALID;
+    }
+    if (h->rd == H1_READ_HEAD) {
+      // A refused line is followed through what was offered: its target may
+      // run on past the byte the parser stopped at.
+      scan_line(h, data + used_total, r == GHTTP_OK ? used : cap - used_total);
+    }
     if (r != GHTTP_OK) {
       // The bytes are the refused message's; none is parsed again.
       *out_consumed = used_total;
@@ -1607,8 +1721,11 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     // A 2xx to CONNECT starts a tunnel, which is not built yet.
     return GHSRV_ERR_UNSUPPORTED;
   }
-  // No Content-Length in a 204 (RFC 9110 section 8.6).
-  if (head->declares_length && status == 204) {
+  // No Content-Length in a 204 (RFC 9110 section 8.6), and no content in a
+  // 205 (section 15.3.6), whose framing still says so: a length of zero, or
+  // chunked with only the last chunk.
+  if (head->declares_length &&
+      (status == 204 || (status == 205 && head->content_length > 0))) {
     return GHSRV_ERR_INVALID;
   }
   // A response that ends now with content declared is a short one.
@@ -1622,9 +1739,10 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     return GHSRV_ERR_INVALID;
   }
   GHSRV_ExpectAction expect;
-  if (ghsrv_message_expect(GHSRV_ROLE_SERVER, &request,
-          GHSRV_EXPECT_AT_FINAL_RESPONSE, &h->x.st, &expect) != GHSRV_OK) {
-    e->internal_errors++;
+  if (rule_result(h, ghsrv_message_expect(GHSRV_ROLE_SERVER, &request,
+                 GHSRV_EXPECT_AT_FINAL_RESPONSE, &h->x.st, &expect)) !=
+      GHSRV_OK) {
+    internal_failure(h);
     return GHSRV_ERR_INVALID;
   }
   int closing = h->x.request_close || h->draining ||
@@ -1668,6 +1786,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     body_timers_start(h);
   }
   h->x.sent = sent;
+  h->x.no_response_content = status == 205;
   h->x.chunked = chunked;
   h->x.close_delimited = close_delimited;
   h->x.closing = closing;
@@ -1733,6 +1852,8 @@ static GHSRV_Result h1_send_body(GHSRV_Engine * e, uint64_t now_ms,
         return GHSRV_ERR_INVALID;
       }
       take = len;
+    } else if (h->x.no_response_content) {
+      return GHSRV_ERR_INVALID;
     } else {
       if (h->x.sent.declared &&
           (uint64_t)len > h->x.sent.length - h->x.sent.sent) {
@@ -1756,9 +1877,10 @@ static GHSRV_Result h1_send_body(GHSRV_Engine * e, uint64_t now_ms,
           h->out_len = before;
           return GHSRV_ERR_OOM;
         }
-        if (ghsrv_message_length_add(&h->x.sent, take) != GHSRV_OK) {
+        if (rule_result(h, ghsrv_message_length_add(&h->x.sent, take)) !=
+            GHSRV_OK) {
           h->out_len = before;
-          e->internal_errors++;
+          internal_failure(h);
           return GHSRV_ERR_INVALID;
         }
         output_started(h, before);
@@ -1788,7 +1910,7 @@ static GHSRV_Result h1_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
   info.status = 200;
   info.fields = fields;
   info.field_count = field_count;
-  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+  if (ghsrv_message_check_trailers(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
     return GHSRV_ERR_INVALID;
   }
   return end_content(h, fields, field_count);
@@ -1818,9 +1940,10 @@ static GHSRV_Result h1_consume(
   GHSRV_MessageInfo info;
   fill_info(h, &info);
   GHSRV_ExpectAction expect;
-  if (ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
-          GHSRV_EXPECT_AT_CONTENT_WANTED, &h->x.st, &expect) != GHSRV_OK) {
-    e->internal_errors++;
+  if (rule_result(h, ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
+                 GHSRV_EXPECT_AT_CONTENT_WANTED, &h->x.st, &expect)) !=
+      GHSRV_OK) {
+    internal_failure(h);
     return GHSRV_ERR_INVALID;
   }
   if (expect == GHSRV_EXPECT_CONTINUE) {
@@ -1903,6 +2026,27 @@ static GHSRV_Result h1_shutdown(
 
 unsigned ghsrv_h1_request_minor(const GHSRV_Engine * engine) {
   return state_of(engine)->x.version_minor;
+}
+
+GHSRV_Result ghsrv_h1_out_of_memory(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  if (engine == NULL || engine->ops != &ghsrv_h1_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  H1 * h = state_of(engine);
+  if (exchange == 0 || h->x.id != exchange || h->x.cancelled) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  refuse(h, GHSRV_REFUSE_OUT_OF_MEMORY);
+  return GHSRV_OK;
+}
+
+void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault) {
+  if (engine != NULL && engine->ops == &ghsrv_h1_server_ops) {
+    state_of(engine)->fault = fault;
+  }
 }
 
 const GHSRV_EngineOps ghsrv_h1_server_ops = {

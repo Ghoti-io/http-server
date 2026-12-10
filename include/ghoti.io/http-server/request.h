@@ -143,7 +143,9 @@ typedef struct GHSRV_Completion {
  * @param request The request; valid for the call, which holds a reference.
  * @param result ::GHSRV_OK; ::GHSRV_ERR_CANCELLED when the request was
  *        canceled; ::GHSRV_ERR_INVALID when the request can no longer be
- *        read (its response has ended).
+ *        read (its response has ended); ::GHSRV_ERR_OOM when the content
+ *        could not be kept for want of memory (the client is answered 503,
+ *        or its response cut off, and the request is canceled).
  * @param data The next content, a view into the library's memory valid until
  *        the next ::ghsrv_request_read on this request; NULL when @p len is
  *        zero.
@@ -222,8 +224,11 @@ GHSRV_API const GHSRV_Field * ghsrv_request_trailers(
  *         the protocol refuses or a final head already sent;
  *         ::GHSRV_ERR_CANCELLED (on the connection's thread) for a canceled
  *         request; ::GHSRV_ERR_UNSUPPORTED (on the connection's thread) for a
- *         2xx to CONNECT; ::GHSRV_ERR_OOM; ::GHSRV_ERR_IO when the call could
- *         not be queued to the connection's loop.
+ *         2xx to CONNECT; ::GHSRV_ERR_OOM; ::GHSRV_ERR_LIMIT when the
+ *         request already holds the most references it can count (a call
+ *         holds one until its outcome is reported, see
+ *         ::ghsrv_request_retain); ::GHSRV_ERR_IO when the call could not be
+ *         queued to the connection's loop.
  */
 GHSRV_API GHSRV_Result ghsrv_request_respond(GHSRV_Request * request,
     const GHSRV_ResponseHead * head, int end, const GHSRV_Completion * done);
@@ -301,8 +306,10 @@ GHSRV_API GHSRV_Result ghsrv_request_abort(
  *
  * @p fn is posted to @p loop with the content that has arrived (as much as
  * is waiting), or with the end, once there is some. One read waits at a
- * time. The first read is what tells a client that expects `100-continue`
- * to send the content (RFC 9110 section 10.1.1); each later one gives back
+ * time. The first read, or the handler's return without a final response,
+ * whichever comes first, is what tells a client that expects
+ * `100-continue` to send the content (RFC 9110 section 10.1.1); each later
+ * one gives back
  * the view the last one delivered, which is when more is read from the peer.
  * Read the content before ending the response: what is still unread then is
  * discarded or the connection closed.
@@ -311,8 +318,9 @@ GHSRV_API GHSRV_Result ghsrv_request_abort(
  * @param fn Called once; required.
  * @param user_data Passed to @p fn.
  * @param loop The loop whose thread runs @p fn; NULL means the connection's.
- * @return As ::ghsrv_request_respond; ::GHSRV_ERR_INVALID also (on the
- *         connection's thread) while another read waits.
+ * @return As ::ghsrv_request_respond (::GHSRV_ERR_LIMIT included);
+ *         ::GHSRV_ERR_INVALID also (on the connection's thread) while
+ *         another read waits.
  */
 GHSRV_API GHSRV_Result ghsrv_request_read(GHSRV_Request * request,
     GHSRV_ReadFn fn, void * user_data, GCU_Loop * loop);

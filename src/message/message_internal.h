@@ -310,6 +310,28 @@ GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
 GHSRV_Result ghsrv_message_check_fields(
     GHSRV_Role role, const GHSRV_MessageInfo * message);
 
+/**
+ * @brief ::ghsrv_message_check_fields for a trailer section, which also
+ *        refuses every field that cannot be acted on after the content (RFC
+ *        9110 sections 6.5.1 and 6.5.2).
+ *
+ * Refused besides the fields the library owns: `TE` and `Trailer` (framing);
+ * `Host` (routing); `Expect`, `Max-Forwards`, `Range` and the `If-*`
+ * preconditions (request modifiers); `Authorization`,
+ * `Proxy-Authorization`, `WWW-Authenticate`, `Proxy-Authenticate`,
+ * `Authentication-Info` and `Proxy-Authentication-Info` (authentication);
+ * `Age`, `Cache-Control`, `Expires`, `Pragma`, `Date`, `Location`,
+ * `Retry-After` and `Vary` (response controls); `Content-Type`,
+ * `Content-Encoding`, `Content-Language`, `Content-Location` and
+ * `Content-Range` (the content's format); and `Set-Cookie` (RFC 6265
+ * section 4.1).
+ *
+ * @return As ::ghsrv_message_check_fields; ::GHSRV_ERR_INVALID also for a
+ *         field above.
+ */
+GHSRV_Result ghsrv_message_check_trailers(
+    GHSRV_Role role, const GHSRV_MessageInfo * message);
+
 /** The first second an IMF-fixdate can write: 0001-01-01T00:00:00Z. */
 #define GHSRV_DATE_MIN INT64_C(-62135596800)
 /** The last second an IMF-fixdate can write: 9999-12-31T23:59:59Z. */

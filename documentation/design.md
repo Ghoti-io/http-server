@@ -482,8 +482,14 @@ the reasons:
 - **The target.** An origin-form target is taken as sent, with `Host` as the
   authority. An absolute-form target supplies the authority and the
   path-and-query, and `Host` is ignored (RFC 9112 section 3.2.2); an
-  absolute-form target with user information or no host is 400. CONNECT
-  reports its authority only. More than one `Host` is 400 in every version
+  absolute-form target with user information or no host is 400, as is one
+  whose scheme is neither `http` nor `https` (RFC 9110 section 4.2: no other
+  scheme names an origin this server can be). The scheme reported is the
+  target's for an absolute-form target, and the connection's (`http`)
+  otherwise. An `https` request on a connection not secured for its origin
+  must be refused (RFC 9110 section 7.4); the engine does not know the
+  transport, so the connection layer that does refuses it, with 421, when
+  TLS is added. CONNECT reports its authority only. More than one `Host` is 400 in every version
   (section 3.2).
 - **Persistence.** HTTP/1.0 connections close after the response; HTTP/1.0
   keep-alive is not honored (a MAY). `Connection: close` from the peer closes
@@ -516,15 +522,38 @@ the reasons:
   refusal (section 11.2). An HTTP/2 connection preface sent to an HTTP/1.1
   engine is closed without a response, since the peer cannot read one. Out of
   memory while reading a head is 503, written from room the engine keeps for
-  its own responses. The end of the stream between requests closes; in the
-  middle of one, 400.
+  its own responses: 256 bytes, allocated at the start and kept free above
+  everything else the output holds, however full, so the refusal never waits
+  on an allocation. The end of the stream between requests closes; in the
+  middle of one, 400. A request line too long is 414 when its target alone
+  leaves no room for the shortest line around it (`GET`, two spaces and
+  `HTTP/1.1`, 13 bytes of the 8,192), since no request could carry that
+  target, and 400 otherwise (RFC 9112 section 3 asks 414 of a target longer
+  than the server will parse).
+- **The library's own errors.** An error that can only be this library's
+  (a rule of the shared layer that cannot be had, the codec called wrong, an
+  event with no room to be reported) is counted
+  (`ghsrv_engine_internal_errors`) and never left unanswered: before the
+  response head, the exchange is cancelled, 500 is written and the connection
+  closed; after it, the response is cut off. An event with no room has no
+  room for the close either, so that one aborts the connection at once.
 - **Responses.** `Content-Length` when the application declares it, chunked
   to HTTP/1.1 otherwise, and close-delimited to HTTP/1.0; 0 for a response
   ended at its head. A response to HEAD may declare the length of content it
   does not carry, and content sent for it is accepted and dropped, so a
   handler that serves GET and HEAD alike works; content for a 204 or 304 is
-  refused. A 1xx to an HTTP/1.0 request is dropped, since that client cannot
-  read one (RFC 9110 section 15.2), and the call succeeds. The application
+  refused, and a 205 takes none (RFC 9110 section 15.3.6) but still frames
+  its emptiness, `Content-Length: 0` or the last chunk alone, since a 205 is
+  not among the responses RFC 9112 section 6.3 reads as empty. A trailer
+  section refuses the fields that must be acted on before the content (RFC
+  9110 sections 6.5.1 and 6.5.2): `TE` and `Trailer`; `Host`; `Expect`,
+  `Max-Forwards`, `Range` and the `If-*` preconditions; the six
+  authentication fields; `Age`, `Cache-Control`, `Expires`, `Pragma`,
+  `Date`, `Location`, `Retry-After` and `Vary`; `Content-Type`,
+  `Content-Encoding`, `Content-Language`, `Content-Location` and
+  `Content-Range`; and `Set-Cookie` (RFC 6265 section 4.1), besides the
+  framing fields refused everywhere. A 1xx to an HTTP/1.0 request is
+  dropped, since that client cannot read one (RFC 9110 section 15.2), and the call succeeds. The application
   cannot send 100 or 101: the engine sends 100, and 101 comes with
   WebSocket. A 2xx to CONNECT is refused with `GHSRV_ERR_UNSUPPORTED` until
   tunnels are built. Content past a declared length is refused and changes
@@ -737,6 +766,16 @@ stage after this one depends on it:
   refused the content, and a client waiting for the 100 would otherwise wait
   for its own timeout. A request with no content (no framing, or a length of
   zero) gets no 100 and its response no close.
+- **Out of memory in the connection layer.** A request object that cannot
+  be made, or content or trailers that cannot be kept, is refused as the
+  engine refuses its own want of memory: 503 and close before the response
+  head, the response cut off after it, never the 500 of a failed handler. A
+  read waiting then is told `GHSRV_ERR_OOM`, and the request is canceled.
+- **A release whose notice is lost.** The application's last release posts
+  a notice to the connection's thread; when that post fails, the connection
+  finds the request at its next activity (a request only the library holds,
+  its response not ended) and fails it as the notice would have, 500 and
+  close.
 - **Memory, and the server's destruction.** A request's memory is charged to
   the server's budget until it is freed, so a parked handler holding requests
   keeps them counted. Destroying the server is refused while any request
@@ -793,7 +832,11 @@ plant breaks:
   run while a 100 is owed; 408 written into a started response; output taken
   not pushing the write stall back; the first calendar kept for good (in the
   engine and in the session); the body floor taken as 1000 bytes a second;
-  exactly the drain bound closing; and the codec's 16 MiB chunk cap kept.
+  exactly the drain bound closing; the codec's 16 MiB chunk cap kept; an
+  error of the library's own not counted, and one not answered 500; the room
+  for the engine's own responses not kept above the output; content let into
+  a 205; a line too long for its target answered 400; `Content-Type` let
+  into a trailer section; and any scheme taken in an absolute-form target.
 - **The fuzz harness's invariants**: a cancel reported twice; a write after
   the engine said it would write nothing more; a handler run for a refused
   request; unread content past its bound; responses out of order.
@@ -802,7 +845,9 @@ plant breaks:
   holds it; a completion run inside the call; a request released without a
   response left unanswered; the first read not asking for the content; content
   taken from the engine on arrival rather than when read; handed-over content
-  never released; a failure path that leaks the request.
+  never released; a failure path that leaks the request; the connection
+  layer's want of memory answered 500; and a release whose notice could not
+  be posted never made up for.
 
 ## Conventions the code will follow
 

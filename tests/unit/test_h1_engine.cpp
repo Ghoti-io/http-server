@@ -31,6 +31,8 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include "../../src/engine/engine_internal.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -382,6 +384,28 @@ TEST(H1Target, AbsoluteFormWithAnEmptyPath) {
 }
 
 // RFC 9110 section 4.2.4: user information in an "http" URI is an error.
+// RFC 9110 section 4.2: only "http" and "https" name an origin; the
+// scheme reported is the target's, any case taken.
+TEST(H1Target, AbsoluteFormTakesOnlyHttpSchemes) {
+  {
+    Conn c;
+    auto evs = c.Feed("GET HTTPS://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    ASSERT_FALSE(evs.empty());
+    EXPECT_EQ(evs[0].scheme, "https");
+    EXPECT_EQ(evs[0].target, "/x");
+  }
+  for (const char * t : {"ftp://example.com/x", "httpx://example.com/x",
+           "urn://example.com/x"}) {
+    Conn c;
+    auto evs = c.Feed(std::string("GET ") + t +
+        " HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_HEAD), nullptr) << t;
+    std::string out = c.Out();
+    EXPECT_EQ(StatusLine(out), "HTTP/1.1 400 Bad Request") << t;
+    EXPECT_TRUE(Has(out, "Connection: close\r\n")) << t;
+  }
+}
+
 TEST(H1Target, UserInformationIsRefused) {
   Conn c;
   auto evs = c.Feed("GET http://u@h/ HTTP/1.1\r\nHost: h\r\n\r\n");
@@ -762,6 +786,32 @@ TEST(H1Refusal, EachRefusalHasItsStatusDateAndClose) {
   }
 }
 
+// RFC 9112 section 3: a line too long is the target's when the target
+// alone leaves no room for the shortest line around it ("GET", two spaces,
+// "HTTP/1.1": 13 bytes of the 8192); then 414, otherwise 400.
+TEST(H1Refusal, ALineTooLongForItsTargetIs414) {
+  // Exactly the limit: accepted.
+  {
+    Conn c;
+    auto evs = c.Feed("GET /" + Repeat('a', 8178) + " HTTP/1.1\r\nHost: a\r\n\r\n");
+    EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_HEAD), 1);
+  }
+  // A target one byte too long for any line: 414, at each length up to the
+  // one where the codec itself stops in the target.
+  for (size_t t = 8180; t <= 8190; t++) {
+    Conn c;
+    c.Feed("GET /" + Repeat('a', t - 1) + " HTTP/1.1\r\nHost: a\r\n\r\n");
+    EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 414 URI Too Long") << t;
+  }
+  // A target that would fit after "GET" but not after this method: the line
+  // is malformed, 400.
+  {
+    Conn c;
+    c.Feed("OPTIONS /" + Repeat('a', 8175) + " HTTP/1.1\r\nHost: a\r\n\r\n");
+    EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 400 Bad Request");
+  }
+}
+
 // The handler sees nothing of a request refused at its head.
 TEST(H1Refusal, NoHandlerRunsForARefusedHead) {
   Conn c;
@@ -874,11 +924,117 @@ TEST(H1Refusal, TheHttp2PrefaceIsClosedSilently) {
   EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CLOSE), 1);
 }
 
+// Ordinary use counts no internal error; the same exchange with an error of
+// the library's own planted counts one, so the zero is a count that could
+// have been otherwise.
 TEST(H1Refusal, NoInternalErrorInOrdinaryUse) {
+  for (bool planted : {false, true}) {
+    Conn c;
+    c.Feed(kGet);
+    if (planted) {
+      ghsrv_h1_test_fault(c.e, GHSRV_H1_FAULT_RULES);
+    }
+    EXPECT_EQ(c.Respond(1, 200, 1), planted ? GHSRV_ERR_INVALID : GHSRV_OK);
+    EXPECT_EQ(ghsrv_engine_internal_errors(c.e), planted ? 1u : 0u);
+  }
+}
+
+// An error of the library's own while reading (the codec called wrong) is
+// counted, answered 500 and closed.
+TEST(H1Internal, AnErrorWhileReadingIs500AndClose) {
+  Conn c;
+  ghsrv_h1_test_fault(c.e, GHSRV_H1_FAULT_CODEC);
+  c.Feed(kGet);
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 500 Internal Server Error");
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_EQ(ghsrv_engine_internal_errors(c.e), 1u);
+}
+
+// One in an application's call before the response head: counted, the
+// exchange cancelled, 500 and close; the call is refused.
+TEST(H1Internal, AnErrorInACallBeforeTheHeadIs500AndClose) {
   Conn c;
   c.Feed(kGet);
-  ASSERT_EQ(c.Respond(1, 200, 1), GHSRV_OK);
-  EXPECT_EQ(ghsrv_engine_internal_errors(c.e), 0u);
+  ghsrv_h1_test_fault(c.e, GHSRV_H1_FAULT_RULES);
+  EXPECT_EQ(c.Respond(1, 200, 1), GHSRV_ERR_INVALID);
+  auto evs = c.Tick(c.now);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), 1);
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 500 Internal Server Error");
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_EQ(ghsrv_engine_internal_errors(c.e), 1u);
+}
+
+// After the head, the response is cut off: no last chunk, closed.
+TEST(H1Internal, AnErrorAfterTheHeadCutsTheResponseOff) {
+  Conn c;
+  c.Feed(kGet);
+  ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+  c.Out();
+  ghsrv_h1_test_fault(c.e, GHSRV_H1_FAULT_RULES);
+  EXPECT_EQ(c.Send(1, "abc", 1), GHSRV_ERR_INVALID);
+  auto evs = c.Tick(c.now);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), 1);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CLOSE), 1);
+  std::string out = c.Out();
+  EXPECT_FALSE(Has(out, "0\r\n\r\n"));
+  EXPECT_FALSE(Has(out, "HTTP/1.1"));
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_CLOSED);
+  EXPECT_EQ(ghsrv_engine_internal_errors(c.e), 1u);
+}
+
+// A refusal whose rule cannot be had is the library's error: 500, close.
+TEST(H1Internal, ARefusalWithoutItsRuleIs500AndClose) {
+  Conn c;
+  ghsrv_h1_test_fault(c.e, GHSRV_H1_FAULT_RULES);
+  c.Feed("GET / HTTP/1.1\r\nHost a\r\n\r\n");
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 500 Internal Server Error");
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_GE(ghsrv_engine_internal_errors(c.e), 1u);
+}
+
+// The room kept for the engine's own responses is kept above a full output:
+// with the output exactly at its bound (65,536 bytes, a whole response the
+// peer has not read) and no memory at all, the next request's want of memory
+// is still answered 503, and the connection closed.
+TEST(H1Refusal, The503IsWrittenWhenTheOutputIsFull) {
+  const size_t bound = 65536;
+  // The head's own length, with a five-digit Content-Length.
+  size_t head_len = 0;
+  {
+    Conn probe;
+    probe.Feed(kGet);
+    ASSERT_EQ(probe.Respond(1, 200, 0, {}, 1, 65000), GHSRV_OK);
+    head_len = probe.Out().size();
+  }
+  const size_t n = bound - head_len;
+  Failing f;
+  f.allocator = {&f, FMalloc, FCalloc, FRealloc, FFree};
+  {
+    Conn c(nullptr, nullptr, &f.allocator);
+    c.Feed(kGet);
+    ASSERT_EQ(c.Respond(1, 200, 0, {}, 1, n), GHSRV_OK);
+    size_t took = 0;
+    ASSERT_EQ(c.Send(1, std::string(n, 'x'), 1, &took), GHSRV_OK);
+    ASSERT_EQ(took, n);
+    size_t waiting = 0;
+    ghsrv_engine_output(c.e, &waiting);
+    ASSERT_EQ(waiting, bound);
+    f.fail = true;
+    c.Feed(ManyFields(60));
+    std::string out = c.Out();
+    f.fail = false;
+    EXPECT_EQ(out.size() > bound ? StatusLine(out.substr(bound)) : "",
+        "HTTP/1.1 503 Service Unavailable");
+    EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+    EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
+  }
+  EXPECT_EQ(f.live, 0u);
 }
 
 // RFC 9112 section 8: a request cut short is an error, then close.
@@ -997,6 +1153,28 @@ TEST(H1Framing, NoLengthOrCodingOn204) {
   std::string out = c.Out();
   EXPECT_FALSE(Has(out, "Content-Length"));
   EXPECT_FALSE(Has(out, "Transfer-Encoding"));
+}
+
+// RFC 9110 section 15.3.6: no content in a 205, framed as empty.
+TEST(H1Framing, NoContentIn205) {
+  {
+    Conn c;
+    c.Feed(kGet);
+    EXPECT_EQ(c.Respond(1, 205, 0, {}, 1, 3), GHSRV_ERR_INVALID);
+    ASSERT_EQ(c.Respond(1, 205, 0), GHSRV_OK);
+    EXPECT_EQ(c.Send(1, "abc", 0), GHSRV_ERR_INVALID);
+    ASSERT_EQ(c.Send(1, "", 1), GHSRV_OK);
+    std::string out = c.Out();
+    EXPECT_EQ(StatusLine(out), "HTTP/1.1 205 Reset Content");
+    EXPECT_TRUE(Has(out, "\r\n\r\n0\r\n\r\n"));
+  }
+  {
+    Conn c;
+    c.Feed(kGet);
+    ASSERT_EQ(c.Respond(1, 205, 1), GHSRV_OK);
+    EXPECT_TRUE(Has(c.Out(), "Content-Length: 0\r\n"));
+    EXPECT_EQ(c.State(), GHSRV_ENGINE_OPEN);
+  }
 }
 
 TEST(H1Framing, NoContentOn304OrInA1xx) {
@@ -1125,6 +1303,28 @@ TEST(H1Framing, ContentTakesWhatTheOutputBoundAllows) {
   ASSERT_EQ(c.Send(1, std::string(1000 - accepted, 'x'), 1, &accepted),
       GHSRV_OK);
   EXPECT_EQ(accepted, 200u);
+}
+
+// RFC 9110 sections 6.5.1 and 6.5.2: a field that must be acted on before
+// the content cannot be sent after it.
+TEST(H1Framing, TrailersRefuseFieldsTheHeadMustCarry) {
+  for (const char * name :
+      {"Content-Type", "Content-Encoding", "Content-Range", "Trailer",
+          "Set-Cookie", "Host", "Authorization", "WWW-Authenticate",
+          "Cache-Control", "Expect", "Range", "If-Match", "TE",
+          "Transfer-Encoding", "Content-Length", "Location"}) {
+    Conn c;
+    c.Feed(kGet);
+    ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+    const GHSRV_Field t = {name, std::strlen(name), "x", 1};
+    EXPECT_EQ(ghsrv_engine_send_trailers(c.e, c.now, 1, &t, 1),
+        GHSRV_ERR_INVALID)
+        << name;
+    // Refused, and nothing changed: the response can still end.
+    const GHSRV_Field ok = {"X-Sum", 5, "1", 1};
+    EXPECT_EQ(ghsrv_engine_send_trailers(c.e, c.now, 1, &ok, 1), GHSRV_OK)
+        << name;
+  }
 }
 
 TEST(H1Framing, TrailersEndAChunkedResponse) {

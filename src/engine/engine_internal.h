@@ -132,6 +132,37 @@ extern const GHSRV_EngineOps ghsrv_h1_server_ops;
 unsigned ghsrv_h1_request_minor(const GHSRV_Engine * engine);
 
 /**
+ * @brief An HTTP/1.1 server engine's exchange could not be carried for want
+ *        of memory outside the engine (the connection layer's request
+ *        object or buffers): refused as the engine refuses its own
+ *        out-of-memory, 503 and close before the response head, the
+ *        response cut off after it. The exchange is cancelled.
+ *
+ * @return GHSRV_OK, or GHSRV_ERR_INVALID for an engine that is not an
+ *   HTTP/1.1 server, an earlier time, or an exchange that is not the live
+ *   one or is already cancelled.
+ */
+GHSRV_Result ghsrv_h1_out_of_memory(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+
+/** Faults the tests can plant in an HTTP/1.1 server engine. */
+typedef enum GHSRV_H1Fault {
+  GHSRV_H1_FAULT_NONE = 0,
+  /** Every call into the codec's parser answers GHTTP_ERR_INVALID. */
+  GHSRV_H1_FAULT_CODEC,
+  /** Every rule of the shared message layer the engine asks fails. */
+  GHSRV_H1_FAULT_RULES
+} GHSRV_H1Fault;
+
+/**
+ * @brief Plants @p fault in an HTTP/1.1 server engine, so the tests can see
+ *        what the engine does about an error of this library's own: count
+ *        it, answer 500 and close, or cut off a response begun. Not for
+ *        anything but tests.
+ */
+void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault);
+
+/**
  * @brief ::ghsrv_engine_create with the protocol's table given rather than
  *        looked up.
  *

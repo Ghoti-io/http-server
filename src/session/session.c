@@ -162,6 +162,23 @@ static void fail_exchange(GHSRV_Session * s, GHSRV_Request * r) {
   let_go(s, r);
 }
 
+// The connection layer ran out of memory for an exchange: the engine
+// refuses it as it refuses its own want of memory (503 and close before the
+// response head, the response cut off after it), and a waiting read is told
+// GHSRV_ERR_OOM before the request is let go as canceled.
+static void out_of_memory(GHSRV_Session * s, GHSRV_Request * r,
+    uint64_t exchange) {
+  if (r != NULL) {
+    fail_waiting(r, GHSRV_ERR_OOM);
+  }
+  if (ghsrv_h1_out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {
+    (void)ghsrv_engine_fail(s->engine, now(s), exchange);
+  }
+  if (r != NULL) {
+    cancel(s, r);
+  }
+}
+
 // ---- Events ----------------------------------------------------------------
 
 static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
@@ -171,11 +188,7 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
           ev->request, 1, minor, &r) != GHSRV_OK) {
     // No request to hand over: the client is told the server is short of
     // memory, as the engine tells it when the engine itself is.
-    const GHSRV_ResponseHead busy = {503, NULL, 0, 0, 0};
-    if (ghsrv_engine_respond(s->engine, now(s), ev->exchange, &busy, 1) !=
-        GHSRV_OK) {
-      (void)ghsrv_engine_fail(s->engine, now(s), ev->exchange);
-    }
+    out_of_memory(s, NULL, ev->exchange);
     return;
   }
   r->next_live = s->live;
@@ -200,7 +213,7 @@ static void on_body(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     return;
   }
   if (!grow(s->allocator, &r->body, &r->body_cap, r->body_len + ev->len)) {
-    fail_exchange(s, r);
+    out_of_memory(s, r, ev->exchange);
     return;
   }
   memcpy(r->body + r->body_len, ev->data, ev->len);
@@ -218,7 +231,7 @@ static void on_trailers(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   }
   GHSRV_Field * f = gcu_allocator_malloc(s->allocator, total);
   if (f == NULL) {
-    fail_exchange(s, r);
+    out_of_memory(s, r, ev->exchange);
     return;
   }
   char * p = (char *)(f + ev->field_count);
@@ -391,6 +404,15 @@ static void settle(GHSRV_Session * s) {
     // Inside the handler: the reading loop picks the change up.
     write_all(s);
     return;
+  }
+  // A request the application let go of without the notice reaching here
+  // (its post failed) is failed as the notice would have failed it.
+  for (GHSRV_Request * r = s->live; r != NULL;) {
+    GHSRV_Request * next = r->next_live;
+    if (!r->response_ended && ghsrv_request_released_unseen(r)) {
+      fail_exchange(s, r);
+    }
+    r = next;
   }
   do {
     read_events(s);

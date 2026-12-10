@@ -305,10 +305,10 @@ plant pipelined-out-of-order src/engine/h1.c testH1_engine \
 plant body-to-head src/engine/h1.c testH1_engine \
   'H1Framing.NoContentToHead' \
   '      take = len;
-    } else {' \
+    } else if (h->x.no_response_content) {' \
   '      take = len;
       out_put(h, data, len);
-    } else {'
+    } else if (h->x.no_response_content) {'
 
 # Transfer-Encoding: chunked to an HTTP/1.0 client.
 plant chunked-to-http10 src/engine/h1.c testH1_engine \
@@ -392,8 +392,8 @@ plant close-delimited-not-reset src/engine/h1.c testH1_engine \
 # Content-Length on a 204.
 plant length-on-204 src/engine/h1.c testH1_engine \
   'H1Framing.NoLengthOrCodingOn204' \
-  '  if (head->declares_length && status == 204) {' \
-  '  if (0) {'
+  '      (status == 204 || (status == 205 && head->content_length > 0))) {' \
+  '      (status == 205 && head->content_length > 0)) {'
 
 # The output bound not applied to content.
 plant output-bound-ignored src/engine/h1.c testH1_engine \
@@ -410,10 +410,10 @@ plant unread-bound-ignored src/engine/h1.c testH1_engine \
 # `Date` missing from the engine's own 4xx and 5xx.
 plant date-missing-on-4xx src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
-  '  if (!put_status_line(h, status) || !put_date(h) ||
-      !out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n")) {' \
-  '  if (!put_status_line(h, status) ||
-      !out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n")) {'
+  '  int ok = put_status_line(h, status) && put_date(h) &&
+      out_str(h, "Content-Length: 0' \
+  '  int ok = put_status_line(h, status) &&
+      out_str(h, "Content-Length: 0'
 
 # The codec refusals mapped wrong at the engine: a long target as fields,
 # a transfer coding accepted, and the codec running out of memory as 500.
@@ -462,16 +462,14 @@ plant no-100-when-wanted src/engine/h1.c testH1_engine \
 # The authority of an absolute-form target taken from Host.
 plant absolute-authority-from-host src/engine/h1.c testH1_engine \
   'H1Target.AbsoluteFormTakesTheAuthorityFromTheTarget' \
-  '    if (r <= 0) {
-      return r;
-    }
-    break;' \
-  '    if (r <= 0) {
-      return r;
-    }
+  '  case GHTTP_TARGET_ABSOLUTE:
+    return absolute_target(h, t, tn);' \
+  '  case GHTTP_TARGET_ABSOLUTE: {
+    int r = absolute_target(h, t, tn);
     h->x.head.authority = host != NULL ? host : "";
     h->x.head.authority_len = host_len;
-    break;'
+    return r;
+  }'
 
 # ---- The HTTP/1.1 timeouts -----------------------------------------------------------
 
@@ -671,9 +669,9 @@ plant fuzz-responses-out-of-order src/engine/h1.c fuzz-replay \
 # buffer cannot be reserved.
 plant oom-leaks-the-parser src/engine/h1.c testH1_engine \
   'H1Refusal.EachAllocationRefusedLeaksNothing' \
-  '  if (!out_reserve(h, H1_OUTPUT_RESERVE)) {
+  '  if (!out_reserve(h, 0)) {
     ghttp_parser_destroy(h->parser);' \
-  '  if (!out_reserve(h, H1_OUTPUT_RESERVE)) {'
+  '  if (!out_reserve(h, 0)) {'
 
 # ---- Review follow-ups: time, timers, Expect ---------------------------------
 
@@ -792,6 +790,66 @@ plant hundred-only-at-read src/session/session.c testSession \
   'Session.AHandlerThatReturnsSendsHundred' \
   '  if (r != NULL && !r->head_sent && !r->content_wanted) {' \
   '  if (r != NULL && 0) {'
+
+# ---- Review follow-ups: errors, memory, framing, targets -------------------
+
+# An error of the library's own while reading, not counted.
+plant invalid-uncounted src/engine/h1.c testH1_engine \
+  'H1Internal.AnErrorWhileReadingIs500AndClose' \
+  '    // library called it wrong.
+    h->e->internal_errors++;' \
+  '    // library called it wrong.'
+
+# An error of the library's own before the response head, closed without
+# the 500.
+plant internal-failure-unanswered src/engine/h1.c testH1_engine \
+  'H1Internal.AnErrorInACallBeforeTheHeadIs500AndClose' \
+  '  if (cs != GHSRV_ENGINE_OPEN || !put_simple_response(h, 500)) {' \
+  '  if (1) {'
+
+# The room for the engine's own responses not kept above the output.
+plant reserve-dropped src/engine/h1.c testH1_engine \
+  'H1Refusal.The503IsWrittenWhenTheOutputIsFull' \
+  '    more += H1_OUTPUT_RESERVE;' \
+  '    more += h->out_cap == 0 ? H1_OUTPUT_RESERVE : 0;'
+
+# The connection layer's want of memory answered as a failed handler, 500.
+plant session-oom-as-500 src/session/session.c testSession \
+  'Session.ContentThatCannotBeKeptIs503AndTheReadIsTold' \
+  '  if (ghsrv_h1_out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {' \
+  '  if (1) {'
+
+# Content let into a 205.
+plant content-in-205 src/engine/h1.c testH1_engine \
+  'H1Framing.NoContentIn205' \
+  '    } else if (h->x.no_response_content) {
+      return GHSRV_ERR_INVALID;' \
+  '    } else if (0) {
+      return GHSRV_ERR_INVALID;'
+
+# A line too long for its target answered 400.
+plant long-line-target-400 src/engine/h1.c testH1_engine \
+  'H1Refusal.ALineTooLongForItsTargetIs414' \
+  '          h->line_target_len + kShortestLineAround > h->max_line) {' \
+  '          h->line_target_len + kShortestLineAround == 0) {'
+
+# Content-Type let into a trailer section.
+plant trailer-content-type src/message/message.c testH1_engine \
+  'H1Framing.TrailersRefuseFieldsTheHeadMustCarry' \
+  '      "content-type", "content-encoding",' \
+  '      "content-encoding",'
+
+# Any scheme taken in an absolute-form target.
+plant absolute-any-scheme src/engine/h1.c testH1_engine \
+  'H1Target.AbsoluteFormTakesOnlyHttpSchemes' \
+  '  if (name_is(t, i, "http")) {' \
+  '  if (!name_is(t, i, "https")) {'
+
+# The notice of a release that could not be posted, never made up for.
+plant released-unseen-ignored src/session/session.c testSession \
+  'Session.AReleaseWhoseNoticeCannotBePostedIsFoundLater' \
+  '    if (!r->response_ended && ghsrv_request_released_unseen(r)) {' \
+  '    if (0) {'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

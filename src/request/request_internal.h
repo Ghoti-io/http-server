@@ -188,6 +188,22 @@ GHSRV_Result ghsrv_request_dispatched(GHSRV_Session * session,
 void ghsrv_request_library_release(GHSRV_Request * request);
 
 /**
+ * @brief Whether the application has let go of a request the library still
+ *        holds without the connection having been told: the notice could
+ *        not be posted. On the connection's thread, which then acts as the
+ *        notice would have. Only the library holds such a request, so
+ *        nothing can change the answer under the caller.
+ */
+int ghsrv_request_released_unseen(const GHSRV_Request * request);
+
+/**
+ * @brief Make the next @p n posts to a connection's loop (calls, and the
+ *        notice that the application let go) fail as if the loop were out of
+ *        memory. Not for anything but tests.
+ */
+void ghsrv_request_test_refuse_posts(size_t n);
+
+/**
  * @brief Report a call's outcome: post its completion, or free it when it
  *        has none. On the connection's thread.
  */

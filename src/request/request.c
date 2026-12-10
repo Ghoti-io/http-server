@@ -102,6 +102,29 @@ GHSRV_Result ghsrv_request_retain(GHSRV_Request * request) {
 
 static void on_released(GCU_Loop_Op * op, void * user_data);
 
+// Posts the tests have asked to see refused, still to come.
+static GCU_Atomic_Size posts_to_refuse;
+
+// A post, or the refusal the tests asked for.
+static GCU_Loop_Result post(GCU_Loop * loop, GCU_Loop_Op * op) {
+  size_t n = gcu_atomic_size_load(&posts_to_refuse);
+  while (n > 0) {
+    if (gcu_atomic_size_compare_exchange(&posts_to_refuse, &n, n - 1)) {
+      return GCU_LOOP_ERR_OOM;
+    }
+  }
+  return gcu_loop_post(loop, op);
+}
+
+void ghsrv_request_test_refuse_posts(size_t n) {
+  gcu_atomic_size_store(&posts_to_refuse, n);
+}
+
+int ghsrv_request_released_unseen(const GHSRV_Request * request) {
+  return gcu_atomic_size_load(&request->refs) == GHSRV_REF_LIBRARY &&
+      request->session != NULL;
+}
+
 void ghsrv_request_release(GHSRV_Request * request) {
   if (request == NULL) {
     return;
@@ -127,8 +150,10 @@ void ghsrv_request_release(GHSRV_Request * request) {
   }
   if (tell) {
     gcu_loop_op_init(&request->released_op, on_released, request);
-    if (gcu_loop_post(request->loop, &request->released_op) != GCU_LOOP_OK) {
-      // The connection finds it at its next activity instead.
+    if (post(request->loop, &request->released_op) != GCU_LOOP_OK) {
+      // The connection finds it at its next activity instead: a request
+      // only the library holds, its response not ended
+      // (ghsrv_request_released_unseen).
       clear_bits(request, GHSRV_REF_PENDING);
     }
   }
@@ -354,7 +379,7 @@ void ghsrv_call_complete(GHSRV_Call * call, GHSRV_Result result) {
   GCU_Loop * loop =
       call->done.loop != NULL ? call->done.loop : call->request->loop;
   gcu_loop_op_init(&call->op, on_complete, call);
-  if (gcu_loop_post(loop, &call->op) != GCU_LOOP_OK) {
+  if (post(loop, &call->op) != GCU_LOOP_OK) {
     // A loop being destroyed takes no post: there is no thread left to
     // report on.
     call_free(call);
@@ -378,7 +403,7 @@ void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,
   GCU_Loop * loop =
       call->read_loop != NULL ? call->read_loop : call->request->loop;
   gcu_loop_op_init(&call->op, on_read_complete, call);
-  if (gcu_loop_post(loop, &call->op) != GCU_LOOP_OK) {
+  if (post(loop, &call->op) != GCU_LOOP_OK) {
     call_free(call);
   }
 }
@@ -423,7 +448,7 @@ static GHSRV_Result submit(GHSRV_Call * call) {
     return result;
   }
   gcu_loop_op_init(&call->op, on_call, call);
-  if (gcu_loop_post(r->loop, &call->op) != GCU_LOOP_OK) {
+  if (post(r->loop, &call->op) != GCU_LOOP_OK) {
     call->release = NULL;
     call_free(call);
     return GHSRV_ERR_IO;

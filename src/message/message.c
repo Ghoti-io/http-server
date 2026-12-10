@@ -270,6 +270,51 @@ GHSRV_Result ghsrv_message_check_fields(
   return GHSRV_OK;
 }
 
+// ---- Trailer fields (RFC 9110 sections 6.5.1 and 6.5.2) ---------------------
+
+GHSRV_Result ghsrv_message_check_trailers(
+    GHSRV_Role role, const GHSRV_MessageInfo * message) {
+  GHSRV_Result r = ghsrv_message_check_fields(role, message);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  // "Many fields cannot be processed outside the header section because
+  // their evaluation is necessary prior to receiving the content" (section
+  // 6.5.1): framing, routing, request modifiers, authentication, response
+  // controls and the content's format, and the fields whose own definitions
+  // keep them to the header section (Trailer, section 6.6.2; Set-Cookie, RFC
+  // 6265 section 4.1).
+  static const char * const forbidden[] = {
+      // Framing and the connection (RFC 9112 sections 6 and 9.6).
+      "te", "trailer",
+      // Routing (RFC 9110 section 7.2).
+      "host",
+      // Request modifiers: controls and preconditions (sections 10.1, 13).
+      "expect", "max-forwards", "range", "if-match", "if-none-match",
+      "if-modified-since", "if-unmodified-since", "if-range",
+      // Authentication (section 11).
+      "authorization", "proxy-authorization", "www-authenticate",
+      "proxy-authenticate", "authentication-info",
+      "proxy-authentication-info",
+      // Response controls (sections 10.2, and RFC 9111 sections 5.1-5.3).
+      "age", "cache-control", "expires", "pragma", "date", "location",
+      "retry-after", "vary",
+      // The content's format (sections 8.3, 8.4, 8.5, 8.7, 14.4).
+      "content-type", "content-encoding", "content-language",
+      "content-location", "content-range",
+      // State (RFC 6265 section 4.1).
+      "set-cookie"};
+  for (size_t i = 0; i < message->field_count; i++) {
+    const GHSRV_Field * f = &message->fields[i];
+    for (size_t j = 0; j < sizeof forbidden / sizeof forbidden[0]; j++) {
+      if (name_is(f->name, f->name_len, forbidden[j])) {
+        return GHSRV_ERR_INVALID;
+      }
+    }
+  }
+  return GHSRV_OK;
+}
+
 // ---- Date (RFC 9110 sections 5.6.7 and 6.6.1) --------------------------------
 
 // The civil date of a day count from 1970-01-01, in the proleptic Gregorian

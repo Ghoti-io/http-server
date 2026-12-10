@@ -678,6 +678,36 @@ TEST(Session, ReleasedWithoutAResponseIs500AndClose) {
   EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_WRITE_DONE);
 }
 
+// The notice that the application let go cannot be posted: the connection
+// finds the request at its next activity and answers it as the notice
+// would have, 500 and close; nothing is left unanswered or leaked.
+TEST(Session, AReleaseWhoseNoticeCannotBePostedIsFoundLater) {
+  size_t allocations = 0;
+  size_t frees = 0;
+  {
+    Server srv;
+    srv.In(kGet);
+    ASSERT_EQ(srv.got.size(), 1u);
+    ghsrv_request_test_refuse_posts(1);
+    ghsrv_request_release(srv.got[0]);
+    ghsrv_request_test_refuse_posts(0);
+    srv.got.clear();
+    srv.Spin();
+    EXPECT_EQ(srv.Out(), "");
+    srv.Tick(srv.now + 1);
+    std::string out = srv.Out();
+    EXPECT_EQ(StatusLine(out), "HTTP/1.1 500 Internal Server Error");
+    EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+    EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_WRITE_DONE);
+    ghsrv_session_destroy(srv.s);
+    srv.s = nullptr;
+    srv.Spin();
+    allocations = srv.counting.allocations.load();
+    frees = srv.counting.frees.load();
+  }
+  EXPECT_EQ(allocations, frees);
+}
+
 // Released after the head: the response is cut off, never ended as if
 // whole.
 TEST(Session, ReleasedMidResponseCutsItOff) {
@@ -786,6 +816,77 @@ TEST(Session, EachAllocationRefusedLeaksNothing) {
     EXPECT_EQ(allocations, frees) << "refusing allocation " << n;
   }
   EXPECT_GE(busy, 1);
+}
+
+// Every allocation refused in turn while a request is handed over: no
+// handler runs for a request the session could not make, and a refusal
+// answers 503 with Connection: close and closes, never 500. The sweep runs
+// past the last allocation the input makes, so it is complete.
+TEST(Session, ARequestThatCannotBeMadeIs503AndClose) {
+  int busy = 0;
+  bool complete = false;
+  for (long n = 0; n < 60 && !complete; n++) {
+    Server srv;
+    srv.counting.fail_at =
+        static_cast<long>(srv.counting.allocations.load()) + n;
+    // The input itself may be refused for want of memory.
+    (void)ghsrv_session_input(srv.s,
+        reinterpret_cast<const uint8_t *>(kGet), sizeof kGet - 1);
+    srv.Spin();
+    complete = srv.counting.fail_at.load() >= 0;
+    std::string out = srv.Out();
+    if (StatusLine(out) == "HTTP/1.1 503 Service Unavailable") {
+      busy++;
+      EXPECT_TRUE(Has(out, "Connection: close\r\n")) << n;
+      EXPECT_NE(ghsrv_engine_close_state(srv.s->engine), GHSRV_ENGINE_OPEN)
+          << n;
+      EXPECT_TRUE(srv.got.empty()) << n;
+    }
+    EXPECT_FALSE(Has(out, " 500 ")) << n;
+    srv.counting.fail_at = -1;
+  }
+  EXPECT_TRUE(complete);
+  EXPECT_GE(busy, 1);
+}
+
+// The same while content and trailers arrive for a read that waits: the
+// read is told GHSRV_ERR_OOM, and the client 503 with close.
+TEST(Session, ContentThatCannotBeKeptIs503AndTheReadIsTold) {
+  for (const char * rest : {"abcd", "2\r\nab\r\n0\r\nX-T: 1\r\n\r\n"}) {
+    const bool chunked = rest[0] == '2';
+    int told = 0;
+    bool complete = false;
+    for (long n = 0; n < 60 && !complete; n++) {
+      Server srv;
+      Reads reads;
+      srv.on_request = [&](GHSRV_Request * r) {
+        srv.got.push_back(r);
+        ASSERT_EQ(Read(r, &reads), GHSRV_OK);
+      };
+      srv.In(chunked ? "POST / HTTP/1.1\r\nHost: h\r\n"
+                       "Transfer-Encoding: chunked\r\n\r\n"
+                     : "POST / HTTP/1.1\r\nHost: h\r\n"
+                       "Content-Length: 4\r\n\r\n");
+      ASSERT_EQ(srv.got.size(), 1u);
+      srv.Spin();
+      srv.counting.fail_at =
+          static_cast<long>(srv.counting.allocations.load()) + n;
+      (void)ghsrv_session_input(srv.s,
+          reinterpret_cast<const uint8_t *>(rest), std::strlen(rest));
+      srv.Spin();
+      complete = srv.counting.fail_at.load() >= 0;
+      srv.counting.fail_at = -1;
+      std::string out = srv.Out();
+      if (reads.last == GHSRV_ERR_OOM) {
+        told++;
+        EXPECT_EQ(StatusLine(out), "HTTP/1.1 503 Service Unavailable") << n;
+        EXPECT_TRUE(Has(out, "Connection: close\r\n")) << n;
+      }
+      EXPECT_FALSE(Has(out, " 500 ")) << n;
+    }
+    EXPECT_TRUE(complete) << rest;
+    EXPECT_GE(told, 1) << rest;
+  }
 }
 
 int main(int argc, char ** argv) {
