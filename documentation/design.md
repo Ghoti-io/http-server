@@ -94,6 +94,7 @@ the same copy with one byte changed and fails unless that is refused; without
 | RFC 9110 | HTTP semantics: the rules every version shares (`100-continue`, content after HEAD, 1xx, 204 and 304, the framing fields, `Date`, `Upgrade`, 421) |
 | RFC 9111 | HTTP caching, which RFC 9110's rules for 304 refer to; the server itself caches nothing |
 | RFC 9112 | HTTP/1.1 message syntax and connection management (persistence, pipelining, the staged close) |
+| RFC 9293 | TCP: closing one direction at a time (section 3.6), and the reset a close with unread data causes, which is why a connection that ends after a response closes in stages |
 | RFC 9113 | HTTP/2, including the cleartext start by prior knowledge, the TLS requirements and the abuse limits |
 | RFC 7540 | the earlier HTTP/2 text, whose section numbers HTTP/2 conformance suites still use |
 | RFC 7541 | HPACK, whose table and header-list sizes the server advertises |
