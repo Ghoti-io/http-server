@@ -13,6 +13,8 @@
 #include "counting_allocator.h"
 #include "script_rig.h"
 
+#include <thread>
+
 namespace {
 
 using namespace script_rig;
@@ -635,6 +637,170 @@ TEST(H1Socket, NothingRunsAfterTheConnectionEnds) {
   EXPECT_EQ(ghsrv_request_respond(rig.got[0], &h, 1, nullptr),
       GHSRV_ERR_CANCELLED);
   EXPECT_EQ(gcu_atomic_size_load(&rig.live), 1u);
+}
+
+// ---- Re-entry ---------------------------------------------------------------------
+
+// The routes by which a connection call ends the connection inside the call
+// that makes it, and so frees the session and the driver there and then.
+enum class SyncEnd {
+  Discard, // the staged close finds more unread than it may discard
+  Eof,     // the staged close finds the peer's FIN already in
+  Abort,   // the handler aborts: the connection is closed at once
+  WriteOom // the connection's buffer is refused: closed at once
+};
+
+const char * Name(SyncEnd e) {
+  switch (e) {
+  case SyncEnd::Discard:
+    return "discard";
+  case SyncEnd::Eof:
+    return "eof";
+  case SyncEnd::Abort:
+    return "abort";
+  default:
+    return "write-oom";
+  }
+}
+
+std::string Target(GHSRV_Request * r) {
+  const GHSRV_RequestHead * h = ghsrv_request_head(r);
+  return h == nullptr ? std::string()
+                      : std::string(h->target, h->target_len);
+}
+
+// GET /a is held; GET /b, pipelined behind it and read only once /a is
+// answered, is answered (or aborted) by the handler before it returns, and
+// that ends the connection. /a is answered from outside every driver call:
+// on the loop's thread, where the call runs at once, or from another thread,
+// whence it is posted. Either way the session reads /b inside that call,
+// and the handler's own call for /b must not end the connection (and free
+// the session) under the session's frames: the connection may end only once
+// the outermost call has returned. Blocks the driver frees are poisoned and
+// kept by the counting allocator, so a read of one after it is freed
+// faults rather than passes.
+void SyncEndUnderTheHandler(SyncEnd route, bool other_thread,
+    bool poisoned = true) {
+  SCOPED_TRACE(std::string("route ") + Name(route) +
+      (other_thread ? ", /a answered from another thread"
+                    : ", /a answered on the loop's thread"));
+  counting_allocator::Counting counting;
+  counting_allocator::Counting conn_counting;
+  Rig rig;
+  if (poisoned) {
+    rig.allocator = &counting.allocator;
+  }
+  rig.conn_allocator = &conn_counting.allocator;
+  if (route == SyncEnd::Discard) {
+    rig.limits.linger_max_discard_bytes = 1;
+  }
+  int b_seen = 0;
+  int ended_inside = -1;
+  rig.on_request = [&](GHSRV_Request * r) {
+    if (Target(r) == "/a") {
+      rig.got.push_back(r);
+      return;
+    }
+    b_seen++;
+    if (route == SyncEnd::Abort) {
+      // Part of a close-delimited response out, then abandoned: the peer
+      // cannot tell it from a whole one, so the engine aborts (a reset).
+      GHSRV_ResponseHead h{};
+      h.status = 200;
+      EXPECT_EQ(ghsrv_request_respond(r, &h, 0, nullptr), GHSRV_OK);
+      EXPECT_EQ(ghsrv_request_write(r, "b", 1, 0, nullptr), GHSRV_OK);
+      EXPECT_EQ(ghsrv_request_abort(r, nullptr), GHSRV_OK);
+    } else {
+      GHSRV_ResponseHead h = Sized(200, 1);
+      EXPECT_EQ(ghsrv_request_respond(r, &h, 0, nullptr), GHSRV_OK);
+      EXPECT_EQ(ghsrv_request_write(r, "b", 1, 1, nullptr), GHSRV_OK);
+    }
+    ended_inside = rig.ended + (rig.Ended() ? 1 : 0);
+    EXPECT_EQ(ended_inside, 0)
+        << "[check: sync-end-under-handler] the handler's own call ended the "
+           "connection, so the session was freed while it was on the stack";
+    ghsrv_request_release(r);
+  };
+  rig.Start();
+  // With Discard, bytes after /b that the session never reads keep reading
+  // paused, so the junk that comes later is held by the connection.
+  // With Abort, /b is HTTP/1.0, whose response without a length is
+  // delimited by the close.
+  rig.Send("GET /a HTTP/1.1\r\nHost: x\r\n\r\n" +
+      std::string(route == SyncEnd::Abort
+              ? "GET /b HTTP/1.0\r\nHost: x\r\n\r\n"
+              : "GET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") +
+      std::string(route == SyncEnd::Discard ? "jj" : ""));
+  rig.Run();
+  ASSERT_EQ(rig.got.size(), 1u);
+  ASSERT_EQ(b_seen, 0) << "/b was read while /a was outstanding";
+  // Reading is paused behind /a, so what comes now is held by the
+  // connection, where the staged close finds it.
+  if (route == SyncEnd::Discard) {
+    rig.Send(std::string(2000, 'j'));
+  }
+  if (route == SyncEnd::Eof) {
+    ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+  }
+  rig.Run();
+  ASSERT_EQ(b_seen, 0);
+  if (route == SyncEnd::WriteOom) {
+    // The next allocation the connection makes is its output buffer.
+    conn_counting.fail_at = static_cast<long>(conn_counting.allocations.load());
+  }
+  GHSRV_Request * a = rig.got[0];
+  // One call ends /a, so /b is read inside it.
+  auto answer = [&] {
+    GHSRV_ResponseHead h = Sized(200, 0);
+    EXPECT_EQ(ghsrv_request_respond(a, &h, 1, nullptr), GHSRV_OK);
+  };
+  if (other_thread) {
+    std::thread t(answer);
+    t.join();
+    rig.Spin();
+  } else {
+    answer();
+    rig.Spin();
+  }
+  EXPECT_EQ(b_seen, 1);
+  // The route ended the connection inside the call that answered /a (no
+  // time passed and the peer did nothing since), so the test exercised it.
+  EXPECT_TRUE(rig.Ended()) << "the connection did not end inside the call";
+  EXPECT_EQ(rig.ended, 1);
+  switch (route) {
+  case SyncEnd::Discard:
+    EXPECT_EQ(rig.end_reason, GNIO_END_LINGER_LIMIT);
+    break;
+  case SyncEnd::Eof:
+    EXPECT_EQ(rig.end_reason, GNIO_END_CLOSED);
+    break;
+  case SyncEnd::Abort:
+    EXPECT_EQ(rig.end_reason, GNIO_END_LOCAL);
+    EXPECT_TRUE(gnio_script_closed_abortively(rig.script));
+    break;
+  case SyncEnd::WriteOom:
+    EXPECT_EQ(rig.end_reason, GNIO_END_OOM);
+    break;
+  }
+  if (route == SyncEnd::Discard || route == SyncEnd::Eof) {
+    EXPECT_TRUE(Has(rig.Received(), "\r\n\r\nb")) << rig.Received();
+  }
+  EXPECT_EQ(gcu_atomic_size_load(&rig.live), 1u); // /a, still held
+}
+
+TEST(H1Socket, SyncEndInsideAHandlerWaitsForTheOutermostCall) {
+  for (SyncEnd route :
+      {SyncEnd::Discard, SyncEnd::Eof, SyncEnd::Abort, SyncEnd::WriteOom}) {
+    for (bool other : {false, true}) {
+      SyncEndUnderTheHandler(route, other);
+    }
+  }
+}
+
+// The same, with the driver on the default allocator, for a run under a
+// memory checker (which the counting allocator's quarantine would blind).
+TEST(H1Socket, SyncEndInsideAHandlerOnTheDefaultAllocator) {
+  SyncEndUnderTheHandler(SyncEnd::Discard, true, false);
 }
 
 // ---- Allocation failure --------------------------------------------------------

@@ -14,51 +14,75 @@
 #include <ghoti.io/http-server/allocator.h>
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace counting_allocator {
+
+// Every block carries its size in a header, so that a free can poison it.
+// A freed block is filled with kPoison and kept (quarantined) until the
+// allocator is destroyed, never handed out again: a read through a dangling
+// pointer finds the poison, a pointer made of it faults at once, and the
+// memory cannot be reused under the reader to hide the defect.
+// A realloc of a block is one allocation and one free, so it is counted, and
+// can be refused, like any other.
+constexpr unsigned char kPoison = 0xA5;
 
 struct Counting {
   GHSRV_Allocator allocator;
   std::atomic<size_t> allocations{0};
   std::atomic<size_t> frees{0};
   std::atomic<long> fail_at{-1};
+  // The bytes held now, freed blocks not counted.
+  std::atomic<size_t> in_use{0};
+
+  static constexpr size_t kHeader = alignof(std::max_align_t) > 16
+      ? alignof(std::max_align_t)
+      : 16;
 
   Counting() {
     allocator.malloc_fn = [](void * u, size_t n) -> void * {
-      Counting * c = static_cast<Counting *>(u);
-      if (c->Refuse()) {
-        return nullptr;
-      }
-      c->allocations++;
-      return std::malloc(n == 0 ? 1 : n);
+      return static_cast<Counting *>(u)->Allocate(n, false);
     };
     allocator.calloc_fn = [](void * u, size_t n, size_t size) -> void * {
-      Counting * c = static_cast<Counting *>(u);
-      if (c->Refuse()) {
+      if (size != 0 && n > SIZE_MAX / size) {
         return nullptr;
       }
-      c->allocations++;
-      return std::calloc(n == 0 ? 1 : n, size == 0 ? 1 : size);
+      return static_cast<Counting *>(u)->Allocate(n * size, true);
     };
     allocator.realloc_fn = [](void * u, void * p, size_t n) -> void * {
       Counting * c = static_cast<Counting *>(u);
-      if (c->Refuse()) {
-        return nullptr;
-      }
       if (p == nullptr) {
-        c->allocations++;
+        return c->Allocate(n, false);
       }
-      return std::realloc(p, n == 0 ? 1 : n);
+      void * q = c->Allocate(n, false);
+      if (q == nullptr) {
+        return nullptr; // the old block is untouched, as realloc leaves it
+      }
+      size_t old = SizeOf(p);
+      std::memcpy(q, p, old < n ? old : n);
+      c->Free(p);
+      return q;
     };
     allocator.free_fn = [](void * u, void * p) {
-      if (p != nullptr) {
-        static_cast<Counting *>(u)->frees++;
-        std::free(p);
-      }
+      static_cast<Counting *>(u)->Free(p);
     };
     allocator.ctx = this;
   }
+
+  ~Counting() {
+    std::lock_guard<std::mutex> hold(lock);
+    for (void * b : quarantine) {
+      std::free(b);
+    }
+  }
+
+  Counting(const Counting &) = delete;
+  Counting & operator=(const Counting &) = delete;
 
   bool Refuse() {
     long at = fail_at.load();
@@ -68,6 +92,48 @@ struct Counting {
     }
     return false;
   }
+
+  static size_t SizeOf(void * p) {
+    size_t n;
+    std::memcpy(&n, static_cast<unsigned char *>(p) - kHeader, sizeof n);
+    return n;
+  }
+
+private:
+  void * Allocate(size_t n, bool zero) {
+    if (Refuse()) {
+      return nullptr;
+    }
+    if (n > SIZE_MAX - kHeader) {
+      return nullptr;
+    }
+    unsigned char * b = static_cast<unsigned char *>(std::malloc(kHeader + n));
+    if (b == nullptr) {
+      return nullptr;
+    }
+    allocations++;
+    in_use += n;
+    std::memcpy(b, &n, sizeof n);
+    // Fresh memory is not zero unless asked for, so nothing relies on it.
+    std::memset(b + kHeader, zero ? 0 : 0x5A, n);
+    return b + kHeader;
+  }
+
+  void Free(void * p) {
+    if (p == nullptr) {
+      return;
+    }
+    size_t n = SizeOf(p);
+    frees++;
+    in_use -= n;
+    std::memset(p, kPoison, n);
+    unsigned char * b = static_cast<unsigned char *>(p) - kHeader;
+    std::lock_guard<std::mutex> hold(lock);
+    quarantine.push_back(b);
+  }
+
+  std::mutex lock;
+  std::vector<void *> quarantine;
 };
 
 } // namespace counting_allocator

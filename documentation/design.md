@@ -911,6 +911,22 @@ inside a flush: the end is recorded, and the driver frees itself when the
 outermost driver call returns. A flush that a connection call re-enters runs
 again once, after the one in hand.
 
+The session keeps the same rule for its own frames. Every entry into it,
+the driver's calls and the application's (a call carried out at once, and
+the notice that the application let a request go), is counted for its whole
+length. The driver is told to flush (`wake`) only by an application call
+that no other entry encloses, as the last thing that call does. So when a
+call made outside every driver call reads the next pipelined request and its
+handler answers it before returning, the flush that may end the connection
+(a reset after an abort, a refused buffer, a staged close that finds the
+peer's FIN or more unread bytes than it may discard) runs only after every
+frame of the session has returned. Before this rule, such a handler's own
+call flushed from inside the session and freed it under the handler's
+caller. `H1Socket.SyncEndInsideAHandlerWaitsForTheOutermostCall` covers each
+of those four ends, with the first request answered on the loop's thread
+and from another; its allocator poisons and keeps every freed block, so a
+read after free faults without a memory checker.
+
 ### The server
 
 `GHSRV_Server` owns a `net` server. Its listeners are `net`'s, given the

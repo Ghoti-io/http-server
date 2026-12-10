@@ -79,6 +79,8 @@ struct Rig {
   // The driver's allocator (its session and requests too); NULL for the
   // default.
   const GHSRV_Allocator * allocator = nullptr;
+  // The connection's allocator (its buffers); NULL for the default.
+  const GNIO_Allocator * conn_allocator = nullptr;
   GNIO_EndReason end_reason = GNIO_END_OPEN;
   uint64_t deadline_timeouts = 0; // on_timeout(DEADLINE) calls
   uint64_t ticks_at_end = 0;      // the driver's ticks when it ended
@@ -136,7 +138,7 @@ struct Rig {
     // The connection calls the rig, which passes each callback on to the
     // driver and records the end reason first.
     wrapped = h;
-    ASSERT_EQ(gnio_conn_create(nullptr, &net_limits,
+    ASSERT_EQ(gnio_conn_create(conn_allocator, &net_limits,
                   gnio_script_transport(script), gnio_virtual_clock_clock(vc),
                   &Trampoline(), this, &conn),
         GNIO_OK);

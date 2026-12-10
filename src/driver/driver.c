@@ -41,7 +41,10 @@
  * callback, and a connection call made from it may end the connection
  * there and then (`on_end`). So every flush step checks whether the
  * connection has ended, and the session and the driver are freed only when
- * the outermost driver call returns.
+ * the outermost driver call returns. The session calls `wake` only as the
+ * last act of an application call that no other entry into the session
+ * encloses (session.c, *Re-entry*), so freeing the session there frees
+ * nothing a caller below still reads.
  */
 
 #include <ghoti.io/http-server/macros.h>

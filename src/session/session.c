@@ -40,6 +40,13 @@
  * **Re-entry.** The handler, and anything it calls, may run while the
  * session is reading events; the session never feeds the engine from inside
  * that, and picks up whatever the call changed when the handler returns.
+ * Every entry into the session counts itself in `driving` for its whole
+ * length, the application's calls (::ghsrv_session_perform,
+ * ::ghsrv_session_released) as much as the driver's. The driver's `wake`,
+ * which may end the connection and free the session there and then, is
+ * called only by an application call that is the outermost entry, as the
+ * last thing it does: never while a frame of the session, a handler's
+ * caller among them, is still on the stack.
  */
 
 #include <ghoti.io/http-server/macros.h>
@@ -453,8 +460,20 @@ static void settle(GHSRV_Session * s) {
   deliver_all(s);
 }
 
-static void woken(GHSRV_Session * s) {
-  if (!s->driving && s->config.wake != NULL) {
+// Every entry into the session is counted for its whole length.
+static void enter(GHSRV_Session * s) {
+  s->driving++;
+}
+
+static void leave(GHSRV_Session * s) {
+  s->driving--;
+}
+
+// Leaves an application call. The outermost one, which no driver call
+// encloses, tells the driver what changed; the driver may end the
+// connection inside `wake` and free @p s, so nothing may touch it after.
+static void leave_and_wake(GHSRV_Session * s) {
+  if (--s->driving == 0 && s->config.wake != NULL) {
     s->config.wake(s->config.wake_user);
   }
 }
@@ -490,7 +509,7 @@ static GHSRV_Result do_read(GHSRV_Session * s, GHSRV_Request * r,
   return GHSRV_OK;
 }
 
-GHSRV_Result ghsrv_session_perform(GHSRV_Session * s, GHSRV_Call * c) {
+static GHSRV_Result perform(GHSRV_Session * s, GHSRV_Call * c) {
   GHSRV_Request * r = c->request;
   GHSRV_Result result = GHSRV_OK;
   switch (c->kind) {
@@ -545,7 +564,18 @@ GHSRV_Result ghsrv_session_perform(GHSRV_Session * s, GHSRV_Call * c) {
     return GHSRV_ERR_INVALID;
   }
   settle(s);
-  woken(s);
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_session_perform(GHSRV_Session * s, GHSRV_Call * c) {
+  enter(s);
+  GHSRV_Result result = perform(s, c);
+  if (result != GHSRV_OK) {
+    // Refused before anything changed: the driver has nothing to follow.
+    leave(s);
+    return result;
+  }
+  leave_and_wake(s);
   return GHSRV_OK;
 }
 
@@ -553,11 +583,12 @@ void ghsrv_session_released(GHSRV_Session * s, GHSRV_Request * r) {
   if (r->response_ended) {
     return;
   }
+  enter(s);
   // The application let go of a request whose response it never ended: the
   // handler failed, and the client is told so rather than left waiting.
   fail_exchange(s, r);
   settle(s);
-  woken(s);
+  leave_and_wake(s);
 }
 
 // ---- The session --------------------------------------------------------------
@@ -624,9 +655,9 @@ GHSRV_Result ghsrv_session_input(
     memcpy(s->in + s->in_len, data, len);
     s->in_len += len;
   }
-  s->driving = 1;
+  enter(s);
   settle(s);
-  s->driving = 0;
+  leave(s);
   return GHSRV_OK;
 }
 
@@ -635,9 +666,9 @@ GHSRV_Result ghsrv_session_input_end(GHSRV_Session * s) {
     return GHSRV_ERR_INVALID;
   }
   s->input_ended = 1;
-  s->driving = 1;
+  enter(s);
   settle(s);
-  s->driving = 0;
+  leave(s);
   return GHSRV_OK;
 }
 
@@ -645,7 +676,7 @@ GHSRV_Result ghsrv_session_tick(GHSRV_Session * s) {
   if (s == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  s->driving = 1;
+  enter(s);
   // Not stopped by the connection's close: an engine that has closed with
   // output still to write keeps that output's write timers (a peer that
   // stops reading must not hold it forever), and only a tick runs them.
@@ -661,7 +692,7 @@ GHSRV_Result ghsrv_session_tick(GHSRV_Session * s) {
     handle(s, &ev);
   }
   settle(s);
-  s->driving = 0;
+  leave(s);
   return GHSRV_OK;
 }
 
@@ -684,9 +715,9 @@ GHSRV_Result ghsrv_session_output_consume(GHSRV_Session * s, size_t n) {
   if (r != GHSRV_OK) {
     return r;
   }
-  s->driving = 1;
+  enter(s);
   settle(s);
-  s->driving = 0;
+  leave(s);
   return GHSRV_OK;
 }
 
@@ -715,8 +746,8 @@ GHSRV_Result ghsrv_session_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
   if (r != GHSRV_OK) {
     return r;
   }
-  s->driving = 1;
+  enter(s);
   settle(s);
-  s->driving = 0;
+  leave(s);
   return GHSRV_OK;
 }

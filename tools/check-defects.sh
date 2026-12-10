@@ -126,6 +126,14 @@ printf 'check-defects: control passes\n'
 # program is run: `make test` stops at the first executable that fails, so a
 # defect that breaks an earlier one as well would otherwise never reach the
 # test named for it.
+#
+# An <expected failure> of the form `Suite.Test @ tag` names one assertion:
+# the defect is caught only if the run prints `[check: tag]`, which that
+# assertion, and no other, carries in its failure message. A test can fail
+# at a precondition, or together with others for a reason that has nothing
+# to do with the defect; naming the assertion rules that out. It also holds
+# when the defect then crashes the program, which prints no FAILED line
+# (the tests' allocator poisons freed memory, so a read after free faults).
 skipped=0
 plant() {
   name=$1 file=$2 exe=$3 expect=$4
@@ -143,6 +151,18 @@ plant() {
       return
     fi
   fi
+  case $expect in
+    *" @ "*)
+      tag="[check: ${expect#* @ }]"
+      uses=$(cat "$ROOT"/tests/*.h "$ROOT"/tests/unit/*.cpp | grep -F -c -- "$tag")
+      if [ "$uses" -ne 1 ]; then
+        printf 'check-defects: %s: %s is in the tests %s times, not once, so a match would not name one assertion\n' \
+          "$name" "$tag" "$uses" >&2
+        fail=1
+        return
+      fi
+      ;;
+  esac
   dir="$SCRATCH/$name"
   cp -a "$SCRATCH/control" "$dir"
   python3 - "$dir/$file" "$@" <<'PY'
@@ -188,7 +208,10 @@ PY
     ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= \
         TEST_EXECUTABLES="$BUILD_DIR/apps/$exe$EXE" $MARGS ) > "$dir.log" 2>&1
     rc=$?
-    pattern="FAILED.*$expect"
+    case $expect in
+      *" @ "*) pattern="\[check: ${expect#* @ }\]" ;;
+      *) pattern="FAILED.*$expect" ;;
+    esac
   fi
   if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
     printf '\033[0;31mcheck-defects: %s: %s did not finish in %ss; a hang is not a caught defect\033[0m\n' \
@@ -197,7 +220,7 @@ PY
   elif [ $rc -eq 0 ]; then
     printf '\033[0;31mcheck-defects: %s: %s PASSED with the defect planted\033[0m\n' "$name" "$exe" >&2
     fail=1
-  elif grep -q "$pattern" "$dir.log"; then
+  elif grep -q -- "$pattern" "$dir.log"; then
     printf 'check-defects: %s: caught by %s\n' "$name" "$expect"
   else
     printf '\033[0;31mcheck-defects: %s: the run failed, but not in %s - read %s\033[0m\n' \
@@ -1291,6 +1314,16 @@ plant accept-oom-counts-a-connection src/server/server.c testBudget_pressure \
   '  if (r != GHSRV_OK) {
     (void)gcu_atomic_size_fetch_sub(&s->connections, 1);' \
   '  if (r != GHSRV_OK) {'
+
+# A handler's own call, made inside a call from outside every driver call,
+# flushing from inside the session: the connection ends there and the session
+# is freed under the handler's caller.
+plant session-wakes-inside-its-own-frames src/session/session.c testDriver \
+  'H1Socket.SyncEndInsideAHandlerWaitsForTheOutermostCall @ sync-end-under-handler' \
+  '  enter(s);
+  GHSRV_Result result = perform(s, c);' \
+  '  GHSRV_Result result = perform(s, c);
+  enter(s);'
 
 # ---- Budget pressure ----------------------------------------------------------
 

@@ -33,8 +33,10 @@
  * on the thread of the connection's loop; the application's calls from other
  * threads reach it by being posted to that loop.
  *
- * A driver calls nothing back into the session from inside the `wake`
- * callback; it flushes there (output, close state, read pause, deadline).
+ * The session calls the driver's `wake` only as the last act of an
+ * application call that no other entry into the session encloses, so the
+ * driver may call back into the session from it, and may end the
+ * connection and destroy the session there.
  */
 
 #ifndef GHOTI_IO_GHSRV_SESSION_INTERNAL_H
@@ -81,8 +83,9 @@ typedef struct GHSRV_SessionConfig {
   void * clock_user;
   /**
    * Called when an application call changed what the driver must follow
-   * (output, close state, reading, deadline) outside a driver call. May be
-   * NULL.
+   * (output, close state, reading, deadline) outside a driver call, as the
+   * last thing that call does, with no frame of the session left below it.
+   * It may destroy the session. May be NULL.
    */
   void (*wake)(void * wake_user);
   void * wake_user;
@@ -122,7 +125,7 @@ struct GHSRV_Session {
   int input_ended;         ///< The peer's stream ended.
   int finished;            ///< The engine was told so.
   int reading;             ///< Reading events: the handler may be running.
-  int driving;             ///< Inside a driver call: no wake is needed.
+  int driving;             ///< Entries into the session now on the stack.
   int has_addresses;       ///< peer and local were given.
   GCU_Socket_Address peer;
   GCU_Socket_Address local;
