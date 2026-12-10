@@ -428,37 +428,57 @@ stage after this one depends on it:
   reference and is done with it when it calls `ghsrv_request_release`;
   `ghsrv_request_retain` takes another, to hand the request on. The library
   keeps its own reference until the response has ended or the request is
-  canceled. The request is freed at the last release, so it outlives both the
-  handler's interest and the library's, and neither has to know when the other
-  is done.
+  canceled. The request is freed at the last release, so it stays valid for as
+  long as either the application or the library still needs it, and neither
+  has to know when the other is done.
+- **Atomic, and refused at the top.** The count is a cutil atomic, because
+  retain and release are callable from any thread. Retain is a
+  compare-and-swap that refuses with `GHSRV_ERR_LIMIT` when the count already
+  holds `SIZE_MAX`, leaving it unchanged: an add that wrapped to zero would
+  free the request under every holder. Release returns nothing, as a free
+  does; giving back a reference not held is undefined, as a double free is,
+  and not detected, because detecting it would need the freed object.
+- **Released without a response.** When the application's last reference is
+  released and the response has not ended, the handler has failed and the
+  peer is told so: with no response head sent, HTTP/1.1 answers 500 with
+  `Connection: close` and HTTP/2 resets the stream with `INTERNAL_ERROR`; with
+  a head sent, the mid-body failure rule applies (HTTP/1.1 closes without the
+  final chunk or short of the declared length, HTTP/2 resets the stream with
+  `INTERNAL_ERROR`), so the peer never takes a cut-short response for a whole
+  one. A handler that wants to answer later retains before it releases.
+  Defined now; built with the first engine that creates requests.
 - **Canceled once, and still valid.** A request is canceled at most once: the
   peer reset it, the connection was lost, a timeout fired, or a drain reached
-  its deadline. Every call that acts on the exchange then returns
-  `GHSRV_ERR_CANCELLED` and does nothing, and the object stays valid until
-  released, so a handler running on another thread or parked in a fiber never
-  touches freed memory. Retain and release act on the object, not the
-  exchange, and work the same after cancellation: a reference can always be
-  handed on and always given back, which a count that refused either could not
-  promise.
+  its deadline. Every call that acts on the exchange then does nothing and
+  reports `GHSRV_ERR_CANCELLED`: as its result on the connection's thread, and
+  through its completion from any other thread (the next item). The object
+  stays valid until released, so a handler running on another thread or parked
+  in a fiber never touches freed memory. Retain and release act on the object,
+  not the exchange, and are exempt: they work the same after cancellation, so
+  a reference can always be handed on and always given back, which a count
+  that refused either could not promise.
 - **Content as views.** What a read returns is a view valid until the next
   read on that request; a handler that keeps it copies it.
 - **From any thread.** Retain and release are callable from any thread, and
   so are the calls that act on a request (respond, write content, finish,
   abort, read). Called away from the connection's event loop, such a call is
-  posted to it, returns `GHSRV_OK` once queued, and reports its outcome as a
-  completion on the caller's choice of loop or through the fiber scheduler;
-  data passed in is copied or handed over with a release function. A server
-  whose handlers run on their own scheduler, as an application framework's do,
-  needs that as core interface rather than a layer above it.
-- **Memory.** A request's memory is charged to the server's budget until it is
-  freed, so a parked handler holding requests keeps them counted, and a server
-  is not destroyed while any reference is outstanding.
+  posted to it and returns `GHSRV_OK` once queued, whatever its outcome will
+  be; the outcome, `GHSRV_ERR_CANCELLED` included, arrives as a completion on
+  the caller's choice of loop or through the fiber scheduler. Data passed in is
+  copied or handed over with a release function. A server whose handlers run on
+  their own scheduler, as an application framework's do, needs that as core
+  interface rather than a layer above it.
+- **Memory, and the server's destruction.** A request's memory is charged to
+  the server's budget until it is freed, so a parked handler holding requests
+  keeps them counted. Destroying the server is refused while any request
+  reference or hand-off is outstanding, and the refusal reports how many;
+  stopping the server is never refused.
 
-What exists now is the type and its two reference calls. No call creates a
-request yet, so `ghsrv_request_retain` returns `GHSRV_ERR_INVALID` for NULL and
-`GHSRV_ERR_UNSUPPORTED` otherwise, and `ghsrv_request_release` has nothing to
-give back; the calls that act on a request are declared with the request when
-it is built.
+What exists now is the object and its reference count (tested from many
+threads at once, and at the top of the count). No call creates a request yet:
+the connection code will, and the tests do through an internal constructor.
+The calls that act on a request, and the server whose destruction the
+references hold, are declared when they are built.
 
 ## Conventions the code will follow
 

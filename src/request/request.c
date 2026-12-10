@@ -21,24 +21,63 @@
 /**
  * @file
  *
- * The request object's references. Requests are not built yet, so nothing
- * creates one: these say so.
+ * The request object's references.
  */
 
 #include <ghoti.io/http-server/macros.h>
 
-#include <ghoti.io/http-server/request.h>
+#include "request_internal.h"
+
+#include <ghoti.io/cutil/allocator.h>
 
 #include <stddef.h>
+#include <stdint.h>
+
+GHSRV_Result ghsrv_request_new(
+    const GHSRV_Allocator * allocator, GHSRV_Request ** out_request) {
+  if (out_request == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (allocator == NULL) {
+    allocator = ghsrv_allocator_default();
+  }
+  GHSRV_Request * r = gcu_allocator_calloc(allocator, 1, sizeof *r);
+  if (r == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  r->allocator = allocator;
+  // Before the request is shared, so the plain initialisation is enough.
+  gcu_atomic_size_init(&r->refs, 1);
+  *out_request = r;
+  return GHSRV_OK;
+}
 
 GHSRV_Result ghsrv_request_retain(GHSRV_Request * request) {
   if (request == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  return GHSRV_ERR_UNSUPPORTED;
+  // A compare-and-swap rather than an add, so that a count at its maximum is
+  // refused and left as it was instead of wrapping to zero, which would free
+  // the request under every holder.
+  size_t refs = gcu_atomic_size_load(&request->refs);
+  for (;;) {
+    if (refs == SIZE_MAX) {
+      return GHSRV_ERR_LIMIT;
+    }
+    if (gcu_atomic_size_compare_exchange(&request->refs, &refs, refs + 1)) {
+      return GHSRV_OK;
+    }
+  }
 }
 
 void ghsrv_request_release(GHSRV_Request * request) {
-  // No call creates a request yet, so there is no reference to give back.
-  (void)request;
+  if (request == NULL) {
+    return;
+  }
+  // The holder of the last reference is the only one left to see the object,
+  // so it frees it. Releasing a reference not held is the caller's misuse,
+  // as request.h says, and is not detected.
+  if (gcu_atomic_size_fetch_sub(&request->refs, 1) == 1) {
+    gcu_allocator_free(request->allocator, request);
+  }
 }

@@ -112,6 +112,7 @@
 #define ghsrv_message_length_start GHOTIIO_HTTP_SERVER(ghsrv_message_length_start)
 #define ghsrv_message_refusal_outcome GHOTIIO_HTTP_SERVER(ghsrv_message_refusal_outcome)
 #define ghsrv_message_timeout_outcome GHOTIIO_HTTP_SERVER(ghsrv_message_timeout_outcome)
+#define ghsrv_request_new GHOTIIO_HTTP_SERVER(ghsrv_request_new)
 
 /// @endcond
 

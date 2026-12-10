@@ -123,10 +123,11 @@ int main(void) {
   report. Every call checks its arguments, role and time; the HTTP/1.1 and
   HTTP/2 protocols behind them are not built yet, and every call that would
   run one returns `GHSRV_ERR_UNSUPPORTED`.
-- `request.h`: `GHSRV_Request`, reference counted (`ghsrv_request_retain`,
-  `ghsrv_request_release`), valid until its last reference is released, and
-  answering `GHSRV_ERR_CANCELLED` to every call once it is canceled. No
-  request is created yet.
+- `request.h`: `GHSRV_Request`, reference counted from any thread
+  (`ghsrv_request_retain`, `ghsrv_request_release`) and valid until its last
+  reference is released. Once it is canceled, every call that acts on it
+  reports `GHSRV_ERR_CANCELLED`; retain and release are exempt and work the
+  same. No request is created yet.
 - `http-server.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in
