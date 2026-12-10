@@ -282,6 +282,264 @@ plant status-oom-not-503 src/message/message.c testMessage \
   '  case GHSRV_REFUSE_OUT_OF_MEMORY:
     return 500;'
 
+# ---- The HTTP/1.1 engine ---------------------------------------------------------
+
+# A client engine given the server's table: the role decides the protocol.
+plant role-h1-client-runs-server src/engine/engine.c testEngine \
+  'EngineUnbuilt.EveryProtocolCallIsUnsupportedAndWritesNothing' \
+  '    return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops : NULL;' \
+  '    (void)role;
+    return &ghsrv_h1_server_ops;'
+
+# Reading goes on while a response is outstanding: a pipelined request is
+# taken before the one ahead of it is answered.
+plant pipelined-out-of-order src/engine/h1.c testH1_engine \
+  'H1Pipelining.AnswersPipelinedRequestsInOrder' \
+  '  h->x.st.content_complete = 1;
+  h->rd = H1_READ_WAIT;' \
+  '  h->x.st.content_complete = 1;
+  h->rd = H1_READ_IDLE;'
+
+# Content written in a response to HEAD.
+plant body-to-head src/engine/h1.c testH1_engine \
+  'H1Framing.NoContentToHead' \
+  '      take = len;
+    } else {' \
+  '      take = len;
+      out_put(h, data, len);
+    } else {'
+
+# Transfer-Encoding: chunked to an HTTP/1.0 client.
+plant chunked-to-http10 src/engine/h1.c testH1_engine \
+  'H1Framing.NoTransferEncodingToHttp10' \
+  '    } else if (h->x.version_minor >= 1) {' \
+  '    } else if (1) {'
+
+# HTTP/1.0 kept alive.
+plant http10-kept-alive src/engine/h1.c testH1_engine \
+  'H1Persistence.ClosesAfterAnHttp10Request' \
+  '  h->x.request_close = h->x.version_minor == 0 || close_token;' \
+  '  h->x.request_close = close_token;'
+
+# A request read after `Connection: close`.
+plant request-after-close src/engine/h1.c testH1_engine \
+  'H1Persistence.NoRequestIsReadAfterConnectionClose' \
+  '  h->x.request_close = h->x.version_minor == 0 || close_token;' \
+  '  h->x.request_close = h->x.version_minor == 0 || (close_token & 0);'
+
+# After a parse error the bytes are skipped and parsing starts again: a
+# resynchronized stream.
+plant resynchronized-parse-error src/engine/h1.c testH1_engine \
+  'H1Refusal.RefusedBytesAreNeverParsedAgain' \
+  '      *out_consumed = used_total;
+      refuse_codec(h, r);' \
+  '      *out_consumed = cap;
+      refuse_codec(h, r);' \
+  '  case GHTTP_ERR_CORRUPT:
+    refuse(h, GHSRV_REFUSE_MALFORMED);
+    return;' \
+  '  case GHTTP_ERR_CORRUPT: {
+    GHTTP_Parser * fresh = NULL;
+    if (ghttp_parser_create(GHTTP_PARSE_REQUEST, NULL, h->e->allocator,
+            &fresh) == GHTTP_OK) {
+      ghttp_parser_destroy(h->parser);
+      h->parser = fresh;
+      h->rd = H1_READ_IDLE;
+      return;
+    }
+    refuse(h, GHSRV_REFUSE_MALFORMED);
+    return;
+  }'
+
+# The rest of an unread body left in the stream on a kept connection.
+plant unread-body-kept src/engine/h1.c testH1_engine \
+  'H1Drain.DiscardsAnUnreadBodyWithinTheBoundAndKeepsTheConnection' \
+  '    h->rd = H1_READ_DISCARD;
+    h->body_last = h->e->now_ms;' \
+  '    h->rd = H1_READ_IDLE;
+    h->body_last = h->e->now_ms;'
+
+# Any unread length is drained: the bound is not applied.
+plant drain-bound-ignored src/engine/h1.c testH1_engine \
+  'H1Drain.ClosesWhenTheUnreadBodyIsOverTheBound' \
+  '  return remaining > (uint64_t)h->e->limits.h1_max_drain_bytes;' \
+  '  return remaining > UINT64_MAX - 1;'
+
+# The last chunk written after a mid-body failure (E42, E43).
+plant last-chunk-after-failure src/engine/h1.c testH1_engine \
+  'H1MidBody.ACutChunkedResponseHasNoLastChunk' \
+  '  // The peer sees no response, or an incomplete one.
+  cut_off_response(h);' \
+  '  if (h->x.chunked) {
+    out_str(h, "0\r\n\r\n");
+  }
+  cut_off_response(h);'
+
+# A body shorter than its Content-Length sent as complete.
+plant short-body-complete src/engine/h1.c testH1_engine \
+  'H1MidBody.AShortDeclaredBodyIsCutOff' \
+  '  if (ghsrv_message_length_end(&h->x.sent) != GHSRV_OK) {' \
+  '  if (0) {'
+
+# Content that ends with the connection, cut off by an orderly close: the
+# peer would take it as complete.
+plant close-delimited-not-reset src/engine/h1.c testH1_engine \
+  'H1MidBody.ACloseDelimitedResponseIsReset' \
+  '  int abortive = h->x.wr == H1_WRITE_BODY && h->x.close_delimited;' \
+  '  int abortive = 0;'
+
+# Content-Length on a 204.
+plant length-on-204 src/engine/h1.c testH1_engine \
+  'H1Framing.NoLengthOrCodingOn204' \
+  '  if (head->declares_length && status == 204) {' \
+  '  if (0) {'
+
+# The output bound not applied to content.
+plant output-bound-ignored src/engine/h1.c testH1_engine \
+  'H1Framing.ContentTakesWhatTheOutputBoundAllows' \
+  '      size_t room = h->out_len < bound ? bound - h->out_len : 0;' \
+  '      size_t room = SIZE_MAX + 0 * bound;'
+
+# Reading never stops for an application that does not take the content.
+plant unread-bound-ignored src/engine/h1.c testH1_engine \
+  'H1Backpressure.StopsReadingAtTheUnreadBound' \
+  '    if (cap > lim - h->x.unread) {' \
+  '    if (0) {'
+
+# `Date` missing from the engine's own 4xx and 5xx.
+plant date-missing-on-4xx src/engine/h1.c testH1_engine \
+  'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
+  '  if (!put_status_line(h, status) || !put_date(h) ||
+      !out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n")) {' \
+  '  if (!put_status_line(h, status) ||
+      !out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n")) {'
+
+# The codec refusals mapped wrong at the engine: a long target as fields,
+# a transfer coding accepted, and the codec running out of memory as 500.
+plant engine-414-wrong src/engine/h1.c testH1_engine \
+  'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
+  '    case GHTTP_LIMIT_PART_TARGET:
+      refuse(h, GHSRV_REFUSE_TARGET);' \
+  '    case GHTTP_LIMIT_PART_TARGET:
+      refuse(h, GHSRV_REFUSE_FIELDS);'
+plant engine-501-coding-accepted src/engine/h1.c testH1_engine \
+  'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
+  '      (codings.count != 1 || codings.other)) {' \
+  '      (codings.count == 0)) {'
+plant engine-oom-not-503 src/engine/h1.c testH1_engine \
+  'H1Refusal.OutOfMemoryIs503' \
+  '  if (!fields_from(h, ghttp_request_headers_const(req), &h->fields,
+          &h->fields_cap, &n)) {
+    refuse(h, GHSRV_REFUSE_OUT_OF_MEMORY);' \
+  '  if (!fields_from(h, ghttp_request_headers_const(req), &h->fields,
+          &h->fields_cap, &n)) {
+    refuse(h, GHSRV_REFUSE_INTERNAL);' \
+  '  case GHTTP_ERR_OOM:
+    refuse(h, GHSRV_REFUSE_OUT_OF_MEMORY);' \
+  '  case GHTTP_ERR_OOM:
+    refuse(h, GHSRV_REFUSE_INTERNAL);'
+
+# The HTTP/2 preface answered as a request.
+plant h2-preface-answered src/engine/h1.c testH1_engine \
+  'H1Refusal.TheHttp2PrefaceIsClosedSilently' \
+  '        memcmp(h->prefix, kH2Preface, sizeof kH2Preface - 1) == 0) {' \
+  '        memcmp(h->prefix, kH2Preface, sizeof kH2Preface - 1) == 99) {'
+
+# A handler run for a request refused at its head (an expectation that
+# cannot be met).
+plant handler-run-for-417 src/engine/h1.c testH1_engine \
+  'H1Continue.AnswersAnUnknownExpectationWith417' \
+  '  if (expect == GHSRV_EXPECT_FAILED) {' \
+  '  if (0) {'
+
+# No 100 when the content is wanted.
+plant no-100-when-wanted src/engine/h1.c testH1_engine \
+  'H1Continue.SendsHundredWhenTheContentIsWanted' \
+  '  if (expect == GHSRV_EXPECT_CONTINUE) {' \
+  '  if (0) {'
+
+# The authority of an absolute-form target taken from Host.
+plant absolute-authority-from-host src/engine/h1.c testH1_engine \
+  'H1Target.AbsoluteFormTakesTheAuthorityFromTheTarget' \
+  '    if (r <= 0) {
+      return r;
+    }
+    break;' \
+  '    if (r <= 0) {
+      return r;
+    }
+    h->x.head.authority = host != NULL ? host : "";
+    h->x.head.authority_len = host_len;
+    break;'
+
+# ---- The HTTP/1.1 timeouts -----------------------------------------------------------
+
+# The head timeout restarted by each byte (slowloris).
+plant head-timeout-per-byte src/engine/h1.c testH1_engine \
+  'H1Timeout.TheHeadTimeoutRunsFromTheFirstByte' \
+  '  case H1_READ_HEAD:
+  case H1_READ_DISCARD:
+    break;' \
+  '  case H1_READ_HEAD:
+    h->head_start = now_ms;
+    break;
+  case H1_READ_DISCARD:
+    break;'
+
+# No body stall timeout.
+plant body-stall-missing src/engine/h1.c testH1_engine \
+  'H1Timeout.ABodyStallTimesOutAt30Seconds' \
+  '      (h->body_failed || now >= add_sat(h->body_last, t->body_stall_ms))) {' \
+  '      (h->body_failed)) {'
+
+# The body rate floor never applied.
+plant body-floor-missing src/engine/h1.c testH1_engine \
+  'H1Timeout.TheBodyRateFloorApplies' \
+  '        h->body_failed = 1;
+        break;' \
+  '        break;'
+
+# The write window measured from the last write rather than its own start.
+plant write-window-from-last-call src/engine/h1.c testH1_engine \
+  'H1Timeout.WriteProgressIsMeasuredOverAWindow' \
+  '  if (h->write_win_running && now_ms >= h->write_win_start) {
+    h->write_win_bytes += n;
+  }' \
+  '  if (h->write_win_running && now_ms >= h->write_win_start) {
+    h->write_win_start = now_ms;
+    h->write_win_bytes = n;
+  }'
+
+# No write stall timeout.
+plant write-stall-missing src/engine/h1.c testH1_engine \
+  'H1Timeout.AWriteStallCancelsAndResets' \
+  '      (h->write_failed || now >= add_sat(h->write_last, t->write_stall_ms))) {' \
+  '      (h->write_failed)) {'
+
+# The idle timeout never closing.
+plant idle-never-closes src/engine/h1.c testH1_engine \
+  'H1Timeout.IdleStagesACloseWithoutAResponse' \
+  '  if (h->rd == H1_READ_IDLE && h->out_len == 0 &&
+      now >= add_sat(h->idle_start, t->h1_idle_ms)) {' \
+  '  if (0) {'
+
+# The lingering close past its 2 s and past its 64 KiB.
+plant linger-past-2s src/engine/h1.c testH1_engine \
+  'H1Timeout.TheLingeringCloseEndsAfterTwoSeconds' \
+  '    if (h->linger_running && now >= add_sat(h->linger_start, t->linger_ms)) {' \
+  '    if (h->linger_running &&
+        now >= add_sat(h->linger_start, 2 * (uint64_t)t->linger_ms)) {'
+plant linger-past-64k src/engine/h1.c testH1_engine \
+  'H1Timeout.TheLingeringCloseEndsAfter64KiB' \
+  '    if (h->linger_discarded >= bound) {' \
+  '    if (h->linger_discarded > bound) {'
+
+# The drain deadline not enforced.
+plant drain-deadline-missing src/engine/h1.c testH1_engine \
+  'H1Timeout.TheDrainDeadlineCancelsAndResets' \
+  '  if (h->draining && now >= h->drain_deadline) {' \
+  '  if (0) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

@@ -45,7 +45,7 @@ namespace {
 // The fields of each struct in declaration order, so that the decoding below
 // and the rules check every field. The size assertions fail when a field is
 // added to a struct and not here.
-constexpr std::array<size_t GHSRV_Limits::*, 11> kLimitFields = {
+constexpr std::array<size_t GHSRV_Limits::*, 14> kLimitFields = {
     &GHSRV_Limits::body_max_bytes,
     &GHSRV_Limits::h2_max_dispatched_streams,
     &GHSRV_Limits::ws_max_message_bytes,
@@ -57,6 +57,9 @@ constexpr std::array<size_t GHSRV_Limits::*, 11> kLimitFields = {
     &GHSRV_Limits::revocation_max_bytes_in_flight,
     &GHSRV_Limits::revocation_max_crl_bytes,
     &GHSRV_Limits::revocation_max_fetches_per_loop,
+    &GHSRV_Limits::h1_max_unread_body_bytes,
+    &GHSRV_Limits::h1_max_drain_bytes,
+    &GHSRV_Limits::output_max_bytes,
 };
 static_assert(kLimitFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
     "a GHSRV_Limits field is missing");

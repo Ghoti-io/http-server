@@ -46,6 +46,7 @@
 /* Public types. GCU_* names are cutil's, and cutil has already renamed them. */
 #define GHSRV_Allocator GHOTIIO_HTTP_SERVER(GHSRV_Allocator)
 #define GHSRV_Engine GHOTIIO_HTTP_SERVER(GHSRV_Engine)
+#define GHSRV_EngineCloseState GHOTIIO_HTTP_SERVER(GHSRV_EngineCloseState)
 #define GHSRV_EngineEvent GHOTIIO_HTTP_SERVER(GHSRV_EngineEvent)
 #define GHSRV_EngineEventType GHOTIIO_HTTP_SERVER(GHSRV_EngineEventType)
 #define GHSRV_EngineKind GHOTIIO_HTTP_SERVER(GHSRV_EngineKind)
@@ -61,11 +62,13 @@
 /* Public functions. */
 #define ghsrv_allocator_default GHOTIIO_HTTP_SERVER(ghsrv_allocator_default)
 #define ghsrv_engine_abort GHOTIIO_HTTP_SERVER(ghsrv_engine_abort)
+#define ghsrv_engine_close_state GHOTIIO_HTTP_SERVER(ghsrv_engine_close_state)
 #define ghsrv_engine_consume GHOTIIO_HTTP_SERVER(ghsrv_engine_consume)
 #define ghsrv_engine_create GHOTIIO_HTTP_SERVER(ghsrv_engine_create)
 #define ghsrv_engine_destroy GHOTIIO_HTTP_SERVER(ghsrv_engine_destroy)
 #define ghsrv_engine_feed GHOTIIO_HTTP_SERVER(ghsrv_engine_feed)
 #define ghsrv_engine_finish GHOTIIO_HTTP_SERVER(ghsrv_engine_finish)
+#define ghsrv_engine_internal_errors GHOTIIO_HTTP_SERVER(ghsrv_engine_internal_errors)
 #define ghsrv_engine_kind GHOTIIO_HTTP_SERVER(ghsrv_engine_kind)
 #define ghsrv_engine_next_deadline GHOTIIO_HTTP_SERVER(ghsrv_engine_next_deadline)
 #define ghsrv_engine_output GHOTIIO_HTTP_SERVER(ghsrv_engine_output)
@@ -75,6 +78,7 @@
 #define ghsrv_engine_role GHOTIIO_HTTP_SERVER(ghsrv_engine_role)
 #define ghsrv_engine_send_body GHOTIIO_HTTP_SERVER(ghsrv_engine_send_body)
 #define ghsrv_engine_send_trailers GHOTIIO_HTTP_SERVER(ghsrv_engine_send_trailers)
+#define ghsrv_engine_set_wall_clock GHOTIIO_HTTP_SERVER(ghsrv_engine_set_wall_clock)
 #define ghsrv_engine_shutdown GHOTIIO_HTTP_SERVER(ghsrv_engine_shutdown)
 #define ghsrv_engine_tick GHOTIIO_HTTP_SERVER(ghsrv_engine_tick)
 #define ghsrv_engine_wants_read GHOTIIO_HTTP_SERVER(ghsrv_engine_wants_read)
@@ -104,6 +108,7 @@
 /* Internal functions. */
 #define ghsrv_engine_create_with GHOTIIO_HTTP_SERVER(ghsrv_engine_create_with)
 #define ghsrv_engine_ops_for GHOTIIO_HTTP_SERVER(ghsrv_engine_ops_for)
+#define ghsrv_h1_server_ops GHOTIIO_HTTP_SERVER(ghsrv_h1_server_ops)
 #define ghsrv_message_check_fields GHOTIIO_HTTP_SERVER(ghsrv_message_check_fields)
 #define ghsrv_message_content_rule GHOTIIO_HTTP_SERVER(ghsrv_message_content_rule)
 #define ghsrv_message_date GHOTIIO_HTTP_SERVER(ghsrv_message_date)

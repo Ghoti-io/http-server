@@ -29,7 +29,7 @@ struct Field {
 // added to it fails the size assertion until it is listed here with its
 // default, and the distinctness assertion catches a field listed twice in
 // place of one left out.
-constexpr std::array<Field, 11> kFields = {{
+constexpr std::array<Field, 14> kFields = {{
     {&GHSRV_Limits::body_max_bytes, "body_max_bytes", size_t{8} << 20},
     {&GHSRV_Limits::h2_max_dispatched_streams, "h2_max_dispatched_streams",
         100},
@@ -51,6 +51,11 @@ constexpr std::array<Field, 11> kFields = {{
         size_t{8} << 20},
     {&GHSRV_Limits::revocation_max_fetches_per_loop,
         "revocation_max_fetches_per_loop", 64},
+    {&GHSRV_Limits::h1_max_unread_body_bytes, "h1_max_unread_body_bytes",
+        size_t{64} << 10},
+    {&GHSRV_Limits::h1_max_drain_bytes, "h1_max_drain_bytes",
+        size_t{64} << 10},
+    {&GHSRV_Limits::output_max_bytes, "output_max_bytes", size_t{64} << 10},
 }};
 static_assert(kFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
     "GHSRV_Limits changed: list every field in kFields with its default");

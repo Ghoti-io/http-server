@@ -32,16 +32,21 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include "engine_internal.h"
+#include "../message/message_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
 
 #include <string.h>
 
-const GHSRV_EngineOps * ghsrv_engine_ops_for(GHSRV_EngineKind kind) {
+const GHSRV_EngineOps * ghsrv_engine_ops_for(
+    GHSRV_Role role, GHSRV_EngineKind kind) {
   switch (kind) {
   case GHSRV_ENGINE_HTTP1:
+    // The HTTP/1.1 client is built with its one user, the revocation
+    // fetcher.
+    return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops : NULL;
   case GHSRV_ENGINE_HTTP2:
-    // Neither protocol is built yet.
+    // Not built yet.
     return NULL;
   }
   return NULL;
@@ -175,6 +180,10 @@ GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
   e->allocator = allocator;
   e->ops = ops;
   e->state = NULL;
+  e->close_state = GHSRV_ENGINE_OPEN;
+  e->has_wall_clock = 0;
+  e->wall_clock_s = 0;
+  e->internal_errors = 0;
   if (e->ops != NULL) {
     GHSRV_Result r = e->ops->start(e);
     if (r != GHSRV_OK) {
@@ -191,8 +200,9 @@ GHSRV_Result ghsrv_engine_create(GHSRV_Role role, GHSRV_EngineKind kind,
     uint64_t now_ms, const GHSRV_Allocator * allocator,
     GHSRV_Engine ** out_engine) {
   // An invalid kind finds no table; create_with refuses it anyway.
-  const GHSRV_EngineOps * ops =
-      kind_is_valid(kind) ? ghsrv_engine_ops_for(kind) : NULL;
+  const GHSRV_EngineOps * ops = kind_is_valid(kind) && role_is_valid(role)
+      ? ghsrv_engine_ops_for(role, kind)
+      : NULL;
   return ghsrv_engine_create_with(role, kind, ops, limits, timeouts, now_ms,
       allocator, out_engine);
 }
@@ -205,6 +215,26 @@ void ghsrv_engine_destroy(GHSRV_Engine * engine) {
     engine->ops->stop(engine);
   }
   gcu_allocator_free(engine->allocator, engine);
+}
+
+GHSRV_EngineCloseState ghsrv_engine_close_state(
+    const GHSRV_Engine * engine) {
+  return engine == NULL ? GHSRV_ENGINE_ABORTED : engine->close_state;
+}
+
+GHSRV_Result ghsrv_engine_set_wall_clock(
+    GHSRV_Engine * engine, int64_t unix_seconds) {
+  if (engine == NULL || unix_seconds < GHSRV_DATE_MIN ||
+      unix_seconds > GHSRV_DATE_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->has_wall_clock = 1;
+  engine->wall_clock_s = unix_seconds;
+  return GHSRV_OK;
+}
+
+uint64_t ghsrv_engine_internal_errors(const GHSRV_Engine * engine) {
+  return engine == NULL ? 0 : engine->internal_errors;
 }
 
 GHSRV_Role ghsrv_engine_role(const GHSRV_Engine * engine) {
@@ -274,6 +304,12 @@ GHSRV_Result ghsrv_engine_output_consume(
     }
     engine->now_ms = now_ms;
     return GHSRV_OK;
+  }
+  // More than is waiting is refused here, before the time is kept.
+  size_t waiting = 0;
+  (void)engine->ops->output(engine, &waiting);
+  if (n > waiting) {
+    return GHSRV_ERR_INVALID;
   }
   engine->now_ms = now_ms;
   return engine->ops->output_consume(engine, now_ms, n);

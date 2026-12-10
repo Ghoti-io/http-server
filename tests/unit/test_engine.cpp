@@ -29,6 +29,18 @@ namespace {
 const GHSRV_Role kRoles[] = {GHSRV_ROLE_SERVER, GHSRV_ROLE_CLIENT};
 const GHSRV_EngineKind kKinds[] = {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2};
 
+// The role and protocol pairs that are not built: HTTP/2 in both roles, and
+// the HTTP/1.1 client.
+struct Pair {
+  GHSRV_Role role;
+  GHSRV_EngineKind kind;
+};
+const Pair kUnbuilt[] = {
+    {GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2},
+    {GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1},
+    {GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP2},
+};
+
 // Counts what passes through it, and can be told to fail.
 struct Counting {
   GHSRV_Allocator allocator;
@@ -501,15 +513,19 @@ TEST(EngineCreate, AcceptsSettingsThatValidate) {
 }
 
 TEST(EngineCreate, AllocatesThroughTheGivenAllocatorAndFreesEverything) {
-  Counting c;
-  MakeCounting(&c);
-  GHSRV_Engine * e = nullptr;
-  ASSERT_EQ(ghsrv_engine_create(GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1, nullptr,
-                nullptr, 0, &c.allocator, &e),
-      GHSRV_OK);
-  EXPECT_GT(c.allocations, 0u);
-  ghsrv_engine_destroy(e);
-  EXPECT_EQ(c.frees, c.allocations);
+  for (GHSRV_Role role : kRoles) {
+    for (GHSRV_EngineKind kind : kKinds) {
+      Counting c;
+      MakeCounting(&c);
+      GHSRV_Engine * e = nullptr;
+      ASSERT_EQ(ghsrv_engine_create(
+                    role, kind, nullptr, nullptr, 0, &c.allocator, &e),
+          GHSRV_OK);
+      EXPECT_GT(c.allocations, 0u);
+      ghsrv_engine_destroy(e);
+      EXPECT_EQ(c.frees, c.allocations);
+    }
+  }
 }
 
 // The allocator was asked and said no: the attempt count proves the failure
@@ -621,21 +637,30 @@ TEST(EngineTime, EveryTimedCallRefusesTimeGoingBackOrPastTheMax) {
 // The time one call keeps binds every other call, and the shared layer keeps
 // it even before a protocol is built.
 TEST(EngineTime, TheKeptTimeBindsEveryOtherCall) {
-  for (GHSRV_Role role : kRoles) {
-    for (GHSRV_EngineKind kind : kKinds) {
-      GHSRV_Engine * e = Make(role, kind);
-      GHSRV_EngineEvent event;
-      EXPECT_EQ(ghsrv_engine_tick(e, 5000, &event), GHSRV_ERR_UNSUPPORTED);
-      for (const TimedCall & c : kTimedCalls) {
-        if (!RoleMayCall(role, c.name)) {
-          continue;
-        }
-        EXPECT_EQ(c.call(e, 4999), GHSRV_ERR_INVALID) << c.name;
+  for (const Pair & p : kUnbuilt) {
+    GHSRV_Engine * e = Make(p.role, p.kind);
+    GHSRV_EngineEvent event;
+    EXPECT_EQ(ghsrv_engine_tick(e, 5000, &event), GHSRV_ERR_UNSUPPORTED);
+    for (const TimedCall & c : kTimedCalls) {
+      if (!RoleMayCall(p.role, c.name)) {
+        continue;
       }
-      EXPECT_EQ(ghsrv_engine_output_consume(e, 5000, 0), GHSRV_OK);
-      ghsrv_engine_destroy(e);
+      EXPECT_EQ(c.call(e, 4999), GHSRV_ERR_INVALID) << c.name;
     }
+    EXPECT_EQ(ghsrv_engine_output_consume(e, 5000, 0), GHSRV_OK);
+    ghsrv_engine_destroy(e);
   }
+  // And with a protocol running.
+  GHSRV_Engine * e = Make(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1);
+  GHSRV_EngineEvent event;
+  EXPECT_EQ(ghsrv_engine_tick(e, 5000, &event), GHSRV_OK);
+  for (const TimedCall & c : kTimedCalls) {
+    if (!RoleMayCall(GHSRV_ROLE_SERVER, c.name)) {
+      continue;
+    }
+    EXPECT_EQ(c.call(e, 4999), GHSRV_ERR_INVALID) << c.name;
+  }
+  ghsrv_engine_destroy(e);
 }
 
 TEST(EngineTime, AShutdownAlwaysHasADeadline) {
@@ -724,8 +749,10 @@ TEST(EngineRole, EveryProtocolEntrySeesTheRoleItWasCreatedWith) {
       ghsrv_engine_wants_read(e);
       ghsrv_engine_output(e, nullptr);
       ghsrv_engine_next_deadline(e);
-      // start, every timed call the role may make, and the three queries.
-      size_t expected = 1 + 3;
+      // start, every timed call the role may make, the three queries, and
+      // the output query output_consume makes to check its count before the
+      // time is kept.
+      size_t expected = 1 + 3 + 1;
       for (const TimedCall & c : kTimedCalls) {
         expected += RoleMayCall(role, c.name) ? 1 : 0;
       }
@@ -1117,12 +1144,13 @@ TEST(EngineDispatch, EveryEntryHandsItsArgumentsOnAndReturnsTheAnswer) {
 
 // ---- With no protocol built ------------------------------------------------------
 
-// Until a protocol is built, every call that would run it says so, in both
-// roles, and writes none of its outputs.
+// Until a protocol is built for a role, every call that would run it says
+// so, and writes none of its outputs.
 TEST(EngineUnbuilt, EveryProtocolCallIsUnsupportedAndWritesNothing) {
-  for (GHSRV_Role role : kRoles) {
-    for (GHSRV_EngineKind kind : kKinds) {
-      GHSRV_Engine * e = Make(role, kind);
+  for (const Pair & p : kUnbuilt) {
+    {
+      const GHSRV_Role role = p.role;
+      GHSRV_Engine * e = Make(p.role, p.kind);
       GHSRV_EngineEvent event;
       std::memset(&event, 0x5A, sizeof event);
       GHSRV_EngineEvent untouched = event;
@@ -1163,9 +1191,9 @@ TEST(EngineUnbuilt, EveryProtocolCallIsUnsupportedAndWritesNothing) {
 // What an engine with nothing running can truthfully say: no output, no
 // deadline, no wish to read.
 TEST(EngineUnbuilt, HasNoOutputNoDeadlineAndDoesNotRead) {
-  for (GHSRV_Role role : kRoles) {
-    for (GHSRV_EngineKind kind : kKinds) {
-      GHSRV_Engine * e = Make(role, kind);
+  for (const Pair & p : kUnbuilt) {
+    {
+      GHSRV_Engine * e = Make(p.role, p.kind);
       size_t len = kUntouched;
       EXPECT_EQ(ghsrv_engine_output(e, &len), nullptr);
       EXPECT_EQ(len, 0u);

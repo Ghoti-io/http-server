@@ -102,15 +102,26 @@ struct GHSRV_Engine {
   const GHSRV_Allocator * allocator; ///< Borrowed; never NULL.
   const GHSRV_EngineOps * ops;       ///< NULL while the protocol is not built.
   void * state;                      ///< The protocol's own.
+  /** How far the connection is through ending; the protocol moves it. */
+  GHSRV_EngineCloseState close_state;
+  int has_wall_clock;                ///< Non-zero once the calendar is told.
+  int64_t wall_clock_s;              ///< The calendar time last told.
+  /** Invariants of this library found broken; see engine.h. */
+  uint64_t internal_errors;
 };
 
 /**
- * @brief The table for a protocol.
+ * @brief The table for a protocol in a role.
  *
+ * @param role A valid ::GHSRV_Role.
  * @param kind A valid ::GHSRV_EngineKind.
- * @return The table, or NULL while that protocol is not built.
+ * @return The table, or NULL while that protocol is not built for the role.
  */
-const GHSRV_EngineOps * ghsrv_engine_ops_for(GHSRV_EngineKind kind);
+const GHSRV_EngineOps * ghsrv_engine_ops_for(
+    GHSRV_Role role, GHSRV_EngineKind kind);
+
+/** The HTTP/1.1 server's table (h1.c). */
+extern const GHSRV_EngineOps ghsrv_h1_server_ops;
 
 /**
  * @brief ::ghsrv_engine_create with the protocol's table given rather than

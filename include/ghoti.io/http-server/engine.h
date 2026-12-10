@@ -57,7 +57,10 @@
  * an HTTP/2 engine uses the stream identifier, so an HTTP/2 exchange is never
  * above 2^31-1 and a call naming a larger one is refused before the protocol
  * sees it. An exchange is known to the engine from the event or call that
- * starts it until both of its messages are complete. A call naming an
+ * starts it until both of its messages are complete, or until its response
+ * is complete and the engine is discarding the rest of the request (an
+ * HTTP/1.1 response sent before the request's content was read). A call
+ * naming an
  * exchange the engine does not know (0, one never started, or one already
  * complete) returns ::GHSRV_ERR_INVALID. An exchange the engine canceled
  * (::GHSRV_ENGINE_EVENT_CANCELLED) stays known, and keeps counting against
@@ -67,12 +70,14 @@
  * cancels its own requests from starting new ones while the work for the old
  * ones still runs.
  *
- * **What is built.** Every call is declared with its arguments, its checks and
- * its results; the protocols behind them are not built yet. Until each is,
- * creating its engine succeeds and reports the role and protocol it was given,
- * an engine has no output and no deadline, and every call that would run the
- * protocol checks its arguments, its role and its time, keeps the time, and
- * then returns ::GHSRV_ERR_UNSUPPORTED, writing nothing.
+ * **What is built.** HTTP/1.1 in the server role: requests read and
+ * responses written as RFC 9112 and RFC 9110 have it, with its timeouts. The
+ * other protocol and role are declared and not built yet: creating such an
+ * engine succeeds and reports the role and protocol it was given, it has no
+ * output and no deadline, and every call that would run the protocol checks
+ * its arguments, its role and its time, keeps the time, and then returns
+ * ::GHSRV_ERR_UNSUPPORTED, writing nothing. The HTTP/1.1 client role is built
+ * with the revocation fetcher, which is its one user here.
  *
  * An engine is used from one thread at a time.
  */
@@ -180,6 +185,20 @@ typedef struct GHSRV_ResponseHead {
   uint16_t status;
   const GHSRV_Field * fields; ///< The fields; NULL when there are none.
   size_t field_count;         ///< How many.
+  /**
+   * Non-zero when GHSRV_ResponseHead::content_length declares the length of
+   * the content. The engine writes the length itself (no field may carry
+   * one) and holds the content to it: content past it is refused, and a
+   * response ended short of it is cut off so that the peer sees it
+   * incomplete. A response to HEAD, or a 304, may declare the length of the
+   * content it does not carry (RFC 9110 sections 8.6, 9.3.2 and 15.4.5).
+   * Zero, as a zeroed head has it, declares nothing: the engine then frames
+   * the content itself (HTTP/1.1: chunked, or to an HTTP/1.0 request, by
+   * closing the connection).
+   */
+  int declares_length;
+  /** The declared length, in bytes; read only with declares_length. */
+  uint64_t content_length;
 } GHSRV_ResponseHead;
 
 /** @brief What one call into an engine reports. */
@@ -220,9 +239,10 @@ typedef enum GHSRV_EngineEventType {
 /**
  * @brief An event, the exchange it belongs to, and what it carries.
  *
- * Every pointer is into the engine's own memory and valid until the next call
- * into the engine; code that keeps any of it copies it. A member the event's
- * type does not use is NULL or zero.
+ * Every pointer is valid until the next call into the engine: into the
+ * engine's own memory, or for content, into the bytes given to the
+ * ::ghsrv_engine_feed that reported it. Code that keeps any of it copies it.
+ * A member the event's type does not use is NULL or zero.
  */
 typedef struct GHSRV_EngineEvent {
   GHSRV_EngineEventType type; ///< What happened.
@@ -241,6 +261,31 @@ typedef struct GHSRV_EngineEvent {
 
 /** @brief An engine; opaque. */
 typedef struct GHSRV_Engine GHSRV_Engine;
+
+/**
+ * @brief How far an engine is through ending its connection; see
+ *        ::ghsrv_engine_close_state.
+ */
+typedef enum GHSRV_EngineCloseState {
+  /** Reading and writing. */
+  GHSRV_ENGINE_OPEN = 1,
+  /**
+   * The engine will write nothing more: once ::ghsrv_engine_output is empty,
+   * close the sending side (a half-close) and keep reading. What arrives is
+   * read and discarded, within the staged close's bounds (RFC 9112 section
+   * 9.6), until ::GHSRV_ENGINE_EVENT_CLOSE.
+   */
+  GHSRV_ENGINE_WRITE_DONE,
+  /** Write what ::ghsrv_engine_output holds, then close the connection. */
+  GHSRV_ENGINE_CLOSED,
+  /**
+   * Close the connection at once, abortively (a reset), and discard the
+   * output: what was sent is a message the peer could otherwise take as
+   * complete (content that ends when the connection does), or a peer that
+   * does not read would hold the output forever.
+   */
+  GHSRV_ENGINE_ABORTED
+} GHSRV_EngineCloseState;
 
 /**
  * @brief Make an engine for one connection.
@@ -289,6 +334,47 @@ GHSRV_API GHSRV_Role ghsrv_engine_role(const GHSRV_Engine * engine);
  */
 GHSRV_API GHSRV_EngineKind ghsrv_engine_kind(const GHSRV_Engine * engine);
 
+/**
+ * @brief How far the engine is through ending its connection.
+ *
+ * A driver reads this after every call into the engine, the application's
+ * included: an application call can end a connection (a response that must
+ * be cut off), and no event reports that.
+ *
+ * @param engine The engine.
+ * @return Its state; ::GHSRV_ENGINE_ABORTED for NULL.
+ */
+GHSRV_API GHSRV_EngineCloseState ghsrv_engine_close_state(
+    const GHSRV_Engine * engine);
+
+/**
+ * @brief Tell the engine the calendar time, for the `Date` field.
+ *
+ * A server engine writes `Date` on every final response once it has been told
+ * the time (RFC 9110 section 6.6.1), and none before: a server without a
+ * clock must not write one. The time is the wall clock's, in whole seconds;
+ * it may move either way, because nothing is timed by it. Tell it again
+ * whenever it may have changed, such as before each call.
+ *
+ * @param engine The engine.
+ * @param unix_seconds Seconds since 1970-01-01T00:00:00Z.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL or a time outside years 1
+ *         to 9999, which an IMF-fixdate cannot write.
+ */
+GHSRV_API GHSRV_Result ghsrv_engine_set_wall_clock(
+    GHSRV_Engine * engine, int64_t unix_seconds);
+
+/**
+ * @brief How many times the engine found one of its own invariants broken.
+ *
+ * Each is a defect of this library, never of the peer; the connection it
+ * happened on is answered 500 (HTTP/1.1) and closed.
+ *
+ * @param engine The engine.
+ * @return The count; 0 for NULL.
+ */
+GHSRV_API uint64_t ghsrv_engine_internal_errors(const GHSRV_Engine * engine);
+
 /** @name Bytes in */
 /// @{
 
@@ -296,7 +382,12 @@ GHSRV_API GHSRV_EngineKind ghsrv_engine_kind(const GHSRV_Engine * engine);
  * @brief Give the engine bytes from the peer; it uses a prefix of them and
  *        reports at most one event.
  *
- * Call again with the rest until the event is ::GHSRV_ENGINE_EVENT_NONE.
+ * Call again with the rest, even when none is left, until the event is
+ * ::GHSRV_ENGINE_EVENT_NONE: some events (the end of a request without
+ * content) follow without another byte. Bytes left over then are ones the
+ * engine takes no more of for now, such as a pipelined request while the one
+ * before it is answered: keep them and offer them again once
+ * ::ghsrv_engine_wants_read is non-zero.
  *
  * @param engine The engine.
  * @param now_ms The monotonic clock, in milliseconds.
@@ -378,6 +469,10 @@ GHSRV_API GHSRV_Result ghsrv_engine_output_consume(
 
 /**
  * @brief Tell the engine the time, so that what was waiting for it happens.
+ *
+ * One timer acts per call. While others have passed too,
+ * ::ghsrv_engine_next_deadline stays at or before the time told, so a driver
+ * that arms its timer from it is called again at once.
  *
  * @param engine The engine.
  * @param now_ms The monotonic clock, in milliseconds.
@@ -499,15 +594,22 @@ GHSRV_API GHSRV_Result ghsrv_engine_send_trailers(GHSRV_Engine * engine,
  * @brief Say that the application has taken @p n bytes of the content the
  *        peer sent on an exchange, so that more may be read for it.
  *
+ * Every call, one with @p n zero included, also says that the application
+ * wants the content: it is the point at which a request that expects
+ * `100-continue` is sent its 100 (RFC 9110 section 10.1.1), when one is due.
+ * An HTTP/1.1 engine reports content ahead of the application's reads up to
+ * GHSRV_Limits::h1_max_unread_body_bytes, and then stops reading until
+ * some of it is taken.
+ *
  * @param engine The engine.
  * @param now_ms The monotonic clock, in milliseconds.
  * @param exchange The exchange.
  * @param n How many.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL engine, an exchange the
- *         engine does not know, or a @p now_ms earlier than the time last
- *         told or above ::GHSRV_TIME_MAX; ::GHSRV_ERR_CANCELLED for a
- *         canceled exchange; ::GHSRV_ERR_UNSUPPORTED while the protocol is
- *         not built.
+ *         engine does not know, more than was reported and not yet taken, or
+ *         a @p now_ms earlier than the time last told or above
+ *         ::GHSRV_TIME_MAX; ::GHSRV_ERR_CANCELLED for a canceled exchange;
+ *         ::GHSRV_ERR_UNSUPPORTED while the protocol is not built.
  */
 GHSRV_API GHSRV_Result ghsrv_engine_consume(GHSRV_Engine * engine,
     uint64_t now_ms, uint64_t exchange, size_t n);

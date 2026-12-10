@@ -54,7 +54,10 @@
       GHSRV_DEFAULT_REVOCATION_MAX_BYTES_IN_FLIGHT)                          \
   X(9, revocation_max_crl_bytes, GHSRV_DEFAULT_REVOCATION_MAX_CRL_BYTES)     \
   X(10, revocation_max_fetches_per_loop,                                     \
-      GHSRV_DEFAULT_REVOCATION_MAX_FETCHES_PER_LOOP)
+      GHSRV_DEFAULT_REVOCATION_MAX_FETCHES_PER_LOOP)                         \
+  X(11, h1_max_unread_body_bytes, GHSRV_DEFAULT_H1_MAX_UNREAD_BODY_BYTES)    \
+  X(12, h1_max_drain_bytes, GHSRV_DEFAULT_H1_MAX_DRAIN_BYTES)                \
+  X(13, output_max_bytes, GHSRV_DEFAULT_OUTPUT_MAX_BYTES)
 
 #define GHSRV_TIMEOUTS_FIELDS(X)                                             \
   X(0, h1_head_ms, GHSRV_DEFAULT_H1_HEAD_MS)                                 \

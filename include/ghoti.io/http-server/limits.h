@@ -140,6 +140,27 @@ typedef struct GHSRV_Limits {
    * waits for a free slot within its own deadline.
    */
   size_t revocation_max_fetches_per_loop;
+  /**
+   * HTTP/1.1: request content the engine reports ahead of the application's
+   * reads, in bytes. Reaching it, the engine stops reading the connection
+   * until the application takes some; this is how an HTTP/1.1 request's
+   * reading follows its handler.
+   */
+  size_t h1_max_unread_body_bytes;
+  /**
+   * HTTP/1.1: the most request content left unread when the response ends
+   * that the engine reads and discards to keep the connection (RFC 9112
+   * section 9.3). With more, or with a length not known (chunked), the
+   * response says `Connection: close` and the connection is closed after it.
+   */
+  size_t h1_max_drain_bytes;
+  /**
+   * Bytes an engine holds for the peer, in bytes. Content is taken from the
+   * application only up to it, so a peer that reads slowly makes the
+   * application wait rather than the server buffer. A response head is
+   * always taken whole.
+   */
+  size_t output_max_bytes;
 } GHSRV_Limits;
 
 /** Default for GHSRV_Limits::body_max_bytes: 8 MiB. */
@@ -164,6 +185,12 @@ typedef struct GHSRV_Limits {
 #define GHSRV_DEFAULT_REVOCATION_MAX_CRL_BYTES ((size_t)8 << 20)
 /** Default for GHSRV_Limits::revocation_max_fetches_per_loop. */
 #define GHSRV_DEFAULT_REVOCATION_MAX_FETCHES_PER_LOOP ((size_t)64)
+/** Default for GHSRV_Limits::h1_max_unread_body_bytes: 64 KiB. */
+#define GHSRV_DEFAULT_H1_MAX_UNREAD_BODY_BYTES ((size_t)64 << 10)
+/** Default for GHSRV_Limits::h1_max_drain_bytes: 64 KiB. */
+#define GHSRV_DEFAULT_H1_MAX_DRAIN_BYTES ((size_t)64 << 10)
+/** Default for GHSRV_Limits::output_max_bytes: 64 KiB. */
+#define GHSRV_DEFAULT_OUTPUT_MAX_BYTES ((size_t)64 << 10)
 
 /**
  * @brief Set every field of a caller-owned limits struct to its default.
