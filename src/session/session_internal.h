@@ -92,6 +92,7 @@ struct GHSRV_Session {
   const GHSRV_Allocator * allocator;
   GCU_Loop * loop;
   GHSRV_SessionConfig config;
+  size_t unread_max;       ///< The engine's h1_max_unread_body_bytes.
   uint8_t * in;            ///< Peer bytes the engine has not taken.
   size_t in_len;
   size_t in_cap;

@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -299,6 +300,14 @@ GHSRV_Timeouts StallsOnly() {
   return t;
 }
 
+// A refusal's response says it closes, and the engine closes after it:
+// the staged close (a peer that has closed its side is closed at once).
+void ExpectClosing(Conn & c, const std::string & out) {
+  EXPECT_TRUE(out.find("Connection: close\r\n") != std::string::npos);
+  EXPECT_NE(c.State(), GHSRV_ENGINE_OPEN);
+  EXPECT_NE(c.State(), GHSRV_ENGINE_ABORTED);
+}
+
 // The status line of the first response in a stream of output.
 std::string StatusLine(const std::string & out) {
   size_t end = out.find("\r\n");
@@ -410,7 +419,9 @@ TEST(H1Target, UserInformationIsRefused) {
   Conn c;
   auto evs = c.Feed("GET http://u@h/ HTTP/1.1\r\nHost: h\r\n\r\n");
   EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_HEAD), nullptr);
-  EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 400 Bad Request");
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 400 Bad Request");
+  ExpectClosing(c, out);
 }
 
 TEST(H1Target, ConnectReportsTheAuthorityOnly) {
@@ -427,7 +438,9 @@ TEST(H1Target, ConnectReportsTheAuthorityOnly) {
 TEST(H1Target, TwoHostFieldsAreRefused) {
   Conn c;
   c.Feed("GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n");
-  EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 400 Bad Request");
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 400 Bad Request");
+  ExpectClosing(c, out);
 }
 
 // ---- Persistence (RFC 9112 section 9.3) -------------------------------------
@@ -584,7 +597,7 @@ TEST(H1Continue, AnswersAnUnknownExpectationWith417) {
   EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_HEAD), nullptr);
   std::string out = c.Out();
   EXPECT_EQ(StatusLine(out), "HTTP/1.1 417 Expectation Failed");
-  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+  ExpectClosing(c, out);
 }
 
 // An expectation on a request with no content asks for nothing: no 100,
@@ -769,6 +782,23 @@ TEST(H1Refusal, EachRefusalHasItsStatusDateAndClose) {
           "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
           "1;" + Repeat('e', 9000) + "\r\n",
           "HTTP/1.1 400 Bad Request"},
+      // A chunk size of 9,000 digits whose value is small (leading zeros)
+      // is a chunk line too long, not content too large.
+      {"chunk size digits",
+          "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" +
+              Repeat('0', 8999) + "1\r\n",
+          "HTTP/1.1 400 Bad Request"},
+      // 9,000 digits whose value passes the content cap: the size is known
+      // to be too large as soon as it does, before the line is too long.
+      {"chunk size value",
+          "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" +
+              Repeat('1', 9000) + "\r\n",
+          "HTTP/1.1 413 Content Too Large"},
+      // A chunk whose size, read whole, is over the content cap.
+      {"chunk too large",
+          "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+          "FFFFFFFFFF\r\n",
+          "HTTP/1.1 413 Content Too Large"},
       {"trailers",
           "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
           "0\r\nX-T: " + Repeat('t', 9000) + "\r\n\r\n",
@@ -838,7 +868,9 @@ TEST(H1Refusal, OutOfMemoryIs503) {
     Conn c(nullptr, nullptr, &f.allocator);
     f.fail = true;
     c.Feed(ManyFields(20));
-    EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 503 Service Unavailable");
+    std::string out = c.Out();
+    EXPECT_EQ(StatusLine(out), "HTTP/1.1 503 Service Unavailable");
+    ExpectClosing(c, out);
     f.fail = false;
   }
   EXPECT_EQ(f.live, 0u);
@@ -1096,6 +1128,35 @@ TEST(H1MidBody, ADeclaredLengthCannotEndAtTheHead) {
   EXPECT_EQ(c.Out(), "");
 }
 
+// A failure after the head cuts the response off as an abort does: no last
+// chunk, so the peer cannot take the content as complete.
+TEST(H1MidBody, AFailedChunkedResponseHasNoLastChunk) {
+  Conn c;
+  c.Feed(kGet);
+  ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+  ASSERT_EQ(c.Send(1, "abc", 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_fail(c.e, c.now, 1), GHSRV_OK);
+  std::string out = c.Out();
+  EXPECT_TRUE(Has(out, "3\r\nabc\r\n"));
+  EXPECT_FALSE(Has(out, "0\r\n\r\n"));
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_CLOSED);
+}
+
+// A timeout after a close-delimited response began resets the connection:
+// an orderly close would end that content as if it were complete.
+TEST(H1MidBody, ATimeoutInACloseDelimitedResponseResets) {
+  const GHSRV_Timeouts t = StallsOnly();
+  Conn c(nullptr, &t);
+  c.Feed("POST / HTTP/1.0\r\nContent-Length: 10\r\n\r\nab");
+  ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+  ASSERT_EQ(c.Send(1, "x", 0), GHSRV_OK);
+  c.Out();
+  auto evs = c.Tick(c.now + 30000);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), 1);
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_ABORTED);
+  EXPECT_EQ(c.Out(), "");
+}
+
 TEST(H1MidBody, ACloseDelimitedResponseIsReset) {
   Conn c;
   c.Feed("GET / HTTP/1.0\r\n\r\n");
@@ -1126,7 +1187,9 @@ TEST(H1MidBody, ARefusalBeforeTheResponseCancelsAndAnswers) {
   c.Feed("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n");
   auto evs = c.Feed("zz\r\n");
   EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), 1);
-  EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 400 Bad Request");
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 400 Bad Request");
+  ExpectClosing(c, out);
   EXPECT_EQ(c.Respond(1, 200, 1), GHSRV_ERR_CANCELLED);
 }
 
@@ -1390,7 +1453,9 @@ TEST(H1Timeout, ABodyStallTimesOutAt30Seconds) {
   EXPECT_TRUE(evs.empty());
   evs = c.Tick(kStart + 5000 + 30000);
   EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), 1);
-  EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 408 Request Timeout");
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 408 Request Timeout");
+  ExpectClosing(c, out);
 }
 
 TEST(H1Timeout, TheBodyRateFloorApplies) {
@@ -1766,4 +1831,154 @@ TEST(H1Exchange, AbortWithoutAResponseCloses) {
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+// ---- Splits: where the bytes are cut never changes what happens ------------
+
+namespace {
+
+// What a connection did with a stream of bytes, in a form that does not
+// depend on how the bytes were cut: each event but content, with its
+// exchange, head and trailers; the content of each exchange, joined; every
+// byte written; and the close state at the end.
+struct Trace {
+  std::vector<std::string> events;
+  std::map<uint64_t, std::string> content;
+  std::string out;
+  GHSRV_EngineCloseState state = GHSRV_ENGINE_OPEN;
+
+  bool operator==(const Trace & o) const {
+    return events == o.events && content == o.content && out == o.out &&
+        state == o.state;
+  }
+};
+
+std::string Describe(const Event & ev) {
+  std::string d = std::to_string(static_cast<int>(ev.type)) + "@" +
+      std::to_string(ev.exchange) + " " + ev.method + " " + ev.scheme + " " +
+      ev.authority + " " + ev.target;
+  for (const auto & kv : ev.fields) {
+    d += " " + kv.first + "=" + kv.second;
+  }
+  return d;
+}
+
+// The application: it reads each request's content when @p reads, and
+// answers each request with an empty 200 at its end; when it does not read,
+// it answers at the head, leaving the content to be drained.
+void Drive(Conn & c, const std::vector<Event> & evs, bool reads, Trace * t) {
+  for (const Event & ev : evs) {
+    if (ev.type == GHSRV_ENGINE_EVENT_BODY) {
+      t->content[ev.exchange] += ev.data;
+      if (reads) {
+        EXPECT_EQ(ghsrv_engine_consume(c.e, c.now, ev.exchange, ev.data.size()),
+            GHSRV_OK);
+      }
+      continue;
+    }
+    t->events.push_back(Describe(ev));
+    if (ev.type == GHSRV_ENGINE_EVENT_HEAD && !reads) {
+      EXPECT_EQ(c.Respond(ev.exchange, 200, 1), GHSRV_OK);
+    }
+    if (ev.type == GHSRV_ENGINE_EVENT_END && reads) {
+      EXPECT_EQ(c.Respond(ev.exchange, 200, 1), GHSRV_OK);
+    }
+  }
+  t->out += c.Out();
+}
+
+// Feeds @p bytes cut once at @p cut (none when it is past the end), then
+// the end of the stream.
+Trace RunCut(const std::string & bytes, size_t cut, bool reads) {
+  Conn c;
+  Trace t;
+  // The application acts on each event as it is reported, before the
+  // engine reads on, as a driver calling it from its feed loop would.
+  std::string held;
+  auto step = [&](const std::string & more) {
+    held += more;
+    for (int guard = 0; guard < 10000; guard++) {
+      size_t used = 0;
+      GHSRV_EngineEvent ev;
+      ASSERT_EQ(ghsrv_engine_feed(c.e, c.now, held.data(), held.size(), &used,
+                    &ev),
+          GHSRV_OK);
+      // The event's content points into the bytes given: copied first.
+      const Event copy = Copy(ev);
+      held.erase(0, used);
+      if (ev.type == GHSRV_ENGINE_EVENT_NONE) {
+        return;
+      }
+      Drive(c, {copy}, reads, &t);
+    }
+  };
+  if (cut < bytes.size()) {
+    step(bytes.substr(0, cut));
+    step(bytes.substr(cut));
+  } else {
+    step(bytes);
+  }
+  Drive(c, c.Finish(), reads, &t);
+  t.state = c.State();
+  return t;
+}
+
+std::string Show(const Trace & t) {
+  std::string s;
+  for (const std::string & e : t.events) {
+    s += e + "\n";
+  }
+  for (const auto & kv : t.content) {
+    s += "content " + std::to_string(kv.first) + ": " + kv.second + "\n";
+  }
+  return s + "state " + std::to_string(static_cast<int>(t.state)) + "\n" +
+      t.out;
+}
+
+struct SplitFixture {
+  const char * name;
+  std::string bytes;
+  bool reads;
+};
+
+}  // namespace
+
+// Each fixture, cut at every byte position, does what it does uncut: the
+// same events, the same content, the same bytes written, the same end.
+TEST(H1Split, EveryCutGivesTheUncutResult) {
+  const std::vector<SplitFixture> fixtures = {
+      {"http2 preface", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", true},
+      {"crlf before a request", "\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", true},
+      {"drain then a request",
+          "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"
+          "GET /b HTTP/1.1\r\nHost: a\r\n\r\n",
+          false},
+      {"chunked drain then a request",
+          "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+          "3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"
+          "GET /b HTTP/1.1\r\nHost: a\r\n\r\n",
+          false},
+      {"pipelined",
+          "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n",
+          true},
+      {"chunked with trailers",
+          "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+          "3;e=1\r\nabc\r\n2\r\nde\r\n0\r\nX-T: 1\r\n\r\n",
+          true},
+      {"length",
+          "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nwxyz",
+          true},
+      {"malformed after a request",
+          "GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost a\r\n\r\n",
+          true},
+  };
+  for (const SplitFixture & f : fixtures) {
+    const Trace whole = RunCut(f.bytes, f.bytes.size(), f.reads);
+    EXPECT_FALSE(whole.out.empty() && whole.events.empty()) << f.name;
+    for (size_t cut = 0; cut < f.bytes.size(); cut++) {
+      const Trace part = RunCut(f.bytes, cut, f.reads);
+      EXPECT_TRUE(part == whole) << f.name << " cut at " << cut << "\n"
+                                 << Show(part) << "\n---\n" << Show(whole);
+    }
+  }
 }

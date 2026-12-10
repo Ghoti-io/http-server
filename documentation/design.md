@@ -319,8 +319,8 @@ in 64 bits, where 32-bit fields cannot overflow.
 | `ws_max_upgrade_body_bytes` | 4 KiB | the content of an HTTP/1.1 request asking to upgrade to WebSocket, read in full before the 101 (over it: 413 and close) | the opening handshake is a GET (RFC 6455 section 4.1), content in a GET has no defined meaning (RFC 9110 section 9.3.1), and the handshake puts nothing in it; the bound exists only so that a client that sends a few bytes anyway is still answered, and 4 KiB is ample for that while holding almost nothing per connection |
 | `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler; a hard cap, because the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE` no larger than it, so a peer within flow control cannot pass it | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes. Any size is a valid window (RFC 9113 section 6.9.2), so the only floor is that no cap is zero |
 | `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer | four TLS records of the largest size (16 KiB of plaintext each) |
-| `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards (RFC 9112 section 9.6) | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read |
-| `h1_max_unread_body_bytes` | 64 KiB | HTTP/1.1 request content reported to the application and not yet taken; past it the engine stops reading until some is taken, and its body timers wait | the HTTP/1.1 counterpart of `h2_max_stream_buffered_bytes`, which flow control can lower and HTTP/1.1 cannot, so it is a quarter of that: four 16 KiB reads, enough to keep a reader that keeps up from waiting on the socket |
+| `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards (RFC 9112 section 9.6) | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read. So a client still uploading more than this after a refusal is closed while it sends, and may see a reset before it reads the refusal; that is the price of the bound, and the first real-socket gate measures what such a client sees |
+| `h1_max_unread_body_bytes` | 64 KiB | HTTP/1.1 request content reported to the application and not yet taken; past it the engine stops reading until some is taken, and its body timers wait | the HTTP/1.1 counterpart of `h2_max_stream_buffered_bytes`, which flow control can lower and HTTP/1.1 cannot, so it is a quarter of that: four 16 KiB reads, enough to keep a reader that keeps up from waiting on the socket. The connection layer holds that content in two buffers, the view a read delivered and what arrived after it; the content in both together is within the bound, and each buffer is grown to at most the bound, so their memory is at most twice it. Bounding the memory itself by the bound would mean freeing and allocating a buffer at every read |
 | `h1_max_drain_bytes` | 64 KiB | request content left unread when its response ends, which the engine reads and discards to keep the connection (RFC 9112 section 9.3); more than this, or chunked content of unknown length, and the connection closes after the response instead | equal to the staged close's discard bound, the other place the server reads to throw away; past it a new connection costs less than reading |
 | `output_max_bytes` | 64 KiB | response bytes waiting for the peer; content past it is taken only as the peer reads | four 16 KiB writes in flight keep a fast peer's link busy, and a slow peer holds no more than this per connection. Heads the engine writes itself go in 256 bytes it keeps for them, so a refusal is always answered |
 | `revocation_max_bytes_in_flight` | 32 MiB | revocation answers being fetched at once, server-wide, counted against the memory budget | four CRLs at the per-CRL cap at once, one sixteenth of the default budget |
@@ -603,6 +603,14 @@ has a plant, caught by the replay of the committed corpus. An allocation sweep
 in the unit tests refuses each allocation of a whole connection's life in turn
 and requires no internal error and no leak.
 
+**Splits.** Where a peer's bytes are cut never changes what happens.
+`H1Split.EveryCutGivesTheUncutResult` feeds each of a set of fixtures (the
+HTTP/2 preface, an empty line before a request, content drained then a
+request in the same bytes, pipelined requests, chunked content with
+extensions and trailers, a refusal after a request) cut at every byte, with
+the application acting at each event as it is reported, and requires the
+same events, content, output and end as the uncut run.
+
 | Clause | Requirement | Test |
 | --- | --- | --- |
 | RFC 9110 5.4 | oversized fields: 431 | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
@@ -626,8 +634,11 @@ and requires no internal error and no leak.
 | RFC 9112 9.3.2 | pipelined responses in order | `H1Pipelining.AnswersPipelinedRequestsInOrder`, `Session.PipelinedRequestsAreHandedOverInTurn`, the fuzz invariant |
 | RFC 9112 9.5 | an idle connection closed without a response | `H1Timeout.IdleStagesACloseWithoutAResponse` |
 | RFC 9112 9.6 | `close`: nothing more read; the staged close | `H1Persistence.NoRequestIsReadAfterConnectionClose`, `H1Timeout.TheLingeringCloseEndsAfterTwoSeconds`, `H1Timeout.TheLingeringCloseEndsAfter64KiB` |
-| RFC 9112 9.8 | an incomplete close accepted | `H1Refusal.TheEndBetweenRequestsCloses`, `H1Refusal.AResponseStillGoesToAPeerThatClosedItsSide` |
+| RFC 9112 9.6 | the peer's end of input: between requests, closed; with a response owed, the response still written | `H1Refusal.TheEndBetweenRequestsCloses`, `H1Refusal.AResponseStillGoesToAPeerThatClosedItsSide` |
 | RFC 9112 11.1, 11.2 | the framing is the library's; never resynchronized after an error | `H1Framing.TheFramingFieldsAreTheEngines`, `H1Refusal.RefusedBytesAreNeverParsedAgain` |
+
+RFC 9112 section 9.8 is TLS's connection closure (`close_notify`, and an
+incomplete close); it is a row of the TLS connection, with the others below.
 
 The rows that need a connection (TLS's `close_notify`, the certificate's
 authority and 421, the upgrade to WebSocket, the CONNECT tunnel) are built
@@ -810,7 +821,10 @@ plant breaks:
   2xx to CONNECT given content (and so `Transfer-Encoding`); a handler's
   `Content-Length` let through.
 - **Refusal statuses**: 414, 501 (method), 431, 413, 505, the chunk-line 400,
-  the trailer section's 431, and out-of-memory's 503, each mapped wrong.
+  the trailer section's 431, and out-of-memory's 503, each mapped wrong in
+  the shared table; and in the engine's mapping of the codec's caps, 413,
+  431 and 501 each mapped to 400, and a chunk size too long to read mapped
+  to 413.
 - **The engines' roles**: the HTTP/1.1 client given the server's table.
 - **The HTTP/1.1 engine**: a pipelined request read before the one ahead is
   answered; content written to HEAD; chunked to HTTP/1.0; an HTTP/1.0
@@ -836,7 +850,12 @@ plant breaks:
   error of the library's own not counted, and one not answered 500; the room
   for the engine's own responses not kept above the output; content let into
   a 205; a line too long for its target answered 400; `Content-Type` let
-  into a trailer section; and any scheme taken in an absolute-form target.
+  into a trailer section; any scheme taken in an absolute-form target;
+  `Transfer-Encoding` in a 1xx; a last chunk written when a refusal or a
+  timeout, or the application's failure, cuts off a response; a
+  close-delimited response closed in order by a refusal or a timeout; and
+  the bytes that recognize the HTTP/2 preface kept from the first piece of a
+  head only (caught by feeding fixtures cut at every byte).
 - **The fuzz harness's invariants**: a cancel reported twice; a write after
   the engine said it would write nothing more; a handler run for a refused
   request; unread content past its bound; responses out of order.
@@ -846,8 +865,11 @@ plant breaks:
   response left unanswered; the first read not asking for the content; content
   taken from the engine on arrival rather than when read; handed-over content
   never released; a failure path that leaks the request; the connection
-  layer's want of memory answered 500; and a release whose notice could not
-  be posted never made up for.
+  layer's want of memory answered 500; a release whose notice could not
+  be posted never made up for; content written from another thread not
+  copied at the call; handed-over content whose call failed after it was
+  accepted never released; a request released mid-response ended with its
+  last chunk; and the content buffer grown past the unread bound.
 
 ## Conventions the code will follow
 

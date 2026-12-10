@@ -28,7 +28,10 @@
  * at a time; the engine is told it was taken (::ghsrv_engine_consume) when
  * the read after it gives the view back. The engine stops reading once
  * GHSRV_Limits::h1_max_unread_body_bytes are reported and not taken, so the
- * buffer is bounded by that limit.
+ * content held, arrived and delivered together, is bounded by that limit.
+ * It is held in two buffers (the view delivered, and what arrived after
+ * it), each grown to at most the limit, so their memory is at most twice
+ * it.
  *
  * **Writes.** Content and the finish wait in the request's queue, in order,
  * and are given to the engine as its output bound allows; each reports when
@@ -115,14 +118,19 @@ static void cancel(GHSRV_Session * s, GHSRV_Request * r) {
   let_go(s, r);
 }
 
+// Grows a buffer to hold @p need bytes, doubling, but never past @p most
+// when @p need is within it.
 static int grow(const GHSRV_Allocator * a, uint8_t ** buf, size_t * cap,
-    size_t need) {
+    size_t need, size_t most) {
   if (need <= *cap) {
     return 1;
   }
   size_t n = *cap < 256 ? 256 : *cap;
   while (n < need) {
     n = n > SIZE_MAX / 2 ? need : n * 2;
+  }
+  if (n > most && need <= most) {
+    n = most;
   }
   uint8_t * p = gcu_allocator_realloc(a, *buf, n);
   if (p == NULL) {
@@ -212,7 +220,8 @@ static void on_body(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   if (r == NULL || ev->len == 0) {
     return;
   }
-  if (!grow(s->allocator, &r->body, &r->body_cap, r->body_len + ev->len)) {
+  if (!grow(s->allocator, &r->body, &r->body_cap, r->body_len + ev->len,
+          s->unread_max)) {
     out_of_memory(s, r, ev->exchange);
     return;
   }
@@ -556,6 +565,7 @@ GHSRV_Result ghsrv_session_create(
     gcu_allocator_free(a, s);
     return r;
   }
+  s->unread_max = s->engine->limits.h1_max_unread_body_bytes;
   *out_session = s;
   return GHSRV_OK;
 }
@@ -577,7 +587,7 @@ GHSRV_Result ghsrv_session_input(
   if (s == NULL || (data == NULL && len > 0)) {
     return GHSRV_ERR_INVALID;
   }
-  if (!grow(s->allocator, &s->in, &s->in_cap, s->in_len + len)) {
+  if (!grow(s->allocator, &s->in, &s->in_cap, s->in_len + len, SIZE_MAX)) {
     return GHSRV_ERR_OOM;
   }
   if (len > 0) {

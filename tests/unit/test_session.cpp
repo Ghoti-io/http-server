@@ -1,27 +1,13 @@
 /**
  * @file
  *
- * The request object's references: counted, atomic, refused rather than
- * wrapped at the top, and freed exactly once, by the last release.
+ * The connection layer: the request object over the HTTP/1.1 engine, the
+ * application's calls on the connection's thread and from others, and where
+ * their outcomes are reported. Driven byte by byte, with a real event loop
+ * carrying the posts.
  *
  * Copyright 2026 by Corey Pennycuff
  */
-
-#include <gtest/gtest.h>
-
-#include <ghoti.io/http-server/http-server.h>
-
-#include "../../src/request/request_internal.h"
-
-#include <atomic>
-#include <cstdint>
-#include <cstdlib>
-#include <thread>
-
-// The connection layer: the request object over the HTTP/1.1 engine, the
-// application's calls on the connection's thread and from others, and where
-// their outcomes are reported. Driven byte by byte, with a real event loop
-// carrying the posts.
 
 #include <gtest/gtest.h>
 
@@ -588,6 +574,203 @@ TEST(Session, AFailureFromAnotherThreadIsReportedByTheCompletion) {
   EXPECT_EQ(o.result.load(), GHSRV_ERR_INVALID);
 }
 
+// The content held for a request, delivered and arrived, is bounded by the
+// unread limit, and so is each of its two buffers.
+TEST(Session, ContentBuffersStayWithinTheUnreadBound) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.h1_max_unread_body_bytes = 1000;
+  Server srv(&limits);
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3000\r\n\r\n" +
+      std::string(1000, 'a'));
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  Reads reads;
+  for (int i = 0; i < 3; i++) {
+    ASSERT_EQ(Read(r, &reads), GHSRV_OK);
+    srv.Spin();
+    srv.In(std::string(1000, 'b'));
+    EXPECT_LE(r->body_cap, size_t{1000}) << i;
+    EXPECT_LE(r->slice_cap, size_t{1000}) << i;
+    EXPECT_LE(r->body_len + r->slice_len, size_t{1000}) << i;
+  }
+}
+
+// ---- Each call from another thread -----------------------------------------
+
+// Runs @p fn on a thread of its own, to its end.
+void OffThread(const std::function<void()> & fn) {
+  std::thread worker(fn);
+  worker.join();
+}
+
+TEST(Session, AReadFromAnotherThreadIsDeliveredOnTheConnectionsThread) {
+  Server srv;
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nok");
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  struct Seen {
+    Reads reads;
+    GCU_Thread thread = 0;
+  } seen;
+  GHSRV_Result a = GHSRV_ERR_INTERNAL;
+  OffThread([&] {
+    a = ghsrv_request_read(
+        r,
+        [](GHSRV_Request *, GHSRV_Result result, const uint8_t * data,
+            size_t len, int end, void * u) {
+          Seen * s = static_cast<Seen *>(u);
+          s->thread = gcu_thread_get_current_id();
+          s->reads.last = result;
+          s->reads.content.append(reinterpret_cast<const char *>(data), len);
+          s->reads.ended += end != 0;
+          s->reads.calls++;
+        },
+        &seen, nullptr);
+  });
+  EXPECT_EQ(a, GHSRV_OK);
+  EXPECT_EQ(seen.reads.calls, 0);
+  srv.Spin();
+  EXPECT_EQ(seen.reads.calls, 1);
+  EXPECT_EQ(seen.reads.last, GHSRV_OK);
+  EXPECT_EQ(seen.reads.content, "ok");
+  EXPECT_EQ(seen.reads.ended, 1);
+  EXPECT_EQ(seen.thread, gcu_thread_get_current_id());
+}
+
+TEST(Session, FinishFromAnotherThreadEndsTheResponse) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  const GHSRV_ResponseHead head = Head(200);
+  ASSERT_EQ(ghsrv_request_respond(r, &head, 0, nullptr), GHSRV_OK);
+  srv.Out();
+  Outcome o;
+  OffThread([&] {
+    const GHSRV_Field t = {"X-Sum", 5, "1", 1};
+    const GHSRV_Completion done = Report(&o);
+    EXPECT_EQ(ghsrv_request_finish(r, &t, 1, &done), GHSRV_OK);
+  });
+  EXPECT_EQ(srv.Out(), "");
+  srv.Spin();
+  EXPECT_EQ(srv.Out(), "0\r\nX-Sum: 1\r\n\r\n");
+  EXPECT_EQ(o.result.load(), GHSRV_OK);
+  EXPECT_EQ(o.thread, gcu_thread_get_current_id());
+}
+
+TEST(Session, AbortFromAnotherThreadClosesWithoutAResponse) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  Outcome o;
+  OffThread([&] {
+    const GHSRV_Completion done = Report(&o);
+    EXPECT_EQ(ghsrv_request_abort(r, &done), GHSRV_OK);
+  });
+  EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_OPEN);
+  srv.Spin();
+  EXPECT_EQ(srv.Out(), "");
+  EXPECT_EQ(o.result.load(), GHSRV_OK);
+  EXPECT_NE(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_OPEN);
+}
+
+TEST(Session, AReleaseFromAnotherThreadWithoutAResponseIs500) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  srv.got.clear();
+  OffThread([&] { ghsrv_request_release(r); });
+  EXPECT_EQ(srv.Out(), "");
+  srv.Spin();
+  std::string out = srv.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 500 Internal Server Error");
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+}
+
+// What a write copies is the caller's to change once the call returns.
+TEST(Session, AWriteFromAnotherThreadIsCopiedAtTheCall) {
+  Server srv;
+  srv.In(kGet);
+  GHSRV_Request * r = srv.got[0];
+  const GHSRV_ResponseHead head = Sized(200, 4);
+  ASSERT_EQ(ghsrv_request_respond(r, &head, 0, nullptr), GHSRV_OK);
+  char buf[] = "abcd";
+  OffThread([&] {
+    EXPECT_EQ(ghsrv_request_write(r, buf, 4, 1, nullptr), GHSRV_OK);
+    std::memcpy(buf, "WXYZ", 4);
+  });
+  srv.Spin();
+  std::string out = srv.Out();
+  EXPECT_EQ(out.substr(out.size() - 4), "abcd");
+}
+
+// Handed-over content from another thread is released once, on the
+// connection's thread: after the engine took it, or, when the call fails
+// there, at its failure, since the call was accepted and the content is the
+// library's from then on.
+TEST(Session, HandedOverFromAnotherThreadIsReleasedOnTheConnectionsThread) {
+  for (bool refused : {false, true}) {
+    Server srv;
+    srv.In(kGet);
+    GHSRV_Request * r = srv.got[0];
+    if (!refused) {
+      const GHSRV_ResponseHead head = Sized(200, 6);
+      ASSERT_EQ(ghsrv_request_respond(r, &head, 0, nullptr), GHSRV_OK);
+    }
+    static char body[] = "handed";
+    struct Released {
+      int count = 0;
+      GCU_Thread thread = 0;
+    } released;
+    Outcome o;
+    OffThread([&] {
+      const GHSRV_Completion done = Report(&o);
+      EXPECT_EQ(ghsrv_request_write_handover(
+                    r, body, 6, 1,
+                    [](void *, void * u) {
+                      Released * rel = static_cast<Released *>(u);
+                      rel->count++;
+                      rel->thread = gcu_thread_get_current_id();
+                    },
+                    &released, &done),
+          GHSRV_OK);
+    });
+    EXPECT_EQ(released.count, 0) << refused;
+    srv.Spin();
+    EXPECT_EQ(released.count, 1) << refused;
+    EXPECT_EQ(released.thread, gcu_thread_get_current_id()) << refused;
+    EXPECT_EQ(o.result.load(), refused ? GHSRV_ERR_INVALID : GHSRV_OK)
+        << refused;
+    if (!refused) {
+      std::string out = srv.Out();
+      EXPECT_EQ(out.substr(out.size() - 6), "handed");
+    }
+  }
+}
+
+// A call from another thread on a request canceled meanwhile reports the
+// cancellation through its completion.
+TEST(Session, ACancellationReachesAnotherThreadsCompletion) {
+  GHSRV_Timeouts t;
+  ghsrv_timeouts_default(&t);
+  Server srv(nullptr, &t);
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nab");
+  GHSRV_Request * r = srv.got[0];
+  // The body stalls: the exchange is canceled, 408 and close.
+  srv.Tick(srv.now + 30000);
+  EXPECT_EQ(StatusLine(srv.Out()), "HTTP/1.1 408 Request Timeout");
+  Outcome o;
+  OffThread([&] {
+    const GHSRV_Completion done = Report(&o);
+    const GHSRV_ResponseHead head = Head(200);
+    EXPECT_EQ(ghsrv_request_respond(r, &head, 1, &done), GHSRV_OK);
+  });
+  srv.Spin();
+  EXPECT_EQ(o.calls.load(), 1);
+  EXPECT_EQ(o.result.load(), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(o.thread, gcu_thread_get_current_id());
+}
+
 // Content handed over is released once the engine has taken it, on the
 // connection's thread; content of a refused call stays the caller's.
 TEST(Session, HandedOverContentIsReleasedOnce) {
@@ -778,34 +961,67 @@ TEST(Session, ACanceledRequestFailsItsWaitingRead) {
       GHSRV_ERR_CANCELLED);
 }
 
-// Every allocation a request takes, refused in turn: the request is answered
-// (by the handler, or with 503 when the request object could not be made,
-// or 500 when the engine could not keep it), or the input is refused, and
-// nothing leaks either way.
+// Each allocation a connection asks for, refused in turn, over every kind
+// of call record: a read waiting for chunked content and its trailers, a
+// response and handed-over content and a finish from another thread, and a
+// release. Whatever the session does about each, it frees everything it
+// took, releases handed-over content once, and answers any refusal 503,
+// never leaving the client unanswered with a 500. The sweep is complete: it
+// runs until the refused allocation is past the last one the exchange makes.
 TEST(Session, EachAllocationRefusedLeaksNothing) {
+  static const char kInput[] =
+      "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "2\r\nab\r\n0\r\nX-T: 1\r\n\r\n";
   int busy = 0;
-  for (long n = 0; n < 40; n++) {
+  bool complete = false;
+  long n = 0;
+  for (; n < 400 && !complete; n++) {
     size_t allocations = 0;
     size_t frees = 0;
+    int released = 0;
+    bool handed = false;
     {
       Server srv;
-      srv.on_request = [](GHSRV_Request * r) {
-        const GHSRV_ResponseHead head = Sized(200, 2);
-        if (ghsrv_request_respond(r, &head, 0, nullptr) == GHSRV_OK) {
-          (void)ghsrv_request_write(r, "ok", 2, 1, nullptr);
-        }
-        ghsrv_request_release(r);
+      Reads reads;
+      srv.on_request = [&](GHSRV_Request * r) {
+        srv.got.push_back(r);
+        (void)Read(r, &reads);
       };
       srv.counting.fail_at =
           static_cast<long>(srv.counting.allocations.load()) + n;
       (void)ghsrv_session_input(srv.s,
-          reinterpret_cast<const uint8_t *>(
-              "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nab"),
-          sizeof "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nab" -
-              1);
+          reinterpret_cast<const uint8_t *>(kInput), sizeof kInput - 1);
       srv.Spin();
+      if (!srv.got.empty()) {
+        GHSRV_Request * r = srv.got[0];
+        static char body[] = "ok";
+        OffThread([&] {
+          const GHSRV_ResponseHead head = Head(200);
+          (void)ghsrv_request_respond(r, &head, 0, nullptr);
+          handed = ghsrv_request_write_handover(r, body, 2, 0,
+                       [](void *, void * u) { (*static_cast<int *>(u))++; },
+                       &released, nullptr) == GHSRV_OK;
+          const GHSRV_Field t = {"X-Sum", 5, "2", 1};
+          (void)ghsrv_request_finish(r, &t, 1, nullptr);
+        });
+        srv.Spin();
+        (void)Read(r, &reads);
+        srv.Spin();
+      }
       std::string out = srv.Out();
-      busy += StatusLine(out) == "HTTP/1.1 503 Service Unavailable";
+      if (StatusLine(out) == "HTTP/1.1 503 Service Unavailable") {
+        busy++;
+        EXPECT_TRUE(Has(out, "Connection: close\r\n")) << n;
+        EXPECT_NE(ghsrv_engine_close_state(srv.s->engine), GHSRV_ENGINE_OPEN)
+            << n;
+      }
+      EXPECT_FALSE(Has(out, " 500 ")) << "refusing allocation " << n;
+      complete = srv.counting.fail_at.load() >= 0;
+      srv.counting.fail_at = -1;
+      for (GHSRV_Request * r : srv.got) {
+        ghsrv_request_release(r);
+      }
+      srv.got.clear();
       srv.Spin();
       ghsrv_session_destroy(srv.s);
       srv.s = nullptr;
@@ -814,7 +1030,9 @@ TEST(Session, EachAllocationRefusedLeaksNothing) {
       frees = srv.counting.frees.load();
     }
     EXPECT_EQ(allocations, frees) << "refusing allocation " << n;
+    EXPECT_EQ(released, handed ? 1 : 0) << "refusing allocation " << n;
   }
+  EXPECT_TRUE(complete) << "stopped at " << n;
   EXPECT_GE(busy, 1);
 }
 

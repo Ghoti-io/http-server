@@ -851,6 +851,149 @@ plant released-unseen-ignored src/session/session.c testSession \
   '    if (!r->response_ended && ghsrv_request_released_unseen(r)) {' \
   '    if (0) {'
 
+# ---- Review follow-ups: calls from other threads, refusals, the wire ---------
+
+# Content written from another thread kept as the caller's pointer rather
+# than copied at the call, so the caller's later change is what is sent.
+plant write-not-copied src/request/request.c testSession \
+  'Session.AWriteFromAnotherThreadIsCopiedAtTheCall' \
+  '      memcpy(call_extra(c), data, len);
+    }
+    c->data = (const uint8_t *)call_extra(c);' \
+  '    }
+    c->data = (const uint8_t *)data;'
+
+# Handed-over content whose call fails on the connection's thread, after
+# the caller's thread was told it was accepted, never released.
+plant handover-offthread-refused-not-released src/request/request.c testSession \
+  'Session.HandedOverFromAnotherThreadIsReleasedOnTheConnectionsThread' \
+  '    } else {
+      ghsrv_call_complete(c, r);
+    }' \
+  '    } else {
+      c->release = NULL;
+      ghsrv_call_complete(c, r);
+    }'
+
+# A chunk line too long because of its size's digits refused as content
+# too large.
+plant chunk-size-as-body src/engine/h1.c testH1_engine \
+  'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
+  '    case GHTTP_LIMIT_PART_CHUNK_SIZE:
+    case GHTTP_LIMIT_PART_CHUNK_EXTENSION:
+      refuse(h, GHSRV_REFUSE_CHUNK_LINE);' \
+  '    case GHTTP_LIMIT_PART_CHUNK_SIZE:
+      refuse(h, GHSRV_REFUSE_BODY);
+      return;
+    case GHTTP_LIMIT_PART_CHUNK_EXTENSION:
+      refuse(h, GHSRV_REFUSE_CHUNK_LINE);'
+
+# The codec's content cap mapped to 400 rather than 413.
+plant codec-body-not-413 src/engine/h1.c testH1_engine \
+  'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
+  '    case GHTTP_LIMIT_PART_BODY:
+      refuse(h, GHSRV_REFUSE_BODY);' \
+  '    case GHTTP_LIMIT_PART_BODY:
+      refuse(h, GHSRV_REFUSE_MALFORMED);'
+
+# The codec's field-section cap mapped to 400 rather than 431.
+plant codec-fields-not-431 src/engine/h1.c testH1_engine \
+  'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
+  '    case GHTTP_LIMIT_PART_FIELD_SECTION:
+      refuse(h, GHSRV_REFUSE_FIELDS);' \
+  '    case GHTTP_LIMIT_PART_FIELD_SECTION:
+      refuse(h, GHSRV_REFUSE_MALFORMED);'
+
+# The codec's method cap mapped to 400 rather than 501.
+plant codec-method-not-501 src/engine/h1.c testH1_engine \
+  'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
+  '    case GHTTP_LIMIT_PART_METHOD:
+      refuse(h, GHSRV_REFUSE_METHOD);' \
+  '    case GHTTP_LIMIT_PART_METHOD:
+      refuse(h, GHSRV_REFUSE_MALFORMED);'
+
+# Transfer-Encoding written in a 1xx response, which has no content.
+plant te-in-1xx src/engine/h1.c testH1_engine \
+  'H1Framing.NoContentOn304OrInA1xx' \
+  '        !put_fields(h, head->fields, head->field_count) ||
+        !out_str(h, "\r\n")) {
+      h->out_len = before;
+      return GHSRV_ERR_OOM;' \
+  '        !put_fields(h, head->fields, head->field_count) ||
+        !out_str(h, "Transfer-Encoding: chunked\r\n") ||
+        !out_str(h, "\r\n")) {
+      h->out_len = before;
+      return GHSRV_ERR_OOM;'
+
+# The last chunk written when a refusal (here a malformed chunk) closes a
+# response already begun.
+plant last-chunk-after-refusal src/engine/h1.c testH1_engine \
+  'H1MidBody.ARefusalMidBodyCancelsAndClosesWithoutAStatus' \
+  '  case GHSRV_OUTCOME_CLOSE:
+    if (h->x.id != 0' \
+  '  case GHSRV_OUTCOME_CLOSE:
+    if (h->x.chunked) {
+      out_str(h, "0\r\n\r\n");
+    }
+    if (h->x.id != 0'
+
+# The last chunk written when the application fails a response it began.
+plant last-chunk-after-fail src/engine/h1.c testH1_engine \
+  'H1MidBody.AFailedChunkedResponseHasNoLastChunk' \
+  '  if (h->x.wr != H1_WRITE_NONE) {
+    cut_off_response(h);
+    return GHSRV_OK;
+  }
+  // No head yet' \
+  '  if (h->x.wr != H1_WRITE_NONE) {
+    if (h->x.chunked) {
+      out_str(h, "0\r\n\r\n");
+    }
+    cut_off_response(h);
+    return GHSRV_OK;
+  }
+  // No head yet'
+
+# A request released mid-response ended as if complete, with the last
+# chunk, rather than cut off.
+plant last-chunk-after-release src/session/session.c testSession \
+  'Session.ReleasedMidResponseCutsItOff' \
+  '  // handler failed, and the client is told so rather than left waiting.
+  fail_exchange(s, r);' \
+  '  // handler failed, and the client is told so rather than left waiting.
+  if (r->head_sent) {
+    (void)ghsrv_engine_send_trailers(s->engine, now(s), r->exchange, NULL, 0);
+  }
+  fail_exchange(s, r);'
+
+# A refusal or timeout that closes a close-delimited response closed in
+# order, which ends its content as if complete.
+plant close-outcome-not-abortive src/engine/h1.c testH1_engine \
+  'H1MidBody.ATimeoutInACloseDelimitedResponseResets' \
+  '    if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY && h->x.close_delimited) {
+      close_now(h, GHSRV_ENGINE_ABORTED);' \
+  '    if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY && h->x.close_delimited) {
+      close_now(h, GHSRV_ENGINE_CLOSED);'
+
+# A session whose content buffer grows by doubling past the unread bound.
+plant content-buffer-past-bound src/session/session.c testSession \
+  'Session.ContentBuffersStayWithinTheUnreadBound' \
+  '  if (n > most && need <= most) {
+    n = most;
+  }' \
+  '  (void)most;'
+
+# The bytes kept to recognize the HTTP/2 preface taken from the first feed
+# of a head only, so a preface cut in two is refused with 505 instead of
+# closed silently.
+plant split-loses-prefix src/engine/h1.c testH1_engine \
+  'H1Split.EveryCutGivesTheUncutResult' \
+  '  size_t room = H1_PREFIX_BYTES - h->prefix_len;' \
+  '  if (h->prefix_len > 0) {
+    return;
+  }
+  size_t room = H1_PREFIX_BYTES - h->prefix_len;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
