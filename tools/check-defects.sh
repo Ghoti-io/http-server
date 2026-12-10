@@ -1046,6 +1046,15 @@ plant post-after-let-go src/request/request.c testSession \
   '  if (0) {
     // The library has let go'
 
+# A call refused for want of memory forgotten, so a handler that gives up
+# after it is blamed with 500 for what was the server's want of memory.
+plant memory-refusal-blamed-on-handler src/request/request.c testSession \
+  'Session.AHandlerThatGivesUpAfterARefusalForMemoryIs503' \
+  '  if (result == GHSRV_ERR_OOM) {
+    gcu_atomic_size_store(&request->memory_refused, 1);' \
+  '  if (0) {
+    gcu_atomic_size_store(&request->memory_refused, 1);'
+
 # ---- The connection driver ---------------------------------------------------
 
 # Reading on while a response is outstanding, so a pipelined request is

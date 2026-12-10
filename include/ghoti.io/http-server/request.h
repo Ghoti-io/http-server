@@ -41,7 +41,10 @@
  * middle of the content (HTTP/1.1 closes the connection without the final
  * chunk or short of the declared length; HTTP/2 resets the stream with
  * `INTERNAL_ERROR`), so the peer never takes a cut-short response for a whole
- * one.
+ * one. A release that follows a call refused with ::GHSRV_ERR_OOM is the
+ * server's want of memory rather than the handler's failure, and is answered
+ * as the server answers its own: 503 with `Connection: close` before the head,
+ * the response cut off after it.
  *
  * **Canceled once.** A request is canceled at most once: when the peer resets
  * it, the connection is lost, a timeout fires on it, or a drain reaches its

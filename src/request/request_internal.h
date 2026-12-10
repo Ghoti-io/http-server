@@ -148,6 +148,13 @@ struct GHSRV_Request {
   GCU_Socket_Address local;  ///< The address the client reached.
   /** Lowered when the request is freed; NULL for none. */
   GCU_Atomic_Size * live_count;
+  /**
+   * Non-zero once a call on the request was refused for want of memory
+   * (::GHSRV_ERR_OOM to the application), on any thread. A request released
+   * after that without a response is answered as the server's own want of
+   * memory, not as a failed handler.
+   */
+  GCU_Atomic_Size memory_refused;
 
   // The connection's thread only.
   GHSRV_Session * session;   ///< NULL once the library has let go.
@@ -214,6 +221,12 @@ void ghsrv_request_library_release(GHSRV_Request * request);
  *        nothing can change the answer under the caller.
  */
 int ghsrv_request_released_unseen(const GHSRV_Request * request);
+
+/**
+ * @brief Whether a call on @p request was refused for want of memory
+ *        (GHSRV_Request::memory_refused). Any thread.
+ */
+int ghsrv_request_memory_refused(const GHSRV_Request * request);
 
 /**
  * @brief Make the next @p n posts to a connection's loop (calls, and the

@@ -86,6 +86,7 @@ GHSRV_Result ghsrv_request_new(
   r->allocator = allocator;
   // Before the request is shared, so the plain initialization is enough.
   gcu_atomic_size_init(&r->refs, GHSRV_REF_ONE);
+  gcu_atomic_size_init(&r->memory_refused, 0);
   *out_request = r;
   return GHSRV_OK;
 }
@@ -310,6 +311,7 @@ GHSRV_Result ghsrv_request_dispatched(GHSRV_Session * session,
   r->exchange = exchange;
   r->writes_tail = &r->writes;
   gcu_atomic_size_init(&r->refs, GHSRV_REF_ONE | GHSRV_REF_LIBRARY);
+  gcu_atomic_size_init(&r->memory_refused, 0);
   *out_request = r;
   return GHSRV_OK;
 }
@@ -524,6 +526,20 @@ static GHSRV_Result submit(GHSRV_Call * call) {
   return GHSRV_OK;
 }
 
+// A result for the application: a refusal for want of memory is remembered,
+// so that a request let go of after it is answered as the server's want of
+// memory (503 and close), not as a handler that failed (500).
+static GHSRV_Result noted(GHSRV_Request * request, GHSRV_Result result) {
+  if (result == GHSRV_ERR_OOM) {
+    gcu_atomic_size_store(&request->memory_refused, 1);
+  }
+  return result;
+}
+
+int ghsrv_request_memory_refused(const GHSRV_Request * request) {
+  return gcu_atomic_size_load(&request->memory_refused) != 0;
+}
+
 GHSRV_Result ghsrv_request_respond(GHSRV_Request * request,
     const GHSRV_ResponseHead * head, int end, const GHSRV_Completion * done) {
   size_t extra = 0;
@@ -532,12 +548,12 @@ GHSRV_Result ghsrv_request_respond(GHSRV_Request * request,
     return GHSRV_ERR_INVALID;
   }
   if (!fields_size(head->fields, head->field_count, &extra)) {
-    return GHSRV_ERR_OOM;
+    return noted(request, GHSRV_ERR_OOM);
   }
   GHSRV_Call * c = NULL;
   GHSRV_Result r = call_new(request, GHSRV_CALL_RESPOND, done, extra, &c);
   if (r != GHSRV_OK) {
-    return r;
+    return noted(request, r);
   }
   c->head = *head;
   c->fields = (GHSRV_Field *)call_extra(c);
@@ -545,7 +561,7 @@ GHSRV_Result ghsrv_request_respond(GHSRV_Request * request,
   c->head.fields = head->field_count > 0 ? c->fields : NULL;
   c->field_count = head->field_count;
   c->end = end != 0;
-  return submit(c);
+  return noted(request, submit(c));
 }
 
 static GHSRV_Result write_call(GHSRV_Request * request, const void * data,
@@ -559,7 +575,7 @@ static GHSRV_Result write_call(GHSRV_Request * request, const void * data,
   GHSRV_Result r =
       call_new(request, GHSRV_CALL_WRITE, done, copy ? len : 0, &c);
   if (r != GHSRV_OK) {
-    return r;
+    return noted(request, r);
   }
   if (copy) {
     if (len > 0) {
@@ -573,7 +589,7 @@ static GHSRV_Result write_call(GHSRV_Request * request, const void * data,
   }
   c->len = len;
   c->end = end != 0;
-  return submit(c);
+  return noted(request, submit(c));
 }
 
 GHSRV_Result ghsrv_request_write(GHSRV_Request * request, const void * data,
@@ -596,17 +612,17 @@ GHSRV_Result ghsrv_request_finish(GHSRV_Request * request,
     return GHSRV_ERR_INVALID;
   }
   if (!fields_size(trailers, count, &extra)) {
-    return GHSRV_ERR_OOM;
+    return noted(request, GHSRV_ERR_OOM);
   }
   GHSRV_Call * c = NULL;
   GHSRV_Result r = call_new(request, GHSRV_CALL_FINISH, done, extra, &c);
   if (r != GHSRV_OK) {
-    return r;
+    return noted(request, r);
   }
   c->fields = (GHSRV_Field *)call_extra(c);
   copy_fields(c->fields, trailers, count);
   c->field_count = count;
-  return submit(c);
+  return noted(request, submit(c));
 }
 
 GHSRV_Result ghsrv_request_abort(
@@ -617,9 +633,9 @@ GHSRV_Result ghsrv_request_abort(
   GHSRV_Call * c = NULL;
   GHSRV_Result r = call_new(request, GHSRV_CALL_ABORT, done, 0, &c);
   if (r != GHSRV_OK) {
-    return r;
+    return noted(request, r);
   }
-  return submit(c);
+  return noted(request, submit(c));
 }
 
 GHSRV_Result ghsrv_request_read(GHSRV_Request * request, GHSRV_ReadFn fn,
@@ -630,10 +646,10 @@ GHSRV_Result ghsrv_request_read(GHSRV_Request * request, GHSRV_ReadFn fn,
   GHSRV_Call * c = NULL;
   GHSRV_Result r = call_new(request, GHSRV_CALL_READ, NULL, 0, &c);
   if (r != GHSRV_OK) {
-    return r;
+    return noted(request, r);
   }
   c->read_fn = fn;
   c->read_user = user_data;
   c->read_loop = loop;
-  return submit(c);
+  return noted(request, submit(c));
 }

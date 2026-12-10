@@ -162,11 +162,16 @@ static void deliver(GHSRV_Request * r) {
 }
 
 // The application failed the exchange: the engine answers 500 or cuts the
-// response off.
+// response off. An application that let go after the library refused one of
+// its calls for want of memory did not fail: the server ran out, and the
+// engine answers as it does for its own want of memory (503 and close).
 static void fail_exchange(GHSRV_Session * s, GHSRV_Request * r) {
   // An exchange the engine has already ended answers INVALID, which leaves
   // nothing to do.
-  (void)ghsrv_engine_fail(s->engine, now(s), r->exchange);
+  if (!ghsrv_request_memory_refused(r) ||
+      ghsrv_h1_out_of_memory(s->engine, now(s), r->exchange) != GHSRV_OK) {
+    (void)ghsrv_engine_fail(s->engine, now(s), r->exchange);
+  }
   let_go(s, r);
 }
 

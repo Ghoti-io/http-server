@@ -752,7 +752,11 @@ stage after this one depends on it:
   `INTERNAL_ERROR`), so the peer never takes a cut-short response for a whole
   one. A handler that wants to answer later retains before it releases. The
   last release posts a record kept in the request to the connection's loop,
-  so telling the connection cannot fail for lack of memory.
+  so telling the connection cannot fail for lack of memory. One exception:
+  when a call on the request was refused with `GHSRV_ERR_OOM`, a release
+  that follows without a response is not the handler's failure but the
+  server's want of memory, and is answered as the server answers its own,
+  503 with `Connection: close` (the response cut off once its head is sent).
 - **Canceled once, and still valid.** A request is canceled at most once: the
   peer reset it, the connection was lost, a timeout fired, or a drain reached
   its deadline. Every call that acts on the exchange then does nothing and
@@ -1034,7 +1038,9 @@ plant breaks:
   last chunk; the content buffer grown past the unread bound; and a session
   that stops ticking once its connection has closed, so the output it still
   has to write is never bounded; and a call from another thread posted to
-  the connection's loop after the library has let go of the request.
+  the connection's loop after the library has let go of the request; and a
+  call refused for want of memory forgotten, so that a handler that gives up
+  after it is answered 500.
 - **The connection driver**: reading on while a response is outstanding,
   seen both as a pipelined request read early and as the holding read left
   unbounded; a response that says close followed by an abortive close; a

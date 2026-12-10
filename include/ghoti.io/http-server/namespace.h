@@ -155,6 +155,7 @@
 #define ghsrv_h1_request_minor GHOTIIO_HTTP_SERVER(ghsrv_h1_request_minor)
 #define ghsrv_h1_out_of_memory GHOTIIO_HTTP_SERVER(ghsrv_h1_out_of_memory)
 #define ghsrv_request_released_unseen GHOTIIO_HTTP_SERVER(ghsrv_request_released_unseen)
+#define ghsrv_request_memory_refused GHOTIIO_HTTP_SERVER(ghsrv_request_memory_refused)
 #define ghsrv_request_test_refuse_posts GHOTIIO_HTTP_SERVER(ghsrv_request_test_refuse_posts)
 #define ghsrv_h1_test_fault GHOTIIO_HTTP_SERVER(ghsrv_h1_test_fault)
 #define ghsrv_h1_server_ops GHOTIIO_HTTP_SERVER(ghsrv_h1_server_ops)

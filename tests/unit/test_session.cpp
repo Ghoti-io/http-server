@@ -1108,6 +1108,50 @@ TEST(Session, EachAllocationRefusedLeaksNothing) {
 // handler runs for a request the session could not make, and a refusal
 // answers 503 with Connection: close and closes, never 500. The sweep runs
 // past the last allocation the input makes, so it is complete.
+// A handler whose call is refused for want of memory, and which then gives
+// up and lets the request go, did not fail: the server ran out of memory,
+// and the client is told so, 503 and close, as for the server's own want of
+// memory. Never 500, which would blame the handler. On the connection's
+// thread and from another, for respond and for read.
+TEST(Session, AHandlerThatGivesUpAfterARefusalForMemoryIs503) {
+  for (int off = 0; off < 2; off++) {
+    for (int reading = 0; reading < 2; reading++) {
+      Server srv;
+      srv.In(reading ? "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n"
+                     : std::string(kGet));
+      ASSERT_EQ(srv.got.size(), 1u);
+      GHSRV_Request * r = srv.got[0];
+      srv.got.clear();
+      // The call's own record is the next allocation.
+      srv.counting.fail_at = static_cast<long>(srv.counting.allocations.load());
+      GHSRV_Result result = GHSRV_OK;
+      auto call = [&] {
+        if (reading) {
+          result = ghsrv_request_read(r,
+              [](GHSRV_Request *, GHSRV_Result, const uint8_t *, size_t, int,
+                  void *) {},
+              nullptr, nullptr);
+        } else {
+          const GHSRV_ResponseHead head = Head(200);
+          result = ghsrv_request_respond(r, &head, 1, nullptr);
+        }
+      };
+      if (off) {
+        OffThread(call);
+      } else {
+        call();
+      }
+      ASSERT_EQ(result, GHSRV_ERR_OOM) << "off " << off << " reading " << reading;
+      ghsrv_request_release(r);
+      srv.Spin();
+      std::string out = srv.Out();
+      EXPECT_EQ(StatusLine(out), "HTTP/1.1 503 Service Unavailable")
+          << "off " << off << " reading " << reading;
+      EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+    }
+  }
+}
+
 TEST(Session, ARequestThatCannotBeMadeIs503AndClose) {
   int busy = 0;
   bool complete = false;
