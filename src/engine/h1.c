@@ -2043,6 +2043,21 @@ GHSRV_Result ghsrv_h1_out_of_memory(
   return GHSRV_OK;
 }
 
+GHSRV_Result ghsrv_h1_over_budget(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  if (engine == NULL || engine->ops != &ghsrv_h1_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  H1 * h = state_of(engine);
+  if (exchange == 0 || h->x.id != exchange || h->x.cancelled) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  refuse(h, GHSRV_REFUSE_OVER_BUDGET);
+  return GHSRV_OK;
+}
+
 void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault) {
   if (engine != NULL && engine->ops == &ghsrv_h1_server_ops) {
     state_of(engine)->fault = fault;

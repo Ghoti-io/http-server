@@ -82,6 +82,9 @@ typedef struct GHSRV_DriverHooks {
   GCU_Atomic_Size * requests_live;
   /** Counts the library's own errors the driver met. */
   GCU_Atomic_Size * internal_errors;
+  /** Whether the memory budget is pressed (see GHSRV_SessionConfig); NULL
+   *  means never. Called with `user`. */
+  int (*pressed)(void * user);
 } GHSRV_DriverHooks;
 
 /** @brief How a driver is made. */

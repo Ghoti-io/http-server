@@ -1268,6 +1268,59 @@ plant second-stop-extends src/server/server.c testServer_stop \
   '  int first = !server->stopping;
   if (1) {'
 
+# The allocation-failure path that leaks: a driver whose session could not
+# be made never freed when its connection ends.
+plant driver-oom-leaks-the-driver src/driver/driver.c testDriver \
+  'H1Socket.EveryAllocationRefusedInTurnLeaksNothing' \
+  '  GHSRV_Session * s = d->session;
+  d->session = NULL;
+  ghsrv_session_destroy(s);
+  driver_free(d);' \
+  '  GHSRV_Session * s = d->session;
+  d->session = NULL;
+  if (s == NULL) {
+    return;
+  }
+  ghsrv_session_destroy(s);
+  driver_free(d);'
+
+# The accept that cannot make its driver leaving the connection counted, so
+# a server that met it is never destroyed.
+plant accept-oom-counts-a-connection src/server/server.c testBudget_pressure \
+  'Budget.EveryAllocationOfAConnectionRefusedInTurn' \
+  '  if (r != GHSRV_OK) {
+    (void)gcu_atomic_size_fetch_sub(&s->connections, 1);' \
+  '  if (r != GHSRV_OK) {'
+
+# ---- Budget pressure ----------------------------------------------------------
+
+# The pressure refusal answering 503 but keeping the connection: the
+# exchange is canceled and a 503 written as if the handler had answered,
+# with no close.
+plant 503-without-close src/engine/h1.c testBudget_pressure \
+  'Budget.PressedServerAnswers503WithConnectionClose' \
+  '  engine->now_ms = now_ms;
+  refuse(h, GHSRV_REFUSE_OVER_BUDGET);
+  return GHSRV_OK;' \
+  '  engine->now_ms = now_ms;
+  cancel_exchange(h);
+  size_t before = h->out_len;
+  h->own_write = 1;
+  if (put_status_line(h, 503) && put_date(h) &&
+      out_str(h, "Content-Length: 0\r\n\r\n")) {
+    output_started(h, before);
+  }
+  h->own_write = 0;
+  return GHSRV_OK;'
+
+# The server dropping the configured pressure share, so net never refuses
+# an accept for pressure short of a full budget.
+plant accept-while-pressed src/server/server.c testBudget_pressure \
+  'Budget.PressedServerRefusesAccepts' \
+  '  nc.limits = config->net_limits;' \
+  '  nc.limits = config->net_limits;
+  nc.limits.budget_pressure_permille = 1000;'
+
 # ---- The echo example -----------------------------------------------------------
 
 # The echo answering before it reads, so a client that sent

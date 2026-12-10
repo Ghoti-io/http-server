@@ -1007,6 +1007,38 @@ four of the server's threads with every response matched to its own
 request, and a stop while sixteen clients are busy, after which every
 response a client holds is whole and its own and none was cut off.
 
+### Memory pressure
+
+The budget is pressed once the bytes it holds reach its pressure share of
+its limit (`GNIO_Limits.budget_pressure_permille`, by default 875
+thousandths, which leaves 64 MiB of the 512 MiB default). A share scales
+with any budget, where a fixed reserve would leave a small one always
+pressed; what is left is meant for the exchanges already under way, whose
+finishing is what frees memory. While pressed:
+
+- `net`'s listeners refuse new connections, counted in `refused_pressure`;
+- a new request head is refused, 503 with `Connection: close` (RFC 9110
+  section 15.6.4), and never handed to the handler. The server asks the
+  same predicate `net` asks (`gnio_budget_pressed`), so the two refusals
+  start and stop together;
+- an exchange already handed to the handler goes on, its content read and
+  its response written. That is what "stop reading where allowed" means for
+  HTTP/1.1: no head past the current exchange is read, which pipelining's
+  rule already holds, and nothing else stops.
+
+At the limit itself an allocation fails, and the rules for running out of
+memory apply: 503 and close before a response head, the response cut off
+after it. A call the application makes that is refused for want of memory
+returns `GHSRV_ERR_OOM`; a handler that then lets the request go is answered
+the same 503 (*The request object*). The tests refuse each allocation of a
+connection's life in turn, twice: over a scripted connection, the driver's,
+the session's and the requests', for an upload with a pipelined request
+behind it; and over loopback, through the allocator the server's budget
+forwards to, so that `net`'s own buffers and the accept are among them. Each
+requires that nothing leaks, that no refusal is answered 500, and that every
+503 says close; the second also that the server is then destroyed with
+nothing held.
+
 ## Plants
 
 The tests are a gate only once they have been seen to fail. `make
@@ -1102,6 +1134,12 @@ plant breaks:
   the deadline.
 - **The echo example**: answering before reading, so a client that sent
   `Expect: 100-continue` is never asked for its content.
+- **Memory pressure**: the pressure refusal answering 503 but keeping the
+  connection; the server dropping the configured pressure share, so no
+  accept is refused for it; and, in the allocation sweeps, a driver whose
+  session could not be made never freed, and an accept that could not make
+  its driver left counted as a connection, so the server is never
+  destroyed.
 
 ## Conventions the code will follow
 

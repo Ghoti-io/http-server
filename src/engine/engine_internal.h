@@ -145,6 +145,18 @@ unsigned ghsrv_h1_request_minor(const GHSRV_Engine * engine);
 GHSRV_Result ghsrv_h1_out_of_memory(
     GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
 
+/**
+ * @brief An HTTP/1.1 server engine's exchange arrived while the server's
+ *        memory budget is pressed: refused before it is handed to the
+ *        application, 503 with `Connection: close` (RFC 9110 section
+ *        15.6.4), and the exchange canceled. The exchanges already handed
+ *        on are not touched: finishing them is what frees the memory.
+ *
+ * @return As ::ghsrv_h1_out_of_memory.
+ */
+GHSRV_Result ghsrv_h1_over_budget(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+
 /** Faults the tests can plant in an HTTP/1.1 server engine. */
 typedef enum GHSRV_H1Fault {
   GHSRV_H1_FAULT_NONE = 0,

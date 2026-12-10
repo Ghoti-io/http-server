@@ -10,6 +10,7 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#include "counting_allocator.h"
 #include "script_rig.h"
 
 namespace {
@@ -634,6 +635,73 @@ TEST(H1Socket, NothingRunsAfterTheConnectionEnds) {
   EXPECT_EQ(ghsrv_request_respond(rig.got[0], &h, 1, nullptr),
       GHSRV_ERR_CANCELLED);
   EXPECT_EQ(gcu_atomic_size_load(&rig.live), 1u);
+}
+
+// ---- Allocation failure --------------------------------------------------------
+
+// Every allocation the driver, its session and its requests make, refused in
+// turn, over a connection that sends an upload and a pipelined request
+// behind it and then closes its side: whatever was
+// refused, nothing leaks once the connection has ended, a refusal is never
+// answered 500, and a 503 says close. The sweep runs until a refusal is
+// never reached, so it covers every allocation of the exchange.
+TEST(H1Socket, EveryAllocationRefusedInTurnLeaksNothing) {
+  static const char kInput[] =
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nab"
+      "GET /2 HTTP/1.1\r\nHost: a\r\n\r\n";
+  bool complete = false;
+  int busy = 0;
+  int answered = 0;
+  int refused_calls = 0;
+  long n = 0;
+  for (; n < 400 && !complete; n++) {
+    counting_allocator::Counting counting;
+    {
+      Rig rig;
+      rig.allocator = &counting.allocator;
+      counting.fail_at = n;
+      rig.on_request = [&](GHSRV_Request * r) {
+        GHSRV_ResponseHead h = Sized(200, 2);
+        GHSRV_Result rr = ghsrv_request_respond(r, &h, 0, nullptr);
+        GHSRV_Result wr = GHSRV_OK;
+        if (rr == GHSRV_OK) {
+          wr = ghsrv_request_write(r, "ok", 2, 1, nullptr);
+        }
+        if (rr == GHSRV_ERR_OOM || wr == GHSRV_ERR_OOM) {
+          refused_calls++;
+        }
+        ghsrv_request_release(r);
+      };
+      rig.Start(true);
+      if (rig.d != nullptr) {
+        rig.Send(kInput);
+        ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+        rig.Run();
+        rig.Advance(10000);
+        rig.Run();
+        std::string out = rig.Received();
+        EXPECT_FALSE(Has(out, " 500 ")) << "refusing allocation " << n << ":\n" << out;
+        if (Has(out, " 503 ")) {
+          busy++;
+          EXPECT_TRUE(Has(out, "Connection: close\r\n")) << n;
+        }
+        if (Count(out, "HTTP/1.1 200 ") == 2) {
+          answered++;
+        }
+        EXPECT_TRUE(rig.Ended()) << "refusing allocation " << n;
+      }
+      complete = counting.fail_at.load() >= 0;
+      counting.fail_at = -1;
+    }
+    EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+        << "refusing allocation " << n;
+  }
+  EXPECT_TRUE(complete) << "stopped at " << n;
+  EXPECT_GE(busy, 1);
+  EXPECT_GE(answered, 1);
+  // The handler's own calls were among those refused, and it gave up on
+  // them: answered 503, as above, never 500.
+  EXPECT_GE(refused_calls, 1);
 }
 
 } // namespace

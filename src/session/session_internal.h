@@ -98,6 +98,13 @@ typedef struct GHSRV_SessionConfig {
    *  NULL when the connection has none. */
   const GCU_Socket_Address * peer;
   const GCU_Socket_Address * local;
+  /**
+   * Whether the memory budget is pressed, asked at each new request head;
+   * a head that arrives while it is is refused, 503 with `Connection:
+   * close`, and never handed to the handler. NULL means never pressed.
+   */
+  int (*pressed)(void * pressed_user);
+  void * pressed_user;
 } GHSRV_SessionConfig;
 
 /** @brief A session; see the file's description. */

@@ -195,6 +195,14 @@ static void out_of_memory(GHSRV_Session * s, GHSRV_Request * r,
 // ---- Events ----------------------------------------------------------------
 
 static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
+  // A server whose budget is pressed starts no new exchange: the memory left
+  // goes to those under way, whose finishing frees it.
+  if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {
+    if (ghsrv_h1_over_budget(s->engine, now(s), ev->exchange) != GHSRV_OK) {
+      (void)ghsrv_engine_fail(s->engine, now(s), ev->exchange);
+    }
+    return;
+  }
   unsigned minor = ghsrv_h1_request_minor(s->engine);
   GHSRV_Request * r = NULL;
   if (ghsrv_request_dispatched(s, s->allocator, s->loop, ev->exchange,

@@ -75,6 +75,10 @@ struct Rig {
   GCU_Atomic_Size internal;
   int ended = 0;
   uint64_t drain_at = 0;
+  bool pressed = false; // what the hook reports for the memory budget
+  // The driver's allocator (its session and requests too); NULL for the
+  // default.
+  const GHSRV_Allocator * allocator = nullptr;
   GNIO_EndReason end_reason = GNIO_END_OPEN;
   uint64_t deadline_timeouts = 0; // on_timeout(DEADLINE) calls
   uint64_t ticks_at_end = 0;      // the driver's ticks when it ended
@@ -93,8 +97,11 @@ struct Rig {
 
   // Makes the driver and its connection and starts it; separate from the
   // constructor so a test can change the settings first.
-  void Start() {
+  // With @p may_refuse, a driver the allocator refuses is no failure: the
+  // rig is left with no driver and no connection.
+  void Start(bool may_refuse = false) {
     GHSRV_DriverConfig c{};
+    c.allocator = allocator;
     c.limits = &limits;
     c.timeouts = &timeouts;
     c.loop = loop;
@@ -116,8 +123,16 @@ struct Rig {
     c.hooks.user = this;
     c.hooks.requests_live = &live;
     c.hooks.internal_errors = &internal;
+    c.hooks.pressed = [](void * u) {
+      return static_cast<Rig *>(u)->pressed ? 1 : 0;
+    };
     GNIO_ConnHandler h;
-    ASSERT_EQ(ghsrv_driver_create(&c, &h, &d), GHSRV_OK);
+    GHSRV_Result made = ghsrv_driver_create(&c, &h, &d);
+    if (may_refuse && made == GHSRV_ERR_OOM) {
+      d = nullptr;
+      return;
+    }
+    ASSERT_EQ(made, GHSRV_OK);
     // The connection calls the rig, which passes each callback on to the
     // driver and records the end reason first.
     wrapped = h;

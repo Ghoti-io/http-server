@@ -94,6 +94,13 @@ static void ended(void * user) {
   (void)gcu_atomic_size_fetch_sub(&s->connections, 1);
 }
 
+// The budget's pressure, as `net` reads it for its own accepts: one
+// predicate, so the two refusals start and stop together.
+static int pressed(void * user) {
+  GHSRV_Server * s = (GHSRV_Server *)user;
+  return gnio_budget_pressed(gnio_server_budget(s->net)) ? 1 : 0;
+}
+
 // ---- Accepting -------------------------------------------------------------------
 
 // A listener's connection, taken as HTTP/1.1. A driver that cannot be made
@@ -122,6 +129,7 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.hooks.user = s;
   c.hooks.requests_live = &s->requests;
   c.hooks.internal_errors = &s->internal_errors;
+  c.hooks.pressed = pressed;
   GHSRV_Driver * d = NULL;
   // Counted first, so that the count is never below the drivers alive.
   (void)gcu_atomic_size_fetch_add(&s->connections, 1);

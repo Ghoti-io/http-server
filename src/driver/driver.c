@@ -274,6 +274,8 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
   sc.wake = wake;
   sc.wake_user = d;
   sc.requests_live = d->config.hooks.requests_live;
+  sc.pressed = d->config.hooks.pressed;
+  sc.pressed_user = d->config.hooks.user;
   sc.scheme = d->config.scheme;
   if (d->has_addresses) {
     sc.peer = &d->peer;
