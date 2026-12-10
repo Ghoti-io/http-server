@@ -113,9 +113,12 @@ int main(void) {
   macros of the headers.
 - `allocator.h`: `GHSRV_Allocator`, which is cutil's `GCU_Allocator`, and
   `ghsrv_allocator_default`.
-- `limits.h` and `timeouts.h`: `GHSRV_Limits` and `GHSRV_Timeouts`, every cap
-  and every wait the server owns, each with a `_default()` holding the values
-  the design gives reasons for and a `_validate()`.
+- `limits.h` and `timeouts.h`: `GHSRV_Limits` and `GHSRV_Timeouts`, the caps
+  and waits this library sets on top of the codec's own (the codec in `http`
+  bounds a head's size and field count; the server's content cap sits below
+  the codec's, so a request over it gets 413), each with a `_default()` holding
+  the values the design gives reasons for and a `_validate()`. A client's waits
+  for a response belong to the client runtime built on this library.
 - `engine.h`: the protocol engines' interface, sans-I/O (bytes in, bytes out,
   the time told with every call that can start a wait and never allowed to go
   back, one deadline per connection) and made with an explicit role, server or
@@ -152,7 +155,8 @@ library includes and links nothing but its declared dependencies
 (`check-edges`), the examples build, and the ASan+UBSan test programs build
 (`check-sanitizer-build`). `make test-asan` and `make test-valgrind` run the
 tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harness
-(it needs clang). `make help` lists every target.
+(it needs clang); `make test` replays its committed corpus through the
+harness, built with the ordinary compiler (`fuzz-replay`). `make help` lists every target.
 
 `tools/specs/fetch.sh` downloads the specifications the design cites into
 `.specs/` and checks each against the SHA-256 pinned for it.

@@ -219,16 +219,17 @@ LIBOBJECTS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SOURCES))
 TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cflags gtest`
 
 # Nothing here reads input yet, so the one fuzz harness drives the entry points
-# that exist (see tests/fuzz/fuzz_core.cpp). It is not a gate: it needs clang,
-# and `make fuzz` is a campaign, not a check. The first function that reads
-# input brings its own harness and corpus.
+# that exist (see tests/fuzz/fuzz_core.cpp). `make fuzz` is a campaign, not a
+# gate: it needs clang. `fuzz-replay`, which feeds the committed corpus through
+# each harness built with the ordinary compiler, is the gate. The first
+# function that reads input brings its own harness and corpus.
 #
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
 # check-specs needs a copy of the pinned texts (GHSRV_SPECS_FROM) and says it
 # was skipped when there is none, so it can sit here without the network.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build \
-	check-specs
+	check-specs fuzz-replay
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -348,7 +349,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
-.PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core
+.PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core fuzz-replay
 
 watch: ## Watch sources and rebuild
 	@while true; do \
@@ -406,6 +407,30 @@ check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a
 check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside EDGES_ALLOWED
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --includes .
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --links $(APP_DIR)
+
+# Every fuzz harness, built with the ordinary compiler and flags and no
+# libFuzzer, fed each file of its own corpus once. A harness aborts when an
+# invariant fails, so this is the corpus as a regression test inside `make
+# test`, which a campaign (`make fuzz`, clang) is not. It fails on an empty
+# corpus: a replay over nothing reports success over a population of zero.
+FUZZ_HARNESSES := $(sort $(wildcard tests/fuzz/fuzz_*.cpp))
+FUZZ_REPLAYS := $(patsubst tests/fuzz/fuzz_%.cpp,$(APP_DIR)/fuzz/replay_%$(EXE_EXTENSION),$(FUZZ_HARNESSES))
+-include $(patsubst %$(EXE_EXTENSION),%.d,$(FUZZ_REPLAYS))
+
+$(APP_DIR)/fuzz/replay_%$(EXE_EXTENSION): tests/fuzz/fuzz_%.cpp tests/fuzz/replay_main.cpp \
+		$(APP_DIR)/$(STATIC_TARGET) $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -Itests -MMD -MP -MF $(APP_DIR)/fuzz/replay_$*.d -o $@ $< tests/fuzz/replay_main.cpp $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+fuzz-replay: $(FUZZ_REPLAYS) ## Feed every corpus file once through its fuzz harness
+	@for r in $(FUZZ_REPLAYS); do \
+		name=$$(basename $$r $(EXE_EXTENSION) | sed 's/^replay_//'); \
+		inputs=$$(find $(FUZZ_CORPUS)/$$name -type f 2>/dev/null | sort); \
+		if [ -z "$$inputs" ]; then \
+			printf 'fuzz-replay: no corpus files for %s; this measures nothing\n' "$$name" >&2; exit 1; \
+		fi; \
+		LD_LIBRARY_PATH="$(TEST_LD_PATH)" $$r $$inputs || { printf 'fuzz-replay: %s failed\n' "$$name" >&2; exit 1; }; \
+	done
 
 # The pins checked against a copy of the texts, and then against the same copy
 # with one byte changed, which must fail: a check never seen to fail would

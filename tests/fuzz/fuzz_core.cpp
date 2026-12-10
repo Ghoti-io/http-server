@@ -4,25 +4,37 @@
  * The library's first fuzz harness, for the entry points that exist.
  *
  * Nothing in the library reads a peer's bytes yet, so there is no format to
- * fuzz. This harness drives what does take input: the first byte is the
- * options byte every harness in the suite starts with. Its low four bits pick
- * a result code to describe - every member, the count and the values past it,
- * all of them representable in the enum - and its high four bits pick an
- * engine role and protocol from 0 to 3 each, so values outside both enums are
- * reached. The bytes after it, when there are enough, are a GHSRV_Limits and a
- * GHSRV_Timeouts, so the caps and timeouts are tried at every value. Checked:
- * each validation agrees with the rules its header states, and an engine is
- * created exactly when the role, the protocol and both settings are valid,
- * reporting the role and protocol it was given, and otherwise nothing is
- * written. The version is read back on every input. The first function that
- * reads a peer's bytes brings a harness for its format and a corpus of its
- * own.
+ * fuzz. This harness drives what does take input. Every multi-byte field is
+ * decoded here from fixed-width little-endian bytes, so an input means the
+ * same thing on every host whatever its byte order or the width of `size_t`:
  *
- * A failed check aborts, which libFuzzer reports as a crash with the input.
+ * | Offset | Size | What |
+ * | --- | --- | --- |
+ * | 0 | 1 | options: bits 0-3 a result code to describe (every member, the count and the values past it); bits 4-5 an engine role and bits 6-7 a protocol, 0 to 3 each, so values outside both enums are reached |
+ * | 1 | 1 | flags: bit 0 passes NULL limits, bit 1 NULL timeouts; bits 2-3 choose the creation time: 0 the field below, 1 `GHSRV_TIME_MAX`, 2 one past it, 3 `UINT64_MAX` |
+ * | 2 | 8 | the creation time, `now_ms` |
+ * | 10 | 8 each | the fields of `GHSRV_Limits` in order, each saturated to `SIZE_MAX` |
+ * | then | 4 each | the fields of `GHSRV_Timeouts` in order |
+ *
+ * A part the input is too short for takes its default (a time of 0, the
+ * default settings). Checked: each validation agrees with the rules its header
+ * states, written out again here; an engine is created exactly when the role,
+ * the protocol, the time and both settings are valid (NULL settings meaning
+ * the defaults), reporting the role and protocol it was given, and otherwise
+ * nothing is written; a created engine refuses a time earlier than its
+ * creation and keeps it otherwise. The version is read back on every input.
+ * The first function that reads a peer's bytes brings a harness for its
+ * format and a corpus of its own.
+ *
+ * `make fuzz-replay` feeds the committed corpus through this harness in the
+ * ordinary build as part of `make test`. A failed check aborts, which
+ * libFuzzer reports as a crash with the input.
  */
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -30,16 +42,74 @@
 
 namespace {
 
+// The fields of each struct in declaration order, so that the decoding below
+// and the rules check every field. The size assertions fail when a field is
+// added to a struct and not here.
+constexpr std::array<size_t GHSRV_Limits::*, 11> kLimitFields = {
+    &GHSRV_Limits::body_max_bytes,
+    &GHSRV_Limits::h2_max_dispatched_streams,
+    &GHSRV_Limits::ws_max_message_bytes,
+    &GHSRV_Limits::ws_max_frame_payload,
+    &GHSRV_Limits::ws_max_upgrade_body_bytes,
+    &GHSRV_Limits::h2_max_stream_buffered_bytes,
+    &GHSRV_Limits::pha_max_buffered_bytes,
+    &GHSRV_Limits::linger_max_discard_bytes,
+    &GHSRV_Limits::revocation_max_bytes_in_flight,
+    &GHSRV_Limits::revocation_max_crl_bytes,
+    &GHSRV_Limits::revocation_max_fetches_per_loop,
+};
+static_assert(kLimitFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
+    "a GHSRV_Limits field is missing");
+
+constexpr std::array<uint32_t GHSRV_Timeouts::*, 21> kTimeoutFields = {
+    &GHSRV_Timeouts::h1_head_ms,
+    &GHSRV_Timeouts::h1_idle_ms,
+    &GHSRV_Timeouts::h2_header_block_ms,
+    &GHSRV_Timeouts::h2_stream_head_ms,
+    &GHSRV_Timeouts::h2_idle_ms,
+    &GHSRV_Timeouts::h2_settings_ack_ms,
+    &GHSRV_Timeouts::body_stall_ms,
+    &GHSRV_Timeouts::body_min_bytes_per_second,
+    &GHSRV_Timeouts::body_rate_window_ms,
+    &GHSRV_Timeouts::body_rate_grace_ms,
+    &GHSRV_Timeouts::write_stall_ms,
+    &GHSRV_Timeouts::write_min_bytes_per_second,
+    &GHSRV_Timeouts::write_rate_window_ms,
+    &GHSRV_Timeouts::write_rate_grace_ms,
+    &GHSRV_Timeouts::pha_answer_ms,
+    &GHSRV_Timeouts::revocation_fetch_ms,
+    &GHSRV_Timeouts::revocation_url_ms,
+    &GHSRV_Timeouts::ws_close_ms,
+    &GHSRV_Timeouts::ws_ping_interval_ms,
+    &GHSRV_Timeouts::ws_idle_ms,
+    &GHSRV_Timeouts::linger_ms,
+};
+static_assert(kTimeoutFields.size() * sizeof(uint32_t) ==
+        sizeof(GHSRV_Timeouts),
+    "a GHSRV_Timeouts field is missing");
+
+constexpr size_t kHeader = 2 + 8;
+constexpr size_t kLimitsBytes = kLimitFields.size() * 8;
+constexpr size_t kTimeoutsBytes = kTimeoutFields.size() * 4;
+
+uint64_t Le64(const uint8_t * p) {
+  uint64_t v = 0;
+  for (int i = 7; i >= 0; i--) {
+    v = (v << 8) | p[i];
+  }
+  return v;
+}
+
+uint32_t Le32(const uint8_t * p) {
+  return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 |
+      static_cast<uint32_t>(p[2]) << 16 | static_cast<uint32_t>(p[3]) << 24;
+}
+
 // The rules limits.h states, written out again here so that the library's
 // own validation is checked against the header rather than against itself.
 bool LimitsAreValid(const GHSRV_Limits & l) {
-  const size_t every[] = {l.ws_max_message_bytes, l.ws_max_frame_payload,
-      l.h2_max_stream_buffered_bytes, l.pha_max_buffered_bytes,
-      l.linger_max_discard_bytes, l.revocation_max_bytes_in_flight,
-      l.revocation_max_crl_bytes, l.revocation_max_fetches_per_loop};
-  static_assert(sizeof every == sizeof l, "a GHSRV_Limits field is missing");
-  for (size_t v : every) {
-    if (v == 0) {
+  for (auto field : kLimitFields) {
+    if (l.*field == 0) {
       return false;
     }
   }
@@ -47,29 +117,24 @@ bool LimitsAreValid(const GHSRV_Limits & l) {
       l.revocation_max_crl_bytes <= l.revocation_max_bytes_in_flight;
 }
 
-// The rules timeouts.h states.
+// The rules timeouts.h states, in 64 bits as it says.
 bool TimeoutsAreValid(const GHSRV_Timeouts & t) {
-  const uint32_t every[] = {t.h1_head_ms, t.h1_idle_ms, t.h2_header_block_ms,
-      t.h2_stream_head_ms, t.h2_idle_ms, t.h2_settings_ack_ms, t.body_stall_ms,
-      t.body_min_bytes_per_second, t.body_rate_window_ms, t.body_rate_grace_ms,
-      t.write_stall_ms, t.write_min_bytes_per_second, t.write_rate_window_ms,
-      t.write_rate_grace_ms, t.pha_answer_ms, t.revocation_fetch_ms,
-      t.revocation_url_ms, t.ws_close_ms, t.ws_ping_interval_ms, t.ws_idle_ms,
-      t.linger_ms};
-  static_assert(sizeof every == sizeof t, "a GHSRV_Timeouts field is missing");
-  for (uint32_t v : every) {
-    if (v == 0) {
+  for (auto field : kTimeoutFields) {
+    if (t.*field == 0) {
       return false;
     }
   }
   return t.revocation_url_ms <= t.revocation_fetch_ms &&
-      t.ws_ping_interval_ms < t.ws_idle_ms;
+      uint64_t{t.ws_idle_ms} >= 2 * uint64_t{t.ws_ping_interval_ms} &&
+      uint64_t{t.body_min_bytes_per_second} * t.body_rate_window_ms >= 1000 &&
+      uint64_t{t.write_min_bytes_per_second} * t.write_rate_window_ms >= 1000;
 }
 
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   const unsigned options = size > 0 ? data[0] : 0u;
+  const unsigned flags = size > 1 ? data[1] : 0u;
   const auto result = static_cast<GHSRV_Result>(options & 0x0fu);
   const char * text = ghsrv_result_string(result);
   if (text == nullptr || text[0] == '\0') {
@@ -84,41 +149,78 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     std::abort();
   }
 
+  uint64_t now = size >= kHeader ? Le64(data + 2) : 0;
+  switch ((flags >> 2) & 0x3u) {
+  case 1:
+    now = GHSRV_TIME_MAX;
+    break;
+  case 2:
+    now = GHSRV_TIME_MAX + 1;
+    break;
+  case 3:
+    now = UINT64_MAX;
+    break;
+  default:
+    break;
+  }
+
   GHSRV_Limits limits;
   GHSRV_Timeouts timeouts;
   ghsrv_limits_default(&limits);
   ghsrv_timeouts_default(&timeouts);
-  if (size >= 1 + sizeof limits + sizeof timeouts) {
-    std::memcpy(&limits, data + 1, sizeof limits);
-    std::memcpy(&timeouts, data + 1 + sizeof limits, sizeof timeouts);
+  if (size >= kHeader + kLimitsBytes) {
+    for (size_t i = 0; i < kLimitFields.size(); i++) {
+      const uint64_t v = Le64(data + kHeader + 8 * i);
+      limits.*kLimitFields[i] =
+          static_cast<size_t>(std::min<uint64_t>(v, SIZE_MAX));
+    }
+  }
+  if (size >= kHeader + kLimitsBytes + kTimeoutsBytes) {
+    for (size_t i = 0; i < kTimeoutFields.size(); i++) {
+      timeouts.*kTimeoutFields[i] =
+          Le32(data + kHeader + kLimitsBytes + 4 * i);
+    }
   }
   if ((ghsrv_limits_validate(&limits) == GHSRV_OK) != LimitsAreValid(limits) ||
       (ghsrv_timeouts_validate(&timeouts) == GHSRV_OK) !=
           TimeoutsAreValid(timeouts)) {
     std::abort();
   }
+  const bool null_limits = (flags & 0x1u) != 0;
+  const bool null_timeouts = (flags & 0x2u) != 0;
 
   const int role = static_cast<int>((options >> 4) & 0x3u);
   const int kind = static_cast<int>((options >> 6) & 0x3u);
-  const bool creatable = (role == GHSRV_ROLE_SERVER ||
-                             role == GHSRV_ROLE_CLIENT) &&
+  const bool creatable =
+      (role == GHSRV_ROLE_SERVER || role == GHSRV_ROLE_CLIENT) &&
       (kind == GHSRV_ENGINE_HTTP1 || kind == GHSRV_ENGINE_HTTP2) &&
-      LimitsAreValid(limits) && TimeoutsAreValid(timeouts);
+      (null_limits || LimitsAreValid(limits)) &&
+      (null_timeouts || TimeoutsAreValid(timeouts)) && now <= GHSRV_TIME_MAX;
   GHSRV_Engine * const sentinel =
       reinterpret_cast<GHSRV_Engine *>(static_cast<uintptr_t>(0x10));
   GHSRV_Engine * engine = sentinel;
   const GHSRV_Result made = ghsrv_engine_create(static_cast<GHSRV_Role>(role),
-      static_cast<GHSRV_EngineKind>(kind), &limits, &timeouts, 0, nullptr,
-      &engine);
-  if (creatable) {
-    if (made != GHSRV_OK || engine == sentinel || engine == nullptr ||
-        ghsrv_engine_role(engine) != role ||
-        ghsrv_engine_kind(engine) != kind) {
+      static_cast<GHSRV_EngineKind>(kind), null_limits ? nullptr : &limits,
+      null_timeouts ? nullptr : &timeouts, now, nullptr, &engine);
+  if (!creatable) {
+    if (made != GHSRV_ERR_INVALID || engine != sentinel) {
       std::abort();
     }
-    ghsrv_engine_destroy(engine);
-  } else if (made != GHSRV_ERR_INVALID || engine != sentinel) {
+    return 0;
+  }
+  if (made != GHSRV_OK || engine == sentinel || engine == nullptr ||
+      ghsrv_engine_role(engine) != role || ghsrv_engine_kind(engine) != kind) {
     std::abort();
   }
+  // The creation time is kept: an earlier time is refused, and the same time
+  // is not. Consuming nothing is true of any engine at any time.
+  if (now > 0 && ghsrv_engine_output_consume(engine, now - 1, 0) !=
+          GHSRV_ERR_INVALID) {
+    std::abort();
+  }
+  if (ghsrv_engine_output_consume(engine, now, 0) != GHSRV_OK) {
+    std::abort();
+  }
+  ghsrv_engine_destroy(engine);
   return 0;
 }

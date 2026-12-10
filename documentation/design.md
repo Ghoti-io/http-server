@@ -163,10 +163,16 @@ build.
   is created yet.
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
 - Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
-  that drives the result strings, both settings at every value and engine
-  creation in every role and protocol, until the first function that reads a
+  that drives the result strings, both settings at every value, NULL settings,
+  and engine creation in every role and protocol and at every creation time,
+  the edges of the time range included, until the first function that reads a
   peer's bytes brings a harness for its format; and the gates `make test`
-  runs.
+  runs. The harness decodes every multi-byte field from fixed-width
+  little-endian bytes, so a seed means the same input on a 32-bit or
+  big-endian host as on the one that wrote it. `make fuzz-replay`, one of
+  those gates, builds each harness with the ordinary compiler and feeds it
+  every file of its committed corpus, so the corpus is a regression test
+  without clang; it fails on an empty corpus, which would measure nothing.
 
 ## Results
 
