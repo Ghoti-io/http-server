@@ -636,10 +636,13 @@ same events, content, output and end as the uncut run.
 | RFC 9110 6.4.1, 8.6 | no content and no framing fields in 1xx, 204, 304 | `H1Framing.NoLengthOrCodingOn204`, `H1Framing.NoContentOn304OrInA1xx` |
 | RFC 9110 6.6.1 | `Date` once there is a clock | `H1Framing.DateOnFinalResponsesOnceThereIsAClock` |
 | RFC 9110 7.6.1 | connection options are the library's | `MessageFields.TheFramingAndConnectionFieldsAreTheLibrarys`, `H1Framing.TheFramingFieldsAreTheEngines` |
+| RFC 9110 7.6.1 | over a connection: `Connection: close` on the response to an exchange under way at a stop and on every 503 that closes, and none on a kept connection | `ServerStop.ExchangeUnderWayFinishesWithConnectionClose`, `ServerStop.HeadDuringDrainGets503AndClose`, `Budget.PressedServerAnswers503WithConnectionClose`, interop `curl-get`, `curl-head`, `curl-expect-100`, `curl-one-connection` (none), `curl-http10` (close) |
 | RFC 9110 9.3.2 | HEAD: no content | `H1Framing.NoContentToHead` |
 | RFC 9110 9.3.6 | CONNECT names an authority; a 2xx is a tunnel | `H1Target.ConnectReportsTheAuthorityOnly`, `H1Framing.ATunnelIsNotBuiltYet` |
 | RFC 9110 10.1.1 | `100-continue`; 417 for another expectation | `H1Continue.*`, `Session.TheFirstReadSendsHundred`, `Session.AHandlerThatReturnsSendsHundred` |
 | RFC 9110 15.2 | no 1xx to HTTP/1.0 | `H1Continue.NoHundredToHttp10`, `H1Framing.InterimResponses` |
+| RFC 9110 15.5.9 | 408 and close when the head or the content is too slow, over a connection | `H1Socket.HeadTimeoutClosesAtTenSeconds`, `H1Socket.StalledBodyIs408AndCloseAtThirtySeconds`, `H1Socket.SlowBodyClosedByTheRateFloor`, interop `slow-head`, `slow-body` |
+| RFC 9110 15.6.4 | 503 and close for a head that arrives while the budget is pressed, during a drain, or when memory runs out, never 500 | `Budget.PressedServerAnswers503WithConnectionClose`, `Budget.PressureAtTheDefaultShareIsExactToTheByte`, `ServerStop.HeadDuringDrainGets503AndClose`, `H1Socket.EveryAllocationRefusedInTurnLeaksNothing`, `Budget.EveryAllocationOfAConnectionRefusedInTurn` |
 | RFC 9112 2.3 | 505 | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
 | RFC 9112 3 | 414 for the target; 501 for a long method | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
 | RFC 9112 3.2 | 400 for a missing or repeated `Host` | `H1Refusal.EachRefusalHasItsStatusDateAndClose`, `H1Target.TwoHostFieldsAreRefused` |
@@ -650,11 +653,14 @@ same events, content, output and end as the uncut run.
 | RFC 9112 7.1.1 | the chunk line is bounded | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
 | RFC 9112 8 | an incomplete request: 400 at the end of the stream, 408 at the head timeout | `H1Refusal.AnIncompleteRequestAtTheEndIs400`, `H1Timeout.TheHeadTimeoutRunsFromTheFirstByte` |
 | RFC 9112 9.3 | persistence; the unread body read or the connection closed | `H1Persistence.KeepsAnHttp11ConnectionOpen`, `H1Persistence.ClosesAfterAnHttp10Request`, `H1Drain.*` |
+| RFC 9112 9.3 | over a connection: many requests in turn on one kept connection; a pipelined request not read while a response is outstanding, held within the hold buffer | `Loopback.OneConnectionServesManyRequestsInTurn`, `H1Socket.PipelinedRequestIsNotReadWhileAResponseIsOutstanding`, `H1Socket.PausedReadIsBoundedByTheHoldBuffer`, `H1Socket.PipelinedRequestsThenHalfCloseGetEveryResponse` |
 | RFC 9112 9.3.2 | pipelined responses in order | `H1Pipelining.AnswersPipelinedRequestsInOrder`, `Session.PipelinedRequestsAreHandedOverInTurn`, the fuzz invariant |
 | RFC 9112 9.5 | an idle connection closed without a response | `H1Timeout.IdleStagesACloseWithoutAResponse` |
+| RFC 9112 9.5 | over a connection, each timer as the peer meets it: the head, idle, the stalled and slow body, the write stall and the slow reader | `H1Socket.HeadTimeoutClosesAtTenSeconds`, `H1Socket.IdleConnectionClosesInStagesAtFifteenSeconds`, `H1Socket.StalledBodyIs408AndCloseAtThirtySeconds`, `H1Socket.SlowBodyClosedByTheRateFloor`, `H1Socket.WriteStallResetsAtThirtySeconds`, `H1Socket.SlowReaderClosedByTheWriteRule`, interop `slow-head`, `slow-body`, `slow-read` |
 | RFC 9112 9.6 | `close`: nothing more read; the staged close | `H1Persistence.NoRequestIsReadAfterConnectionClose`, `H1Timeout.TheLingeringCloseEndsAfterTwoSeconds`, `H1Timeout.TheLingeringCloseEndsAfter64KiB` |
 | RFC 9112 9.6 | the peer's end of input: between requests, closed; with a response owed, the response still written | `H1Refusal.TheEndBetweenRequestsCloses`, `H1Refusal.AResponseStillGoesToAPeerThatClosedItsSide` |
 | RFC 9112 11.1, 11.2 | the framing is the library's; never resynchronized after an error | `H1Framing.TheFramingFieldsAreTheEngines`, `H1Refusal.RefusedBytesAreNeverParsedAgain` |
+| RFC 9293 3.6 | a connection that ends after a response half-closes once the response is written, then reads and discards within the lingering close's bounds; one ended with output or input unread is reset | `H1Socket.WriteDoneHalfClosesThenLingers`, `H1Socket.ClosedWritesTheResponseFirst`, `H1Socket.LingeringCloseIsBoundedAtTwoSecondsAndSixtyFourKiB`, `H1Socket.StagedCloseTailIsBoundedByTheWriteRule`, `H1Socket.AbortedResetsAtOnce` |
 
 RFC 9112 section 9.8 is TLS's connection closure (`close_notify`, and an
 incomplete close); it is a row of the TLS connection, with the others below.
@@ -853,6 +859,51 @@ bytes and a real event loop,
 calls made from another thread included, and refuse each allocation of a
 request's life in turn to require that nothing leaks.
 
+**Thread safety is reasoned, not yet checked by a race detector.** That the
+calls above are safe from any thread rests on the design: the reference
+count is one word changed by compare-and-swap, every call made away from
+the connection's loop is posted to it and runs there, and the server's
+counters are cutil atomics. Tests exercise it (the count from many threads
+at once, responses written from worker threads under load in
+`LoopbackWorkers.HandlersAnsweringFromOtherThreadsUnderLoad`, a writer
+thread racing a stop in `ServerStop.NoAcceptedCallLosesItsCompletionToAStop`),
+but a test that passes shows only that no race it happened to run went
+wrong. None of this has yet been run under ThreadSanitizer; until it has,
+these are claims of the design, not results.
+
+**What the application owns.** Three things follow from the rules above and
+are the application's to manage:
+
+- *A stop called from inside a handler* is seen by that connection only
+  after the handler returns, so the response that handler writes carries no
+  `Connection: close`; the connection still closes after it, as every
+  connection does once a stop has reached it. That is legal HTTP (a client
+  learns of the close when it comes, RFC 9112 section 9.6). A stop called
+  from any other thread reaches the connection first, and the response to
+  the exchange under way says close
+  (`ServerStop.ExchangeUnderWayFinishesWithConnectionClose`).
+- *A parked handler pins its connection and its memory.* A request the
+  application holds keeps its connection's exchange open and its memory
+  charged to the budget for as long as it is held, and nothing in the
+  server times a handler out. The application bounds its own handlers; the
+  server's bounds on them are the drain at a stop (every exchange still
+  under way is canceled at the drain deadline,
+  `ServerStop.FinishesAtTheDrainDeadlineWithAHandlerThatNeverResponds`) and
+  destroy's refusal while any request is held
+  (`Server.DestroyIsRefusedWhileTheApplicationHoldsARequest`).
+- *The head it is handed has been validated, but not rewritten.* A
+  `Content-Length` a handler reads from the head (as the echo example does,
+  to declare the same length) is one the engine has already accepted and
+  frames the content by: digits within the configured bound, or a list of
+  identical such values, which RFC 9110 section 8.6 lets a recipient take as
+  the one value; anything else (a sign, values that disagree, a value past
+  the bound) is refused before any handler runs. The field reaches the
+  handler as the client sent it, so a handler that reads the length takes
+  the first list member, as the echo does
+  (`Echo.AContentLengthListOfOneValueIsThatLength`, with `2, 2`, `2,2`,
+  ` 2 ` and `0002`). The echo once read every byte as a digit, which turned
+  `2, 2` into a wrapped length; that test is what found it.
+
 ## Serving on sockets
 
 An HTTP/1.1 connection is served by a driver (`src/driver/`, internal): one
@@ -887,10 +938,13 @@ in this order:
 3. The connection's deadline, set to the session's next deadline every
    time. The HTTP/1.1 timers are the engine's and only the engine decides
    when one has fired; the connection's single deadline is the alarm that
-   calls the engine back. A deadline already passed when it is set fires at
-   the end of the connection call in hand, or, set from an application call
-   on the loop, at the loop's next turn, never inside the flush: the lag is
-   at most one turn of the loop.
+   calls the engine back while nothing else enters it. The engine runs every
+   timer that has passed whenever it is entered, by the connection or by an
+   application call, so a timer already passed when an application call
+   enters acts in that call (`H1Socket.ATimerPassedWhenAnApplicationCallEntersActsInThatCall`:
+   a drain deadline passed with the handler parked ends the exchange in the
+   handler's next call). Set during a connection call to a time already
+   passed, the alarm fires at the end of that call (`gnio_conn_set_deadline`).
 4. The close state.
 
 **The close states.** The engine says how the connection ends, and the
@@ -1021,13 +1075,22 @@ content, and `examples/echo_server.c` a program that serves it (`--address`,
 `--port`, `--threads`, `--size`, `--max-per-address`; it prints `listening
 on <address>:<port>`, and stops, drains for five seconds and destroys its
 server on SIGINT or SIGTERM, or a console event on Windows). The tests link
-the same handler.
+the same handler. The example and the loopback tests have been built and
+run on Linux only: the console handler and the stop event on Windows'
+branch of `echo_server.c`, and the Winsock branch of the tests (`WSAPoll`,
+its reset errors, `SD_SEND`), have never been compiled, and each carries a
+`TODO(windows)` marker saying so.
 
 - The content is read with `ghsrv_request_read` and written back with
   `ghsrv_request_write` one piece at a time, the next piece read only once
   the last has been taken: a client that sends faster than it reads is
   slowed by its own connection, and what the server holds for it stays
-  bounded.
+  bounded: `EchoBounded.ALargeBodyIsEchoedWithinASmallerBudget` echoes 32
+  MiB through a server whose whole budget is 1 MiB, to a client that reads
+  nothing for its first second, and requires the echo whole and no
+  allocation refused. The body is far larger than the loopback socket
+  buffers, which hold a few MiB each way: at 3 MiB they held the whole
+  echo, and an echo that read ahead of its writes passed.
 - The response is begun with the first piece, never before the first read.
   Reading is what asks a client that sent `Expect: 100-continue` for its
   content; a response begun first would answer it instead (RFC 9110 section
@@ -1049,7 +1112,11 @@ The loopback tests run the server with it: two hundred requests in turn on
 one connection, a hundred pipelined in one write, thirty-two clients over
 four of the server's threads with every response matched to its own
 request, and a stop while sixteen clients are busy, after which every
-response a client holds is whole and its own and none was cut off.
+response a client holds is whole and its own and none was cut off. The two
+tests with four threads require that the handler ran on all four, so a
+server that ran one loop whatever it was asked for fails them. A fifth
+answers sixteen clients' requests from four worker threads of the test's
+own, every response written from a thread that is not the server's.
 
 ### Memory pressure
 
@@ -1064,7 +1131,14 @@ finishing is what frees memory. While pressed:
 - a new request head is refused, 503 with `Connection: close` (RFC 9110
   section 15.6.4), and never handed to the handler. The server asks the
   same predicate `net` asks (`gnio_budget_pressed`), so the two refusals
-  start and stop together;
+  start and stop together. The server asks once a head has been parsed, and
+  the parse's own memory is in use by then, so a head that completes just
+  short of the share can be refused by what parsing it took.
+  `Budget.PressureAtTheDefaultShareIsExactToTheByte` pads a 4 MiB budget
+  to exactly the bytes wanted: the share (3,670,016 bytes) and one byte past
+  it are pressed and their heads refused, one byte short is not pressed but
+  its head is refused all the same (592 bytes of parsing take it over), and
+  4 KiB short is served;
 - an exchange already handed to the handler goes on, its content read and
   its response written. That is what "stop reading where allowed" means for
   HTTP/1.1: no head past the current exchange is read, which pipelining's

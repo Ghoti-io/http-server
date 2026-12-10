@@ -604,6 +604,58 @@ TEST(H1Socket, HeadUnderWayAtTheStopIsRefused) {
   EXPECT_EQ(rig.end_reason, GNIO_END_CLOSED);
 }
 
+// A timer already passed when an application call enters the session acts
+// in that call: the engine checks its timers at every entry, so the alarm
+// (the connection's deadline) matters only while nothing enters. The
+// stop's drain deadline passes with the handler parked and nothing calling
+// the connection; the response the handler then begins is taken, the
+// passed deadline cancels the exchange, and the connection ends,
+// abortively, within the call, the alarm never having fired.
+TEST(H1Socket, ATimerPassedWhenAnApplicationCallEntersActsInThatCall) {
+  Rig rig;
+  rig.Start();
+  rig.Send(Get());
+  rig.Run();
+  ASSERT_EQ(rig.got.size(), 1u);
+  rig.drain_at = rig.Now() + 100;
+  rig.Call([&] { rig.wrapped.on_stop(rig.conn, rig.d); });
+  rig.Run();
+  ASSERT_FALSE(rig.Ended());
+  // The clock passes the drain deadline, with no call into the connection.
+  ASSERT_EQ(gnio_virtual_clock_advance(rig.vc, 500), GNIO_OK);
+  const uint64_t fired = rig.deadline_timeouts;
+  GHSRV_ResponseHead h = Sized(200, 10);
+  // The call itself is taken; the timer runs as it leaves the session.
+  EXPECT_EQ(ghsrv_request_respond(rig.got[0], &h, 0, nullptr), GHSRV_OK);
+  EXPECT_TRUE(rig.Ended())
+      << "the drain deadline, passed when the call entered, did not end the "
+         "exchange in it";
+  EXPECT_EQ(rig.end_reason, GNIO_END_LOCAL);
+  // The engine acted on its own timer as the call entered; the connection's
+  // alarm, which would end the exchange as the call leaves, never fired.
+  EXPECT_EQ(rig.deadline_timeouts, fired)
+      << "[check: passed-timer-acts-in-the-call] the exchange was ended by "
+         "the alarm as the call left, not by the engine as it entered";
+}
+
+// The library's own errors are counted: a stop whose drain deadline the
+// session refuses (GHSRV_DEADLINE_NONE, which the server never passes now
+// that it bounds every deadline, injected here through the hook) is
+// counted once in the hook's count of internal errors, and the connection
+// is still served.
+TEST(H1Socket, AnInternalErrorIsCounted) {
+  Rig rig;
+  rig.Start();
+  rig.drain_at = GHSRV_DEADLINE_NONE;
+  rig.Call([&] { rig.wrapped.on_stop(rig.conn, rig.d); });
+  rig.Run();
+  EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 1u)
+      << "[check: internal-error-counted]";
+  rig.Send(Get());
+  rig.Run();
+  EXPECT_EQ(rig.got.size(), 1u);
+}
+
 // ---- The end -----------------------------------------------------------------------------
 
 // On the connection's end the session ends: a read the application has

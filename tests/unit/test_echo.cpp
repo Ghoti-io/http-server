@@ -15,7 +15,11 @@
 
 #include "../../examples/echo.h"
 
+#include <ghoti.io/net/budget.h>
+
+#include <chrono>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -103,6 +107,44 @@ TEST(Echo, ReturnsAChunkedBodyAcrossEveryCut) {
     std::string out = rig.Received();
     EXPECT_NE(out.find("Transfer-Encoding: chunked\r\n"), std::string::npos);
     EXPECT_EQ(BodyOf(out), "hello, world") << "cut at " << cut;
+  }
+}
+
+// A Content-Length the engine accepts as a list of identical values (RFC
+// 9110 section 8.6), or with whitespace around it, reaches the handler as
+// the client sent it; the echo declares the one length it names, and the
+// content comes back whole.
+TEST(Echo, AContentLengthListOfOneValueIsThatLength) {
+  for (const char * v : {"2, 2", "2,2", " 2 ", "0002"}) {
+    SCOPED_TRACE(v);
+    Rig rig;
+    EchoConfig e{};
+    rig.on_request = [&](GHSRV_Request * r) { echo_handler(r, &e); };
+    rig.Start();
+    rig.Send(std::string("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: ") +
+        v + "\r\n\r\nab");
+    rig.Run();
+    const std::string out = rig.Received();
+    EXPECT_EQ(out.substr(0, 13), "HTTP/1.1 200 ") << out;
+    EXPECT_NE(out.find("\r\nContent-Length: 2\r\n"), std::string::npos)
+        << "[check: echo-length-from-a-list] " << out;
+    EXPECT_EQ(BodyOf(out), "ab");
+  }
+  // Values that disagree, in one field or two, never reach a handler.
+  for (const char * v : {"2, 3", "2\r\nContent-Length: 3", "+2"}) {
+    SCOPED_TRACE(v);
+    Rig rig;
+    int handled = 0;
+    rig.on_request = [&](GHSRV_Request * r) {
+      handled++;
+      ghsrv_request_release(r);
+    };
+    rig.Start();
+    rig.Send(std::string("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: ") +
+        v + "\r\n\r\nab");
+    rig.Run();
+    EXPECT_EQ(rig.Received().substr(0, 13), "HTTP/1.1 400 ") << rig.Received();
+    EXPECT_EQ(handled, 0);
   }
 }
 
@@ -194,6 +236,63 @@ TEST_F(EchoLoopback, HeadAndGetWithoutContentAreEmpty) {
   }));
   EXPECT_EQ(loopback::CompleteResponses(c.got), 2u);
   EXPECT_EQ(c.got.find("HTTP/1.1 200 OK"), 0u);
+  // Anything more that was coming has had time to come.
+  (void)c.ReadUntil([](const std::string &) { return false; }, 200);
+  // Two heads and nothing else: no body after the HEAD's head, none after
+  // the GET's, each declaring a length of zero.
+  const size_t first = c.got.find("\r\n\r\n");
+  ASSERT_NE(first, std::string::npos);
+  const std::string head = c.got.substr(0, first + 4);
+  const std::string rest = c.got.substr(first + 4);
+  EXPECT_EQ(rest.find("HTTP/1.1 200 OK"), 0u)
+      << "[check: head-response-has-no-body] bytes after the HEAD's head:\n"
+      << c.got;
+  EXPECT_EQ(rest.size(), rest.find("\r\n\r\n") + 4)
+      << "[check: get-without-content-is-empty] bytes after the GET's head:\n"
+      << c.got;
+  EXPECT_NE(head.find("\r\nContent-Length: 0\r\n"), std::string::npos);
+  EXPECT_NE(rest.find("\r\nContent-Length: 0\r\n"), std::string::npos);
+}
+
+// What the server holds for an echo stays bounded whatever the body's size:
+// a 32 MiB body echoed by a server whose whole budget is 1 MiB, to a client
+// that reads nothing for its first second while it sends. The echo reads a
+// piece only once the last is taken into the connection's output, so the
+// server stops reading the body while the client is not reading, and once
+// it reads, the echo comes back whole, the budget having refused nothing.
+// The body is far larger than the loopback socket buffers (a few MiB each
+// way): at 3 MiB those buffers held the whole echo, and an echo that read
+// ahead of its writes passed.
+TEST(EchoBounded, ALargeBodyIsEchoedWithinASmallerBudget) {
+  loopback::Server srv;
+  EchoConfig echo{};
+  srv.config.net_limits.budget_bytes = 1u << 20;
+  srv.config.limits.body_max_bytes = 64u << 20; // above the 8 MiB default
+  srv.config.handler = echo_handler;
+  srv.config.handler_user = &echo;
+  srv.Start();
+  GNIO_Budget * b = gnio_server_budget(ghsrv_server_net(srv.server));
+  const std::string body = script_rig::Pattern(32 << 20);
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  std::string request = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n";
+  std::thread sender([&] { EXPECT_TRUE(c.Send(request + body)); });
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  const bool answered = c.ReadUntil([](const std::string & s) {
+    return loopback::HasResponses(s, 1);
+  }, 30000);
+  if (!answered) {
+    c.ShutWrite(); // so that a sender stuck on a full socket returns
+  }
+  sender.join();
+  const bool whole = answered && sha256::Hex(BodyOf(c.got)) == sha256::Hex(body);
+  EXPECT_TRUE(whole && gnio_budget_refused(b) == 0)
+      << "[check: echo-within-budget] echoed whole: " << whole
+      << "; the budget refused " << gnio_budget_refused(b)
+      << " allocations; peak " << gnio_budget_peak(b) << " of "
+      << gnio_budget_limit(b);
+  EXPECT_LE(gnio_budget_peak(b), gnio_budget_limit(b));
 }
 
 TEST(EchoGenerate, GetReturnsTheGeneratedBytes) {

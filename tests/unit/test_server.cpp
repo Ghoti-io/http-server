@@ -385,6 +385,86 @@ TEST(Budget, AConnectionsDriverSessionAndHeadAreChargedThenGivenBack) {
          "not all given back";
 }
 
+// The pressure share as the server meets it, at net's default of 875
+// thousandths of a 4 MiB budget: 3,670,016 bytes. The budget is padded, by
+// an allocation of the test's own through it, to exactly the bytes wanted,
+// and is pressed from the share on: one byte short of it is not pressed,
+// the share and one byte past it are. The server reads the pressure once a
+// head has been parsed, and the parse's own memory (592 bytes for these
+// heads here) is in use by then, so a head that completes one byte short
+// is refused too, 503 and close, as are heads at and past the share; one
+// that completes 4 KiB short, clear of the parse, is served. Four
+// connections are opened and their heads begun (one CRLF short) first,
+// since a pressed budget also refuses accepts.
+TEST(Budget, PressureAtTheDefaultShareIsExactToTheByte) {
+  loopback::Server srv;
+  srv.config.net_limits.budget_bytes = 4u << 20;
+  srv.Start();
+  GNIO_Budget * b = gnio_server_budget(ghsrv_server_net(srv.server));
+  ASSERT_EQ(gnio_budget_pressure(b), 875u);
+  const size_t threshold = 3670016; // 4 MiB * 875 / 1000, exactly
+  Client c[4];
+  for (Client & one : c) {
+    ASSERT_TRUE(one.Connect(srv.port));
+    ASSERT_TRUE(one.Send("GET / HTTP/1.1\r\nHost: x\r\n"));
+  }
+  for (int i = 0; i < 1000 && srv.Stats().connections < 4; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_EQ(srv.Stats().connections, 4u);
+  // The heads begun have been read.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const GNIO_Allocator * a = gnio_budget_allocator(b);
+  const size_t ov = gnio_budget_overhead();
+  const struct {
+    long off; // from the threshold
+    bool pressed;
+    bool served;
+    const char * check;
+  } arms[] = {
+      {-1 - 4096, false, true, "[check: pressure-clear-of-share-served]"},
+      {-1, false, false, "[check: pressure-below-share-not-pressed]"},
+      {0, true, false, "[check: pressure-at-share-refused]"},
+      {1, true, false, "[check: pressure-past-share-refused]"},
+  };
+  for (size_t k = 0; k < 4; k++) {
+    SCOPED_TRACE(arms[k].off);
+    const size_t want = threshold + static_cast<size_t>(arms[k].off);
+    const size_t now = gnio_budget_in_use(b);
+    ASSERT_LT(now + ov, want);
+    void * pad = gcu_allocator_malloc(a, want - now - ov);
+    ASSERT_NE(pad, nullptr);
+    ASSERT_EQ(gnio_budget_in_use(b), want);
+    EXPECT_EQ(gnio_budget_pressed(b), arms[k].pressed) << arms[k].check;
+    ASSERT_TRUE(c[k].Send("\r\n"));
+    if (arms[k].served) {
+      GHSRV_Request * r = srv.inbox.Take(5000);
+      EXPECT_NE(r, nullptr) << arms[k].check << " the head was not served";
+      if (r != nullptr) {
+        Answer(r, "ok");
+        ghsrv_request_release(r);
+        ASSERT_TRUE(c[k].ReadUntil([](const std::string & s) {
+          return loopback::HasResponses(s, 1);
+        }));
+        EXPECT_EQ(c[k].got.substr(0, 13), "HTTP/1.1 200 ");
+      }
+    } else {
+      // Whether the head reached the handler is asked first: a head served
+      // here would wait for an answer, and the read below would only time
+      // out.
+      GHSRV_Request * served = srv.inbox.Take(500);
+      EXPECT_EQ(served, nullptr) << arms[k].check << " the head was served";
+      if (served != nullptr) {
+        ghsrv_request_release(served);
+      }
+      EXPECT_TRUE(c[k].ReadToEnd(5000));
+      EXPECT_EQ(c[k].got.substr(0, 13), "HTTP/1.1 503 ")
+          << arms[k].check << " the head was not refused:\n" << c[k].got;
+    }
+    gcu_allocator_free(a, pad);
+  }
+}
+
 // A request the application holds after its connection is gone is memory of
 // the server's budget: destroying the server is refused, naming it, until
 // the request is released.

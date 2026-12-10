@@ -283,6 +283,30 @@ TEST(ServerStop, NetsBackstopIsTheDrainPlusTheLinger) {
   EXPECT_GE(srv.Stats().net.stopped_at_deadline, 1u);
 }
 
+// A stop called from inside a handler reaches that handler's connection only
+// once the handler returns, so the response it writes there says nothing of
+// the close; the connection closes after it all the same. Legal HTTP: a
+// client learns of a close when it comes (RFC 9112 section 9.6).
+TEST(ServerStop, AStopFromInsideAHandlerClosesAfterItsResponse) {
+  loopback::Server srv;
+  srv.on_request = [&srv](GHSRV_Request * r) {
+    EXPECT_EQ(ghsrv_server_stop(srv.server, 5000), GHSRV_OK);
+    Answer(r, "bye");
+    ghsrv_request_release(r);
+  };
+  srv.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(c.Send(kGet));
+  ASSERT_TRUE(c.ReadToEnd(5000)) << "the connection was not closed";
+  EXPECT_EQ(c.got.substr(0, 13), "HTTP/1.1 200 ");
+  EXPECT_EQ(c.got.find("Connection: close"), std::string::npos)
+      << "[check: stop-in-handler-no-close-field]";
+  EXPECT_NE(c.got.find("\r\n\r\nbye"), std::string::npos);
+  EXPECT_TRUE(c.closed);
+  EXPECT_FALSE(c.reset);
+}
+
 // A second stop changes nothing: the first deadline stands, even when the
 // second would be later, and even when the second arrives before the
 // connection has been told of the first.

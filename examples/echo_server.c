@@ -52,6 +52,8 @@
 #include <string.h>
 
 #ifdef _WIN32
+// TODO(windows): this branch (the console handler that sets the stop event,
+// and the wait on it in main) has never been compiled or run.
 #include <windows.h>
 static HANDLE stop_event;
 static BOOL WINAPI on_console(DWORD kind) {

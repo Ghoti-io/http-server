@@ -1272,6 +1272,12 @@ plant run-threads-one src/server/server.c testLoopback \
   '  GNIO_Result r = gnio_server_run_threads(server->net, count);' \
   '  GNIO_Result r = gnio_server_run_threads(server->net, 1);'
 
+# A pressed budget not consulted at a new head, so it is served.
+plant pressure-not-read-at-head src/session/session.c testServer \
+  'Budget.PressureAtTheDefaultShareIsExactToTheByte @ pressure-at-share-refused' \
+  '  if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {' \
+  '  if (0) {'
+
 # The same, under load: sixteen clients whose responses come from worker
 # threads wait for an event that never comes.
 plant wake-ignored-under-load src/driver/driver.c testLoopback \
@@ -1451,6 +1457,22 @@ plant write-window-not-armed src/engine/h1.c testDriver \
   '      d = min_u64(d, add_sat(h->write_win_start, t->write_rate_window_ms));' \
   '      (void)0;'
 
+# The engine reading bytes without first running the timers that have
+# passed, so a deadline that passed while nothing called the connection is
+# not acted on when an application call enters.
+plant timers-not-run-at-entry src/engine/h1.c testDriver \
+  'H1Socket.ATimerPassedWhenAnApplicationCallEntersActsInThatCall @ passed-timer-acts-in-the-call' \
+  '  // outcome reports nothing (a staged close) lets them be read after it.
+  if (run_timers(h, now_ms) && pop_event(h, ev)) {' \
+  '  // outcome reports nothing (a staged close) lets them be read after it.
+  if (0 && run_timers(h, now_ms) && pop_event(h, ev)) {'
+
+# The library's own errors not counted.
+plant internal-errors-not-counted src/driver/driver.c testDriver \
+  'H1Socket.AnInternalErrorIsCounted @ internal-error-counted' \
+  '    (void)gcu_atomic_size_fetch_add(d->config.hooks.internal_errors, 1);' \
+  '    (void)0;'
+
 # A call queued to the connection's loop just before the library let go,
 # cancelled when that loop is destroyed: its completion, due on the same
 # loop, which takes no more posts, is dropped instead of run there.
@@ -1501,6 +1523,36 @@ plant echo-answers-before-reading examples/echo.h testEcho \
   x->responded = 1;
   if (ghsrv_request_respond(request, &h, 0, NULL) != GHSRV_OK ||
       ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK) {'
+
+# The echo reading a request that has no content instead of answering it
+# empty, so its response is chunked and carries a body.
+plant echo-get-without-content-read examples/echo.h testEcho \
+  'EchoLoopback.HeadAndGetWithoutContentAreEmpty @ get-without-content-is-empty' \
+  '  if (is_head || !has_content) {
+    h.declares_length = 1;' \
+  '  if (is_head || (0 && !has_content)) {
+    h.declares_length = 1;'
+
+# The echo reading its next piece before the last is taken into the
+# output, so a client that does not read makes the server queue copies of
+# the body until the budget refuses one.
+plant echo-reads-ahead-of-its-writes examples/echo.h testEcho \
+  'EchoBounded.ALargeBodyIsEchoedWithinASmallerBudget @ echo-within-budget' \
+  '  if (ghsrv_request_write(request, data, len, end, &done) != GHSRV_OK) {
+    echo_done(x);
+  }' \
+  '  if (ghsrv_request_write(request, data, len, end, end ? &done : NULL) !=
+          GHSRV_OK ||
+      (!end && ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK)) {
+    echo_done(x);
+  }'
+
+# The echo reading every byte of Content-Length as a digit, so a list of
+# identical values the engine accepts declares a wrapped length.
+plant echo-length-every-byte-a-digit examples/echo.h testEcho \
+  'Echo.AContentLengthListOfOneValueIsThatLength @ echo-length-from-a-list' \
+  '      for (; k < f->value_len && f->value[k] >= '"'"'0'"'"' && f->value[k] <= '"'"'9'"'"'; k++) {' \
+  '      for (k = 0; k < f->value_len; k++) {'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

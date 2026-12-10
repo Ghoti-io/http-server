@@ -195,9 +195,18 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
   for (size_t i = 0; i < head->field_count; i++) {
     const GHSRV_Field * f = &head->fields[i];
     if (echo_name_is(f, "content-length", 14)) {
+      // The engine has validated the field before any handler sees it: one
+      // value of digits within the configured bound, or a list of identical
+      // such values (RFC 9110 section 8.6 lets a recipient take "2, 2" as
+      // 2), never a value it would not frame the content by. The field is
+      // as the client sent it, so the length is the first list member.
       has_length = 1;
       length = 0;
-      for (size_t k = 0; k < f->value_len; k++) {
+      size_t k = 0;
+      while (k < f->value_len && (f->value[k] == ' ' || f->value[k] == '\t')) {
+        k++;
+      }
+      for (; k < f->value_len && f->value[k] >= '0' && f->value[k] <= '9'; k++) {
         length = length * 10 + (uint64_t)(f->value[k] - '0');
       }
       has_content = length > 0;

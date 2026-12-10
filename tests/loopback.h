@@ -13,6 +13,8 @@
 #define GHSRV_TESTS_LOOPBACK_H
 
 #ifdef _WIN32
+// TODO(windows): the Winsock branches of these tests (WSAPoll, the reset
+// errors, SD_SEND) have never been compiled or run.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -116,11 +118,18 @@ struct Client {
     return true;
   }
 
+  // A send to a connection the server has closed fails rather than raising
+  // SIGPIPE, which would end the test program before it could say why.
   bool Send(const std::string & text) {
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
     size_t at = 0;
     while (at < text.size()) {
-      int n = static_cast<int>(
-          send(fd, text.data() + at, static_cast<int>(text.size() - at), 0));
+      int n = static_cast<int>(send(fd, text.data() + at,
+          static_cast<int>(text.size() - at), flags));
       if (n <= 0) {
         return false;
       }
