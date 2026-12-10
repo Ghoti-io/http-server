@@ -37,10 +37,13 @@ extern "C" {
  * @brief Result of an operation.
  *
  * Zero is success. ::GHSRV_RESULT_COUNT closes the enum so that a test can
- * check the string table is complete. This is the vocabulary the Ghoti.io
- * libraries share, in their order, so a value means the same thing in each of
- * them. No function of this library returns one yet, because none of them can
- * fail; a code this library comes to need is added before
+ * check the string table is complete. The first nine are the vocabulary the
+ * Ghoti.io libraries share, in their order, so a value means the same thing in
+ * each of them. The last two are the shared vocabulary's optional pair, in the
+ * order and with the numbers they have wherever a Ghoti.io library uses them:
+ * ::GHSRV_ERR_REFUSED for work the server declines while draining or over its
+ * memory budget, and ::GHSRV_ERR_CANCELLED for every call on a request after
+ * the request was canceled. A code added later goes before
  * ::GHSRV_RESULT_COUNT, so the values here keep their numbers.
  */
 typedef enum {
@@ -53,6 +56,18 @@ typedef enum {
   GHSRV_ERR_OOM,         ///< The allocator returned NULL.
   GHSRV_ERR_INVALID,     ///< A caller-supplied argument is wrong.
   GHSRV_ERR_INTERNAL,    ///< The library's own invariant failed; a bug.
+  /**
+   * A well-formed request the server declines to carry out: it is draining,
+   * or the memory budget is nearly spent. Nothing was done, and the same
+   * request may succeed later or elsewhere.
+   */
+  GHSRV_ERR_REFUSED,
+  /**
+   * The request this call acts on was canceled (the peer reset it, the
+   * connection was lost, a timeout fired, or a drain reached its deadline).
+   * Nothing was done; the request object stays valid until it is released.
+   */
+  GHSRV_ERR_CANCELLED,
   GHSRV_RESULT_COUNT     ///< Number of result codes; not itself one.
 } GHSRV_Result;
 

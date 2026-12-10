@@ -93,10 +93,11 @@ build.
 
 ## What exists
 
-- The result vocabulary, `GHSRV_Result`, with `ghsrv_result_string`. It is the
-  one every Ghoti.io library shares, in the same order; nothing returns a
-  result yet, and a code this library comes to need is added before
-  `GHSRV_RESULT_COUNT`.
+- The result vocabulary, `GHSRV_Result`, with `ghsrv_result_string`: the nine
+  codes every Ghoti.io library shares, in the same order, then the shared
+  vocabulary's optional pair, `GHSRV_ERR_REFUSED` (9) and `GHSRV_ERR_CANCELLED`
+  (10), in the order and with the numbers they have in every Ghoti.io library
+  that uses them. *Results* below says when each is returned.
 - The version: `GHSRV_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `_STRING` and
   `_NUMBER` for the headers, and `ghsrv_version_string` and
   `ghsrv_version_number` for the linked library. The version and the symbol
@@ -109,11 +110,33 @@ build.
   that drives the same entry points until the first function that reads input
   brings a harness for its format; and the gates `make test` runs.
 
+## Results
+
+A function that can fail returns `GHSRV_Result`; zero is success. Output
+parameters come last and are written only on success, and on failure nothing
+is left allocated for the caller to free.
+
+Two codes are added to the shared nine, because a server has two outcomes the
+nine cannot say, and an application must tell each from a fault:
+
+- **`GHSRV_ERR_REFUSED`**: a well-formed request the server declines to carry
+  out because it is draining or because its memory budget is nearly spent.
+  Nothing was done, and the same request may succeed later or on another
+  instance. It is not `GHSRV_ERR_LIMIT`, which says a configured cap on one
+  message or connection was passed, nor `GHSRV_ERR_OOM`, which says an
+  allocation failed: a refusal happens before anything is attempted, on
+  purpose.
+- **`GHSRV_ERR_CANCELLED`**: the request a call acts on was canceled, once,
+  because the peer reset it, the connection was lost, a timeout fired, or a
+  drain reached its deadline. From then on every call on that request returns
+  it, and the request object stays valid until the application releases it.
+
+Both are appended before `GHSRV_RESULT_COUNT`, in the order the shared
+vocabulary gives them, so the nine keep their numbers and 9 and 10 mean the
+same here as in every other Ghoti.io library that uses them.
+
 ## Conventions the code will follow
 
-- **Results.** A function that can fail returns `GHSRV_Result`; zero is
-  success. Output parameters come last and are written only on success, and on
-  failure nothing is left allocated for the caller to free.
 - **Allocation.** Everything allocated for a caller goes through the allocator
   the caller gave, NULL meaning `ghsrv_allocator_default()`, and is freed by
   the matching `_free` or `_destroy`. Nothing calls `malloc` directly.

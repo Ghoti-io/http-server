@@ -48,6 +48,10 @@ const char * ghsrv_result_string(GHSRV_Result result) {
     return "Invalid argument";
   case GHSRV_ERR_INTERNAL:
     return "Internal error";
+  case GHSRV_ERR_REFUSED:
+    return "Refused";
+  case GHSRV_ERR_CANCELLED:
+    return "Canceled";
   case GHSRV_RESULT_COUNT:
     break;
   }

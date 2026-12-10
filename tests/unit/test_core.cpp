@@ -48,7 +48,20 @@ TEST(Result, VocabularyIsTheSuitesInItsOrder) {
   EXPECT_EQ(GHSRV_ERR_OOM, 6);
   EXPECT_EQ(GHSRV_ERR_INVALID, 7);
   EXPECT_EQ(GHSRV_ERR_INTERNAL, 8);
-  EXPECT_EQ(GHSRV_RESULT_COUNT, 9);
+}
+
+// The optional pair keeps the order and the numbers the shared vocabulary
+// gives it, REFUSED before CANCELLED, so that 9 and 10 mean the same here as
+// in every other Ghoti.io library that uses them; nothing follows them.
+TEST(Result, RefusedAndCancelledFollowTheSharedNineInTheSharedOrder) {
+  EXPECT_EQ(GHSRV_ERR_REFUSED, 9);
+  EXPECT_EQ(GHSRV_ERR_CANCELLED, 10);
+  EXPECT_EQ(GHSRV_RESULT_COUNT, 11);
+}
+
+TEST(ResultString, RefusedAndCancelledAreDescribedAsSuch) {
+  EXPECT_STREQ(ghsrv_result_string(GHSRV_ERR_REFUSED), "Refused");
+  EXPECT_STREQ(ghsrv_result_string(GHSRV_ERR_CANCELLED), "Canceled");
 }
 
 int main(int argc, char ** argv) {

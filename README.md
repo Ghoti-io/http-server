@@ -105,7 +105,8 @@ int main(void) {
 ## The API so far
 
 - `core.h`: `GHSRV_Result`, the result vocabulary every Ghoti.io library
-  shares, and `ghsrv_result_string`; the version of the linked library
+  shares plus `GHSRV_ERR_REFUSED` (draining or over the memory budget) and
+  `GHSRV_ERR_CANCELLED` (the request was canceled), and `ghsrv_result_string`; the version of the linked library
   (`ghsrv_version_string`, `ghsrv_version_number`) beside the `GHSRV_VERSION_*`
   macros of the headers.
 - `allocator.h`: `GHSRV_Allocator`, which is cutil's `GCU_Allocator`, and
