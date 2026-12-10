@@ -42,6 +42,9 @@
 static void request_free(GHSRV_Request * r) {
   const GHSRV_Allocator * a = r->allocator;
   GCU_Atomic_Size * live = r->live_count;
+  if (r->has_lock) {
+    (void)GCU_MUTEX_DESTROY(r->lock);
+  }
   gcu_allocator_free(a, (void *)r->head.fields);
   gcu_allocator_free(a, r->body);
   gcu_allocator_free(a, r->slice);
@@ -156,7 +159,12 @@ void ghsrv_request_release(GHSRV_Request * request) {
   }
   if (tell) {
     gcu_loop_op_init(&request->released_op, on_released, request);
-    if (post(request->loop, &request->released_op) != GCU_LOOP_OK) {
+    (void)GCU_MUTEX_LOCK(request->lock);
+    GCU_Loop_Result posted = request->attached
+        ? post(request->loop, &request->released_op)
+        : GCU_LOOP_ERR_INVALID;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+    if (posted != GCU_LOOP_OK) {
       // The connection finds it at its next activity instead: a request
       // only the library holds, its response not ended
       // (ghsrv_request_released_unseen).
@@ -175,6 +183,9 @@ static void on_released(GCU_Loop_Op * op, void * user_data) {
 }
 
 void ghsrv_request_library_release(GHSRV_Request * request) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  request->attached = 0;
+  (void)GCU_MUTEX_UNLOCK(request->lock);
   request->session = NULL;
   clear_bits(request, GHSRV_REF_LIBRARY);
 }
@@ -270,6 +281,13 @@ GHSRV_Result ghsrv_request_dispatched(GHSRV_Session * session,
     gcu_allocator_free(allocator, r);
     return GHSRV_ERR_OOM;
   }
+  if (GCU_MUTEX_CREATE(r->lock) != 0) {
+    gcu_allocator_free(allocator, block);
+    gcu_allocator_free(allocator, r);
+    return GHSRV_ERR_OOM;
+  }
+  r->has_lock = 1;
+  r->attached = 1;
   r->allocator = allocator;
   r->loop = loop;
   r->loop_thread = gcu_thread_get_current_id();
@@ -483,7 +501,22 @@ static GHSRV_Result submit(GHSRV_Call * call) {
     return result;
   }
   gcu_loop_op_init(&call->op, on_call, call);
-  if (post(r->loop, &call->op) != GCU_LOOP_OK) {
+  (void)GCU_MUTEX_LOCK(r->lock);
+  if (!r->attached) {
+    // The library has let go, on the connection's thread, and nothing
+    // there writes the request again; the lock orders this read after it.
+    // The connection's loop may already be gone, so the failure is
+    // returned here, as on that thread, and no completion follows.
+    (void)GCU_MUTEX_UNLOCK(r->lock);
+    GHSRV_Result result = r->cancelled ? GHSRV_ERR_CANCELLED
+                                       : GHSRV_ERR_INVALID;
+    call->release = NULL;
+    call_free(call);
+    return result;
+  }
+  GCU_Loop_Result posted = post(r->loop, &call->op);
+  (void)GCU_MUTEX_UNLOCK(r->lock);
+  if (posted != GCU_LOOP_OK) {
     call->release = NULL;
     call_free(call);
     return GHSRV_ERR_IO;

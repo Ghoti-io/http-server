@@ -47,8 +47,7 @@
  * it, the connection is lost, a timeout fires on it, or a drain reaches its
  * deadline. From then on every call that acts on the request (responding,
  * writing or reading content, finishing, aborting) does nothing, and reports
- * ::GHSRV_ERR_CANCELLED: as its result on the thread of the request's
- * connection, and through its completion from any other thread (below). The
+ * ::GHSRV_ERR_CANCELLED as its result, on any thread (below). The
  * object stays valid, so code still holding it never touches freed memory; it
  * is freed when the last reference is released. ::ghsrv_request_retain and
  * ::ghsrv_request_release act on the object, not on the exchange, and are
@@ -69,6 +68,15 @@
  * outcome, ::GHSRV_ERR_CANCELLED included, arrives as a completion on the
  * thread the caller chooses. Data passed in is copied, or handed over with a
  * function that releases it.
+ *
+ * **Once the library has let go.** When a request's response has ended, or
+ * the request has been canceled, the library holds it no longer, and its
+ * connection, with the connection's event loop, may be gone. From then on a
+ * call that acts on it is never queued: from any thread it returns its
+ * failure at once (::GHSRV_ERR_CANCELLED for a canceled request,
+ * ::GHSRV_ERR_INVALID for one whose response ended), and no completion
+ * follows. A call queued just before the library let go is reported
+ * through its completion, as any queued call.
  *
  * **Outstanding references hold the server.** A request's memory stays
  * charged to the server's memory budget until it is freed, and destroying the

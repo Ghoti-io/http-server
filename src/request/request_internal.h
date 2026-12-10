@@ -53,6 +53,7 @@
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/mutex.h>
 #include <ghoti.io/cutil/socket.h>
 #include <ghoti.io/cutil/thread.h>
 
@@ -127,6 +128,17 @@ struct GHSRV_Request {
   GCU_Loop * loop;           ///< The connection's loop; NULL for ghsrv_request_new.
   GCU_Thread loop_thread;    ///< The thread that runs it.
   GCU_Loop_Op released_op;   ///< Tells the connection the application let go.
+  /**
+   * Guards `attached`. A post to the connection's loop from another thread
+   * is made while holding it, and only while the request is attached: the
+   * loop is alive then, because the library lets go on the loop's thread,
+   * before the connection (and so the loop) can end. Once the library has
+   * let go, the loop may be destroyed at any moment, so nothing is posted
+   * to it again.
+   */
+  GCU_MUTEX_T lock;
+  int has_lock;              ///< `lock` was made (not for ghsrv_request_new).
+  int attached;              ///< The library holds it; under `lock`.
   GHSRV_RequestHead head;    ///< As it arrived, in the request's own memory.
   unsigned version_major;
   unsigned version_minor;

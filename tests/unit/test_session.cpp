@@ -554,24 +554,64 @@ TEST(Session, ACallFromAnotherThreadRunsOnTheConnectionsThread) {
 }
 
 // From another thread a call that fails still returns OK, having been
-// queued; the failure is its completion's.
+// queued; the failure is its completion's. (Content before a head.)
 TEST(Session, AFailureFromAnotherThreadIsReportedByTheCompletion) {
   Server srv;
   srv.In(kGet);
   GHSRV_Request * r = srv.got[0];
-  const GHSRV_ResponseHead head = Sized(200, 0);
-  ASSERT_EQ(ghsrv_request_respond(r, &head, 1, nullptr), GHSRV_OK);
   Outcome o;
   GHSRV_Result a = GHSRV_ERR_INTERNAL;
   std::thread worker([&] {
     const GHSRV_Completion done = Report(&o);
-    a = ghsrv_request_write(r, "late", 4, 1, &done);
+    a = ghsrv_request_write(r, "early", 5, 1, &done);
   });
   worker.join();
   EXPECT_EQ(a, GHSRV_OK);
   srv.Spin();
   EXPECT_EQ(o.calls.load(), 1);
   EXPECT_EQ(o.result.load(), GHSRV_ERR_INVALID);
+}
+
+// Once the library has let go of a request (its response ended, or it was
+// canceled), the connection's loop may be destroyed at any moment, so a
+// call from another thread is never posted to it: it fails at once, as it
+// would on the connection's thread, and no completion follows. Before, it
+// was posted to whatever the request's loop pointer named, which after the
+// server's own threads had finished was freed memory.
+TEST(Session, ACallAfterTheLibraryLetGoFailsAtOnceFromAnyThread) {
+  Server srv;
+  srv.In(kGet);
+  srv.In(kGet);
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * ended = srv.got[0];
+  const GHSRV_ResponseHead head = Sized(200, 0);
+  ASSERT_EQ(ghsrv_request_respond(ended, &head, 1, nullptr), GHSRV_OK);
+  srv.Out();
+  srv.Spin();
+  ASSERT_EQ(srv.got.size(), 2u);
+  GHSRV_Request * canceled = srv.got[1];
+  ghsrv_session_destroy(srv.s);
+  srv.s = nullptr;
+  Outcome o;
+  GHSRV_Result a = GHSRV_ERR_INTERNAL;
+  GHSRV_Result b = GHSRV_ERR_INTERNAL;
+  GHSRV_Result c = GHSRV_ERR_INTERNAL;
+  std::thread worker([&] {
+    const GHSRV_Completion done = Report(&o);
+    a = ghsrv_request_write(ended, "late", 4, 1, &done);
+    b = ghsrv_request_respond(canceled, &head, 1, &done);
+    c = ghsrv_request_read(canceled,
+        [](GHSRV_Request *, GHSRV_Result, const uint8_t *, size_t, int,
+            void *) { ADD_FAILURE() << "a read callback ran"; },
+        nullptr, nullptr);
+  });
+  worker.join();
+  EXPECT_EQ(a, GHSRV_ERR_INVALID);
+  EXPECT_EQ(b, GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(c, GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(gcu_loop_pending(srv.loop), 0u);
+  srv.Spin();
+  EXPECT_EQ(o.calls.load(), 0);
 }
 
 // The content held for a request, delivered and arrived, is bounded by the
@@ -748,23 +788,24 @@ TEST(Session, HandedOverFromAnotherThreadIsReleasedOnTheConnectionsThread) {
   }
 }
 
-// A call from another thread on a request canceled meanwhile reports the
-// cancellation through its completion.
+// A call from another thread, queued, on a request canceled before the
+// call runs, reports the cancellation through its completion.
 TEST(Session, ACancellationReachesAnotherThreadsCompletion) {
   GHSRV_Timeouts t;
   ghsrv_timeouts_default(&t);
   Server srv(nullptr, &t);
   srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nab");
   GHSRV_Request * r = srv.got[0];
-  // The body stalls: the exchange is canceled, 408 and close.
-  srv.Tick(srv.now + 30000);
-  EXPECT_EQ(StatusLine(srv.Out()), "HTTP/1.1 408 Request Timeout");
   Outcome o;
   OffThread([&] {
     const GHSRV_Completion done = Report(&o);
     const GHSRV_ResponseHead head = Head(200);
     EXPECT_EQ(ghsrv_request_respond(r, &head, 1, &done), GHSRV_OK);
   });
+  // The body stalls before the queued call runs: the exchange is canceled,
+  // 408 and close.
+  srv.Tick(srv.now + 30000);
+  EXPECT_EQ(StatusLine(srv.Out()), "HTTP/1.1 408 Request Timeout");
   srv.Spin();
   EXPECT_EQ(o.calls.load(), 1);
   EXPECT_EQ(o.result.load(), GHSRV_ERR_CANCELLED);

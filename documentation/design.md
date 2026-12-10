@@ -753,8 +753,8 @@ stage after this one depends on it:
 - **Canceled once, and still valid.** A request is canceled at most once: the
   peer reset it, the connection was lost, a timeout fired, or a drain reached
   its deadline. Every call that acts on the exchange then does nothing and
-  reports `GHSRV_ERR_CANCELLED`: as its result on the connection's thread, and
-  through its completion from any other thread (the next item). The object
+  reports `GHSRV_ERR_CANCELLED` as its result, from any thread (the next two
+  items). The object
   stays valid until released, so a handler running on another thread or parked
   in a fiber never touches freed memory. Retain and release act on the object,
   not the exchange, and are exempt: they work the same after cancellation, so
@@ -776,6 +776,17 @@ stage after this one depends on it:
   in is allocated on the caller's thread, so a call from another thread that
   cannot get memory says so at once (`GHSRV_ERR_OOM`) rather than through a
   completion that could not be sent.
+- **Once the library has let go.** When the response has ended or the
+  request was canceled, the library no longer holds the request, and its
+  connection and the connection's loop may be gone: a server running loops on
+  threads of its own destroys each once its last connection ends, while the
+  application may hold requests for as long as it likes. So from then on a
+  call is never posted to that loop. From any thread it returns its failure
+  at once (`GHSRV_ERR_CANCELLED`, or `GHSRV_ERR_INVALID` after the response
+  ended) and no completion follows. The decision and the post are made under
+  a lock in the request that the connection's thread also takes to let go, so
+  a post is made only while the loop is certainly alive; a call queued before
+  the library let go is reported through its completion as before.
 - **Order and bounds.** Calls from one thread take effect in the order made.
   Content waits in the request's queue until the engine takes it, within
   `output_max_bytes`; a write's completion reports when all of it has been
@@ -957,7 +968,8 @@ plant breaks:
   accepted never released; a request released mid-response ended with its
   last chunk; the content buffer grown past the unread bound; and a session
   that stops ticking once its connection has closed, so the output it still
-  has to write is never bounded.
+  has to write is never bounded; and a call from another thread posted to
+  the connection's loop after the library has let go of the request.
 - **The connection driver**: reading on while a response is outstanding,
   seen both as a pipelined request read early and as the holding read left
   unbounded; a response that says close followed by an abortive close; a

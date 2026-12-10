@@ -1037,6 +1037,15 @@ plant session-tick-stops-at-close src/session/session.c testSession \
   '  for (int i = 0; i < TICK_ROUNDS; i++) {' \
   '  for (int i = 0; i < TICK_ROUNDS && !s->closed; i++) {'
 
+# A call from another thread on a request the library has let go of,
+# posted to the connection's loop, which may be gone by then.
+plant post-after-let-go src/request/request.c testSession \
+  'Session.ACallAfterTheLibraryLetGoFailsAtOnceFromAnyThread' \
+  '  if (!r->attached) {
+    // The library has let go' \
+  '  if (0) {
+    // The library has let go'
+
 # ---- The connection driver ---------------------------------------------------
 
 # Reading on while a response is outstanding, so a pipelined request is
