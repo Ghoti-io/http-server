@@ -118,15 +118,24 @@ the same copy with one byte changed and fails unless that is refused; without
 
 ## Dependencies
 
-It depends on `cutil` today, for the allocator. A library is declared as a
-dependency only once code here calls into it, so each of these is added by the
-commit that first does:
+It depends on `cutil` (the allocator, atomics, the event loop that carries
+calls between threads) and on `http`, whose HTTP/1.1 parser reads requests. A
+library is declared as a dependency only once code here calls into it, so each
+of these is added by the commit that first does:
 
 - [certificate](https://github.com/Ghoti-io/certificate), for matching a client
   certificate's names and finding its OCSP responder.
 - `tls`, for TLS configuration, client certificates and early data.
 - `net`, for listening, connections, deadlines and the memory budget.
-- `http`, for the HTTP/1.1, HTTP/2 and WebSocket codecs.
+
+`net` is not a dependency yet, not even of the tests. The tests drive the
+HTTP/1.1 engine and the connection layer with bytes and a cutil event loop,
+which is everything those layers touch; `net`'s scripted transport is the
+natural harness once code here calls `net`, and arrives with that code as an
+ordinary dependency. A test-only dependency was not added in between, because
+it would be an edge that the declared list (`DEPS`, the pkg-config file, the
+suite's manifest) does not show and `check-edges`, which reads the library's
+own sources and binary, does not see.
 
 `make check-edges` enforces the declared list: an `#include` of another
 Ghoti.io library, or a `NEEDED` entry for one, that is not declared fails the
@@ -152,22 +161,23 @@ build.
   `ghsrv_timeouts_validate` (*Limits and timeouts* below).
 - The engine interface, `engine.h`: `GHSRV_Engine` with its role
   (`GHSRV_Role`) and protocol (`GHSRV_EngineKind`), bytes in and out, the time
-  and one deadline, the application's calls, the events and what they carry,
-  and every check the protocols share (*The engines* below). No protocol is
-  built yet.
+  and one deadline, the close state, the application's calls, the events and
+  what they carry, and every check the protocols share (*The engines* below).
+  The HTTP/1.1 server is built behind it (*The HTTP/1.1 server engine*).
 - The shared message layer, internal to the library: `Expect`, the content
   rule, the fields the library owns, `Date`, the content-length count, and the
   HTTP/1.1 server's refusal and timeout outcomes (*The shared message layer*
   below).
-- `GHSRV_Request` with `ghsrv_request_retain` and `ghsrv_request_release`, and
-  the ownership model they belong to (*The request object* below). No request
-  is created yet.
+- `GHSRV_Request` with its reference count, its head, and the calls that read
+  its content and answer it from any thread (*The request object* below); and,
+  internal to the library, the connection layer that makes requests from an
+  engine's events and carries the calls into it.
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
-- Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
-  that drives the result strings, both settings at every value, NULL settings,
-  and engine creation in every role and protocol and at every creation time,
-  the edges of the time range included, until the first function that reads a
-  peer's bytes brings a harness for its format; and the gates `make test`
+- Unit tests of all of the above; two fuzz harnesses, `fuzz_core.cpp`, which
+  drives the result strings, both settings at every value, NULL settings, and
+  engine creation in every role and protocol and at every creation time, the
+  edges of the time range included, and `fuzz_h1_engine.cpp`, which drives the
+  HTTP/1.1 engine (*The HTTP/1.1 server engine*); and the gates `make test`
   runs. The harness decodes every multi-byte field from fixed-width
   little-endian bytes, so a seed means the same input on a 32-bit or
   big-endian host as on the one that wrote it. `make fuzz-replay`, one of
@@ -310,6 +320,9 @@ in 64 bits, where 32-bit fields cannot overflow.
 | `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler; a hard cap, because the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE` no larger than it, so a peer within flow control cannot pass it | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes. Any size is a valid window (RFC 9113 section 6.9.2), so the only floor is that no cap is zero |
 | `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer | four TLS records of the largest size (16 KiB of plaintext each) |
 | `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards (RFC 9112 section 9.6) | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read |
+| `h1_max_unread_body_bytes` | 64 KiB | HTTP/1.1 request content reported to the application and not yet taken; past it the engine stops reading until some is taken, and its body timers wait | the HTTP/1.1 counterpart of `h2_max_stream_buffered_bytes`, which flow control can lower and HTTP/1.1 cannot, so it is a quarter of that: four 16 KiB reads, enough to keep a reader that keeps up from waiting on the socket |
+| `h1_max_drain_bytes` | 64 KiB | request content left unread when its response ends, which the engine reads and discards to keep the connection (RFC 9112 section 9.3); more than this, or chunked content of unknown length, and the connection closes after the response instead | equal to the staged close's discard bound, the other place the server reads to throw away; past it a new connection costs less than reading |
+| `output_max_bytes` | 64 KiB | response bytes waiting for the peer; content past it is taken only as the peer reads | four 16 KiB writes in flight keep a fast peer's link busy, and a slow peer holds no more than this per connection. Heads the engine writes itself go in 256 bytes it keeps for them, so a refusal is always answered |
 | `revocation_max_bytes_in_flight` | 32 MiB | revocation answers being fetched at once, server-wide, counted against the memory budget | four CRLs at the per-CRL cap at once, one sixteenth of the default budget |
 | `revocation_max_crl_bytes` | 8 MiB | one CRL | room for about two hundred thousand revoked certificates at some forty bytes an entry |
 | `revocation_max_fetches_per_loop` | 64 | revocation fetches in progress on one event loop; a further one waits for a slot within its own deadline | bounds the sockets and memory the fetcher holds per loop |
@@ -429,12 +442,145 @@ so each engine owes role plants of its own when it is built: HTTP/1.1,
 HTTP/2, and the WebSocket and client paths that use them.
 
 **What is built.** Every call is declared, with its arguments, its checks and
-its results. The protocols behind them are not built yet: `ghsrv_engine_create`
-succeeds for either protocol and role and reports them, an engine has no
+its results, and the HTTP/1.1 server fills in the first table of entry points.
+HTTP/2, and HTTP/1.1 as a client, are not built yet: `ghsrv_engine_create`
+succeeds for them and reports the protocol and role, such an engine has no
 output, no deadline and no wish to read, and every call that would run a
 protocol checks its arguments, role and time, keeps the time, and returns
-`GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. Each protocol, when it is
-built, fills in one table of entry points behind the shared checks.
+`GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. The HTTP/1.1 client is
+built with the revocation fetcher, its one user here; building it earlier
+would be code with no caller to keep it honest. A role plant checks that the
+HTTP/1.1 client is not quietly given the server's table.
+
+**The close state.** `ghsrv_engine_close_state` says how far the connection is
+through ending, which is what a driver acts on: `OPEN`; `WRITE_DONE` (once
+the output is written, half-close and keep reading and discarding, the staged
+close of RFC 9112 section 9.6); `CLOSED` (close once the output is written);
+`ABORTED` (close now, abortively, discarding output: a response whose end
+would be read as complete if the connection ended in order, or a peer that
+does not read). `ghsrv_engine_set_wall_clock` gives the engine the calendar
+time, which is what `Date` is written from; an engine never told it writes no
+`Date`, as RFC 9110 section 6.6.1 allows a server without a clock.
+`ghsrv_engine_internal_errors` counts the times the engine's own invariant
+failed, which the tests and the fuzz harness require to stay zero.
+`ghsrv_engine_fail` is the call for a handler that failed: 500 and close
+before the head, a cut-off response after it.
+
+### The HTTP/1.1 server engine
+
+The engine (`src/engine/h1.c`) parses with the `http` codec's request parser,
+configured with this library's content cap, and writes responses itself. It
+reads one request at a time: the next request in a pipeline is read only once
+the response before it has ended, so responses go out in order without the
+engine holding more than one exchange (RFC 9112 section 9.3.2; the parallel
+processing that section allows is not done). Choices the RFCs leave open, and
+the reasons:
+
+- **Response heads are written here, not by the codec's writer.** The
+  codec's writer takes NUL-terminated strings and trims values, and a value
+  the shared layer has already checked must go out byte for byte.
+- **The target.** An origin-form target is taken as sent, with `Host` as the
+  authority. An absolute-form target supplies the authority and the
+  path-and-query, and `Host` is ignored (RFC 9112 section 3.2.2); an
+  absolute-form target with user information or no host is 400. CONNECT
+  reports its authority only. More than one `Host` is 400 in every version
+  (section 3.2).
+- **Persistence.** HTTP/1.0 connections close after the response; HTTP/1.0
+  keep-alive is not honored (a MAY). `Connection: close` from the peer closes
+  after its response, and nothing after it is read (section 9.6). A request
+  with both `Content-Length` and `Transfer-Encoding` is refused, 400 and
+  close, by the parser, which takes it as ambiguous (section 6.1 allows the
+  refusal and requires the close). Whether a response closes is decided when its head
+  is written, since the head says so: an unread chunked body, or an unread
+  remainder above `h1_max_drain_bytes`, closes; a smaller remainder is read
+  and discarded after the response, and the connection kept.
+- **Content to the application.** Content is reported as it arrives, up to
+  `h1_max_unread_body_bytes` not yet taken (`ghsrv_engine_consume`); past it
+  the engine stops reading and its body timers wait, since the application,
+  not the peer, is then the slow one. A consume of zero bytes says the
+  content is wanted, which is when `100 (Continue)` is sent.
+- **Transfer codings.** Only `chunked` alone is accepted; any other coding is
+  501 (section 6.1 leaves the choice). Trailers are reported after the
+  content.
+- **Refusals.** The engine answers every refusal itself, with the status
+  from the shared layer, `Date`, `Connection: close` and `Content-Length: 0`,
+  and closes after it; the parser is never restarted on the bytes after a
+  refusal (section 11.2). An HTTP/2 connection preface sent to an HTTP/1.1
+  engine is closed without a response, since the peer cannot read one. Out of
+  memory while reading a head is 503, written from room the engine keeps for
+  its own responses. The end of the stream between requests closes; in the
+  middle of one, 400.
+- **Responses.** `Content-Length` when the application declares it, chunked
+  to HTTP/1.1 otherwise, and close-delimited to HTTP/1.0; 0 for a response
+  ended at its head. A response to HEAD may declare the length of content it
+  does not carry, and content sent for it is accepted and dropped, so a
+  handler that serves GET and HEAD alike works; content for a 204 or 304 is
+  refused. A 1xx to an HTTP/1.0 request is dropped, since that client cannot
+  read one (RFC 9110 section 15.2), and the call succeeds. The application
+  cannot send 100 or 101: the engine sends 100, and 101 comes with
+  WebSocket. A 2xx to CONNECT is refused with `GHSRV_ERR_UNSUPPORTED` until
+  tunnels are built. Content past a declared length is refused and changes
+  nothing; a response ended short of it is cut off. Trailers go out only with
+  chunked content, and are dropped otherwise.
+- **A response cut off** mid-content is never completed: no last chunk, no
+  remaining bytes. A close-delimited response is cut off with an abortive
+  close, because an orderly close would end it as if whole.
+- **Timers.** The head timeout runs from the request's first byte, so a head
+  dripped a byte at a time is bounded however it is paced. The idle timeout
+  runs from the connection's start and from the end of each response, and
+  closes without a response. The body stall and the body rate floor run while
+  content is awaited; the floor is measured over a window after a grace
+  period and restarts when the engine resumes reading after the application
+  catches up. The write stall and the write floor run while output waits. A
+  write-progress timeout, or a drain's deadline, closes abortively and cancels
+  the exchange. The staged close ends after `linger_ms` or
+  `linger_max_discard_bytes`, whichever comes first.
+- **Drain.** `ghsrv_engine_shutdown` closes at once between requests;
+  otherwise the exchange in progress finishes and the connection closes after
+  it, or at the deadline.
+
+**The fuzz harness** (`tests/fuzz/fuzz_h1_engine.cpp`) runs the engine from its
+input: a peer's bytes, time passing, and every application call, in any order,
+under small bounds so that each is reached. After every step it checks the
+engine's promises: exchanges are numbered and answered in request order, a
+response is accepted only for the latest request, no exchange is canceled
+twice, nothing is written once the engine has said it will write nothing more,
+no request is reported after the engine refused one, unread content stays
+within its bound, every result is a known one, and no internal error is
+counted. A broken promise prints `invariant: <what>` and aborts. Each of those
+has a plant, caught by the replay of the committed corpus. An allocation sweep
+in the unit tests refuses each allocation of a whole connection's life in turn
+and requires no internal error and no leak.
+
+| Clause | Requirement | Test |
+| --- | --- | --- |
+| RFC 9110 5.4 | oversized fields: 431 | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
+| RFC 9110 6.4.1, 8.6 | no content and no framing fields in 1xx, 204, 304 | `H1Framing.NoLengthOrCodingOn204`, `H1Framing.NoContentOn304OrInA1xx` |
+| RFC 9110 6.6.1 | `Date` once there is a clock | `H1Framing.DateOnFinalResponsesOnceThereIsAClock` |
+| RFC 9110 7.6.1 | connection options are the library's | `MessageFields.TheFramingAndConnectionFieldsAreTheLibrarys`, `H1Framing.TheFramingFieldsAreTheEngines` |
+| RFC 9110 9.3.2 | HEAD: no content | `H1Framing.NoContentToHead` |
+| RFC 9110 9.3.6 | CONNECT names an authority; a 2xx is a tunnel | `H1Target.ConnectReportsTheAuthorityOnly`, `H1Framing.ATunnelIsNotBuiltYet` |
+| RFC 9110 10.1.1 | `100-continue`; 417 for another expectation | `H1Continue.*`, `Session.TheFirstReadSendsHundred` |
+| RFC 9110 15.2 | no 1xx to HTTP/1.0 | `H1Continue.NoHundredToHttp10`, `H1Framing.InterimResponses` |
+| RFC 9112 2.3 | 505 | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
+| RFC 9112 3 | 414 for the target; 501 for a long method | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
+| RFC 9112 3.2 | 400 for a missing or repeated `Host` | `H1Refusal.EachRefusalHasItsStatusDateAndClose`, `H1Target.TwoHostFieldsAreRefused` |
+| RFC 9112 3.2.2 | absolute form: the target's authority, `Host` ignored | `H1Target.AbsoluteFormTakesTheAuthorityFromTheTarget`, `H1Target.AbsoluteFormWithAnEmptyPath`, `H1Target.UserInformationIsRefused` |
+| RFC 9112 3.3 | the scheme is the connection's | `H1Target.OriginFormTakesHostAndTheConnectionsScheme` |
+| RFC 9112 6.1 | no `Transfer-Encoding` to HTTP/1.0 or in 1xx and 204; 501 for an unknown coding; `Content-Length` with `Transfer-Encoding` refused and closed | `H1Framing.NoTransferEncodingToHttp10`, `H1Framing.NoLengthOrCodingOn204`, `H1Refusal.EachRefusalHasItsStatusDateAndClose`, `H1Persistence.ClosesAfterLengthAndCodingTogether` |
+| RFC 9112 6.3 | a framing error is 400 and close | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
+| RFC 9112 7.1.1 | the chunk line is bounded | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
+| RFC 9112 8 | an incomplete request: 400 at the end of the stream, 408 at the head timeout | `H1Refusal.AnIncompleteRequestAtTheEndIs400`, `H1Timeout.TheHeadTimeoutRunsFromTheFirstByte` |
+| RFC 9112 9.3 | persistence; the unread body read or the connection closed | `H1Persistence.KeepsAnHttp11ConnectionOpen`, `H1Persistence.ClosesAfterAnHttp10Request`, `H1Drain.*` |
+| RFC 9112 9.3.2 | pipelined responses in order | `H1Pipelining.AnswersPipelinedRequestsInOrder`, `Session.PipelinedRequestsAreHandedOverInTurn`, the fuzz invariant |
+| RFC 9112 9.5 | an idle connection closed without a response | `H1Timeout.IdleStagesACloseWithoutAResponse` |
+| RFC 9112 9.6 | `close`: nothing more read; the staged close | `H1Persistence.NoRequestIsReadAfterConnectionClose`, `H1Timeout.TheLingeringCloseEndsAfterTwoSeconds`, `H1Timeout.TheLingeringCloseEndsAfter64KiB` |
+| RFC 9112 9.8 | an incomplete close accepted | `H1Refusal.TheEndBetweenRequestsCloses`, `H1Refusal.AResponseStillGoesToAPeerThatClosedItsSide` |
+| RFC 9112 11.1, 11.2 | the framing is the library's; never resynchronized after an error | `H1Framing.TheFramingFieldsAreTheEngines`, `H1Refusal.RefusedBytesAreNeverParsedAgain` |
+
+The rows that need a connection (TLS's `close_notify`, the certificate's
+authority and 421, the upgrade to WebSocket, the CONNECT tunnel) are built
+with that connection.
 
 **Output parameters** follow the suite's convention: they come last, are named
 `out_*`, and are written only on success.
@@ -509,10 +655,15 @@ stage after this one depends on it:
   long as either the application or the library still needs it, and neither
   has to know when the other is done.
 - **Atomic, and refused at the top.** The count is a cutil atomic, because
-  retain and release are callable from any thread. Retain is a
-  compare-and-swap that refuses with `GHSRV_ERR_LIMIT` when the count already
-  holds `SIZE_MAX`, leaving it unchanged: an add that wrapped to zero would
-  free the request under every holder. Release returns nothing, as a free
+  retain and release are callable from any thread. One word holds the
+  application's references and two flags: the library's own reference, and a
+  notice in flight that the application has let go. Release decides both
+  whether the request is freed and whether the connection must be told, in
+  one compare-and-swap, so no other thread can come between the two. Retain
+  is a compare-and-swap that refuses with `GHSRV_ERR_LIMIT` when the count
+  already holds `SIZE_MAX / 4` (the two flag bits are the library's), leaving
+  it unchanged: an add that wrapped to zero would free the request under
+  every holder. Release returns nothing, as a free
   does; giving back a reference not held is undefined, as a double free is,
   and not detected, because detecting it would need the freed object.
 - **Released without a response.** When the application's last reference is
@@ -522,8 +673,9 @@ stage after this one depends on it:
   a head sent, the mid-body failure rule applies (HTTP/1.1 closes without the
   final chunk or short of the declared length, HTTP/2 resets the stream with
   `INTERNAL_ERROR`), so the peer never takes a cut-short response for a whole
-  one. A handler that wants to answer later retains before it releases.
-  Defined now; built with the first engine that creates requests.
+  one. A handler that wants to answer later retains before it releases. The
+  last release posts a record kept in the request to the connection's loop,
+  so telling the connection cannot fail for lack of memory.
 - **Canceled once, and still valid.** A request is canceled at most once: the
   peer reset it, the connection was lost, a timeout fired, or a drain reached
   its deadline. Every call that acts on the exchange then does nothing and
@@ -541,21 +693,40 @@ stage after this one depends on it:
   abort, read). Called away from the connection's event loop, such a call is
   posted to it and returns `GHSRV_OK` once queued, whatever its outcome will
   be; the outcome, `GHSRV_ERR_CANCELLED` included, arrives as a completion on
-  the caller's choice of loop or through the fiber scheduler. Data passed in is
+  the caller's choice of loop (`GHSRV_Completion`). Data passed in is
   copied or handed over with a release function. A server whose handlers run on
   their own scheduler, as an application framework's do, needs that as core
-  interface rather than a layer above it.
+  interface rather than a layer above it. A handler in a cutil fiber needs no
+  separate path: fibers run on a loop, so it names its own loop for the
+  completion and resumes itself from the callback. The record a call travels
+  in is allocated on the caller's thread, so a call from another thread that
+  cannot get memory says so at once (`GHSRV_ERR_OOM`) rather than through a
+  completion that could not be sent.
+- **Order and bounds.** Calls from one thread take effect in the order made.
+  Content waits in the request's queue until the engine takes it, within
+  `output_max_bytes`; a write's completion reports when all of it has been
+  taken, which is when the next write should be made, so content held for a
+  slow peer stays bounded by the writer's own pacing. A read delivers what
+  has arrived, as a view into the request's buffer valid until the next
+  read; the next read gives that view back, which is when the engine is told
+  the content was taken and may read more. The first read is what sends
+  `100 (Continue)`.
 - **Memory, and the server's destruction.** A request's memory is charged to
   the server's budget until it is freed, so a parked handler holding requests
   keeps them counted. Destroying the server is refused while any request
   reference or hand-off is outstanding, and the refusal reports how many;
   stopping the server is never refused.
 
-What exists now is the object and its reference count (tested from many
-threads at once, and at the top of the count). No call creates a request yet:
-the connection code will, and the tests do through an internal constructor.
-The calls that act on a request, and the server whose destruction the
-references hold, are declared when they are built.
+What exists now is the object, its reference count (tested from many threads
+at once, and at the top of the count), its head and every call that acts on
+it, over the HTTP/1.1 engine. The connection layer that makes requests
+(`src/session/`) is internal: it takes a connection's bytes and time, runs
+the engine, hands each request to a handler, and carries the calls into the
+engine. It is exported when the listeners are built, and the server whose
+destruction the references hold, with the memory budget a request is charged
+to, is built with them. Its tests drive it with bytes and a real event loop,
+calls made from another thread included, and refuse each allocation of a
+request's life in turn to require that nothing leaks.
 
 ## Plants
 
@@ -574,6 +745,31 @@ plant breaks:
   `Content-Length` let through.
 - **Refusal statuses**: 414, 501 (method), 431, 413, 505, the chunk-line 400,
   the trailer section's 431, and out-of-memory's 503, each mapped wrong.
+- **The engines' roles**: the HTTP/1.1 client given the server's table.
+- **The HTTP/1.1 engine**: a pipelined request read before the one ahead is
+  answered; content written to HEAD; chunked to HTTP/1.0; an HTTP/1.0
+  connection kept; a request read after `Connection: close`; the parser
+  resynchronized after an error; an unread body kept without being read; the
+  drain bound ignored; a last chunk written after a mid-body failure; a short
+  declared body completed; a close-delimited response ended in order; a
+  length on a 204; the output bound and the unread bound ignored; `Date`
+  missing from the engine's own 4xx; 414 and 501 (coding) mapped wrong; out of
+  memory not answered 503; the HTTP/2 preface answered; a handler run for a
+  request answered 417; no 100 when the content is wanted; the authority
+  taken from `Host` for an absolute target; the head timeout run per byte;
+  the body stall and the body floor missing; the write window measured from
+  the last call; the write stall missing; the idle timeout never closing; the
+  staged close past 2 s and past 64 KiB; the drain deadline missing; and a
+  failure path at creation that leaks the parser.
+- **The fuzz harness's invariants**: a cancel reported twice; a write after
+  the engine said it would write nothing more; a handler run for a refused
+  request; unread content past its bound; responses out of order.
+- **The request object and the connection layer**: a call from another
+  thread run on the caller's thread; the request freed while the handler
+  holds it; a completion run inside the call; a request released without a
+  response left unanswered; the first read not asking for the content; content
+  taken from the engine on arrival rather than when read; handed-over content
+  never released; a failure path that leaks the request.
 
 ## Conventions the code will follow
 

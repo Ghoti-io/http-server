@@ -416,6 +416,24 @@ TEST(H1Persistence, ClosesAfterAnHttp10Request) {
   EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
 }
 
+// RFC 9112 section 6.1: a request with both Content-Length and
+// Transfer-Encoding may be an attempt at smuggling. The server may reject it,
+// and must close after it either way; it is rejected, 400, and closed, and
+// no handler sees it.
+TEST(H1Persistence, ClosesAfterLengthAndCodingTogether) {
+  Conn c;
+  auto evs = c.Feed(
+      "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+  for (const Event & ev : evs) {
+    EXPECT_NE(ev.type, GHSRV_ENGINE_EVENT_HEAD);
+  }
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 400 Bad Request");
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
+}
+
 // RFC 9112 section 9.6: after `close`, no further request is processed.
 TEST(H1Persistence, NoRequestIsReadAfterConnectionClose) {
   Conn c;
@@ -584,11 +602,12 @@ std::string ManyFields(size_t n) {
   return s + "\r\n";
 }
 
-// RFC 9112 sections 2.3, 3, 6.1, 6.3 and 7.1.1; RFC 9110 sections 5.4 and
-// 15.5.14.
+// RFC 9112 sections 2.3, 3, 3.2, 6.1, 6.3 and 7.1.1; RFC 9110 sections 5.4
+// and 15.5.14.
 TEST(H1Refusal, EachRefusalHasItsStatusDateAndClose) {
   const std::vector<Refusal> cases = {
       {"malformed", "GET / HTTP/1.1\r\nHost a\r\n\r\n", "HTTP/1.1 400 Bad Request"},
+      {"no host", "GET / HTTP/1.1\r\n\r\n", "HTTP/1.1 400 Bad Request"},
       {"version", "GET / HTTP/1.2\r\nHost: a\r\n\r\n",
           "HTTP/1.1 505 HTTP Version Not Supported"},
       {"transfer coding",

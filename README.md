@@ -13,12 +13,15 @@ suite](https://github.com/Ghoti-io/suite).
 
 ## Status
 
-**Interfaces only.** Nothing under *Scope* serves a request yet. The library
-builds, installs and reports its version; it carries its result vocabulary,
-allocator, limits and timeouts with their defaults, the protocol engines'
-interface (no protocol is built behind it yet) and the request object's
-ownership model, and its gates and test harnesses are in place for the code to
-come. No interface is stable until the suite's first release.
+**The HTTP/1.1 engine and the request object, with no listener yet.** The
+HTTP/1.1 server engine is built: it reads requests and writes responses by RFC
+9112 and RFC 9110, with its timeouts, its limits, pipelining in order, the
+staged close and a drain. The request object carries a request's head and
+content to an application and its response back, from the connection's thread
+or any other. Nothing listens on a port yet, so nothing under *Scope* serves a
+request over a network: the engine is driven with bytes, and the connection
+layer between it and the request object is internal until the listeners are
+built. No interface is stable until the suite's first release.
 
 ## Scope
 
@@ -75,7 +78,8 @@ pool, no TLS) until `http-client` exists; it then takes the fetcher from there.
 
 ## Dependencies
 
-It depends on `cutil` today, for the allocator. A library is declared as a
+It depends on `cutil`, for the allocator, the atomics and the event loop, and
+on `http`, whose HTTP/1.1 parser reads requests. A library is declared as a
 dependency only once code here calls into it, so each of these is added by the
 commit that first does:
 
@@ -83,7 +87,6 @@ commit that first does:
   certificate's names and finding its OCSP responder.
 - `tls`, for TLS configuration, client certificates and early data.
 - `net`, for listening, connections, deadlines and the memory budget.
-- `http`, for the HTTP/1.1, HTTP/2 and WebSocket codecs.
 
 pkg-config is the only way the library finds another; a dependency it cannot
 find is a hard error naming the fix.
@@ -121,16 +124,25 @@ int main(void) {
   for a response belong to the client runtime built on this library.
 - `engine.h`: the protocol engines' interface, sans-I/O (bytes in, bytes out,
   the time told with every call that can start a wait and never allowed to go
-  back, one deadline per connection) and made with an explicit role, server or
+  back, one deadline per connection, a close state that says when to
+  half-close, close or reset) and made with an explicit role, server or
   client. Events carry the head, the content or the trailer fields they
-  report. Every call checks its arguments, role and time; the HTTP/1.1 and
-  HTTP/2 protocols behind them are not built yet, and every call that would
-  run one returns `GHSRV_ERR_UNSUPPORTED`.
+  report. The HTTP/1.1 server is built behind it; HTTP/2, and HTTP/1.1 as a
+  client, are not yet, and every call that would run one returns
+  `GHSRV_ERR_UNSUPPORTED`.
 - `request.h`: `GHSRV_Request`, reference counted from any thread
   (`ghsrv_request_retain`, `ghsrv_request_release`) and valid until its last
-  reference is released. Once it is canceled, every call that acts on it
-  reports `GHSRV_ERR_CANCELLED`; retain and release are exempt and work the
-  same. No request is created yet.
+  reference is released, with its head (`ghsrv_request_head`,
+  `ghsrv_request_version`, `ghsrv_request_trailers`) and the calls that answer
+  it: `ghsrv_request_respond`, `ghsrv_request_write` (copied),
+  `ghsrv_request_write_handover` (not copied), `ghsrv_request_finish`,
+  `ghsrv_request_abort` and `ghsrv_request_read`. Each may be called from any
+  thread: on the connection's it runs at once, and from any other it is
+  carried to the connection's event loop, its outcome reported by a
+  completion on the loop the caller names. Once a request is canceled, every
+  call that acts on it reports `GHSRV_ERR_CANCELLED`; retain and release are
+  exempt and work the same. A request released with no response is answered
+  500, or cut off if its response had begun.
 - `http-server.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in
@@ -154,9 +166,10 @@ the version namespace (`check-symbols`), strict-aliasing warnings are armed
 library includes and links nothing but its declared dependencies
 (`check-edges`), the examples build, and the ASan+UBSan test programs build
 (`check-sanitizer-build`). `make test-asan` and `make test-valgrind` run the
-tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harness
-(it needs clang); `make test` replays its committed corpus through the
-harness, built with the ordinary compiler (`fuzz-replay`). `make help` lists every target.
+tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harnesses
+(it needs clang); `make test` replays each harness's committed corpus through
+it, built with the ordinary compiler (`fuzz-replay`), and plants a list of
+defects one at a time, requiring that a test catches each (`check-defects`). `make help` lists every target.
 
 `tools/specs/fetch.sh` downloads the specifications the design cites into
 `.specs/` and checks each against the SHA-256 pinned for it.
