@@ -299,11 +299,16 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   }
   (void)GCU_MUTEX_LOCK(server->lock);
   int first = !server->stopping;
+  uint64_t now = gnio_clock_monotonic_ms(gnio_clock_system());
+  // Every time a deadline is formed from stays within GHSRV_TIME_MAX, the
+  // engine's bound on a time: a drain long enough to pass it (UINT64_MAX
+  // included) is a drain that ends at GHSRV_TIME_MAX, which in practice
+  // never comes, and never GHSRV_DEADLINE_NONE, which the engine refuses
+  // as "no deadline", so that the drain would not start at all.
+  uint64_t room = now < GHSRV_TIME_MAX ? GHSRV_TIME_MAX - now : 0;
   if (first) {
-    uint64_t now = gnio_clock_monotonic_ms(gnio_clock_system());
     server->stopping = 1;
-    server->drain_deadline =
-        drain_ms > UINT64_MAX - now ? UINT64_MAX : now + drain_ms;
+    server->drain_deadline = now + (drain_ms < room ? drain_ms : room);
   }
   (void)GCU_MUTEX_UNLOCK(server->lock);
   if (!first) {
@@ -311,10 +316,15 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
     return GHSRV_OK;
   }
   // The sessions cancel at the drain deadline and close; `net` ends what is
-  // still open (a lingering close, say) only after the linger has run.
+  // still open (a lingering close, say) only after the linger has run. Kept
+  // within the same bound, so that `net` adding it to its clock cannot
+  // overflow either.
   uint64_t linger = server->timeouts.linger_ms;
   uint64_t net_ms = drain_ms > UINT64_MAX - linger ? UINT64_MAX
                                                    : drain_ms + linger;
+  if (net_ms > room) {
+    net_ms = room;
+  }
   return from_net(gnio_server_stop(server->net, net_ms));
 }
 

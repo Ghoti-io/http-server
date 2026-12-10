@@ -1286,10 +1286,8 @@ plant drain-serves-new-head src/driver/driver.c testServer_stop \
 # A second stop moving the drain deadline.
 plant second-stop-extends src/server/server.c testServer_stop \
   'ServerStop.SecondStopKeepsTheEarlierDeadline' \
-  '  int first = !server->stopping;
-  if (first) {' \
-  '  int first = !server->stopping;
-  if (1) {'
+  '  if (first) {' \
+  '  if (1) {'
 
 # The allocation-failure path that leaks: a driver whose session could not
 # be made never freed when its connection ends.
@@ -1324,6 +1322,14 @@ plant session-wakes-inside-its-own-frames src/session/session.c testDriver \
   GHSRV_Result result = perform(s, c);' \
   '  GHSRV_Result result = perform(s, c);
   enter(s);'
+
+# The drain deadline saturated to UINT64_MAX, which the engine refuses as
+# no deadline: a stop with an endless drain drains nothing.
+plant drain-deadline-unclamped src/server/server.c testServer_stop \
+  'ServerStop.AnEndlessDrainStillDrains @ endless-drain-idle-closed' \
+  '    server->drain_deadline = now + (drain_ms < room ? drain_ms : room);' \
+  '    server->drain_deadline =
+        drain_ms > UINT64_MAX - now ? UINT64_MAX : now + drain_ms;'
 
 # ---- Budget pressure ----------------------------------------------------------
 

@@ -231,6 +231,49 @@ TEST(ServerStop, SecondStopKeepsTheEarlierDeadline) {
   ghsrv_request_release(parked);
 }
 
+// A drain whose end cannot be told apart from never (UINT64_MAX, a moment
+// below it, GHSRV_TIME_MAX) still drains: the idle connection is closed at
+// once, the exchange under way is answered with `Connection: close` and its
+// connection then closes, and nothing is counted as this library's error.
+// Before the deadline was kept within GHSRV_TIME_MAX, the first two became
+// "no deadline", which the engine refuses, so no connection drained at all.
+TEST(ServerStop, AnEndlessDrainStillDrains) {
+  for (uint64_t drain :
+      {UINT64_MAX, UINT64_MAX - 1, static_cast<uint64_t>(GHSRV_TIME_MAX)}) {
+    SCOPED_TRACE("drain_ms " + std::to_string(drain));
+    loopback::Server srv;
+    srv.Start();
+    Client busy;
+    ASSERT_TRUE(busy.Connect(srv.port));
+    ASSERT_TRUE(busy.Send(kGet));
+    GHSRV_Request * r = srv.inbox.Take();
+    ASSERT_NE(r, nullptr);
+    Client idle;
+    ASSERT_TRUE(idle.Connect(srv.port));
+    for (int i = 0; i < 1000 && srv.Stats().connections < 2; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(srv.Stats().connections, 2u);
+    ASSERT_EQ(ghsrv_server_stop(srv.server, drain), GHSRV_OK);
+    const bool idle_ended = idle.ReadToEnd(5000);
+    EXPECT_TRUE(idle_ended && idle.closed && idle.got.empty())
+        << "[check: endless-drain-idle-closed] the idle connection was not "
+           "closed by the stop: "
+        << idle.got;
+    Answer(r, "done");
+    ghsrv_request_release(r);
+    ASSERT_TRUE(busy.ReadToEnd(5000)) << "the busy connection stayed open";
+    EXPECT_EQ(loopback::CompleteResponses(busy.got), 1u);
+    EXPECT_NE(busy.got.find("\r\nConnection: close\r\n"), std::string::npos)
+        << "[check: endless-drain-busy-close] the exchange under way was not "
+           "told the connection closes: "
+        << busy.got;
+    EXPECT_EQ(srv.Stats().internal_errors, 0u)
+        << "[check: endless-drain-no-internal-error]";
+    srv.StopAndJoin();
+  }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

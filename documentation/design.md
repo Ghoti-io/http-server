@@ -978,6 +978,18 @@ itself.
   backstop is counted in `stopped_at_deadline`, which the tests require to
   stay at zero.
 
+Both are kept within `GHSRV_TIME_MAX`, the engine's bound on a time: a
+`drain_ms` so long that now plus it would pass that bound (`UINT64_MAX`
+among them) drains until `GHSRV_TIME_MAX`, which in practice never comes,
+and `net` is given no more than the same distance, so that its own clock
+arithmetic cannot overflow. Saturating instead to `UINT64_MAX` gave the
+engine `GHSRV_DEADLINE_NONE`, which it refuses as no deadline at all, so
+idle connections stayed open and new requests were served without
+`Connection: close` (`ServerStop.AnEndlessDrainStillDrains`). With the bound,
+no value of `drain_ms` makes a session's shutdown fail; a failure there would
+be this library's own, and is counted in `internal_errors`, which counts
+nothing a caller can cause.
+
 The stop reaches each connection on the connection's loop, after the call
 returns; a head completed before then is an exchange like any other.
 
