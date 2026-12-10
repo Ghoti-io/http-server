@@ -30,8 +30,9 @@
  * a response and a client reading one: the role says which side of it the
  * caller is on.
  *
- * Every entry point is declared here with what it decides; none is built yet.
- * Each returns ::GHSRV_ERR_UNSUPPORTED and writes none of its outputs until
+ * Every entry point is declared here with what it decides. The content-length
+ * count is built, and the date checks the range of its input; every other
+ * entry returns ::GHSRV_ERR_UNSUPPORTED and writes none of its outputs until
  * the engine that first needs it is built.
  *
  * References: RFC 9110 sections 5.6.7 (dates), 6.4.1 and 6.6.1 (content and
@@ -67,22 +68,42 @@ typedef struct GHSRV_MessageInfo {
   size_t field_count;      ///< How many.
 } GHSRV_MessageInfo;
 
+/** @brief Where an exchange is when its `Expect` field is asked about. */
+typedef enum GHSRV_ExpectPoint {
+  /** The request head has just been read (server) or written (client). */
+  GHSRV_EXPECT_AT_HEAD = 1,
+  /**
+   * Server: the handler first asks for the content, or returns without a
+   * final response. Client: the content is ready to send.
+   */
+  GHSRV_EXPECT_AT_CONTENT_WANTED,
+  /** Server: a final response is about to be sent. */
+  GHSRV_EXPECT_AT_FINAL_RESPONSE
+} GHSRV_ExpectPoint;
+
 /** @brief What an `Expect` field asks of the receiver (RFC 9110, 10.1.1). */
 typedef enum GHSRV_ExpectAction {
   /**
-   * Nothing: no expectation, or one that is ignored (any `Expect` in an
-   * HTTP/1.0 request).
+   * Nothing at this point: no expectation, one that is ignored (any `Expect`
+   * in an HTTP/1.0 request), or a 100 already sent.
    */
   GHSRV_EXPECT_NONE = 1,
   /**
-   * `100-continue`. A server sends 100 when the handler first asks for the
-   * content or returns without a final response, and closes after a final
-   * response sent without one; a client waits for the 100 (or a final
-   * response) before sending content.
+   * `100-continue`, now due. A server sends 100. A client waits for the 100,
+   * or a final response, before sending content.
    */
   GHSRV_EXPECT_CONTINUE,
   /** An expectation that cannot be met: answered 417. */
-  GHSRV_EXPECT_FAILED
+  GHSRV_EXPECT_FAILED,
+  /**
+   * HTTP/1.1, server: a final response is sent to a request that expected
+   * 100-continue and got no 100. The client may be withholding the content
+   * or may send it, so the connection's next bytes cannot be known: close it
+   * after the response rather than read on. (HTTP/2 needs no such rule: the
+   * stream is reset after the response if its content is incomplete, RFC
+   * 9113 section 8.1.)
+   */
+  GHSRV_EXPECT_CLOSE_AFTER
 } GHSRV_ExpectAction;
 
 /** @brief Whether a response carries content, and how it ends. */
@@ -95,7 +116,8 @@ typedef enum GHSRV_ContentRule {
   GHSRV_CONTENT_NONE = 1,
   /**
    * A 2xx to CONNECT: the connection (HTTP/1.1) or the stream (HTTP/2)
-   * becomes a tunnel, with no `Transfer-Encoding`.
+   * becomes a tunnel. The response carries neither `Transfer-Encoding` nor
+   * `Content-Length` (RFC 9110 section 9.3.6).
    */
   GHSRV_CONTENT_TUNNEL,
   /** Content framed by the library: a length, chunks, or DATA frames. */
@@ -109,12 +131,15 @@ typedef enum GHSRV_ContentRule {
  * @brief The content sent so far against the length the head declared.
  *
  * A mismatch aborts the exchange so the peer sees an incomplete message, never
- * a complete wrong one.
+ * a complete wrong one. The content rule decides what the declared length
+ * means: for ::GHSRV_CONTENT_NONE (a response to HEAD, a 304) it is the length
+ * of content that is not sent, so no content may follow whatever it says.
  */
 typedef struct GHSRV_SentLength {
-  int declared;     ///< Non-zero when the head declared a length.
-  uint64_t length;  ///< The declared length.
-  uint64_t sent;    ///< Bytes of content sent so far.
+  GHSRV_ContentRule rule; ///< Whether content follows the head.
+  int declared;           ///< Non-zero when the head declared a length.
+  uint64_t length;        ///< The declared length.
+  uint64_t sent;          ///< Bytes of content sent so far.
 } GHSRV_SentLength;
 
 /** @brief Why a request was refused before its handler finished it. */
@@ -129,7 +154,21 @@ typedef enum GHSRV_RefusalCause {
   GHSRV_REFUSE_CHUNK_LINE,      ///< A chunk-size line or extension over its cap (400).
   GHSRV_REFUSE_TRAILERS,        ///< The trailer section over its cap (431).
   GHSRV_REFUSE_OUT_OF_MEMORY,   ///< An allocation failed (503).
-  GHSRV_REFUSE_INTERNAL         ///< This library's own fault (500).
+  GHSRV_REFUSE_INTERNAL,        ///< This library's own fault (500).
+  /**
+   * Starting the request would take the server over its memory budget.
+   * HTTP/1.1: 503 and close; HTTP/2: `RST_STREAM REFUSED_STREAM`. Arises only
+   * before dispatch; a client engine's request that would start an exchange
+   * returns ::GHSRV_ERR_REFUSED.
+   */
+  GHSRV_REFUSE_OVER_BUDGET,
+  /**
+   * The server is draining and starts no new request. HTTP/1.1: 503 and
+   * close; HTTP/2: `RST_STREAM REFUSED_STREAM` for a stream above the last one
+   * the GOAWAY admitted. Arises only before dispatch; a client engine's
+   * request returns ::GHSRV_ERR_REFUSED.
+   */
+  GHSRV_REFUSE_DRAINING
 } GHSRV_RefusalCause;
 
 /** @brief Each timeout of ::GHSRV_Timeouts, as the thing that fired. */
@@ -178,22 +217,39 @@ typedef struct GHSRV_Outcome {
 /** @brief Where an exchange is, for the rules whose outcome depends on it. */
 typedef struct GHSRV_ExchangeState {
   int head_byte_seen;      ///< Any byte of a request head has arrived.
+  /**
+   * The request was handed to its handler. HTTP/2 refuses a stream with
+   * `REFUSED_STREAM` only before this (RFC 9113 section 8.7: the code says
+   * no processing happened, so the client may retry).
+   */
+  int dispatched;
+  /** A 100 (Continue) was sent for the request's `Expect: 100-continue`. */
+  int continue_sent;
   int response_started;    ///< The response head has been sent.
   int any_stream_progress; ///< HTTP/2: some stream of the connection made progress.
-  int urls_left;           ///< Revocation: URLs not yet tried.
+  unsigned urls_left;      ///< Revocation: URLs not yet tried.
 } GHSRV_ExchangeState;
 
 /**
- * @brief What a request's `Expect` field asks (RFC 9110, section 10.1.1).
+ * @brief What a request's `Expect` field asks at a point of the exchange (RFC
+ *        9110, section 10.1.1).
+ *
+ * Asked at each point in turn: at the head (417 for an expectation that
+ * cannot be met), when the content is wanted (100 if none was sent), and
+ * before a final response (::GHSRV_EXPECT_CLOSE_AFTER when 100-continue was
+ * expected and no 100 sent, HTTP/1.1 only).
  *
  * @param role Which side of the request the caller is: the server receiving
  *        it or the client sending it.
  * @param request The request.
- * @param[out] action What to do.
+ * @param at Where the exchange is.
+ * @param state The exchange; GHSRV_ExchangeState::continue_sent is read.
+ * @param[out] out_action What to do.
  * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
  */
 GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
-    const GHSRV_MessageInfo * request, GHSRV_ExpectAction * action);
+    const GHSRV_MessageInfo * request, GHSRV_ExpectPoint at,
+    const GHSRV_ExchangeState * state, GHSRV_ExpectAction * out_action);
 
 /**
  * @brief Whether a response carries content (RFC 9110, sections 6.4.1 and
@@ -202,11 +258,11 @@ GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
  * @param role Which side of the response the caller is: the server sending it
  *        or the client reading it.
  * @param response The response, with the method it answers.
- * @param[out] rule The rule.
+ * @param[out] out_rule The rule.
  * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
  */
 GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
-    const GHSRV_MessageInfo * response, GHSRV_ContentRule * rule);
+    const GHSRV_MessageInfo * response, GHSRV_ContentRule * out_rule);
 
 /**
  * @brief Check that the fields an application gave leave the framing to the
@@ -222,35 +278,51 @@ GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
 GHSRV_Result ghsrv_message_check_fields(
     GHSRV_Role role, const GHSRV_MessageInfo * message);
 
+/** The first second an IMF-fixdate can write: 0001-01-01T00:00:00Z. */
+#define GHSRV_DATE_MIN INT64_C(-62135596800)
+/** The last second an IMF-fixdate can write: 9999-12-31T23:59:59Z. */
+#define GHSRV_DATE_MAX INT64_C(253402300799)
+
 /**
  * @brief Write the `Date` field's value for a time, as an IMF-fixdate (RFC
  *        9110, sections 5.6.7 and 6.6.1).
  *
+ * The format's year is four digits, so a time outside years 1 to 9999 has no
+ * IMF-fixdate and is refused.
+ *
  * @param unix_seconds The time, in seconds since 1970-01-01T00:00:00Z.
- * @param[out] out ::GHSRV_DATE_LENGTH characters and a NUL.
- * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @param[out] out_date ::GHSRV_DATE_LENGTH characters and a NUL.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL @p out_date or a time
+ *         outside ::GHSRV_DATE_MIN to ::GHSRV_DATE_MAX;
+ *         ::GHSRV_ERR_UNSUPPORTED while not built.
  */
 GHSRV_Result ghsrv_message_date(
-    int64_t unix_seconds, char out[GHSRV_DATE_LENGTH + 1]);
+    int64_t unix_seconds, char out_date[GHSRV_DATE_LENGTH + 1]);
 
 /**
  * @brief Start counting the content of a message against its declared length.
  *
- * @param[out] check The count.
+ * @param[out] out_check The count.
+ * @param rule Whether content follows the head, from
+ *        ::ghsrv_message_content_rule (or ::GHSRV_CONTENT_FRAMED for a
+ *        request).
  * @param declared Non-zero when the head declared a length.
  * @param length The declared length.
- * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL @p out_check, a rule
+ *         outside the enum, or a length declared for a tunnel (RFC 9110
+ *         section 9.3.6).
  */
-GHSRV_Result ghsrv_message_length_start(
-    GHSRV_SentLength * check, int declared, uint64_t length);
+GHSRV_Result ghsrv_message_length_start(GHSRV_SentLength * out_check,
+    GHSRV_ContentRule rule, int declared, uint64_t length);
 
 /**
  * @brief Count content about to be sent.
  *
  * @param check The count.
  * @param n The bytes about to be sent.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID when they would pass the declared
- *         length; ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, for any content after a
+ *         head that has none (::GHSRV_CONTENT_NONE), or for bytes that would
+ *         pass the declared length; the count is then unchanged.
  */
 GHSRV_Result ghsrv_message_length_add(GHSRV_SentLength * check, size_t n);
 
@@ -258,8 +330,9 @@ GHSRV_Result ghsrv_message_length_add(GHSRV_SentLength * check, size_t n);
  * @brief Check the content at its end against the declared length.
  *
  * @param check The count.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID when less than the declared length
- *         was sent; ::GHSRV_ERR_UNSUPPORTED while not built.
+ * @return ::GHSRV_OK, always for a head with no content whatever length it
+ *         declared; ::GHSRV_ERR_INVALID for NULL, or when less than the
+ *         declared length of framed content was sent.
  */
 GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
 
@@ -271,13 +344,14 @@ GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
  * @param kind The version's engine.
  * @param cause Why.
  * @param state Where the exchange is (a response already started means no
- *        status can be sent).
- * @param[out] outcome What to do.
+ *        status can be sent; a dispatched HTTP/2 stream is never refused
+ *        with `REFUSED_STREAM`).
+ * @param[out] out_outcome What to do.
  * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
  */
 GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
     GHSRV_EngineKind kind, GHSRV_RefusalCause cause,
-    const GHSRV_ExchangeState * state, GHSRV_Outcome * outcome);
+    const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome);
 
 /**
  * @brief What happens when a timeout fires.
@@ -286,12 +360,12 @@ GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
  * @param kind The version's engine.
  * @param which The timeout.
  * @param state Where the exchange is.
- * @param[out] outcome What to do.
+ * @param[out] out_outcome What to do.
  * @return ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED while not built.
  */
 GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
     GHSRV_EngineKind kind, GHSRV_TimeoutKind which,
-    const GHSRV_ExchangeState * state, GHSRV_Outcome * outcome);
+    const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome);
 
 #ifdef __cplusplus
 }

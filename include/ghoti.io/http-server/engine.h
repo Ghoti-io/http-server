@@ -446,8 +446,9 @@ GHSRV_API GHSRV_Result ghsrv_engine_respond(GHSRV_Engine * engine,
  *         included), a field array that is NULL with a non-zero count, a
  *         field with a NULL or empty name or a NULL value with a non-zero
  *         length, or a @p now_ms earlier than the time last told or above
- *         ::GHSRV_TIME_MAX; ::GHSRV_ERR_UNSUPPORTED while the protocol is not
- *         built.
+ *         ::GHSRV_TIME_MAX; ::GHSRV_ERR_REFUSED once the engine is shutting
+ *         down, or when the peer admits no more exchanges;
+ *         ::GHSRV_ERR_UNSUPPORTED while the protocol is not built.
  */
 GHSRV_API GHSRV_Result ghsrv_engine_request(GHSRV_Engine * engine,
     uint64_t now_ms, const GHSRV_RequestHead * head, int end,

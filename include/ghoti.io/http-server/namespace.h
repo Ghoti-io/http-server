@@ -93,6 +93,7 @@
 #define GHSRV_EngineOps GHOTIIO_HTTP_SERVER(GHSRV_EngineOps)
 #define GHSRV_ExchangeState GHOTIIO_HTTP_SERVER(GHSRV_ExchangeState)
 #define GHSRV_ExpectAction GHOTIIO_HTTP_SERVER(GHSRV_ExpectAction)
+#define GHSRV_ExpectPoint GHOTIIO_HTTP_SERVER(GHSRV_ExpectPoint)
 #define GHSRV_MessageInfo GHOTIIO_HTTP_SERVER(GHSRV_MessageInfo)
 #define GHSRV_Outcome GHOTIIO_HTTP_SERVER(GHSRV_Outcome)
 #define GHSRV_OutcomeAction GHOTIIO_HTTP_SERVER(GHSRV_OutcomeAction)
