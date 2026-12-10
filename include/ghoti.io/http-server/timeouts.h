@@ -59,13 +59,26 @@ extern "C" {
  * Every field has the same type, so the struct has no padding and a test can
  * see a field that ::ghsrv_timeouts_default leaves unset.
  *
+ * A rate floor's window times its rate is at least one byte, which
+ * ::ghsrv_timeouts_validate checks: a floor of less than a byte per window
+ * could never fire.
+ *
  * The TLS handshake timeout is not here: it is the connection layer's. The
- * drain deadline is not either: it is given to each stop.
+ * drain deadline is not either: it is given to each stop. These are the
+ * timeouts of a server; the waits of a client (for a response's first byte,
+ * say) are the HTTP client runtime's to set.
  */
 typedef struct GHSRV_Timeouts {
-  /** HTTP/1.1: the first byte of a request to the end of its head. */
+  /**
+   * HTTP/1.1: from the first byte of a request head to its end, however
+   * slowly the bytes arrive. When it fires: 408 and close.
+   */
   uint32_t h1_head_ms;
-  /** HTTP/1.1: between the end of one response and the next request. */
+  /**
+   * HTTP/1.1: waiting for the first byte of a request, both from the
+   * connection's opening and from the end of one response. When it fires the
+   * connection is closed with no response, since no request has begun.
+   */
   uint32_t h1_idle_ms;
   /** HTTP/2: a HEADERS frame to the end of its CONTINUATION frames. */
   uint32_t h2_header_block_ms;
@@ -96,7 +109,11 @@ typedef struct GHSRV_Timeouts {
    * client's answer.
    */
   uint32_t pha_answer_ms;
-  /** Revocation: one suspended handshake's fetches, all URLs together. */
+  /**
+   * Revocation: one suspended handshake's fetches, all URLs together. The
+   * fetches run inside the connection layer's handshake timeout, so the
+   * server refuses, when it is created, a value that does not fit inside it.
+   */
   uint32_t revocation_fetch_ms;
   /**
    * Revocation: one URL's fetch. Not above
@@ -107,16 +124,18 @@ typedef struct GHSRV_Timeouts {
   /** WebSocket: the server's Close frame to the peer's. */
   uint32_t ws_close_ms;
   /**
-   * WebSocket: the interval between the server's pings. Below
-   * ::GHSRV_Timeouts::ws_idle_ms, which ::ghsrv_timeouts_validate checks, so
-   * a live peer's pong arrives before the idle timeout fires.
+   * WebSocket: the interval between the server's pings. At most half of
+   * ::GHSRV_Timeouts::ws_idle_ms, which ::ghsrv_timeouts_validate checks, so a
+   * ping goes out at least twice in every idle period and a live peer has at
+   * least one whole interval to answer before the idle timeout can fire.
    */
   uint32_t ws_ping_interval_ms;
   /** WebSocket: no frame from the peer, pongs included, for this long. */
   uint32_t ws_idle_ms;
   /**
-   * The staged close: reading and discarding after the response, before the
-   * connection is closed anyway.
+   * The staged close (RFC 9112 section 9.6): reading and discarding after the
+   * response, before the connection is closed anyway. The value is this
+   * library's; the connection layer does the reading and takes it from here.
    */
   uint32_t linger_ms;
 } GHSRV_Timeouts;
@@ -169,7 +188,8 @@ GHSRV_API void ghsrv_timeouts_default(GHSRV_Timeouts * timeouts);
  * @param timeouts The timeouts.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, for a field that is
  *         zero, for a per-URL revocation timeout above the per-suspension
- *         one, or for a WebSocket ping interval not below the idle timeout.
+ *         one, for a WebSocket idle timeout below twice the ping interval, or
+ *         for a rate floor whose rate times its window is less than one byte.
  */
 GHSRV_API GHSRV_Result ghsrv_timeouts_validate(const GHSRV_Timeouts * timeouts);
 

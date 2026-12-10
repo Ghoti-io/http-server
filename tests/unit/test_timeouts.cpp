@@ -11,41 +11,64 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 namespace {
 
-// Every field, once. The struct has one type throughout, so it has no
-// padding, and a field added to it changes its size: this assertion then
-// fails until the field is listed here (and its default and reason are
-// written down).
-const std::vector<uint32_t GHSRV_Timeouts::*> kFields = {
-    &GHSRV_Timeouts::h1_head_ms,
-    &GHSRV_Timeouts::h1_idle_ms,
-    &GHSRV_Timeouts::h2_header_block_ms,
-    &GHSRV_Timeouts::h2_stream_head_ms,
-    &GHSRV_Timeouts::h2_idle_ms,
-    &GHSRV_Timeouts::h2_settings_ack_ms,
-    &GHSRV_Timeouts::body_stall_ms,
-    &GHSRV_Timeouts::body_min_bytes_per_second,
-    &GHSRV_Timeouts::body_rate_window_ms,
-    &GHSRV_Timeouts::body_rate_grace_ms,
-    &GHSRV_Timeouts::write_stall_ms,
-    &GHSRV_Timeouts::write_min_bytes_per_second,
-    &GHSRV_Timeouts::write_rate_window_ms,
-    &GHSRV_Timeouts::write_rate_grace_ms,
-    &GHSRV_Timeouts::pha_answer_ms,
-    &GHSRV_Timeouts::revocation_fetch_ms,
-    &GHSRV_Timeouts::revocation_url_ms,
-    &GHSRV_Timeouts::ws_close_ms,
-    &GHSRV_Timeouts::ws_ping_interval_ms,
-    &GHSRV_Timeouts::ws_idle_ms,
-    &GHSRV_Timeouts::linger_ms,
+struct Field {
+  uint32_t GHSRV_Timeouts::*member;
+  const char * name;
+  // The value the design proposed and accepted, written out here rather than
+  // read back from the header's macros, so that a changed macro is caught.
+  uint32_t accepted;
 };
-static_assert(sizeof(GHSRV_Timeouts) == 21 * sizeof(uint32_t),
-    "a field was added to GHSRV_Timeouts: list it in kFields and test its default");
+
+// Every field, once, with its accepted default. The struct has one type
+// throughout, so it has no padding and its size counts its fields: a field
+// added to it fails the size assertion until it is listed here with its
+// default, and the distinctness assertion catches a field listed twice in
+// place of one left out.
+constexpr std::array<Field, 21> kFields = {{
+    {&GHSRV_Timeouts::h1_head_ms, "h1_head_ms", 10000},
+    {&GHSRV_Timeouts::h1_idle_ms, "h1_idle_ms", 15000},
+    {&GHSRV_Timeouts::h2_header_block_ms, "h2_header_block_ms", 10000},
+    {&GHSRV_Timeouts::h2_stream_head_ms, "h2_stream_head_ms", 10000},
+    {&GHSRV_Timeouts::h2_idle_ms, "h2_idle_ms", 120000},
+    {&GHSRV_Timeouts::h2_settings_ack_ms, "h2_settings_ack_ms", 10000},
+    {&GHSRV_Timeouts::body_stall_ms, "body_stall_ms", 30000},
+    {&GHSRV_Timeouts::body_min_bytes_per_second, "body_min_bytes_per_second",
+        1024},
+    {&GHSRV_Timeouts::body_rate_window_ms, "body_rate_window_ms", 10000},
+    {&GHSRV_Timeouts::body_rate_grace_ms, "body_rate_grace_ms", 10000},
+    {&GHSRV_Timeouts::write_stall_ms, "write_stall_ms", 30000},
+    {&GHSRV_Timeouts::write_min_bytes_per_second,
+        "write_min_bytes_per_second", 1024},
+    {&GHSRV_Timeouts::write_rate_window_ms, "write_rate_window_ms", 10000},
+    {&GHSRV_Timeouts::write_rate_grace_ms, "write_rate_grace_ms", 10000},
+    {&GHSRV_Timeouts::pha_answer_ms, "pha_answer_ms", 10000},
+    {&GHSRV_Timeouts::revocation_fetch_ms, "revocation_fetch_ms", 4000},
+    {&GHSRV_Timeouts::revocation_url_ms, "revocation_url_ms", 2000},
+    {&GHSRV_Timeouts::ws_close_ms, "ws_close_ms", 5000},
+    {&GHSRV_Timeouts::ws_ping_interval_ms, "ws_ping_interval_ms", 30000},
+    {&GHSRV_Timeouts::ws_idle_ms, "ws_idle_ms", 120000},
+    {&GHSRV_Timeouts::linger_ms, "linger_ms", 2000},
+}};
+static_assert(kFields.size() * sizeof(uint32_t) == sizeof(GHSRV_Timeouts),
+    "GHSRV_Timeouts changed: list every field in kFields with its default");
+
+constexpr bool AllDistinct() {
+  for (size_t i = 0; i < kFields.size(); i++) {
+    for (size_t j = i + 1; j < kFields.size(); j++) {
+      if (kFields[i].member == kFields[j].member) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+static_assert(AllDistinct(), "a field of GHSRV_Timeouts is listed twice");
 
 GHSRV_Timeouts Defaults() {
   GHSRV_Timeouts t;
@@ -66,36 +89,18 @@ TEST(Timeouts, DefaultSetsEveryFieldWhateverTheStructHeldBefore) {
   ghsrv_timeouts_default(&a);
   ghsrv_timeouts_default(&b);
   EXPECT_EQ(std::memcmp(&a, &b, sizeof a), 0);
-  for (auto field : kFields) {
-    EXPECT_EQ(a.*field, b.*field);
+  for (const Field & f : kFields) {
+    EXPECT_EQ(a.*f.member, b.*f.member) << f.name;
   }
 }
 
-// The values the design proposed and accepted, written out here rather than
-// read back from the header's macros, so that a changed macro is caught too.
+// Every field, from the one table, so a field cannot be added without its
+// accepted value.
 TEST(Timeouts, DefaultsAreTheAcceptedValues) {
   const GHSRV_Timeouts t = Defaults();
-  EXPECT_EQ(t.h1_head_ms, 10000u);
-  EXPECT_EQ(t.h1_idle_ms, 15000u);
-  EXPECT_EQ(t.h2_header_block_ms, 10000u);
-  EXPECT_EQ(t.h2_stream_head_ms, 10000u);
-  EXPECT_EQ(t.h2_idle_ms, 120000u);
-  EXPECT_EQ(t.h2_settings_ack_ms, 10000u);
-  EXPECT_EQ(t.body_stall_ms, 30000u);
-  EXPECT_EQ(t.body_min_bytes_per_second, 1024u);
-  EXPECT_EQ(t.body_rate_window_ms, 10000u);
-  EXPECT_EQ(t.body_rate_grace_ms, 10000u);
-  EXPECT_EQ(t.write_stall_ms, 30000u);
-  EXPECT_EQ(t.write_min_bytes_per_second, 1024u);
-  EXPECT_EQ(t.write_rate_window_ms, 10000u);
-  EXPECT_EQ(t.write_rate_grace_ms, 10000u);
-  EXPECT_EQ(t.pha_answer_ms, 10000u);
-  EXPECT_EQ(t.revocation_fetch_ms, 4000u);
-  EXPECT_EQ(t.revocation_url_ms, 2000u);
-  EXPECT_EQ(t.ws_close_ms, 5000u);
-  EXPECT_EQ(t.ws_ping_interval_ms, 30000u);
-  EXPECT_EQ(t.ws_idle_ms, 120000u);
-  EXPECT_EQ(t.linger_ms, 2000u);
+  for (const Field & f : kFields) {
+    EXPECT_EQ(t.*f.member, f.accepted) << f.name;
+  }
 }
 
 TEST(Timeouts, DefaultIgnoresNull) {
@@ -114,11 +119,25 @@ TEST(Timeouts, ValidateRefusesNull) {
 // There is no "never": a zero would be a wait that is either instant or
 // endless, and neither is a timeout.
 TEST(Timeouts, ValidateRefusesEachFieldAtZero) {
-  for (size_t i = 0; i < kFields.size(); i++) {
+  for (const Field & f : kFields) {
     GHSRV_Timeouts t = Defaults();
-    t.*kFields[i] = 0;
-    EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_ERR_INVALID) << "field " << i;
+    t.*f.member = 0;
+    EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_ERR_INVALID) << f.name;
   }
+}
+
+// Every field at its largest is a valid set: no rule computes in 32 bits
+// where it could wrap.
+TEST(Timeouts, ValidateAcceptsEveryFieldAtTheMaximum) {
+  GHSRV_Timeouts t = Defaults();
+  for (const Field & f : kFields) {
+    t.*f.member = UINT32_MAX;
+  }
+  // Twice the ping interval is then above any idle timeout.
+  t.ws_ping_interval_ms = UINT32_MAX / 2;
+  EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_OK);
+  t.ws_ping_interval_ms = UINT32_MAX / 2 + 1;
+  EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_ERR_INVALID);
 }
 
 TEST(Timeouts, ValidateRefusesAUrlTimeoutAboveTheSuspensionTimeout) {
@@ -129,13 +148,51 @@ TEST(Timeouts, ValidateRefusesAUrlTimeoutAboveTheSuspensionTimeout) {
   EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_OK);
 }
 
-// A ping at or after the idle timeout cannot keep a live connection open.
-TEST(Timeouts, ValidateRefusesAPingIntervalNotBelowTheIdleTimeout) {
+// At least two pings in every idle period, so a live peer has a whole
+// interval to answer one.
+TEST(Timeouts, ValidateRefusesAnIdleTimeoutBelowTwoPingIntervals) {
   GHSRV_Timeouts t = Defaults();
-  t.ws_ping_interval_ms = t.ws_idle_ms;
+  t.ws_idle_ms = 2 * t.ws_ping_interval_ms - 1;
   EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_ERR_INVALID);
-  t.ws_ping_interval_ms = t.ws_idle_ms - 1;
+  t.ws_idle_ms = 2 * t.ws_ping_interval_ms;
   EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_OK);
+  // The rule is computed in 64 bits: an interval whose double wraps 32 bits
+  // to a small number is still refused.
+  t.ws_ping_interval_ms = 0x80000001u;
+  t.ws_idle_ms = 120000;
+  EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_ERR_INVALID);
+}
+
+// A rate floor asks for rate * window / 1000 bytes in each window; under one
+// byte it could never fire. The product is taken in 64 bits.
+TEST(Timeouts, ValidateRefusesARateFloorOfLessThanAByteAWindow) {
+  struct Floor {
+    uint32_t GHSRV_Timeouts::*rate;
+    uint32_t GHSRV_Timeouts::*window;
+  };
+  const Floor floors[] = {
+      {&GHSRV_Timeouts::body_min_bytes_per_second,
+          &GHSRV_Timeouts::body_rate_window_ms},
+      {&GHSRV_Timeouts::write_min_bytes_per_second,
+          &GHSRV_Timeouts::write_rate_window_ms},
+  };
+  for (const Floor & f : floors) {
+    GHSRV_Timeouts t = Defaults();
+    t.*f.rate = 1;
+    t.*f.window = 999;
+    EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_ERR_INVALID);
+    t.*f.window = 1000;
+    EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_OK);
+    t.*f.rate = 2;
+    t.*f.window = 499;
+    EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_ERR_INVALID);
+    t.*f.window = 500;
+    EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_OK);
+    // 65536 * 65536 is 0 in 32 bits.
+    t.*f.rate = 65536;
+    t.*f.window = 65536;
+    EXPECT_EQ(ghsrv_timeouts_validate(&t), GHSRV_OK);
+  }
 }
 
 int main(int argc, char ** argv) {

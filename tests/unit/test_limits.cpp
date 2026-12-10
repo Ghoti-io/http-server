@@ -11,27 +11,61 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include <array>
 #include <cstring>
-#include <vector>
 
 namespace {
 
-// Every field, once. The struct has one type throughout, so it has no
-// padding, and a field added to it changes its size: this assertion then
-// fails until the field is listed here (and its default and reason are
-// written down).
-const std::vector<size_t GHSRV_Limits::*> kFields = {
-    &GHSRV_Limits::ws_max_message_bytes,
-    &GHSRV_Limits::ws_max_frame_payload,
-    &GHSRV_Limits::h2_max_stream_buffered_bytes,
-    &GHSRV_Limits::pha_max_buffered_bytes,
-    &GHSRV_Limits::linger_max_discard_bytes,
-    &GHSRV_Limits::revocation_max_bytes_in_flight,
-    &GHSRV_Limits::revocation_max_crl_bytes,
-    &GHSRV_Limits::revocation_max_fetches_per_loop,
+struct Field {
+  size_t GHSRV_Limits::*member;
+  const char * name;
+  // The value the design proposed and accepted, written out here rather than
+  // read back from the header's macros, so that a changed macro is caught.
+  size_t accepted;
 };
-static_assert(sizeof(GHSRV_Limits) == 8 * sizeof(size_t),
-    "a field was added to GHSRV_Limits: list it in kFields and test its default");
+
+// Every field, once, with its accepted default. The struct has one type
+// throughout, so it has no padding and its size counts its fields: a field
+// added to it fails the size assertion until it is listed here with its
+// default, and the distinctness assertion catches a field listed twice in
+// place of one left out.
+constexpr std::array<Field, 11> kFields = {{
+    {&GHSRV_Limits::body_max_bytes, "body_max_bytes", size_t{8} << 20},
+    {&GHSRV_Limits::h2_max_dispatched_streams, "h2_max_dispatched_streams",
+        100},
+    {&GHSRV_Limits::ws_max_message_bytes, "ws_max_message_bytes",
+        size_t{1} << 20},
+    {&GHSRV_Limits::ws_max_frame_payload, "ws_max_frame_payload",
+        size_t{1} << 20},
+    {&GHSRV_Limits::ws_max_upgrade_body_bytes, "ws_max_upgrade_body_bytes",
+        size_t{4} << 10},
+    {&GHSRV_Limits::h2_max_stream_buffered_bytes,
+        "h2_max_stream_buffered_bytes", size_t{256} << 10},
+    {&GHSRV_Limits::pha_max_buffered_bytes, "pha_max_buffered_bytes",
+        size_t{64} << 10},
+    {&GHSRV_Limits::linger_max_discard_bytes, "linger_max_discard_bytes",
+        size_t{64} << 10},
+    {&GHSRV_Limits::revocation_max_bytes_in_flight,
+        "revocation_max_bytes_in_flight", size_t{32} << 20},
+    {&GHSRV_Limits::revocation_max_crl_bytes, "revocation_max_crl_bytes",
+        size_t{8} << 20},
+    {&GHSRV_Limits::revocation_max_fetches_per_loop,
+        "revocation_max_fetches_per_loop", 64},
+}};
+static_assert(kFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
+    "GHSRV_Limits changed: list every field in kFields with its default");
+
+constexpr bool AllDistinct() {
+  for (size_t i = 0; i < kFields.size(); i++) {
+    for (size_t j = i + 1; j < kFields.size(); j++) {
+      if (kFields[i].member == kFields[j].member) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+static_assert(AllDistinct(), "a field of GHSRV_Limits is listed twice");
 
 GHSRV_Limits Defaults() {
   GHSRV_Limits l;
@@ -52,23 +86,18 @@ TEST(Limits, DefaultSetsEveryFieldWhateverTheStructHeldBefore) {
   ghsrv_limits_default(&a);
   ghsrv_limits_default(&b);
   EXPECT_EQ(std::memcmp(&a, &b, sizeof a), 0);
-  for (auto field : kFields) {
-    EXPECT_EQ(a.*field, b.*field);
+  for (const Field & f : kFields) {
+    EXPECT_EQ(a.*f.member, b.*f.member) << f.name;
   }
 }
 
-// The values the design proposed and accepted, written out here rather than
-// read back from the header's macros, so that a changed macro is caught too.
+// Every field, from the one table, so a field cannot be added without its
+// accepted value.
 TEST(Limits, DefaultsAreTheAcceptedValues) {
   const GHSRV_Limits l = Defaults();
-  EXPECT_EQ(l.ws_max_message_bytes, size_t{1} << 20);
-  EXPECT_EQ(l.ws_max_frame_payload, size_t{1} << 20);
-  EXPECT_EQ(l.h2_max_stream_buffered_bytes, size_t{256} << 10);
-  EXPECT_EQ(l.pha_max_buffered_bytes, size_t{64} << 10);
-  EXPECT_EQ(l.linger_max_discard_bytes, size_t{64} << 10);
-  EXPECT_EQ(l.revocation_max_bytes_in_flight, size_t{32} << 20);
-  EXPECT_EQ(l.revocation_max_crl_bytes, size_t{8} << 20);
-  EXPECT_EQ(l.revocation_max_fetches_per_loop, size_t{64});
+  for (const Field & f : kFields) {
+    EXPECT_EQ(l.*f.member, f.accepted) << f.name;
+  }
 }
 
 TEST(Limits, DefaultIgnoresNull) {
@@ -87,19 +116,29 @@ TEST(Limits, ValidateRefusesNull) {
 // A zero cap would allow none of its quantity; there is no "unlimited", so
 // it is refused rather than read as one.
 TEST(Limits, ValidateRefusesEachFieldAtZero) {
-  for (size_t i = 0; i < kFields.size(); i++) {
+  for (const Field & f : kFields) {
     GHSRV_Limits l = Defaults();
-    l.*kFields[i] = 0;
-    EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID) << "field " << i;
+    l.*f.member = 0;
+    EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID) << f.name;
   }
 }
 
 // Every field at 1 is a usable, if useless, set: the rules are about zero and
-// about the two orderings, nothing else.
+// about the two orderings, nothing else. In particular any HTTP/2 stream
+// buffer is valid, since any size is a valid flow-control window.
 TEST(Limits, ValidateAcceptsEveryFieldAtOne) {
   GHSRV_Limits l = Defaults();
-  for (auto field : kFields) {
-    l.*field = 1;
+  for (const Field & f : kFields) {
+    l.*f.member = 1;
+  }
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+}
+
+// And every field at its largest.
+TEST(Limits, ValidateAcceptsEveryFieldAtTheMaximum) {
+  GHSRV_Limits l = Defaults();
+  for (const Field & f : kFields) {
+    l.*f.member = SIZE_MAX;
   }
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
 }

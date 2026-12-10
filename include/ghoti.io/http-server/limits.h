@@ -55,9 +55,32 @@ extern "C" {
  * The caps of the connection layer (connections in total and per client
  * address, TLS handshakes in progress, the memory budget) are not here: they
  * are the connection layer's settings. Neither are the HTTP codec's caps on
- * one message's head and body, which the server takes from the codec.
+ * one message's head (its line, its fields, an HTTP/2 header list), which
+ * the codec enforces. The cap on a message's content is here
+ * (GHSRV_Limits::body_max_bytes), and the engine sets the codec's own content
+ * cap above it, so that this one, which has a status, is the one reached.
+ *
+ * Two fields are server-wide rather than per connection:
+ * GHSRV_Limits::revocation_max_bytes_in_flight and
+ * GHSRV_Limits::revocation_max_fetches_per_loop. The server enforces them
+ * across its connections; an engine does not.
  */
 typedef struct GHSRV_Limits {
+  /**
+   * The largest content of a message from the peer, in bytes, in either
+   * protocol, whether the handler reads it whole or as it arrives. Over it, a
+   * server answers 413 as soon as it knows (from `Content-Length`, or by
+   * count), then closes the connection (HTTP/1.1) or resets the stream with
+   * `NO_ERROR` (HTTP/2, RFC 9113 section 8.1).
+   */
+  size_t body_max_bytes;
+  /**
+   * HTTP/2: streams whose handler has not finished, counted per connection,
+   * a stream the peer has reset included. Past it, a new stream is refused
+   * with `REFUSED_STREAM`, which counts against the reset limits as the
+   * peer's own resets do.
+   */
+  size_t h2_max_dispatched_streams;
   /**
    * The largest WebSocket message, in bytes, after reassembly. A message is
    * held whole before it is delivered, so this is memory per connection. Over
@@ -71,10 +94,20 @@ typedef struct GHSRV_Limits {
    */
   size_t ws_max_frame_payload;
   /**
+   * HTTP/1.1: the content of a request that asks to upgrade to WebSocket,
+   * read in full before the 101 is sent, in bytes. Over it the request is
+   * answered 413 and the connection closed.
+   */
+  size_t ws_max_upgrade_body_bytes;
+  /**
    * HTTP/2: request content buffered for one stream that its handler has not
-   * read, in bytes. Up to this, connection-level flow-control credit is
-   * returned as bytes are buffered, so one unread body cannot stall the other
-   * streams; past it the stream gets no more credit.
+   * read, in bytes. A hard cap: the engine advertises a
+   * `SETTINGS_INITIAL_WINDOW_SIZE` no larger than this (nor than 2^31-1, the
+   * protocol's own maximum), so a peer that keeps to flow control can never
+   * fill a stream past it, and one that does not is in error. Up to it,
+   * connection-level credit is returned as bytes are buffered, so one unread
+   * body cannot stall the other streams. Any value is a valid window, so there
+   * is no floor beyond the rule that no cap is zero.
    */
   size_t h2_max_stream_buffered_bytes;
   /**
@@ -84,9 +117,11 @@ typedef struct GHSRV_Limits {
    */
   size_t pha_max_buffered_bytes;
   /**
-   * The staged close: bytes read and discarded after the response, so that
-   * the client sees the response rather than a reset, before the connection
-   * is closed anyway.
+   * The staged close (RFC 9112 section 9.6): bytes read and discarded after
+   * the response, so that the client sees the response rather than a reset,
+   * before the connection is closed anyway. The value is this library's,
+   * because the rule is HTTP's; the connection layer does the reading and
+   * takes the bound from here.
    */
   size_t linger_max_discard_bytes;
   /**
@@ -107,10 +142,16 @@ typedef struct GHSRV_Limits {
   size_t revocation_max_fetches_per_loop;
 } GHSRV_Limits;
 
+/** Default for GHSRV_Limits::body_max_bytes: 8 MiB. */
+#define GHSRV_DEFAULT_BODY_MAX_BYTES ((size_t)8 << 20)
+/** Default for GHSRV_Limits::h2_max_dispatched_streams. */
+#define GHSRV_DEFAULT_H2_MAX_DISPATCHED_STREAMS ((size_t)100)
 /** Default for GHSRV_Limits::ws_max_message_bytes: 1 MiB. */
 #define GHSRV_DEFAULT_WS_MAX_MESSAGE_BYTES ((size_t)1 << 20)
 /** Default for GHSRV_Limits::ws_max_frame_payload: 1 MiB. */
 #define GHSRV_DEFAULT_WS_MAX_FRAME_PAYLOAD ((size_t)1 << 20)
+/** Default for GHSRV_Limits::ws_max_upgrade_body_bytes: 4 KiB. */
+#define GHSRV_DEFAULT_WS_MAX_UPGRADE_BODY_BYTES ((size_t)4 << 10)
 /** Default for GHSRV_Limits::h2_max_stream_buffered_bytes: 256 KiB. */
 #define GHSRV_DEFAULT_H2_MAX_STREAM_BUFFERED_BYTES ((size_t)256 << 10)
 /** Default for GHSRV_Limits::pha_max_buffered_bytes: 64 KiB. */

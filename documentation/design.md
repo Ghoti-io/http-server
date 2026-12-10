@@ -209,19 +209,52 @@ means "the default": a zero would make one number say two things, and a wait
 that never ends is the shape every slow-client attack has. `_validate()`
 refuses a zero in any field, and two orderings that could never work (below).
 
-**Every field is set.** Each struct has one field type throughout, so it has
-no padding; the unit tests fill a struct with two different bytes, call
-`_default()` on each, and require the two results to be identical, which a
-field `_default()` skips cannot be. A field added to either struct changes its
-size and stops the tests compiling until the field is listed with its default.
+**Every field is set, and every field is checked.** `_default()` and
+`_validate()`'s zero check are generated from one list of each struct's
+fields, with each field's position and default; compile-time assertions
+require each field to sit at its listed position (so a field listed twice is
+caught) and the list to be as long as the struct (so one left out is caught,
+even when another is listed twice in its place). Each struct has one field
+type throughout, so it has no padding and its size counts its fields. The
+unit tests keep a list of their own, each field with its accepted default
+written out, under the same two assertions; they fill a struct with two
+different bytes, call `_default()` on each, and require the results to be
+identical, which a field `_default()` skips cannot be, and they compare every
+field with its accepted value from that list, so a new field cannot be added
+without one.
 
 **Not here.** The connection layer's settings are its own: connections in
 total (10,000) and per client address (256, and 10,000 for a proxy that
 forwards with `Forwarded`), TLS handshakes in progress per event loop (256),
 the TLS handshake timeout (10 s), the read kept posted while reading is paused
-(16 KiB), and the memory budget (512 MiB). So are the HTTP codec's caps on one
-message (head, fields, body, chunks, header lists, frames). A drain's deadline
-is given to each stop.
+(16 KiB), and the memory budget (512 MiB). So are the HTTP codec's caps on a
+message's head (the request line, the fields, chunk lines, header lists,
+frames). The cap on a message's content is here, not the codec's:
+`body_max_bytes` has a status (413) and the codec's cap has none, so the engine
+sets the codec's own content cap above it and this one is reached first. A
+drain's deadline is given to each stop.
+
+**The staged close's values are here.** `linger_ms` and
+`linger_max_discard_bytes` bound the staged close of RFC 9112 section 9.6,
+which is an HTTP rule, and the connection layer keeps the values of any one
+protocol out of its settings. The connection layer owns the mechanism
+(half-close, read and discard, close) and takes these two bounds from its
+caller.
+
+**Per connection, and server-wide.** An engine enforces the fields of both
+structs for its own connection, except two that only mean something across
+connections: `revocation_max_bytes_in_flight` and
+`revocation_max_fetches_per_loop`. The server object enforces those across
+its connections when it is built. `revocation_fetch_ms` runs inside the
+connection layer's TLS handshake timeout, which is the connection layer's
+setting, so creating a server will refuse a `revocation_fetch_ms` that does not
+fit inside it; neither struct alone can check that.
+
+**A client's waits are not here.** These are a server's timeouts. The waits a
+client makes (for a response's first byte, for the rest of its head, for a
+response to an `Expect: 100-continue`) are planned as the HTTP client
+runtime's settings, made when that runtime is; the engines' client role takes
+them from there and gets no fields for them here.
 
 ### Timeouts
 
@@ -230,8 +263,8 @@ and a planted defect in the stage that builds its protocol.
 
 | Field | Default | Bounds | When it fires | Why this number |
 | --- | --- | --- | --- | --- |
-| `h1_head_ms` | 10 s | an HTTP/1.1 request's first byte to the end of its head, however slowly it arrives | 408 and close if any byte of a head arrived, else a silent close | a real client sends its head in one round trip, so 10 s covers the slowest links many times over, while a client that drips a head a byte at a time is closed after 10 s however it paces the bytes |
-| `h1_idle_ms` | 15 s | between one response and the next request | the staged close | a page's follow-up requests come within seconds, and reopening an HTTP/1.1 connection is cheap; an idle connection holds memory and a connection slot for nothing |
+| `h1_head_ms` | 10 s | an HTTP/1.1 request head, from its first byte to its end, however slowly it arrives | 408 and close | a real client sends its head in one round trip, so 10 s covers the slowest links many times over, while a client that drips a head a byte at a time is closed after 10 s however it paces the bytes |
+| `h1_idle_ms` | 15 s | waiting for a request's first byte: from the connection's opening, and from the end of each response | the connection is closed with no response (over TLS, `close_notify` first), since no request has begun | a page's follow-up requests come within seconds, and reopening an HTTP/1.1 connection is cheap; an idle connection holds memory and a connection slot for nothing |
 | `h2_header_block_ms` | 10 s | a HEADERS frame to the end of its CONTINUATION frames | GOAWAY `ENHANCE_YOUR_CALM`, because no other frame may be sent on the connection until the block ends (RFC 9113, section 6.10) | the same as a request head |
 | `h2_stream_head_ms` | 10 s | a stream's opening to the end of its request head | `RST_STREAM CANCEL` | the same as a request head, per stream |
 | `h2_idle_ms` | 120 s | an HTTP/2 connection with no open stream | two-step GOAWAY `NO_ERROR`, then close | one HTTP/2 connection carries all of a client's requests and reopening it costs a TLS handshake, so it is kept through the pauses of a browsing session |
@@ -244,24 +277,32 @@ and a planted defect in the stage that builds its protocol.
 | `revocation_fetch_ms` | 4 s | all of one suspended handshake's revocation fetches | the want is answered "unavailable" | the fetches run inside the connection layer's 10 s handshake bound, and 4 s leaves the rest of the handshake its round trips |
 | `revocation_url_ms` | 2 s | one URL's fetch | the next URL is tried; after the last, "unavailable" | two URLs fit in one suspension; a responder slower than that is treated as unavailable, which is an outcome the TLS policy already decides |
 | `ws_close_ms` | 5 s | the server's WebSocket Close to the client's | HTTP/1.1: the TCP connection is closed; HTTP/2: `RST_STREAM CANCEL`, never the connection | the Close exchange is one round trip |
-| `ws_ping_interval_ms` | 30 s | the time between the server's pings on an open WebSocket | a ping is sent | it keeps middleboxes that drop idle mappings from closing a quiet connection, and gives a dead peer a frame to fail to answer |
+| `ws_ping_interval_ms` | 30 s | the time between the server's pings on an open WebSocket | a ping is sent | it keeps middleboxes that drop idle mappings from closing a quiet connection, and gives a dead peer a frame to fail to answer; at most half the idle timeout (below) |
 | `ws_idle_ms` | 120 s | no frame from the client, pongs included | Close 1000, then the close timeout | four pings unanswered: a peer that is alive has answered one of them |
 | `linger_ms` | 2 s | the staged close: reading and discarding after the response (RFC 9112, section 9.6) | the connection is closed | long enough for the client to read the response and stop sending, so that the response is not lost to a reset |
 
 `_validate()` also requires `revocation_url_ms` not above
-`revocation_fetch_ms` (otherwise the per-URL bound never fires) and
-`ws_ping_interval_ms` below `ws_idle_ms` (otherwise a live peer is closed
-before its pong can arrive).
+`revocation_fetch_ms` (otherwise the per-URL bound never fires); `ws_idle_ms`
+at least twice `ws_ping_interval_ms`, so a ping goes out at least twice in
+every idle period and a live peer has a whole interval to answer one before
+the idle timeout can fire (one ping below the idle timeout is not enough: a
+ping sent just before it leaves the pong no time); and each rate floor's rate
+times its window to be at least one byte (`rate * window_ms >= 1000`), since a
+floor of less than a byte per window could never fire. The products are taken
+in 64 bits, where 32-bit fields cannot overflow.
 
 ### Limits
 
 | Field | Default | Bounds | Why this number |
 | --- | --- | --- | --- |
+| `body_max_bytes` | 8 MiB | the content of one message from the peer, in either protocol, read whole or as it arrives (over it: 413 as soon as known, from `Content-Length` or by count; then close in HTTP/1.1, `RST_STREAM NO_ERROR` in HTTP/2, RFC 9113 section 8.1) | no RFC gives a number. It must sit below the codec's own cap (16 MiB) so that the server's 413 is what a client sees rather than the codec's bare stream error; half of it leaves that margin and still takes form posts and ordinary uploads. An application that takes large uploads raises it |
+| `h2_max_dispatched_streams` | 100 | HTTP/2 streams whose handler has not finished, a stream the peer reset included (past it: `REFUSED_STREAM`, counted with the resets) | RFC 9113 section 6.5.2 recommends advertising at least 100 concurrent streams, and the engine advertises 100, so a well-behaved client never meets this bound; one that resets streams to open new ones while their handlers still run (CVE-2023-44487) meets it at the same number |
 | `ws_max_message_bytes` | 1 MiB | one WebSocket message, held whole before delivery (over it: Close 1009) | the codec delivers a message whole, so this is memory per connection; 1 MiB holds any ordinary text or JSON message |
 | `ws_max_frame_payload` | 1 MiB | one WebSocket frame's payload | equal to the message cap: the codec refuses a frame cap above the message cap, and an unfragmented message is one frame |
-| `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes |
+| `ws_max_upgrade_body_bytes` | 4 KiB | the content of an HTTP/1.1 request asking to upgrade to WebSocket, read in full before the 101 (over it: 413 and close) | the opening handshake is a GET (RFC 6455 section 4.1), content in a GET has no defined meaning (RFC 9110 section 9.3.1), and the handshake puts nothing in it; the bound exists only so that a client that sends a few bytes anyway is still answered, and 4 KiB is ample for that while holding almost nothing per connection |
+| `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler; a hard cap, because the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE` no larger than it, so a peer within flow control cannot pass it | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes. Any size is a valid window (RFC 9113 section 6.9.2), so the only floor is that no cap is zero |
 | `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer | four TLS records of the largest size (16 KiB of plaintext each) |
-| `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read |
+| `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards (RFC 9112 section 9.6) | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read |
 | `revocation_max_bytes_in_flight` | 32 MiB | revocation answers being fetched at once, server-wide, counted against the memory budget | four CRLs at the per-CRL cap at once, one sixteenth of the default budget |
 | `revocation_max_crl_bytes` | 8 MiB | one CRL | room for about two hundred thousand revoked certificates at some forty bytes an entry |
 | `revocation_max_fetches_per_loop` | 64 | revocation fetches in progress on one event loop; a further one waits for a slot within its own deadline | bounds the sockets and memory the fetcher holds per loop |
