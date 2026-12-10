@@ -153,6 +153,8 @@ tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harness
 
 `tools/specs/fetch.sh` downloads the specifications the design cites into
 `.specs/` and checks each against the SHA-256 pinned for it.
+`tools/specs/fetch.sh --check DIR` checks a copy without changing anything, and
+`make check-specs` runs that against `GHSRV_SPECS_FROM` (skipped when unset).
 
 ## License
 

@@ -225,7 +225,10 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 #
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
-TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build
+# check-specs needs a copy of the pinned texts (GHSRV_SPECS_FROM) and says it
+# was skipped when there is none, so it can sit here without the network.
+TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build \
+	check-specs
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -341,7 +344,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -403,6 +406,26 @@ check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a
 check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside EDGES_ALLOWED
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --includes .
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --links $(APP_DIR)
+
+# The pins checked against a copy of the texts, and then against the same copy
+# with one byte changed, which must fail: a check never seen to fail would
+# pass a corrupted mirror as readily as a good one.
+SPECS_CHECK_DIR := $(BUILD_DIR)/specs-check
+check-specs: ## Check $GHSRV_SPECS_FROM against tools/specs/SHA256SUMS (skipped when unset)
+	@if [ -z "$${GHSRV_SPECS_FROM:-}" ]; then \
+		printf 'check-specs: skipped, GHSRV_SPECS_FROM is not set\n'; exit 0; \
+	fi; \
+	tools/specs/fetch.sh --check "$$GHSRV_SPECS_FROM" || exit 1; \
+	rm -rf $(SPECS_CHECK_DIR) && mkdir -p $(SPECS_CHECK_DIR) && \
+	cp -R "$$GHSRV_SPECS_FROM/." $(SPECS_CHECK_DIR)/ && \
+	victim=$$(cd $(SPECS_CHECK_DIR) && find . -type f | LC_ALL=C sort | head -n 1) && \
+	printf 'X' | dd of="$(SPECS_CHECK_DIR)/$$victim" bs=1 count=1 conv=notrunc 2>/dev/null || exit 1; \
+	if tools/specs/fetch.sh --check $(SPECS_CHECK_DIR) >/dev/null 2>&1; then \
+		printf 'check-specs: a copy with %s changed passed, so this check cannot fail\n' "$$victim" >&2; \
+		exit 1; \
+	fi; \
+	rm -rf $(SPECS_CHECK_DIR); \
+	printf 'check-specs: the copy hashes as pinned, and a changed byte in %s is refused\n' "$$victim"
 
 ####################################################################
 # Symbols

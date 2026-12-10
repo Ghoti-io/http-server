@@ -82,7 +82,12 @@ The texts this design cites, each pinned by SHA-256 in
 `tools/specs/SHA256SUMS` with its URL in `tools/specs/SOURCES`.
 `tools/specs/fetch.sh` puts them in `.specs/` (untracked) and fails on any byte
 that differs from the pin, so a clause cited here is read in the text it was
-cited from.
+cited from. The CVE records are the CVE Program's JSON files from its
+`cvelistV5` repository at one fixed commit (named in `SOURCES`), not from an
+API whose answer changes whenever a record is amended. `make check-specs`
+checks a local copy named by `GHSRV_SPECS_FROM` against the pins, then checks
+the same copy with one byte changed and fails unless that is refused; without
+`GHSRV_SPECS_FROM` it reports itself skipped.
 
 | Text | What it decides here |
 | --- | --- |
@@ -97,6 +102,7 @@ cited from.
 | RFC 8441 | WebSocket over HTTP/2 (extended CONNECT) |
 | RFC 7301 | ALPN, which selects HTTP/2 or HTTP/1.1 over TLS |
 | RFC 8470 | early data in HTTP, `Early-Data` and 425 |
+| RFC 8446 | TLS 1.3, whose post-handshake authentication (section 4.6.2) is what `pha_answer_ms` and `pha_max_buffered_bytes` bound, and whose early data (section 4.2.10) can be replayed (section 8), which RFC 8470 answers in HTTP |
 | RFC 8740 | HTTP/2 with TLS 1.3: post-handshake authentication is not used under HTTP/2 |
 | RFC 8737 | the TLS-ALPN-01 challenge, the use the raw-connection hook leaves room for |
 | RFC 9325 | recommendations for TLS, among them HSTS support and ticket-key handling |
