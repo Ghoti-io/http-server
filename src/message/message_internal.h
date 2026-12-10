@@ -234,6 +234,12 @@ typedef struct GHSRV_ExchangeState {
   int content_received;
   /** The request is complete, its content included. */
   int content_complete;
+  /**
+   * The request carries no content at all (no framing, or a length of
+   * zero): an `Expect: 100-continue` on it asks for nothing, so it needs no
+   * 100 and its response no close (RFC 9110 section 10.1.1).
+   */
+  int no_content;
   int response_started;    ///< The response head has been sent.
   int any_stream_progress; ///< HTTP/2: some stream of the connection made progress.
   unsigned urls_left;      ///< Revocation: URLs not yet tried.

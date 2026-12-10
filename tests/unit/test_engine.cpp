@@ -615,8 +615,9 @@ TEST(EngineTime, CreateRefusesATimeWhereADeadlineCouldWrap) {
 }
 
 // Every call that takes the time refuses one earlier than the last told, and
-// one past GHSRV_TIME_MAX, before the protocol sees it and without keeping it;
-// the same time again, or a later one, gets through and is kept.
+// one past GHSRV_TIME_MAX, before the protocol sees it and without keeping it.
+// The same time again, or a later one, gets through; it is kept only when the
+// protocol takes the call, so a refused call leaves an earlier time in order.
 TEST(EngineTime, EveryTimedCallRefusesTimeGoingBackOrPastTheMax) {
   for (GHSRV_Role role : kRoles) {
     for (GHSRV_EngineKind kind : kKinds) {
@@ -632,9 +633,14 @@ TEST(EngineTime, EveryTimedCallRefusesTimeGoingBackOrPastTheMax) {
         EXPECT_EQ(c.call(e, GHSRV_DEADLINE_NONE), GHSRV_ERR_INVALID) << c.name;
         EXPECT_FALSE(Reached(rec, c.name)) << c.name;
         EXPECT_EQ(e->now_ms, kStart) << c.name;
-        EXPECT_EQ(c.call(e, kStart), rec.answer) << c.name;
+        // The protocol refuses: it saw the time, which is not kept.
+        EXPECT_EQ(c.call(e, kStart + 5), rec.answer) << c.name;
+        EXPECT_EQ(rec.now_ms, kStart + 5) << c.name;
+        EXPECT_EQ(e->now_ms, kStart) << c.name;
+        rec.answer = GHSRV_OK;
+        EXPECT_EQ(c.call(e, kStart), GHSRV_OK) << c.name;
         EXPECT_EQ(rec.now_ms, kStart) << c.name;
-        EXPECT_EQ(c.call(e, kStart + 7), rec.answer) << c.name;
+        EXPECT_EQ(c.call(e, kStart + 7), GHSRV_OK) << c.name;
         EXPECT_EQ(rec.now_ms, kStart + 7) << c.name;
         EXPECT_EQ(e->now_ms, kStart + 7) << c.name;
         EXPECT_EQ(c.call(e, kStart + 6), GHSRV_ERR_INVALID) << c.name;
@@ -645,20 +651,23 @@ TEST(EngineTime, EveryTimedCallRefusesTimeGoingBackOrPastTheMax) {
   }
 }
 
-// The time one call keeps binds every other call, and the shared layer keeps
-// it even before a protocol is built.
+// The time one call keeps binds every other call. Before a protocol is
+// built, the only call taken is taking none of the output; every other call
+// is unsupported, and keeps no time.
 TEST(EngineTime, TheKeptTimeBindsEveryOtherCall) {
   for (const Pair & p : kUnbuilt) {
     GHSRV_Engine * e = Make(p.role, p.kind);
     GHSRV_EngineEvent event;
-    EXPECT_EQ(ghsrv_engine_tick(e, 5000, &event), GHSRV_ERR_UNSUPPORTED);
+    EXPECT_EQ(ghsrv_engine_tick(e, 9000, &event), GHSRV_ERR_UNSUPPORTED);
+    EXPECT_EQ(e->now_ms, kStart);
+    EXPECT_EQ(ghsrv_engine_output_consume(e, 5000, 0), GHSRV_OK);
+    EXPECT_EQ(e->now_ms, 5000u);
     for (const TimedCall & c : kTimedCalls) {
       if (!RoleMayCall(p.role, c.name)) {
         continue;
       }
       EXPECT_EQ(c.call(e, 4999), GHSRV_ERR_INVALID) << c.name;
     }
-    EXPECT_EQ(ghsrv_engine_output_consume(e, 5000, 0), GHSRV_OK);
     ghsrv_engine_destroy(e);
   }
   // And with a protocol running.

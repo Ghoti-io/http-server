@@ -219,6 +219,19 @@ TEST(MessageExpect, NoHundredAfterContentHasArrivedOrTheResponseStarted) {
       GHSRV_EXPECT_NONE);
 }
 
+// A request with no content asks for nothing by expecting 100: no 100 when
+// the content is wanted, and no close after a final response (RFC 9110
+// section 10.1.1).
+TEST(MessageExpect, NoContentNeedsNoHundredAndNoClose) {
+  const GHSRV_MessageInfo m = ARequest(GHSRV_ENGINE_HTTP1);
+  GHSRV_ExchangeState s = NoState();
+  s.no_content = 1;
+  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
+      GHSRV_EXPECT_NONE);
+  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_FINAL_RESPONSE, s),
+      GHSRV_EXPECT_NONE);
+}
+
 // A final response with no 100 to an incomplete HTTP/1.1 request closes the
 // connection after it; HTTP/2 resets the stream instead, elsewhere.
 TEST(MessageExpect, AFinalResponseWithoutAHundredClosesHttp1) {

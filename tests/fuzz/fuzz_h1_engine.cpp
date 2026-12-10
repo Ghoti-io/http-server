@@ -209,8 +209,13 @@ struct Run {
       GHSRV_Result r = ghsrv_engine_tick(e, now, &ev);
       Check(r);
       Event(ev);
-      if (ev.type == GHSRV_ENGINE_EVENT_NONE &&
-          ghsrv_engine_next_deadline(e) > now) {
+      if (ev.type == GHSRV_ENGINE_EVENT_NONE) {
+        // A tick with nothing to report has acted on every timer due: the
+        // next deadline is later, or there is none. One at or before now
+        // would have a driver tick again at once, forever.
+        if (ghsrv_engine_next_deadline(e) <= now) {
+          Broken("a deadline that a tick does not move");
+        }
         return;
       }
     }

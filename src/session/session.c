@@ -180,7 +180,18 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   }
   r->next_live = s->live;
   s->live = r;
+  const uint64_t exchange = ev->exchange;
   s->config.handler(r, s->config.handler_user);
+  // A handler that returned with no final response sent has not refused the
+  // content, so a client waiting for 100 (Continue) is told to send it now
+  // rather than when the content is first read (RFC 9110 section 10.1.1).
+  // The request is found again: the handler may have ended it already.
+  r = find(s, exchange);
+  if (r != NULL && !r->head_sent && !r->content_wanted) {
+    if (ghsrv_engine_consume(s->engine, now(s), exchange, 0) == GHSRV_OK) {
+      r->content_wanted = 1;
+    }
+  }
 }
 
 static void on_body(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
@@ -439,12 +450,18 @@ GHSRV_Result ghsrv_session_perform(GHSRV_Session * s, GHSRV_Call * c) {
     if (result != GHSRV_OK) {
       return result;
     }
-    if (c->head.status >= 200) {
-      r->head_sent = 1;
-    }
-    ghsrv_call_complete(c, GHSRV_OK);
-    if (c->end && c->head.status >= 200) {
-      let_go(s, r);
+    {
+      // Read before the completion: without one the call is freed now, and
+      // with one it may run on another thread at any moment.
+      const int final_head = c->head.status >= 200;
+      const int ends = c->end && final_head;
+      if (final_head) {
+        r->head_sent = 1;
+      }
+      ghsrv_call_complete(c, GHSRV_OK);
+      if (ends) {
+        let_go(s, r);
+      }
     }
     break;
   case GHSRV_CALL_WRITE:

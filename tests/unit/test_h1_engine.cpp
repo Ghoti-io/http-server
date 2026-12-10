@@ -40,7 +40,10 @@
 
 namespace {
 
-constexpr uint64_t kStart = 1000;
+// Above every timer's period (the longest default is 30 s), so a test that
+// subtracts or restarts a period from a time it was given cannot reach zero
+// and pass by accident.
+constexpr uint64_t kStart = 1000000;
 // Sun, 06 Nov 1994 08:49:37 GMT, the example of RFC 9110 section 5.6.7.
 constexpr int64_t kWall = 784111777;
 const char kDate[] = "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
@@ -282,6 +285,17 @@ const Event * First(
 }
 
 const char kGet[] = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+// The defaults with both rate floors' grace past every test's end, so that
+// a stall is seen alone: the floors (20 s by default) come before the stalls
+// (30 s).
+GHSRV_Timeouts StallsOnly() {
+  GHSRV_Timeouts t;
+  ghsrv_timeouts_default(&t);
+  t.body_rate_grace_ms = 1000000;
+  t.write_rate_grace_ms = 1000000;
+  return t;
+}
 
 // The status line of the first response in a stream of output.
 std::string StatusLine(const std::string & out) {
@@ -549,6 +563,67 @@ TEST(H1Continue, AnswersAnUnknownExpectationWith417) {
   EXPECT_TRUE(Has(out, "Connection: close\r\n"));
 }
 
+// An expectation on a request with no content asks for nothing: no 100,
+// and its response does not close, so a pipelined request after it is kept
+// (RFC 9110 section 10.1.1). The application acts at the head, before the
+// end of the request is read.
+TEST(H1Continue, NoContentNeedsNoHundredAndNoClose) {
+  for (const char * first :
+      {"GET /a HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n\r\n",
+          "POST /a HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n"
+          "Content-Length: 0\r\n\r\n"}) {
+    Conn c;
+    const std::string in = std::string(first) + kGet;
+    size_t used = 0;
+    GHSRV_EngineEvent ev;
+    ASSERT_EQ(ghsrv_engine_feed(c.e, c.now, in.data(), in.size(), &used, &ev),
+        GHSRV_OK);
+    ASSERT_EQ(ev.type, GHSRV_ENGINE_EVENT_HEAD) << first;
+    c.held = in.substr(used);
+    ASSERT_EQ(ghsrv_engine_consume(c.e, c.now, 1, 0), GHSRV_OK);
+    EXPECT_EQ(c.Out(), "") << first;
+    ASSERT_EQ(c.Respond(1, 200, 1), GHSRV_OK);
+    std::string out = c.Out();
+    EXPECT_FALSE(Has(out, "100 Continue")) << first;
+    EXPECT_FALSE(Has(out, "Connection: close")) << first;
+    EXPECT_EQ(c.State(), GHSRV_ENGINE_OPEN) << first;
+    auto evs = c.Feed();
+    ASSERT_EQ(Count(evs, GHSRV_ENGINE_EVENT_HEAD), 1) << first;
+    EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_HEAD)->exchange, 2u) << first;
+  }
+}
+
+// A client that expects 100 may wait for it before sending: the body timers
+// wait for the 100, then run from it.
+TEST(H1Continue, TheBodyTimersWaitForTheHundred) {
+  Conn c;
+  c.Feed("PUT /x HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n"
+         "Content-Length: 100000\r\n\r\n");
+  EXPECT_TRUE(c.Tick(kStart + 60000).empty());
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_OPEN);
+  ASSERT_EQ(ghsrv_engine_consume(c.e, c.now, 1, 0), GHSRV_OK);
+  EXPECT_EQ(c.Out(), "HTTP/1.1 100 Continue\r\n\r\n");
+  // The grace (10 s) and the first rate window (10 s) run from the 100.
+  EXPECT_EQ(ghsrv_engine_next_deadline(c.e), kStart + 60000 + 20000);
+  EXPECT_TRUE(c.Tick(kStart + 60000 + 19999).empty());
+  auto evs = c.Tick(kStart + 60000 + 20000);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), 1);
+  std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 408 Request Timeout");
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+}
+
+// A client that sends without waiting starts the body timers itself.
+TEST(H1Continue, ContentWithoutWaitingStartsTheBodyTimers) {
+  const GHSRV_Timeouts t = StallsOnly();
+  Conn c(nullptr, &t);
+  c.Feed("PUT /x HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n"
+         "Content-Length: 100000\r\n\r\n");
+  c.now = kStart + 5000;
+  c.Feed("abc");
+  EXPECT_EQ(ghsrv_engine_next_deadline(c.e), kStart + 5000 + 30000);
+}
+
 // ---- A response before the content is read (RFC 9112 section 9.3) -----------
 
 TEST(H1Drain, DiscardsAnUnreadBodyWithinTheBoundAndKeepsTheConnection) {
@@ -565,6 +640,51 @@ TEST(H1Drain, DiscardsAnUnreadBodyWithinTheBoundAndKeepsTheConnection) {
   EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_BODY), 0);
   EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_HEAD)->exchange, 2u);
   EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_HEAD)->method, "GET");
+}
+
+// The content cap bounds a chunk, both ways: within a content cap larger
+// than the codec's own 16 MiB default a larger chunk is read, and a chunk
+// past the cap is the content's limit, 413 (RFC 9110 section 15.5.14).
+TEST(H1Limits, AChunkIsBoundedByTheContentCapOnly) {
+  GHSRV_Limits l;
+  ghsrv_limits_default(&l);
+  l.body_max_bytes = size_t{64} << 20;
+  {
+    Conn c(&l);
+    // 0x1100000 is 17 MiB.
+    auto evs = c.Feed("POST / HTTP/1.1\r\nHost: a\r\n"
+                      "Transfer-Encoding: chunked\r\n\r\n1100000\r\nabc");
+    EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_HEAD), 1);
+    ASSERT_EQ(Count(evs, GHSRV_ENGINE_EVENT_BODY), 1);
+    EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_BODY)->data, "abc");
+    EXPECT_EQ(c.Out(), "");
+    EXPECT_EQ(c.State(), GHSRV_ENGINE_OPEN);
+  }
+  {
+    Conn c(&l);
+    // 0x4000001 is one byte past 64 MiB.
+    c.Feed("POST / HTTP/1.1\r\nHost: a\r\n"
+           "Transfer-Encoding: chunked\r\n\r\n4000001\r\nabc");
+    std::string out = c.Out();
+    EXPECT_EQ(StatusLine(out), "HTTP/1.1 413 Content Too Large");
+    EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+  }
+}
+
+// The bound is inclusive: exactly 64 KiB left unread is drained and the
+// connection kept; one byte more closes.
+TEST(H1Drain, ExactlyTheBoundIsDrained) {
+  for (uint64_t rest : {uint64_t{65536}, uint64_t{65537}}) {
+    Conn c;
+    c.Feed("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: " +
+        std::to_string(rest + 3) + "\r\n\r\nabc");
+    ASSERT_EQ(c.Respond(1, 200, 1), GHSRV_OK);
+    bool closes = Has(c.Out(), "Connection: close\r\n");
+    EXPECT_EQ(closes, rest > 65536) << rest;
+    EXPECT_EQ(c.State(),
+        rest > 65536 ? GHSRV_ENGINE_WRITE_DONE : GHSRV_ENGINE_OPEN)
+        << rest;
+  }
 }
 
 TEST(H1Drain, ClosesWhenTheUnreadBodyIsOverTheBound) {
@@ -1020,17 +1140,6 @@ TEST(H1Framing, TrailersEndAChunkedResponse) {
 
 // ---- Timeouts ---------------------------------------------------------------
 
-// The defaults with both rate floors' grace past every test's end, so that
-// a stall is seen alone: the floors (20 s by default) come before the stalls
-// (30 s).
-GHSRV_Timeouts StallsOnly() {
-  GHSRV_Timeouts t;
-  ghsrv_timeouts_default(&t);
-  t.body_rate_grace_ms = 1000000;
-  t.write_rate_grace_ms = 1000000;
-  return t;
-}
-
 // From the first byte, never reset by a later one (slowloris).
 TEST(H1Timeout, TheHeadTimeoutRunsFromTheFirstByte) {
   Conn c;
@@ -1211,6 +1320,174 @@ TEST(H1Timeout, AShutdownBetweenRequestsClosesNow) {
   EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
 }
 
+// Ticks at each deadline until there is none or `until` is reached; every
+// tick that reports nothing must leave the next deadline later than now.
+void TickThrough(Conn & c, uint64_t until, std::vector<Event> * evs) {
+  for (int i = 0; i < 1000; i++) {
+    uint64_t d = ghsrv_engine_next_deadline(c.e);
+    if (d == GHSRV_DEADLINE_NONE || d > until) {
+      return;
+    }
+    ASSERT_GE(d, c.now);
+    auto got = c.Tick(d);
+    evs->insert(evs->end(), got.begin(), got.end());
+    uint64_t next = ghsrv_engine_next_deadline(c.e);
+    ASSERT_TRUE(next == GHSRV_DEADLINE_NONE || next > c.now)
+        << "a deadline the tick at " << c.now << " did not move";
+  }
+  FAIL() << "the deadlines never ended";
+}
+
+// A response that ends while the application held the content back starts
+// the discarding's timers afresh: the rate window begun before is not the
+// peer's (RFC 9112 section 9.3), whenever the response comes.
+TEST(H1Timeout, DiscardingRestartsTheRateWindow) {
+  for (uint64_t at : {uint64_t{15000}, uint64_t{100000}, uint64_t{250000}}) {
+    GHSRV_Limits l;
+    ghsrv_limits_default(&l);
+    l.h1_max_unread_body_bytes = 3;
+    Conn c(&l);
+    c.Feed("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\nabc");
+    EXPECT_EQ(ghsrv_engine_wants_read(c.e), 0);
+    c.now = kStart + at;
+    ASSERT_EQ(c.Respond(1, 200, 1), GHSRV_OK);
+    c.Out();
+    ASSERT_EQ(c.State(), GHSRV_ENGINE_OPEN) << at;
+    // The grace ran out 10 s after the head; the window starts now.
+    EXPECT_EQ(ghsrv_engine_next_deadline(c.e), kStart + at + 10000) << at;
+    EXPECT_TRUE(c.Tick(kStart + at + 9999).empty()) << at;
+    // A peer at the floor keeps the connection, and the next request is read.
+    c.Feed(std::string(997, 'x'));
+    auto evs = c.Feed(kGet);
+    EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_HEAD), 1) << at;
+    EXPECT_EQ(c.State(), GHSRV_ENGINE_OPEN) << at;
+  }
+}
+
+// A peer that closed its side and never reads: the response it is owed
+// still ends at the write stall, aborted, and the deadline never stands
+// still while it waits.
+TEST(H1Timeout, AHalfClosedPeerThatNeverReadsIsAbortedAtTheStall) {
+  const GHSRV_Timeouts t = StallsOnly();
+  Conn c(nullptr, &t);
+  c.Feed(kGet);
+  EXPECT_TRUE(c.Finish().empty());
+  ASSERT_EQ(c.Respond(1, 200, 0, {}, 1, 5120), GHSRV_OK);
+  size_t took = 0;
+  ASSERT_EQ(c.Send(1, std::string(5120, 'x'), 1, &took), GHSRV_OK);
+  ASSERT_EQ(took, 5120u);
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_CLOSED);
+  // The close is reported first, then the output waits on the stall.
+  EXPECT_EQ(Count(c.Tick(c.now), GHSRV_ENGINE_EVENT_CLOSE), 1);
+  EXPECT_EQ(ghsrv_engine_next_deadline(c.e), kStart + 30000);
+  std::vector<Event> evs;
+  TickThrough(c, kStart + 1000000, &evs);
+  EXPECT_EQ(c.now, kStart + 30000);
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_ABORTED);
+  size_t n = 1;
+  ghsrv_engine_output(c.e, &n);
+  EXPECT_EQ(n, 0u);
+  EXPECT_EQ(ghsrv_engine_next_deadline(c.e), GHSRV_DEADLINE_NONE);
+}
+
+// The same with the default rate floor, which fails first: a failed write
+// window acts at once, in a closed connection too, and is not left to hold
+// the deadline at now.
+TEST(H1Timeout, AFailedWriteWindowActsWhenClosed) {
+  Conn c;
+  c.Feed(kGet);
+  EXPECT_TRUE(c.Finish().empty());
+  ASSERT_EQ(c.Respond(1, 200, 0, {}, 1, 5120), GHSRV_OK);
+  ASSERT_EQ(c.Send(1, std::string(5120, 'x'), 1), GHSRV_OK);
+  ASSERT_EQ(c.State(), GHSRV_ENGINE_CLOSED);
+  std::vector<Event> evs;
+  TickThrough(c, kStart + 1000000, &evs);
+  EXPECT_EQ(c.now, kStart + 20000);
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_ABORTED);
+}
+
+// A body window that failed, seen first by output progress, is not left to
+// hold the deadline at now once the connection is closing and the body no
+// longer timed.
+TEST(H1Timeout, AFailedBodyWindowDoesNotSpinAfterTheResponse) {
+  Conn c;
+  c.Feed("POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n"
+         "Content-Length: 1000\r\n\r\n");
+  c.now = kStart + 1000;
+  c.Feed("ab");
+  ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+  // The first body window, [10 s, 20 s), ends empty: seen here, by output.
+  c.now = kStart + 20000;
+  c.Out();
+  ASSERT_EQ(c.Send(1, "", 1), GHSRV_OK);
+  c.Out();
+  ASSERT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
+  std::vector<Event> evs;
+  TickThrough(c, kStart + 1000000, &evs);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CLOSE), 1);
+}
+
+// A body stall after the response head has begun: nothing can be written
+// into the middle of a response, so the exchange is cancelled and the
+// connection closed with no status line.
+TEST(H1Timeout, ABodyStallAfterTheHeadClosesWithoutAStatus) {
+  const GHSRV_Timeouts t = StallsOnly();
+  Conn c(nullptr, &t);
+  c.Feed(kSlowPost);
+  c.Feed("abc");
+  ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+  EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 200 OK");
+  auto evs = c.Tick(kStart + 30000);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), 1);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CLOSE), 1);
+  EXPECT_FALSE(Has(c.Out(), "HTTP/1.1"));
+  EXPECT_NE(c.State(), GHSRV_ENGINE_OPEN);
+  EXPECT_NE(c.State(), GHSRV_ENGINE_WRITE_DONE);
+}
+
+// Output taken pushes the write stall back to 30 s after the taking.
+TEST(H1Timeout, OutputTakenPushesTheWriteStallBack) {
+  const GHSRV_Timeouts t = StallsOnly();
+  Conn c(nullptr, &t);
+  c.Feed(kGet);
+  ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+  c.now = kStart + 20000;
+  ASSERT_EQ(ghsrv_engine_output_consume(c.e, c.now, 1), GHSRV_OK);
+  EXPECT_EQ(ghsrv_engine_next_deadline(c.e), kStart + 20000 + 30000);
+  EXPECT_TRUE(c.Tick(kStart + 30000).empty());
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_OPEN);
+  auto evs = c.Tick(kStart + 50000);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), 1);
+}
+
+// The floor is 1024 bytes a second over a 10-second window: 10,240 bytes in
+// the window pass, and 10,239 do not.
+TEST(H1Timeout, TheBodyFloorIsExactly10240BytesAWindow) {
+  for (size_t n : {size_t{10240}, size_t{10239}}) {
+    Conn c;
+    c.Feed(kSlowPost);
+    // The grace is 10 s: the first window is [10 s, 20 s).
+    c.now = kStart + 10000;
+    c.Feed(std::string(n, 'x'));
+    ASSERT_EQ(ghsrv_engine_consume(c.e, c.now, 1, n), GHSRV_OK);
+    auto evs = c.Tick(kStart + 20000);
+    EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_CANCELLED), n == 10240 ? 0 : 1)
+        << n;
+  }
+}
+
+// A new wall clock is the next response's Date.
+TEST(H1Framing, DateFollowsANewWallClock) {
+  Conn c;
+  c.Feed(kGet);
+  ASSERT_EQ(c.Respond(1, 200, 1), GHSRV_OK);
+  EXPECT_TRUE(Has(c.Out(), kDate));
+  ASSERT_EQ(ghsrv_engine_set_wall_clock(c.e, kWall + 61), GHSRV_OK);
+  c.Feed(kGet);
+  ASSERT_EQ(c.Respond(2, 200, 1), GHSRV_OK);
+  EXPECT_TRUE(Has(c.Out(), "Date: Sun, 06 Nov 1994 08:50:38 GMT\r\n"));
+}
+
 // ---- Exchanges --------------------------------------------------------------
 
 TEST(H1Exchange, AnExchangeEndsWithBothMessages) {
@@ -1231,6 +1508,25 @@ TEST(H1Exchange, OutputConsumeRefusesMoreThanIsWaitingAndKeepsNoTime) {
   EXPECT_EQ(ghsrv_engine_output_consume(c.e, kStart + 7, n + 1),
       GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_engine_output_consume(c.e, kStart + 3, n), GHSRV_OK);
+}
+
+// A call the protocol refuses keeps no time: an earlier time is still in
+// order after it, from a peer's bytes as from the application.
+TEST(H1Exchange, ARefusedCallKeepsNoTime) {
+  Conn c;
+  c.now = kStart + 2000;
+  c.Feed(kGet);
+  GHSRV_ResponseHead head;
+  std::memset(&head, 0, sizeof head);
+  head.status = 200;
+  EXPECT_EQ(ghsrv_engine_respond(c.e, kStart + 5000, 7, &head, 1),
+      GHSRV_ERR_INVALID);
+  size_t used = 0;
+  GHSRV_EngineEvent ev;
+  EXPECT_EQ(ghsrv_engine_feed(c.e, kStart + 2000, "", 0, &used, &ev),
+      GHSRV_OK);
+  EXPECT_EQ(ghsrv_engine_consume(c.e, kStart + 6000, 9, 0), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_engine_tick(c.e, kStart + 2001, &ev), GHSRV_OK);
 }
 
 // A failed handler with no head sent: 500, then close.

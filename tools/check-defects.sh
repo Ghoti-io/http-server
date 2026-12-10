@@ -197,8 +197,9 @@ PY
 # A 100 sent when the content is wanted although content has already arrived.
 plant expect-100-after-content src/message/message.c testMessage \
   'MessageExpect.NoHundredAfterContentHasArrivedOrTheResponseStarted' \
-  '          !state->content_received && !state->content_complete) {' \
-  '          1) {'
+  '          !state->content_received && !state->content_complete &&
+          !state->no_content) {' \
+  '          !state->no_content) {'
 
 # A 100 sent to an HTTP/1.0 request.
 plant expect-100-to-http10 src/message/message.c testMessage \
@@ -355,9 +356,9 @@ plant resynchronized-parse-error src/engine/h1.c testH1_engine \
 plant unread-body-kept src/engine/h1.c testH1_engine \
   'H1Drain.DiscardsAnUnreadBodyWithinTheBoundAndKeepsTheConnection' \
   '    h->rd = H1_READ_DISCARD;
-    h->body_last = h->e->now_ms;' \
+    // The discarding is timed from now' \
   '    h->rd = H1_READ_IDLE;
-    h->body_last = h->e->now_ms;'
+    // The discarding is timed from now'
 
 # Any unread length is drained: the bound is not applied.
 plant drain-bound-ignored src/engine/h1.c testH1_engine \
@@ -673,6 +674,124 @@ plant oom-leaks-the-parser src/engine/h1.c testH1_engine \
   '  if (!out_reserve(h, H1_OUTPUT_RESERVE)) {
     ghttp_parser_destroy(h->parser);' \
   '  if (!out_reserve(h, H1_OUTPUT_RESERVE)) {'
+
+# ---- Review follow-ups: time, timers, Expect ---------------------------------
+
+# A call the protocol refuses keeps its time.
+plant time-kept-on-refusal src/engine/engine.c testH1_engine \
+  'H1Exchange.ARefusedCallKeepsNoTime' \
+  '  if (r != GHSRV_OK) {
+    engine->now_ms = before;' \
+  '  if (0) {
+    engine->now_ms = before;'
+
+# The rest of an unread body discarded on the rate window begun before the
+# response, possibly long past.
+plant discard-window-stale src/engine/h1.c testH1_engine \
+  'H1Timeout.DiscardingRestartsTheRateWindow' \
+  '    if (h->body_on) {
+      body_timers_restart(h, h->e->now_ms);' \
+  '    if (h->body_on) {
+      h->body_last = h->e->now_ms;'
+
+# Output waiting in a closed connection is never bounded.
+plant write-stall-closed src/engine/h1.c testH1_engine \
+  'H1Timeout.AHalfClosedPeerThatNeverReadsIsAbortedAtTheStall' \
+  '  // Write progress first, and in a closing state too: output the peer does' \
+  '  if (cs == GHSRV_ENGINE_CLOSED) {
+    return 0;
+  }
+  // Write progress first, and in a closing state too: output the peer does'
+
+# A failed body window holds the deadline at now after the body is no longer
+# timed.
+plant failed-flag-spins src/engine/h1.c testH1_engine \
+  'H1Timeout.AFailedBodyWindowDoesNotSpinAfterTheResponse' \
+  '  if (h->pending_count > 0) {
+    return e->now_ms;
+  }
+  GHSRV_EngineCloseState cs = e->close_state;' \
+  '  if (h->pending_count > 0 || h->body_failed) {
+    return e->now_ms;
+  }
+  GHSRV_EngineCloseState cs = e->close_state;'
+
+# The body timers start at the head while the client waits for its 100.
+plant body-timers-before-hundred src/engine/h1.c testH1_engine \
+  'H1Continue.TheBodyTimersWaitForTheHundred' \
+  '  if (framing != GHTTP_FRAMING_NONE && !continue_owed(h)) {' \
+  '  if (framing != GHTTP_FRAMING_NONE) {'
+
+# A body stall after the response head answers 408 into the response.
+plant stall-after-head-408 src/message/message.c testH1_engine \
+  'H1Timeout.ABodyStallAfterTheHeadClosesWithoutAStatus' \
+  '  case GHSRV_TIMEOUT_BODY_PROGRESS:
+    if (state->response_started) {' \
+  '  case GHSRV_TIMEOUT_BODY_PROGRESS:
+    if (0) {'
+
+# Output taken does not push the write stall back.
+plant write-stall-not-reset src/engine/h1.c testH1_engine \
+  'H1Timeout.OutputTakenPushesTheWriteStallBack' \
+  '  roll_windows(h, now_ms);
+  h->write_last = now_ms;' \
+  '  roll_windows(h, now_ms);'
+
+# The engine keeps the first calendar it was given.
+plant date-frozen src/engine/engine.c testH1_engine \
+  'H1Framing.DateFollowsANewWallClock' \
+  '  engine->has_wall_clock = 1;
+  engine->wall_clock_s = unix_seconds;' \
+  '  if (!engine->has_wall_clock) {
+    engine->wall_clock_s = unix_seconds;
+  }
+  engine->has_wall_clock = 1;'
+
+# The session reads the calendar once.
+plant date-frozen-session src/session/session.c testSession \
+  'Session.DateFollowsTheCalendar' \
+  '  if (s->config.unix_s != NULL) {' \
+  '  if (s->config.unix_s != NULL && !s->engine->has_wall_clock) {'
+
+# The body floor taken as 1000 bytes a second rather than 1024.
+plant floor-1000 src/engine/h1.c testH1_engine \
+  'H1Timeout.TheBodyFloorIsExactly10240BytesAWindow' \
+  '(uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms)' \
+  '(uint64_t)1000 * t->body_rate_window_ms)'
+
+# Exactly the drain bound left unread closes.
+plant drain-bound-ge src/engine/h1.c testH1_engine \
+  'H1Drain.ExactlyTheBoundIsDrained' \
+  '  return remaining > (uint64_t)h->e->limits.h1_max_drain_bytes;' \
+  '  return remaining >= (uint64_t)h->e->limits.h1_max_drain_bytes;'
+
+# The codec's 16 MiB chunk cap kept under a larger content cap.
+plant chunk-cap-16mib src/engine/h1.c testH1_engine \
+  'H1Limits.AChunkIsBoundedByTheContentCapOnly' \
+  '  cl.max_chunk_size = e->limits.body_max_bytes;' \
+  '  if (cl.max_chunk_size > cl.max_body_bytes) {
+    cl.max_chunk_size = cl.max_body_bytes;
+  }'
+
+# An expectation on a request with no content closes after the response.
+plant no-content-expect-closes src/message/message.c testH1_engine \
+  'H1Continue.NoContentNeedsNoHundredAndNoClose' \
+  '        !state->continue_sent && !state->content_complete &&
+        !state->no_content) {' \
+  '        !state->continue_sent && !state->content_complete) {'
+
+# A 100 to a request with no content.
+plant no-content-hundred src/message/message.c testSession \
+  'Session.NoHundredForARequestWithNoContent' \
+  '          !state->content_received && !state->content_complete &&
+          !state->no_content) {' \
+  '          !state->content_received && !state->content_complete) {'
+
+# The 100 waits for a read the handler may never make.
+plant hundred-only-at-read src/session/session.c testSession \
+  'Session.AHandlerThatReturnsSendsHundred' \
+  '  if (r != NULL && !r->head_sent && !r->content_wanted) {' \
+  '  if (r != NULL && 0) {'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

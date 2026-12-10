@@ -157,6 +157,7 @@ typedef struct H1 {
   uint64_t body_grace_end;   ///< When the body rate floor starts to apply.
   uint64_t body_win_start;   ///< The rate window's own start.
   uint64_t body_win_bytes;
+  int body_on;               ///< The body timers run for this exchange.
   int body_failed;           ///< A body rate window ended below the floor.
   uint64_t write_last;       ///< The last write progress, or output's start.
   uint64_t write_grace_end;
@@ -308,6 +309,7 @@ static void output_discard(H1 * h) {
   h->out_off = 0;
   h->out_len = 0;
   h->write_win_running = 0;
+  h->write_failed = 0;
 }
 
 // ---- Events -----------------------------------------------------------------
@@ -853,6 +855,29 @@ static void body_timers_start(H1 * h) {
   h->body_win_start = h->body_grace_end;
   h->body_win_bytes = 0;
   h->body_failed = 0;
+  h->body_on = 1;
+}
+
+// The body timers start again from now, keeping the grace period: reading
+// resumes after the application caught up, or the rest of a request is
+// discarded after its response. A window begun before is not the peer's.
+static void body_timers_restart(H1 * h, uint64_t now) {
+  h->body_last = now;
+  h->body_win_start = now > h->body_grace_end ? now : h->body_grace_end;
+  h->body_win_bytes = 0;
+  h->body_failed = 0;
+  h->body_on = 1;
+}
+
+// Whether a 100 (Continue) is still owed for the exchange's request: the
+// client may be waiting for it before it sends any content.
+static int continue_owed(const H1 * h) {
+  GHSRV_MessageInfo info;
+  fill_info(h, &info);
+  GHSRV_ExpectAction a = GHSRV_EXPECT_NONE;
+  return ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
+             GHSRV_EXPECT_AT_CONTENT_WANTED, &h->x.st, &a) == GHSRV_OK &&
+      a == GHSRV_EXPECT_CONTINUE;
 }
 
 // The head is complete: check what the codec leaves to the server, then
@@ -892,6 +917,8 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
       h->x.length = parse_length(f->value, f->value_len);
     }
   }
+  h->x.st.no_content = framing == GHTTP_FRAMING_NONE ||
+      (framing == GHTTP_FRAMING_LENGTH && h->x.length == 0);
   if (framing == GHTTP_FRAMING_CHUNKED &&
       (codings.count != 1 || codings.other)) {
     refuse(h, GHSRV_REFUSE_TRANSFER_CODING);
@@ -936,7 +963,11 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
   h->x.st.dispatched = 1;
   h->x.wr = H1_WRITE_NONE;
   h->rd = H1_READ_BODY;
-  if (framing != GHTTP_FRAMING_NONE) {
+  h->body_on = 0;
+  // A client that expects 100 (Continue) may wait for it before sending
+  // content, so the body timers wait for the 100, or for the first byte of
+  // content if the client sends without waiting (RFC 9110 section 10.1.1).
+  if (framing != GHTTP_FRAMING_NONE && !continue_owed(h)) {
     body_timers_start(h);
   }
   ev->type = GHSRV_ENGINE_EVENT_HEAD;
@@ -983,7 +1014,7 @@ static void on_end(H1 * h, GHSRV_EngineEvent * ev) {
 // ---- Timers -----------------------------------------------------------------
 
 static int body_timing(const H1 * h) {
-  if (h->e->close_state != GHSRV_ENGINE_OPEN) {
+  if (h->e->close_state != GHSRV_ENGINE_OPEN || !h->body_on) {
     return 0;
   }
   if (h->rd == H1_READ_DISCARD) {
@@ -1028,19 +1059,30 @@ static uint64_t min_u64(uint64_t a, uint64_t b) {
 static uint64_t h1_next_deadline(const GHSRV_Engine * e) {
   const H1 * h = state_of(e);
   const GHSRV_Timeouts * t = &e->timeouts;
-  if (h->pending_count > 0 || h->body_failed || h->write_failed) {
+  if (h->pending_count > 0) {
     return e->now_ms;
   }
   GHSRV_EngineCloseState cs = e->close_state;
-  if (cs == GHSRV_ENGINE_CLOSED || cs == GHSRV_ENGINE_ABORTED) {
+  if (cs == GHSRV_ENGINE_ABORTED) {
     return GHSRV_DEADLINE_NONE;
   }
-  uint64_t d = h->draining ? h->drain_deadline : GHSRV_DEADLINE_NONE;
+  // Output waiting is bounded in every state that still writes it, a closing
+  // one included: a peer that stops reading must not hold it forever.
+  uint64_t d = GHSRV_DEADLINE_NONE;
   if (h->out_len > 0) {
-    d = min_u64(d, add_sat(h->write_last, t->write_stall_ms));
+    if (h->write_failed) {
+      return e->now_ms;
+    }
+    d = add_sat(h->write_last, t->write_stall_ms);
     if (h->write_win_running) {
       d = min_u64(d, add_sat(h->write_win_start, t->write_rate_window_ms));
     }
+  }
+  if (cs == GHSRV_ENGINE_CLOSED) {
+    return d;
+  }
+  if (h->draining) {
+    d = min_u64(d, h->drain_deadline);
   }
   if (cs == GHSRV_ENGINE_WRITE_DONE) {
     if (h->linger_running) {
@@ -1061,6 +1103,9 @@ static uint64_t h1_next_deadline(const GHSRV_Engine * e) {
     break;
   }
   if (body_timing(h)) {
+    if (h->body_failed) {
+      return e->now_ms;
+    }
     d = min_u64(d, add_sat(h->body_last, t->body_stall_ms));
     d = min_u64(d, add_sat(h->body_win_start, t->body_rate_window_ms));
   }
@@ -1072,16 +1117,22 @@ static int run_timers(H1 * h, uint64_t now) {
   const GHSRV_Timeouts * t = &h->e->timeouts;
   roll_windows(h, now);
   GHSRV_EngineCloseState cs = h->e->close_state;
-  if (cs == GHSRV_ENGINE_CLOSED || cs == GHSRV_ENGINE_ABORTED) {
+  if (cs == GHSRV_ENGINE_ABORTED) {
+    return 0;
+  }
+  // Write progress first, and in a closing state too: output the peer does
+  // not take is dropped with an abortive close.
+  if (h->out_len > 0 &&
+      (h->write_failed || now >= add_sat(h->write_last, t->write_stall_ms))) {
+    h->write_failed = 0;
+    on_timeout(h, GHSRV_TIMEOUT_WRITE_PROGRESS);
+    return 1;
+  }
+  if (cs == GHSRV_ENGINE_CLOSED) {
     return 0;
   }
   if (h->draining && now >= h->drain_deadline) {
     on_timeout(h, GHSRV_TIMEOUT_DRAIN);
-    return 1;
-  }
-  if (h->out_len > 0 &&
-      (h->write_failed || now >= add_sat(h->write_last, t->write_stall_ms))) {
-    on_timeout(h, GHSRV_TIMEOUT_WRITE_PROGRESS);
     return 1;
   }
   if (cs == GHSRV_ENGINE_WRITE_DONE) {
@@ -1119,10 +1170,12 @@ static GHSRV_Result h1_start(GHSRV_Engine * e) {
   h->e = e;
   GHTTP_Limits cl;
   ghttp_limits_default(&cl);
+  // The content cap is this library's, both ways: a chunk is bounded only
+  // by what the content may still carry, so a chunk larger than the codec's
+  // own default is not refused within a larger content cap, and one past the
+  // cap is the content's limit (413), not the chunk line's (400).
   cl.max_body_bytes = e->limits.body_max_bytes;
-  if (cl.max_chunk_size > cl.max_body_bytes) {
-    cl.max_chunk_size = cl.max_body_bytes;
-  }
+  cl.max_chunk_size = e->limits.body_max_bytes;
   if (ghttp_parser_create(GHTTP_PARSE_REQUEST, &cl, e->allocator, &h->parser) !=
       GHTTP_OK) {
     gcu_allocator_free(e->allocator, h);
@@ -1159,6 +1212,10 @@ static void h1_stop(GHSRV_Engine * e) {
 static void body_progress(H1 * h, size_t n) {
   if (n == 0) {
     return;
+  }
+  if (!h->body_on) {
+    // Content arrived without waiting for the 100: its timers start now.
+    body_timers_start(h);
   }
   uint64_t now = h->e->now_ms;
   h->body_last = now;
@@ -1473,7 +1530,14 @@ static void response_done(H1 * h) {
     h->idle_start = h->e->now_ms;
   } else {
     h->rd = H1_READ_DISCARD;
-    h->body_last = h->e->now_ms;
+    // The discarding is timed from now: a window begun while the
+    // application held the content back, or none at all, says nothing of the
+    // peer (RFC 9112 section 9.3 keeps the connection).
+    if (h->body_on) {
+      body_timers_restart(h, h->e->now_ms);
+    } else {
+      body_timers_start(h);
+    }
   }
 }
 
@@ -1598,6 +1662,11 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
   output_started(h, before);
   h->x.wr = H1_WRITE_BODY;
   h->x.st.response_started = 1;
+  if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
+      !h->x.st.content_complete) {
+    // No 100 will come now; what the client still sends is awaited.
+    body_timers_start(h);
+  }
   h->x.sent = sent;
   h->x.chunked = chunked;
   h->x.close_delimited = close_delimited;
@@ -1740,10 +1809,9 @@ static GHSRV_Result h1_consume(
   if (was_paused && h->x.unread < e->limits.h1_max_unread_body_bytes) {
     // Reading resumes: the time it waited on the application is not the
     // peer's, so the timers start again from now.
-    h->body_last = now_ms;
-    uint64_t start = now_ms > h->body_grace_end ? now_ms : h->body_grace_end;
-    h->body_win_start = start;
-    h->body_win_bytes = 0;
+    if (h->body_on) {
+      body_timers_restart(h, now_ms);
+    }
   }
   // The application wants the content: a 100 is due now if it is expected
   // and not yet answered (RFC 9110 section 10.1.1).
@@ -1763,6 +1831,11 @@ static GHSRV_Result h1_consume(
     }
     output_started(h, before);
     h->x.st.continue_sent = 1;
+    // The client was told to send: its content is awaited from now.
+    if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
+        !h->x.st.content_complete) {
+      body_timers_start(h);
+    }
   }
   return GHSRV_OK;
 }

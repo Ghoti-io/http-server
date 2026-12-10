@@ -102,7 +102,9 @@ struct Server {
   Counting counting;
   GCU_Loop * loop = nullptr;
   GHSRV_Session * s = nullptr;
-  uint64_t now = 1000;
+  // Above every timer's period, as in the engine's tests.
+  uint64_t now = 1000000;
+  int64_t wall = kWall;
   std::vector<GHSRV_Request *> got;
   std::function<void(GHSRV_Request *)> on_request;
   int wakes = 0;
@@ -131,7 +133,7 @@ struct Server {
     };
     c.handler_user = this;
     c.now_ms = [](void * u) { return static_cast<Server *>(u)->now; };
-    c.unix_s = [](void *) { return kWall; };
+    c.unix_s = [](void * u) { return static_cast<Server *>(u)->wall; };
     c.clock_user = this;
     c.wake = [](void * u) { static_cast<Server *>(u)->wakes++; };
     c.wake_user = this;
@@ -401,16 +403,77 @@ TEST(Session, TrailersArriveWithTheEnd) {
 // The first read is what sends 100 (Continue) to a client waiting for it.
 TEST(Session, TheFirstReadSendsHundred) {
   Server srv;
+  Reads reads;
+  srv.on_request = [&](GHSRV_Request * r) {
+    srv.got.push_back(r);
+    EXPECT_EQ(srv.Out(), "");
+    ASSERT_EQ(Read(r, &reads), GHSRV_OK);
+  };
   srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n"
          "Expect: 100-continue\r\n\r\n");
   ASSERT_EQ(srv.got.size(), 1u);
-  EXPECT_EQ(srv.Out(), "");
-  Reads reads;
-  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
   EXPECT_EQ(srv.Out(), "HTTP/1.1 100 Continue\r\n\r\n");
   srv.In("ok");
   srv.Spin();
   EXPECT_EQ(reads.content, "ok");
+}
+
+// A handler that returns without a final response and without reading has
+// not refused the content: the 100 goes out then, once, so a client waiting
+// for it is not left to its own timeout (RFC 9110 section 10.1.1).
+TEST(Session, AHandlerThatReturnsSendsHundred) {
+  Server srv;
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n"
+         "Expect: 100-continue\r\n\r\n");
+  ASSERT_EQ(srv.got.size(), 1u);
+  EXPECT_EQ(srv.Out(), "HTTP/1.1 100 Continue\r\n\r\n");
+  Reads reads;
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  EXPECT_EQ(srv.Out(), "");
+  srv.In("ok");
+  srv.Spin();
+  EXPECT_EQ(reads.content, "ok");
+}
+
+// A request with no content needs no 100, whatever it expects.
+TEST(Session, NoHundredForARequestWithNoContent) {
+  Server srv;
+  srv.In("GET / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\n\r\n");
+  ASSERT_EQ(srv.got.size(), 1u);
+  EXPECT_EQ(srv.Out(), "");
+}
+
+// A handler that answers before returning sends no 100: the final response
+// refuses the content instead.
+TEST(Session, AHandlerThatAnswersSendsNoHundred) {
+  Server srv;
+  srv.on_request = [&](GHSRV_Request * r) {
+    srv.got.push_back(r);
+    const GHSRV_ResponseHead h = Head(413);
+    ASSERT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_OK);
+  };
+  srv.In("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n"
+         "Expect: 100-continue\r\n\r\n");
+  std::string out = srv.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 413 Content Too Large");
+  EXPECT_FALSE(Has(out, "100 Continue"));
+  EXPECT_TRUE(Has(out, "Connection: close\r\n"));
+}
+
+// The calendar is read again for each response: a new one is the next
+// response's Date.
+TEST(Session, DateFollowsTheCalendar) {
+  Server srv;
+  srv.In("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_ResponseHead h = Head(204);
+  ASSERT_EQ(ghsrv_request_respond(srv.got[0], &h, 1, nullptr), GHSRV_OK);
+  EXPECT_TRUE(Has(srv.Out(), "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n"));
+  srv.wall = kWall + 61;
+  srv.In("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+  ASSERT_EQ(srv.got.size(), 2u);
+  ASSERT_EQ(ghsrv_request_respond(srv.got[1], &h, 1, nullptr), GHSRV_OK);
+  EXPECT_TRUE(Has(srv.Out(), "Date: Sun, 06 Nov 1994 08:50:38 GMT\r\n"));
 }
 
 // Content not taken holds the peer back: the session stops reading at the

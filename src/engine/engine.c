@@ -245,6 +245,19 @@ GHSRV_EngineKind ghsrv_engine_kind(const GHSRV_Engine * engine) {
   return engine == NULL ? (GHSRV_EngineKind)0 : engine->kind;
 }
 
+// The time a protocol is told is kept only if the protocol takes the call:
+// one it refuses for any reason (an unknown exchange, a head it will not
+// send, no memory) leaves the kept time as it was, so a later call at an
+// earlier time than the refused one is still in order. The protocol sees the
+// new time while it runs, as its timers read it from the engine.
+static GHSRV_Result keep_time_if_taken(
+    GHSRV_Engine * engine, uint64_t before, GHSRV_Result r) {
+  if (r != GHSRV_OK) {
+    engine->now_ms = before;
+  }
+  return r;
+}
+
 GHSRV_Result ghsrv_engine_feed(GHSRV_Engine * engine, uint64_t now_ms,
     const void * data, size_t len, size_t * out_consumed,
     GHSRV_EngineEvent * out_event) {
@@ -252,12 +265,14 @@ GHSRV_Result ghsrv_engine_feed(GHSRV_Engine * engine, uint64_t now_ms,
       out_event == NULL || !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->feed(
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->feed(
       engine, now_ms, (const uint8_t *)data, len, out_consumed, out_event);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_finish(
@@ -265,11 +280,13 @@ GHSRV_Result ghsrv_engine_finish(
   if (engine == NULL || out_event == NULL || !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->finish(engine, now_ms, out_event);
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->finish(engine, now_ms, out_event);
+  return keep_time_if_taken(engine, before, r);
 }
 
 int ghsrv_engine_wants_read(const GHSRV_Engine * engine) {
@@ -311,8 +328,10 @@ GHSRV_Result ghsrv_engine_output_consume(
   if (n > waiting) {
     return GHSRV_ERR_INVALID;
   }
+  const uint64_t before = engine->now_ms;
   engine->now_ms = now_ms;
-  return engine->ops->output_consume(engine, now_ms, n);
+  GHSRV_Result r = engine->ops->output_consume(engine, now_ms, n);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_tick(
@@ -320,11 +339,13 @@ GHSRV_Result ghsrv_engine_tick(
   if (engine == NULL || out_event == NULL || !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->tick(engine, now_ms, out_event);
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->tick(engine, now_ms, out_event);
+  return keep_time_if_taken(engine, before, r);
 }
 
 uint64_t ghsrv_engine_next_deadline(const GHSRV_Engine * engine) {
@@ -346,11 +367,14 @@ GHSRV_Result ghsrv_engine_respond(GHSRV_Engine * engine, uint64_t now_ms,
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->respond(engine, now_ms, exchange, head, end);
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r =
+      engine->ops->respond(engine, now_ms, exchange, head, end);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_request(GHSRV_Engine * engine, uint64_t now_ms,
@@ -365,11 +389,14 @@ GHSRV_Result ghsrv_engine_request(GHSRV_Engine * engine, uint64_t now_ms,
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->request(engine, now_ms, head, end, out_exchange);
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r =
+      engine->ops->request(engine, now_ms, head, end, out_exchange);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_send_body(GHSRV_Engine * engine, uint64_t now_ms,
@@ -380,12 +407,14 @@ GHSRV_Result ghsrv_engine_send_body(GHSRV_Engine * engine, uint64_t now_ms,
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->send_body(engine, now_ms, exchange,
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->send_body(engine, now_ms, exchange,
       (const uint8_t *)data, len, end, out_accepted);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_send_trailers(GHSRV_Engine * engine,
@@ -396,12 +425,14 @@ GHSRV_Result ghsrv_engine_send_trailers(GHSRV_Engine * engine,
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->send_trailers(
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->send_trailers(
       engine, now_ms, exchange, fields, field_count);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_consume(GHSRV_Engine * engine, uint64_t now_ms,
@@ -410,11 +441,13 @@ GHSRV_Result ghsrv_engine_consume(GHSRV_Engine * engine, uint64_t now_ms,
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->consume(engine, now_ms, exchange, n);
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->consume(engine, now_ms, exchange, n);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_abort(
@@ -423,11 +456,13 @@ GHSRV_Result ghsrv_engine_abort(
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->abort(engine, now_ms, exchange);
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->abort(engine, now_ms, exchange);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_fail(
@@ -436,11 +471,13 @@ GHSRV_Result ghsrv_engine_fail(
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->fail(engine, now_ms, exchange);
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->fail(engine, now_ms, exchange);
+  return keep_time_if_taken(engine, before, r);
 }
 
 GHSRV_Result ghsrv_engine_shutdown(
@@ -450,9 +487,11 @@ GHSRV_Result ghsrv_engine_shutdown(
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
   }
-  engine->now_ms = now_ms;
   if (engine->ops == NULL) {
     return GHSRV_ERR_UNSUPPORTED;
   }
-  return engine->ops->shutdown(engine, now_ms, deadline_ms);
+  const uint64_t before = engine->now_ms;
+  engine->now_ms = now_ms;
+  GHSRV_Result r = engine->ops->shutdown(engine, now_ms, deadline_ms);
+  return keep_time_if_taken(engine, before, r);
 }

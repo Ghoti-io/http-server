@@ -162,7 +162,8 @@ GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
     // already sending). Client: wait for the 100 unless it came.
     if (role == GHSRV_ROLE_SERVER) {
       if (!state->continue_sent && !state->response_started &&
-          !state->content_received && !state->content_complete) {
+          !state->content_received && !state->content_complete &&
+          !state->no_content) {
         a = GHSRV_EXPECT_CONTINUE;
       }
     } else if (!state->continue_sent) {
@@ -174,8 +175,10 @@ GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
     // incomplete leaves the connection's next bytes unknowable, so it is
     // closed after the response. HTTP/2 resets the stream instead when the
     // content is incomplete (RFC 9113 section 8.1).
+    // A request with no content leaves no bytes in doubt.
     if (role == GHSRV_ROLE_SERVER && request->kind == GHSRV_ENGINE_HTTP1 &&
-        !state->continue_sent && !state->content_complete) {
+        !state->continue_sent && !state->content_complete &&
+        !state->no_content) {
       a = GHSRV_EXPECT_CLOSE_AFTER;
     }
     break;

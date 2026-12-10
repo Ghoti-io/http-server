@@ -36,10 +36,12 @@
  * **Time.** Every call that can start, advance or end a wait takes the
  * monotonic clock, `now_ms`, in milliseconds: the creation, every call that
  * takes bytes in or lets bytes out, every application call, ::ghsrv_engine_tick
- * and ::ghsrv_engine_shutdown. The engine keeps the last time it was told. A
- * `now_ms` earlier than that, or later than ::GHSRV_TIME_MAX, is refused with
- * ::GHSRV_ERR_INVALID by every call, which then does nothing; a call refused
- * for any reason leaves the kept time as it was. ::ghsrv_engine_next_deadline
+ * and ::ghsrv_engine_shutdown. The engine keeps the last time it was told by
+ * a call that returned ::GHSRV_OK. A `now_ms` earlier than that, or later
+ * than ::GHSRV_TIME_MAX, is refused with ::GHSRV_ERR_INVALID by every call,
+ * which then does nothing; a call refused for any reason (an unknown
+ * exchange, no memory, a protocol not built yet) leaves the kept time as it
+ * was, so a later call may still give an earlier time than the refused one. ::ghsrv_engine_next_deadline
  * says when the engine next needs telling: one deadline per connection,
  * whatever the protocol.
  *

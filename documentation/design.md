@@ -498,7 +498,15 @@ the reasons:
   `h1_max_unread_body_bytes` not yet taken (`ghsrv_engine_consume`); past it
   the engine stops reading and its body timers wait, since the application,
   not the peer, is then the slow one. A consume of zero bytes says the
-  content is wanted, which is when `100 (Continue)` is sent.
+  content is wanted, which is when `100 (Continue)` is sent. A request with
+  no content (no framing, or `Content-Length: 0`) is owed no 100 whatever it
+  expects, and its response does not close for want of one: there are no
+  bytes in doubt (RFC 9110 section 10.1.1).
+- **The content cap bounds a chunk.** The codec is given this library's
+  content cap as its chunk cap too, in both directions: a chunk larger than
+  the codec's own default is read within a larger content cap, and a chunk
+  past the cap is 413, the content's limit, rather than the chunk line's 400
+  (RFC 9112 section 7.1 sets no chunk size of its own).
 - **Transfer codings.** Only `chunked` alone is accepted; any other coding is
   501 (section 6.1 leaves the choice). Trailers are reported after the
   content.
@@ -530,11 +538,25 @@ the reasons:
   runs from the connection's start and from the end of each response, and
   closes without a response. The body stall and the body rate floor run while
   content is awaited; the floor is measured over a window after a grace
-  period and restarts when the engine resumes reading after the application
-  catches up. The write stall and the write floor run while output waits. A
-  write-progress timeout, or a drain's deadline, closes abortively and cancels
-  the exchange. The staged close ends after `linger_ms` or
+  period and restarts, with its window, when the engine resumes reading after
+  the application catches up and when the rest of a request is discarded
+  after its response (a window begun before either is not the peer's). While
+  a 100 is owed, the body timers wait for it: they start when the 100 is
+  sent, when the first content arrives without it, or when a final response
+  goes out instead. A body timeout before the response head is 408 and
+  close; after it, nothing can be written into the response, so the exchange
+  is cancelled and the connection closed with no status line. The write stall
+  and the write floor run while output waits, in every state that still
+  writes it (a connection whose peer has closed its side included), so a
+  peer that never reads is always let go. A write-progress timeout, or a
+  drain's deadline, closes abortively and cancels the exchange. A failed rate
+  window is acted on at once, and is cleared or ignored once its timer no
+  longer runs, so the deadline after a tick is always later than the tick or
+  none. The staged close ends after `linger_ms` or
   `linger_max_discard_bytes`, whichever comes first.
+- **Time.** A call keeps the time it was given only when it returns
+  `GHSRV_OK`; a refused call, for whatever reason, leaves the kept time as it
+  was, so the time a refused call named does not bind the calls after it.
 - **Drain.** `ghsrv_engine_shutdown` closes at once between requests;
   otherwise the exchange in progress finishes and the connection closes after
   it, or at the deadline.
@@ -560,7 +582,7 @@ and requires no internal error and no leak.
 | RFC 9110 7.6.1 | connection options are the library's | `MessageFields.TheFramingAndConnectionFieldsAreTheLibrarys`, `H1Framing.TheFramingFieldsAreTheEngines` |
 | RFC 9110 9.3.2 | HEAD: no content | `H1Framing.NoContentToHead` |
 | RFC 9110 9.3.6 | CONNECT names an authority; a 2xx is a tunnel | `H1Target.ConnectReportsTheAuthorityOnly`, `H1Framing.ATunnelIsNotBuiltYet` |
-| RFC 9110 10.1.1 | `100-continue`; 417 for another expectation | `H1Continue.*`, `Session.TheFirstReadSendsHundred` |
+| RFC 9110 10.1.1 | `100-continue`; 417 for another expectation | `H1Continue.*`, `Session.TheFirstReadSendsHundred`, `Session.AHandlerThatReturnsSendsHundred` |
 | RFC 9110 15.2 | no 1xx to HTTP/1.0 | `H1Continue.NoHundredToHttp10`, `H1Framing.InterimResponses` |
 | RFC 9112 2.3 | 505 | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
 | RFC 9112 3 | 414 for the target; 501 for a long method | `H1Refusal.EachRefusalHasItsStatusDateAndClose` |
@@ -709,8 +731,12 @@ stage after this one depends on it:
   slow peer stays bounded by the writer's own pacing. A read delivers what
   has arrived, as a view into the request's buffer valid until the next
   read; the next read gives that view back, which is when the engine is told
-  the content was taken and may read more. The first read is what sends
-  `100 (Continue)`.
+  the content was taken and may read more. `100 (Continue)` is sent at the
+  first read, or when the handler returns without a final response and
+  without reading, whichever comes first: a handler that returns has not
+  refused the content, and a client waiting for the 100 would otherwise wait
+  for its own timeout. A request with no content (no framing, or a length of
+  zero) gets no 100 and its response no close.
 - **Memory, and the server's destruction.** A request's memory is charged to
   the server's budget until it is freed, so a parked handler holding requests
   keeps them counted. Destroying the server is refused while any request
@@ -739,7 +765,8 @@ exactly once is an error of its own, never a pass. The list, by the rule each
 plant breaks:
 
 - **`Expect`**: a 100 after content has arrived; a 100 to HTTP/1.0; no close
-  after a final response sent without a 100.
+  after a final response sent without a 100; a 100, or a close, for a request
+  with no content; the 100 left to a read the handler may never make.
 - **Content and framing**: a 204 given content (and so a `Content-Length`); a
   2xx to CONNECT given content (and so `Transfer-Encoding`); a handler's
   `Content-Length` let through.
@@ -759,8 +786,14 @@ plant breaks:
   taken from `Host` for an absolute target; the head timeout run per byte;
   the body stall and the body floor missing; the write window measured from
   the last call; the write stall missing; the idle timeout never closing; the
-  staged close past 2 s and past 64 KiB; the drain deadline missing; and a
-  failure path at creation that leaks the parser.
+  staged close past 2 s and past 64 KiB; the drain deadline missing; a
+  failure path at creation that leaks the parser; a refused call keeping its
+  time; the discarding timed on a stale window; output in a closed connection
+  never bounded; a failed window holding the deadline at now; the body timers
+  run while a 100 is owed; 408 written into a started response; output taken
+  not pushing the write stall back; the first calendar kept for good (in the
+  engine and in the session); the body floor taken as 1000 bytes a second;
+  exactly the drain bound closing; and the codec's 16 MiB chunk cap kept.
 - **The fuzz harness's invariants**: a cancel reported twice; a write after
   the engine said it would write nothing more; a handler run for a refused
   request; unread content past its bound; responses out of order.
