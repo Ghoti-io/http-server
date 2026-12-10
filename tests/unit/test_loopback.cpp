@@ -16,6 +16,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,15 +43,106 @@ std::string Post(const std::string & body) {
       std::to_string(body.size()) + "\r\n\r\n" + body;
 }
 
+// Every response written from threads that are not the server's, under
+// load: sixteen clients over four loops, each sending twenty GETs in turn,
+// and four worker threads answering each request with its own target. Each
+// call from a worker is carried to the request's loop, so every client
+// gets each of its responses, in order. It runs first: a server that loses
+// those calls leaves the other tests' connections waiting, and the program
+// may not live to reach a test after them.
+TEST(LoopbackWorkers, HandlersAnsweringFromOtherThreadsUnderLoad) {
+  loopback::Server srv;
+  srv.threads = 4;
+  srv.Start();
+  std::atomic<bool> done{false};
+  std::vector<std::thread> workers;
+  for (int w = 0; w < 4; w++) {
+    workers.emplace_back([&] {
+      while (!done.load()) {
+        GHSRV_Request * r = srv.inbox.Take(50);
+        if (r == nullptr) {
+          continue;
+        }
+        const GHSRV_RequestHead * h = ghsrv_request_head(r);
+        const std::string body(h->target, h->target_len);
+        GHSRV_ResponseHead rh{};
+        rh.status = 200;
+        rh.declares_length = 1;
+        rh.content_length = body.size();
+        EXPECT_EQ(ghsrv_request_respond(r, &rh, 0, nullptr), GHSRV_OK);
+        EXPECT_EQ(ghsrv_request_write(r, body.data(), body.size(), 1, nullptr),
+            GHSRV_OK);
+        ghsrv_request_release(r);
+      }
+    });
+  }
+  constexpr int kClients = 16;
+  constexpr int kRequests = 20;
+  std::atomic<int> good{0};
+  std::vector<std::thread> clients;
+  for (int k = 0; k < kClients; k++) {
+    clients.emplace_back([&, k] {
+      Client c;
+      if (!c.Connect(srv.port)) {
+        ADD_FAILURE() << "client " << k << " did not connect";
+        return;
+      }
+      for (int i = 0; i < kRequests; i++) {
+        const std::string target =
+            "/c" + std::to_string(k) + "/r" + std::to_string(i);
+        if (!c.Send("GET " + target + " HTTP/1.1\r\nHost: x\r\n\r\n") ||
+            !c.ReadUntil([&](const std::string & s) {
+              return loopback::HasResponses(s, static_cast<size_t>(i) + 1);
+            }, 10000)) {
+          ADD_FAILURE() << "[check: worker-responses-under-load] client " << k
+                        << " had no response to request " << i;
+          return;
+        }
+      }
+      auto rs = SplitResponses(c.got);
+      bool ok = rs.size() == static_cast<size_t>(kRequests);
+      for (int i = 0; ok && i < kRequests; i++) {
+        ok = rs[static_cast<size_t>(i)].body ==
+            "/c" + std::to_string(k) + "/r" + std::to_string(i);
+      }
+      if (ok) {
+        good++;
+      }
+    });
+  }
+  for (auto & t : clients) {
+    t.join();
+  }
+  done = true;
+  for (auto & t : workers) {
+    t.join();
+  }
+  EXPECT_EQ(good.load(), kClients);
+}
+
 class Loopback : public ::testing::Test {
 protected:
   loopback::Server srv;
   EchoConfig echo{};
+  // The threads the handler ran on: one per loop that served a connection.
+  std::mutex seen_lock;
+  std::set<std::thread::id> seen;
   void StartWith(int threads) {
     srv.threads = threads;
-    srv.config.handler = echo_handler;
-    srv.config.handler_user = &echo;
+    srv.config.handler = [](GHSRV_Request * r, void * u) {
+      Loopback * self = static_cast<Loopback *>(u);
+      {
+        std::lock_guard<std::mutex> g(self->seen_lock);
+        self->seen.insert(std::this_thread::get_id());
+      }
+      echo_handler(r, &self->echo);
+    };
+    srv.config.handler_user = this;
     srv.Start();
+  }
+  size_t ThreadsSeen() {
+    std::lock_guard<std::mutex> g(seen_lock);
+    return seen.size();
   }
 };
 
@@ -148,6 +241,11 @@ TEST_F(Loopback, ManyClientsOverSeveralThreads) {
   }
   EXPECT_EQ(good.load(), kClients);
   EXPECT_EQ(srv.Stats().net.accepted, static_cast<uint64_t>(kClients));
+  // net hands connections to its loops in turn: 32 connections over four
+  // loops reach every one.
+  EXPECT_EQ(ThreadsSeen(), 4u)
+      << "[check: clients-spread-over-loops] the handler ran on "
+      << ThreadsSeen() << " threads";
 }
 
 // A stop while every client is sending: each response a client receives is
@@ -227,6 +325,10 @@ TEST_F(Loopback, StopWhileEveryClientIsBusy) {
   EXPECT_LT(took, std::chrono::milliseconds(5000))
       << "the drain ran to its deadline with every exchange short";
   EXPECT_EQ(srv.Stats().net.stopped_at_deadline, 0u);
+  // The stop reached connections on every loop, not one.
+  EXPECT_EQ(ThreadsSeen(), 4u)
+      << "[check: busy-clients-spread-over-loops] the handler ran on "
+      << ThreadsSeen() << " threads";
 }
 
 } // namespace

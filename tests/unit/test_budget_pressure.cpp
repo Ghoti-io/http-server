@@ -55,6 +55,11 @@ protected:
     srv.config.handler = echo_handler;
     srv.config.handler_user = &echo;
     srv.Start();
+    // The limits given in the server's configuration are net's.
+    EXPECT_EQ(gnio_budget_limit(BudgetOf(srv)), 4u << 20)
+        << "[check: net-limits-passed-through] the budget's limit is not "
+           "the one configured";
+    EXPECT_EQ(gnio_budget_pressure(BudgetOf(srv)), permille);
     ASSERT_FALSE(gnio_budget_pressed(BudgetOf(srv)))
         << "an empty server already holds " << gnio_budget_in_use(BudgetOf(srv))
         << " bytes; the test's premise is gone";

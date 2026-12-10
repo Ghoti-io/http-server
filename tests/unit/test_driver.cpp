@@ -313,7 +313,9 @@ TEST(H1Socket, SlowReaderClosedByTheWriteRule) {
   rig.Call([&] { EXPECT_FALSE(rig.Ended()); });
   rig.Advance(1);
   rig.Run();
-  EXPECT_TRUE(rig.Ended());
+  EXPECT_TRUE(rig.Ended())
+      << "[check: slow-reader-ended-at-floor] the slow reader was not cut "
+         "off when the write rule's floor fell due";
   EXPECT_TRUE(gnio_script_closed_abortively(rig.script));
 }
 
@@ -397,7 +399,9 @@ TEST(H1Socket, HeadTimeoutClosesAtTenSeconds) {
   });
   rig.Advance(1);
   rig.Call([&] {
-    EXPECT_TRUE(Has(rig.Received(), "HTTP/1.1 408 "));
+    EXPECT_TRUE(Has(rig.Received(), "HTTP/1.1 408 "))
+        << "[check: head-408-at-ten-seconds] no 408 when the head's time ran "
+           "out";
     EXPECT_TRUE(Has(rig.Received(), "Connection: close\r\n"));
     EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
   });
@@ -474,7 +478,9 @@ TEST(H1Socket, SlowBodyClosedByTheRateFloor) {
   rig.Call([&] { EXPECT_EQ(rig.Received(), ""); });
   rig.Advance(1);
   rig.Call([&] {
-    EXPECT_TRUE(Has(rig.Received(), "HTTP/1.1 408 "));
+    EXPECT_TRUE(Has(rig.Received(), "HTTP/1.1 408 "))
+        << "[check: slow-body-408-at-floor] no 408 when the body's rate "
+           "floor fell due";
     EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
   });
   rig.Run();

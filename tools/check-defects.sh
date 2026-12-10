@@ -221,7 +221,18 @@ PY
     printf '\033[0;31mcheck-defects: %s: %s PASSED with the defect planted\033[0m\n' "$name" "$exe" >&2
     fail=1
   elif grep -q -- "$pattern" "$dir.log"; then
-    printf 'check-defects: %s: caught by %s\n' "$name" "$expect"
+    # What the plant made fail, so a plant caught only by a test's
+    # precondition, or by a whole family of tests at once, shows here.
+    if [ "$exe" = fuzz-replay ]; then
+      printf 'check-defects: %s: caught by %s\n' "$name" "$expect"
+    else
+      failed=$(grep -o '^\[  FAILED  \] [A-Za-z0-9_/]*\.[A-Za-z0-9_/]*' "$dir.log" |
+        sort -u | wc -l | tr -d ' ')
+      first=$(grep -m1 -o '[A-Za-z0-9_./-]*:[0-9]*: Failure' "$dir.log" |
+        sed 's/: Failure$//')
+      printf 'check-defects: %s: caught by %s (%s tests failed; first failure at %s)\n' \
+        "$name" "$expect" "$failed" "${first:-none, the program ended}"
+    fi
   else
     printf '\033[0;31mcheck-defects: %s: the run failed, but not in %s - read %s\033[0m\n' \
       "$name" "$expect" "$dir.log" >&2
@@ -1255,6 +1266,29 @@ plant adopt-listener-stubbed src/server/server.c testServer \
   (void)lc;
   (void)out_listener;'
 
+# One server thread whatever the count asked for.
+plant run-threads-one src/server/server.c testLoopback \
+  'Loopback.ManyClientsOverSeveralThreads @ clients-spread-over-loops' \
+  '  GNIO_Result r = gnio_server_run_threads(server->net, count);' \
+  '  GNIO_Result r = gnio_server_run_threads(server->net, 1);'
+
+# The same, under load: sixteen clients whose responses come from worker
+# threads wait for an event that never comes.
+plant wake-ignored-under-load src/driver/driver.c testLoopback \
+  'LoopbackWorkers.HandlersAnsweringFromOtherThreadsUnderLoad @ worker-responses-under-load' \
+  '  GHSRV_Driver * d = (GHSRV_Driver *)user;
+  if (d->ended || d->session == NULL) {
+    return;
+  }
+  enter(d);
+  flush(d);' \
+  '  GHSRV_Driver * d = (GHSRV_Driver *)user;
+  if (d != NULL) {
+    return;
+  }
+  enter(d);
+  flush(d);'
+
 # The destroy refusal blind to requests the application holds, and to open
 # connections.
 plant destroy-ignores-held-requests src/server/server.c testServer \
@@ -1399,6 +1433,24 @@ plant driver-timeouts-unchecked src/driver/driver.c testDriver \
       ghsrv_timeouts_validate(&timeouts) != GHSRV_OK) {' \
   '  if (ghsrv_limits_validate(&limits) != GHSRV_OK) {'
 
+# The timers of RFC 9112 section 9.5 as a peer on a socket meets them: each
+# deadline the engine arms for one, removed, so that the connection is
+# woken for it late or never.
+plant head-deadline-not-armed src/engine/h1.c testDriver \
+  'H1Socket.HeadTimeoutClosesAtTenSeconds @ head-408-at-ten-seconds' \
+  '    d = min_u64(d, add_sat(h->head_start, t->h1_head_ms));' \
+  '    (void)0;'
+
+plant body-window-not-armed src/engine/h1.c testDriver \
+  'H1Socket.SlowBodyClosedByTheRateFloor @ slow-body-408-at-floor' \
+  '    d = min_u64(d, add_sat(h->body_win_start, t->body_rate_window_ms));' \
+  '    (void)0;'
+
+plant write-window-not-armed src/engine/h1.c testDriver \
+  'H1Socket.SlowReaderClosedByTheWriteRule @ slow-reader-ended-at-floor' \
+  '      d = min_u64(d, add_sat(h->write_win_start, t->write_rate_window_ms));' \
+  '      (void)0;'
+
 # A call queued to the connection's loop just before the library let go,
 # cancelled when that loop is destroyed: its completion, due on the same
 # loop, which takes no more posts, is dropped instead of run there.
@@ -1428,13 +1480,14 @@ plant 503-without-close src/engine/h1.c testBudget_pressure \
   h->own_write = 0;
   return GHSRV_OK;'
 
-# The server dropping the configured pressure share, so net never refuses
-# an accept for pressure short of a full budget.
-plant accept-while-pressed src/server/server.c testBudget_pressure \
-  'Budget.PressedServerRefusesAccepts' \
+# The server's net limits not passed to net, which then runs on its own
+# defaults (no pressure share, its own budget). Refusing an accept while the
+# budget is pressed is net's own decision, guarded by net's plants; this
+# library's part is passing the limits through.
+plant net-limits-dropped src/server/server.c testBudget_pressure \
+  'Budget.PressedServerRefusesAccepts @ net-limits-passed-through' \
   '  nc.limits = config->net_limits;' \
-  '  nc.limits = config->net_limits;
-  nc.limits.budget_pressure_permille = 1000;'
+  '  gnio_limits_default(&nc.limits);'
 
 # ---- The echo example -----------------------------------------------------------
 
