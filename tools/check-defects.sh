@@ -1295,12 +1295,15 @@ plant wake-ignored-under-load src/driver/driver.c testLoopback \
   enter(d);
   flush(d);'
 
-# The destroy refusal blind to requests the application holds, and to open
-# connections.
-plant destroy-ignores-held-requests src/server/server.c testServer \
+# The destroy refusal counting a live request twice, once as the request and
+# once as the budget memory `net` reports as held elsewhere. (Ignoring the
+# request count alone changes nothing a caller can see: `net` still refuses
+# on the request's memory and reports it as the one thing held.)
+plant destroy-counts-request-twice src/server/server.c testServer \
   'Server.DestroyIsRefusedWhileTheApplicationHoldsARequest' \
-  '      gcu_atomic_size_load(&server->requests) +' \
-  '      0 +'
+  '  if (requests > 0 && net_held == 1) {' \
+  '  if (requests > 0 && net_held == 1 && 0) {'
+# ...and the refusal blind to open connections.
 plant destroy-ignores-connections src/server/server.c testServer \
   'Server.DestroyIsRefusedWhileConnectionsRun' \
   '  return gcu_atomic_size_load(&server->connections) +' \

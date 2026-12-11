@@ -329,9 +329,17 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
 }
 
 static size_t held(GHSRV_Server * server) {
-  return gcu_atomic_size_load(&server->connections) +
-      gcu_atomic_size_load(&server->requests) +
-      gnio_server_outstanding(server->net);
+  size_t requests = gcu_atomic_size_load(&server->requests);
+  size_t net_held = gnio_server_outstanding(server->net);
+  // A request's memory is the budget's, and `net` reports budget memory it
+  // does not own as one thing held elsewhere when it holds nothing else. A
+  // live request is that memory, already counted as the request, so that one
+  // unit is not counted twice. (With exactly one other thing held at the
+  // same time the count reads one low; the destroy is refused either way.)
+  if (requests > 0 && net_held == 1) {
+    net_held = 0;
+  }
+  return gcu_atomic_size_load(&server->connections) + requests + net_held;
 }
 
 GHSRV_Result ghsrv_server_destroy(
