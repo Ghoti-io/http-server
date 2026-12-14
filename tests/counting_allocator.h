@@ -43,6 +43,8 @@ struct Counting {
   std::atomic<bool> sticky{false};
   // The bytes held now, freed blocks not counted.
   std::atomic<size_t> in_use{0};
+  // The most in_use has been.
+  std::atomic<size_t> peak{0};
 
   // How many blocks of exactly @p n bytes are held now.
   size_t LiveOfSize(size_t n) {
@@ -126,6 +128,9 @@ private:
     }
     allocations++;
     in_use += n;
+    if (in_use > peak) {
+      peak = in_use.load();
+    }
     {
       std::lock_guard<std::mutex> hold(lock);
       live_sizes[n]++;

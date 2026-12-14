@@ -27,11 +27,14 @@
  * engine to.
  */
 
+#include "../counting_allocator.h"
 #include "../h2_rig.h"
 
 #include <map>
 
 namespace {
+
+using counting_allocator::Counting;
 
 using namespace h2rig;
 
@@ -1512,6 +1515,288 @@ TEST(H2End, ARenegotiationEndsTheConnection) {
   EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
   EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
   EXPECT_EQ(ghsrv_h2_renegotiation(NULL, r.now), GHSRV_ERR_INVALID);
+}
+
+// ---- Published attacks ------------------------------------------------------
+//
+// One test a class, each against the CVE record that names it (tools/specs),
+// read whole and an octet at a time.
+
+/** Each way the attacker's bytes may be cut. */
+const size_t kCuts[] = {SIZE_MAX, 1};
+
+/** The frames the client has to send before the connection is ended, out of
+ *  at most @p most; 0 when it never is. */
+int EndsAfter(Rig & r, const std::string & frame, int most) {
+  for (int i = 1; i <= most; i++) {
+    r.Feed(frame);
+    if (r.goaway() >= 0) {
+      EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM);
+      return i;
+    }
+  }
+  return 0;
+}
+
+// CVE-2019-9512.
+TEST(H2Abuse, APingFloodEndsTheConnection) {
+  for (size_t cut : kCuts) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    EXPECT_EQ(EndsAfter(r, Ping(), 100), 33) << "[check: h2-ping-flood]";
+  }
+}
+
+// CVE-2019-9513: the PRIORITY scheme is gone (RFC 9113 section 5.3), and the
+// frames are only counted.
+TEST(H2Abuse, APriorityFloodEndsTheConnection) {
+  const std::string priority =
+      MakeFrame(GHTTP_H2_PRIORITY, 0, 1, U32(0) + std::string(1, 16));
+  for (size_t cut : kCuts) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    EXPECT_EQ(EndsAfter(r, priority, 2000), 1001)
+        << "[check: h2-priority-flood]";
+  }
+}
+
+// CVE-2019-9514, CVE-2023-44487: the streams let go of at once, so that only
+// the count of resets stands against it.
+TEST(H2Abuse, AResetFloodEndsTheConnection) {
+  for (size_t cut : kCuts) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    int i = 0;
+    for (uint32_t id = 1; i < 400 && r.goaway() < 0; id += 2, i++) {
+      r.Feed(Headers(id, Get()) + Rst(id, GHTTP_H2_CANCEL));
+      (void)ghsrv_engine_abort(r.e, r.now, id);
+      r.Drain();
+    }
+    EXPECT_EQ(i, 201) << "[check: h2-reset-flood]";
+    EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM);
+  }
+}
+
+// CVE-2019-9515, and CVE-2026-78669, whose SETTINGS change the initial window
+// under many open streams.
+TEST(H2Abuse, ASettingsFloodEndsTheConnection) {
+  for (size_t cut : kCuts) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    const int after = EndsAfter(r, SettingsFrame(), 100);
+    // The preface's own two count against the same interval.
+    EXPECT_TRUE(after > 25 && after <= 32)
+        << after << " [check: h2-settings-flood]";
+
+    Rig busy;
+    busy.cut = cut;
+    busy.Open();
+    for (uint32_t id = 1; id < 200; id += 2) {
+      busy.Feed(Headers(id, Get()));
+    }
+    const std::string churn =
+        SettingsFrame({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1}}) +
+        SettingsFrame({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}});
+    EXPECT_GT(EndsAfter(busy, churn, 100), 0);
+    EXPECT_EQ(busy.Count(GHSRV_ENGINE_EVENT_CANCELLED), 100u);
+  }
+}
+
+// CVE-2019-9516: a field with no name is that request's error (RFC 9113
+// section 8.2.1) and reaches no handler.
+TEST(H2Abuse, AnEmptyFieldNameIsItsStreamsError) {
+  for (size_t cut : kCuts) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    r.Feed(Headers(1, Get({{"", "x"}})));
+    EXPECT_EQ(r.reset(1), GHTTP_H2_PROTOCOL_ERROR);
+    EXPECT_TRUE(r.events.empty());
+    EXPECT_EQ(r.goaway(), -1) << "[check: h2-stream-error-ends-connection]";
+    r.Feed(Headers(3, Get()));
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD, 3), 1u);
+  }
+}
+
+// CVE-2019-9517: every window wide open and the socket never read.
+TEST(H2Abuse, AClientThatReadsNothingHoldsNoMoreThanTheBound) {
+  Counting memory;
+  Rig r;
+  r.allocator = &memory.allocator;
+  r.limits.output_max_bytes = 65536;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0x7fffffff}});
+  r.Feed(WindowUpdate(0, 0x7fffffff - 65535));
+  for (uint32_t id = 1; id < 200; id += 2) {
+    r.Feed(Headers(id, Get()));
+  }
+  r.hold_output = true;
+  const std::string big(100000, 'z');
+  for (uint32_t id = 1; id < 200; id += 2) {
+    ASSERT_EQ(Respond(r, id, Response(200), 0), GHSRV_OK);
+    for (int i = 0; i < 8; i++) {
+      ASSERT_GE(Send(r, id, big, 0), 0);
+    }
+  }
+  EXPECT_LE(r.waiting(), 65536u + 4096u) << "[check: h2-internal-buffering]";
+  r.Tick(kStart + r.timeouts.write_stall_ms);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_LT(memory.peak.load(), size_t{4} << 20);
+}
+
+// CVE-2026-44909, CVE-2026-59173: every stream's window shut. Nothing of a
+// response is held for a window it cannot pass, and each stream is timed out.
+TEST(H2Abuse, ShutWindowsHoldNoContent) {
+  Counting memory;
+  Rig r;
+  r.allocator = &memory.allocator;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  const std::string big(100000, 'z');
+  for (uint32_t id = 1; id < 200; id += 2) {
+    r.Feed(Headers(id, Get()));
+    ASSERT_EQ(Respond(r, id, Response(200), 0), GHSRV_OK);
+    ASSERT_EQ(Send(r, id, big, 1), 0);
+  }
+  EXPECT_LT(memory.peak.load(), size_t{4} << 20);
+  r.Tick(kStart + r.timeouts.write_stall_ms);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED), 100u)
+      << "[check: h2-stalled-streams-kept]";
+  EXPECT_EQ(r.Of(GHTTP_H2_RST_STREAM).size(), 100u);
+}
+
+// CVE-2019-9518: frames that carry nothing.
+TEST(H2Abuse, FramesThatCarryNothingEndTheConnection) {
+  for (size_t cut : kCuts) {
+    Rig data;
+    data.cut = cut;
+    data.Open();
+    data.Feed(Headers(1, Post(), false));
+    EXPECT_EQ(EndsAfter(data, Data(1, ""), 100), 33)
+        << "[check: h2-empty-data]";
+
+    Rig block;
+    block.cut = cut;
+    block.Open();
+    block.Feed(Headers(1, Get(), true, false));
+    const std::string empty = MakeFrame(GHTTP_H2_CONTINUATION, 0, 1, "");
+    EXPECT_EQ(EndsAfter(block, empty, 100), 17)
+        << "[check: h2-empty-continuation]";
+  }
+}
+
+/** A literal with incremental indexing and a new name (RFC 7541 section
+ *  6.2.1), which puts the field in the dynamic table. */
+std::string Indexed(const std::string & name, const std::string & value) {
+  std::string s(1, '\x40');
+  HpackInt(s, name.size());
+  s += name;
+  HpackInt(s, value.size());
+  return s + value;
+}
+
+// CVE-2016-6581: one large field in the table, then an octet a copy.
+TEST(H2Abuse, AnHpackBombIsNotExpanded) {
+  std::string block = Block(Get());
+  block += Indexed("x-bomb", std::string(4000, 'a'));
+  block += std::string(4000, '\xbe'); // Indexed field 62, the newest.
+  for (size_t cut : kCuts) {
+    Counting memory;
+    Rig r;
+    r.allocator = &memory.allocator;
+    r.cut = cut;
+    r.Open();
+    r.Feed(MakeFrame(GHTTP_H2_HEADERS,
+        GHTTP_H2_FLAG_END_HEADERS | GHTTP_H2_FLAG_END_STREAM, 1, block));
+    EXPECT_LT(memory.peak.load(), size_t{1} << 20) << "[check: h2-hpack-bomb]";
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u);
+  }
+}
+
+// CVE-2026-49975: a header list of very many small fields, cookie crumbs
+// among them (RFC 9113 section 8.2.3), and the stream then held by its window.
+TEST(H2Abuse, ManySmallFieldsAreRefused) {
+  Fields crumbs;
+  for (int i = 0; i < 500; i++) {
+    crumbs.push_back({"cookie", "a=b"});
+  }
+  Fields many;
+  for (int i = 0; i < 200; i++) {
+    many.push_back({"x-n", "v"});
+  }
+  for (size_t cut : kCuts) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    r.Feed(Headers(1, Get(crumbs)));
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u)
+        << "[check: h2-cookie-crumbs]";
+    r.Feed(Headers(3, Get(many)));
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u)
+        << "[check: h2-field-count]";
+  }
+}
+
+TEST(H2Abuse, WindowUpdatesDoNotRenewAHeldStreamsTime) {
+  Rig r;
+  QuickWrites(r);
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(5000, 'z');
+  ASSERT_EQ(Send(r, 1, big, 0), 0);
+  // An octet of window, taken at once: the stream is held again each time.
+  uint64_t at = kStart;
+  for (int i = 0; i < 20 && r.Count(GHSRV_ENGINE_EVENT_CANCELLED) == 0; i++) {
+    at += 400;
+    r.Tick(at);
+    r.Feed(WindowUpdate(1, 1));
+    (void)Send(r, 1, big, 0);
+  }
+  EXPECT_LE(at, kStart + 3200) << "[check: h2-window-update-restarts-rate]";
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
+}
+
+// CVE-2026-123863: an engine destroyed with its streams in every state frees
+// everything.
+TEST(H2Abuse, AConnectionTornDownInAnyStateLeaksNothing) {
+  Counting memory;
+  {
+    Rig r;
+    r.allocator = &memory.allocator;
+    r.limits.output_max_bytes = 2000;
+    r.Open();
+    r.Feed(Headers(1, Post(), false) + Headers(3, Get()) +
+        Headers(5, Get()) + Headers(7, Post(), false));
+    // Answered before its body ended; canceled and not let go of; a head and
+    // trailers held for room; and a frame cut in the middle.
+    ASSERT_EQ(Respond(r, 1, Response(204), 1), GHSRV_OK);
+    r.Feed(Rst(3, GHTTP_H2_CANCEL));
+    r.hold_output = true;
+    ASSERT_EQ(Respond(r, 5, Response(200), 0), GHSRV_OK);
+    (void)Send(r, 5, std::string(4000, 'z'), 0);
+    ASSERT_EQ(Respond(r, 7, Response(103), 0), GHSRV_OK);
+    ASSERT_EQ(Respond(r, 7, Response(200), 0), GHSRV_OK);
+    r.Feed(Data(7, "cut here").substr(0, 12));
+  }
+  EXPECT_EQ(memory.in_use.load(), 0u) << "[check: h2-teardown-leak]";
+}
+
+// The other side of every bound: a client that does nothing wrong, for a long
+// time.
+TEST(H2Abuse, AnHonestLongConnectionIsNotEnded) {
+  Rig r;
+  r.Open();
+  uint32_t id = 1;
+  for (int i = 0; i < 10000; i++, id += 2) {
+    r.now += 500;
+    r.Feed(Headers(id, Get()) + Ping());
+    ASSERT_EQ(r.goaway(), -1) << i << " [check: h2-honest-client-ended]";
+    ASSERT_EQ(Respond(r, id, Response(204), 1), GHSRV_OK);
+  }
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 10000u);
 }
 
 } // namespace

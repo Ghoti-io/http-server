@@ -2608,6 +2608,83 @@ plant h2-renegotiation-ignored src/engine/h2.c testH2_engine \
     'H2End.ARenegotiationEndsTheConnection @ h2-renegotiation-ignored' \
     '    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);' '    (void)h;'
 
+plant h2-ping-flood src/engine/h2.c testH2_engine \
+    'H2Abuse.APingFloodEndsTheConnection @ h2-ping-flood' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_ping_per_interval = UINT32_MAX;'
+plant h2-priority-flood src/engine/h2.c testH2_engine \
+    'H2Abuse.APriorityFloodEndsTheConnection @ h2-priority-flood' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_priority_per_interval = UINT32_MAX;'
+plant h2-reset-flood src/engine/h2.c testH2_engine \
+    'H2Abuse.AResetFloodEndsTheConnection @ h2-reset-flood' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_rst_per_interval = UINT32_MAX - 1;'
+plant h2-settings-flood src/engine/h2.c testH2_engine \
+    'H2Abuse.ASettingsFloodEndsTheConnection @ h2-settings-flood' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_settings_per_interval = UINT32_MAX;'
+plant h2-stream-error-ends-connection src/engine/h2.c testH2_engine \
+    'H2Abuse.AnEmptyFieldNameIsItsStreamsError @ h2-stream-error-ends-connection' \
+    '  case GHTTP_H2_EVENT_STREAM_ERROR:
+    on_stream_gone(h, cev->stream_id);' '  case GHTTP_H2_EVENT_STREAM_ERROR:
+    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);
+    on_stream_gone(h, cev->stream_id);'
+plant h2-internal-buffering src/engine/h2.c testH2_engine \
+    'H2Abuse.AClientThatReadsNothingHoldsNoMoreThanTheBound @ h2-internal-buffering' \
+    '  if (queued >= bound) {
+    return 0;
+  }' '  if (queued >= SIZE_MAX) {
+    return 0;
+  }' \
+    '  const size_t room = bound - queued;' \
+    '  const size_t room = bound > queued ? bound - queued : 0;'
+plant h2-stalled-streams-kept src/engine/h2.c testH2_engine \
+    'H2Abuse.ShutWindowsHoldNoContent @ h2-stalled-streams-kept' \
+    '    s->write_running = shut;' '    s->write_running = shut && s->id == 1;'
+plant h2-empty-data src/engine/h2.c testH2_engine \
+    'H2Abuse.FramesThatCarryNothingEndTheConnection @ h2-empty-data' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_empty_data_frames = UINT32_MAX;'
+plant h2-empty-continuation src/engine/h2.c testH2_engine \
+    'H2Abuse.FramesThatCarryNothingEndTheConnection @ h2-empty-continuation' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_continuation_frames = UINT32_MAX;'
+plant h2-hpack-bomb src/engine/h2.c testH2_engine \
+    'H2Abuse.AnHpackBombIsNotExpanded @ h2-hpack-bomb' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_header_list_bytes = UINT32_MAX;
+  cl->max_header_count = UINT32_MAX;'
+plant h2-cookie-crumbs src/engine/h2.c testH2_engine \
+    'H2Abuse.ManySmallFieldsAreRefused @ h2-cookie-crumbs' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_cookie_fields = UINT32_MAX;
+  cl->max_header_count = UINT32_MAX;'
+plant h2-field-count src/engine/h2.c testH2_engine \
+    'H2Abuse.ManySmallFieldsAreRefused @ h2-field-count' \
+    '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
+  cl->max_header_count = UINT32_MAX;'
+plant h2-window-update-restarts-rate src/engine/h2.c testH2_engine \
+    'H2Abuse.WindowUpdatesDoNotRenewAHeldStreamsTime @ h2-window-update-restarts-rate' \
+    '    count_write_time(s, now);
+    s->write_running = shut;' '    count_write_time(s, now);
+    s->write_running = shut;
+    if (!shut) {
+      s->write_spent = 0;
+    }'
+plant h2-teardown-leak src/engine/h2.c testH2_engine \
+    'H2Abuse.AConnectionTornDownInAnyStateLeaksNothing @ h2-teardown-leak' \
+    '    release_held(h, &h->streams[i]);
+  }
+  gcu_allocator_free(e->allocator, h->streams);' '  }
+  gcu_allocator_free(e->allocator, h->streams);'
+plant h2-honest-client-ended src/engine/h2.c testH2_engine \
+    'H2Abuse.AnHonestLongConnectionIsNotEnded @ h2-honest-client-ended' \
+    '  ghttp_h2_conn_tick(h->codec, now);
+}' '  (void)h;
+  (void)now;
+}'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
