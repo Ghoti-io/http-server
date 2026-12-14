@@ -2429,6 +2429,20 @@ plant h2-clock-not-told src/engine/h2.c testH2_engine \
   (void)now;
 }'
 
+plant h2-authority-unparsed src/engine/h2.c testH2_engine \
+    'H2Head.AnAuthorityThatIsNotOneIs400 @ h2-authority-unparsed' \
+    '      !authority_parses(head->authority, head->authority_len)) {' '      0) {'
+plant h2-later-stream-unchecked src/engine/h2.c testH2_engine \
+    'H2Head.EveryStreamsHeadIsChecked @ h2-later-stream-unchecked' \
+    '  int cause = ghsrv_policy_check_head(h->e, head, 0, &https);' \
+    '  int cause = id == 1 ? ghsrv_policy_check_head(h->e, head, 0, &https) : 0;'
+plant h2-421-ends-connection src/engine/h2.c testH2_engine \
+    'H2Head.ASchemeThatIsNotTheConnectionsIs421OnItsStream @ h2-421-ends-connection' \
+    '    refuse(h, id, (GHSRV_RefusalCause)cause, ended, https);
+    return;' '    refuse(h, id, (GHSRV_RefusalCause)cause, ended, https);
+    end_connection(h, GHTTP_H2_NO_ERROR);
+    return;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

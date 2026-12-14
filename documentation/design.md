@@ -716,6 +716,27 @@ creation. The client's preface and first SETTINGS are due within
 of the server's within `h2_settings_ack_ms` (`GOAWAY SETTINGS_TIMEOUT`,
 section 6.5.3).
 
+**Request heads.** The codec holds a header section to HTTP/2's rules (field
+syntax, the pseudo-fields, `TE` and the connection-specific fields, `Host`
+against `:authority`, the content length) and resets the stream with
+`PROTOCOL_ERROR` for a breach. Then, per stream, in HTTP/1.1's order and by
+the same code:
+
+1. the authority (`:authority`, else the one `Host`) and `Host` must be
+   authorities: else 400;
+2. `:scheme` must be `http` or `https`: else 421;
+3. the connection's check of the head, which may apply a listed proxy's
+   forwarded scheme and host, and answers 421 for one this connection is not
+   for; with no check installed, `:scheme` must agree with the transport;
+4. `Expect` other than `100-continue`: 417.
+
+An answer of the engine's own goes on that stream alone, with `Date` and
+`Strict-Transport-Security` as any response has them, followed by
+`RST_STREAM NO_ERROR` when the request is not complete (RFC 9113 section 8.1),
+and counted against the peer with the resets. The head the application is
+given has no pseudo-fields, `Host` agreeing with the authority, and the cookie
+crumbs joined (section 8.2.3); a CONNECT reports its authority only.
+
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
 what arrives is read and discarded, up to `linger_max_discard_bytes` and

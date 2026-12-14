@@ -74,9 +74,9 @@
  *
  * **What is built.** HTTP/1.1 in the server role: requests read and
  * responses written as RFC 9112 and RFC 9110 have it, with its timeouts. Of
- * HTTP/2 in the server role (RFC 9113), the connection: its preface and
- * SETTINGS, the time limits on both, and its end with GOAWAY; it serves no
- * request yet and refuses each stream with `REFUSED_STREAM`. The client role
+ * HTTP/2 in the server role (RFC 9113), the connection (its preface and
+ * SETTINGS, the time limits on both, and its end with GOAWAY) and request
+ * heads; responses and request content are not built yet. The client role
  * is declared and not built yet: creating such an
  * engine succeeds and reports the role and protocol it was given, it has no
  * output and no deadline, and every call that would run the protocol checks
@@ -363,7 +363,9 @@ GHSRV_API GHSRV_EngineCloseState ghsrv_engine_close_state(
  * not name its own when they did, and "http" otherwise (RFC 9112 section
  * 3.3); on an https request it sends no 1xx or 421 response a
  * `Strict-Transport-Security` field, and on an http one no response at all
- * (RFC 6797 section 7.2). A new engine is told they did not. Say so before
+ * (RFC 6797 section 7.2). An HTTP/2 request names its own scheme, and one
+ * that does not agree is answered 421 (RFC 9110 section 7.4). A new engine is
+ * told they did not. Say so before
  * the first byte: a request already reported keeps the scheme it was given.
  * A caller running the engine over TLS of its own needs this.
  *

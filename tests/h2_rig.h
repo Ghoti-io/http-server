@@ -37,6 +37,7 @@
 #include <ghoti.io/http/hpack.h>
 
 #include "../src/engine/engine_internal.h"
+#include "../src/message/message_internal.h"
 
 #include <algorithm>
 #include <cstdint>

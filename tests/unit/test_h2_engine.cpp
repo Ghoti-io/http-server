@@ -253,6 +253,247 @@ TEST(H2Clock, TheCodecIsToldTheTime) {
   EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
 }
 
+// ---- Request heads ----------------------------------------------------------
+
+const Frame * HeadersOn(const Rig & r, uint32_t stream) {
+  for (const Frame & f : r.frames) {
+    if (f.type == GHTTP_H2_HEADERS && f.stream == stream) {
+      return &f;
+    }
+  }
+  return nullptr;
+}
+
+std::string Value(const Fields & fields, const std::string & name) {
+  std::string out;
+  for (const auto & f : fields) {
+    if (f.first == name) {
+      out += out.empty() ? f.second : "," + f.second;
+    }
+  }
+  return out;
+}
+
+/** The status answered on @p stream; "" for none. */
+std::string Status(const Rig & r, uint32_t stream) {
+  const std::vector<Fields> s = r.Sections(stream);
+  return s.empty() ? "" : Value(s.back(), ":status");
+}
+
+// RFC 9113 sections 8.2.3 and 8.3.1: the pseudo-fields become the head, `Host`
+// agrees with the authority, and cookie crumbs are one field.
+TEST(H2Head, ARequestIsReportedWithItsEndAfterIt) {
+  for (size_t cut : {SIZE_MAX, size_t{1}}) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    r.Feed(Headers(1,
+        Get({{"cookie", "a=1"}, {"accept", "*/*"}, {"cookie", "b=2"}}, "/x?y")));
+    ASSERT_EQ(r.events.size(), 2u) << cut;
+    const Event & head = r.events[0];
+    EXPECT_EQ(head.type, GHSRV_ENGINE_EVENT_HEAD);
+    EXPECT_EQ(head.exchange, 1u);
+    EXPECT_EQ(head.method, "GET");
+    EXPECT_EQ(head.scheme, "http");
+    EXPECT_EQ(head.authority, "example.org");
+    EXPECT_EQ(head.target, "/x?y");
+    EXPECT_EQ(Value(head.fields, "host"), "example.org");
+    EXPECT_EQ(Value(head.fields, "cookie"), "a=1; b=2");
+    EXPECT_EQ(Value(head.fields, "accept"), "*/*");
+    for (const auto & f : head.fields) {
+      EXPECT_NE(f.first[0], ':');
+    }
+    EXPECT_EQ(r.events[1].type, GHSRV_ENGINE_EVENT_END);
+    EXPECT_EQ(r.events[1].exchange, 1u);
+  }
+}
+
+// A request without `:authority` takes `Host`'s.
+TEST(H2Head, HostStandsInForTheAuthority) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1,
+      {{":method", "GET"}, {":scheme", "http"}, {":path", "/"},
+          {"host", "Other.example:8080"}}));
+  ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u);
+  EXPECT_EQ(r.events[0].authority, "Other.example:8080");
+}
+
+// RFC 9110 section 7.2: an authority that is not one, none at all, or more
+// than one `Host`, is 400 on that stream; the connection goes on.
+TEST(H2Head, AnAuthorityThatIsNotOneIs400) {
+  const Fields no_authority = {
+      {":method", "GET"}, {":scheme", "http"}, {":path", "/"}};
+  std::vector<std::string> requests;
+  Fields bad = Get();
+  bad[2].second = "example.org:port";
+  requests.push_back(Block(bad));
+  requests.push_back(Block(no_authority));
+  Fields host = no_authority;
+  host.push_back({"host", "[::1"});
+  requests.push_back(Block(host));
+  requests.push_back(Block(Get({{"host", "example.org"}, {"host", "example.org"}})));
+  for (const std::string & block : requests) {
+    Rig r;
+    r.Open();
+    r.Feed(MakeFrame(GHTTP_H2_HEADERS,
+        GHTTP_H2_FLAG_END_HEADERS | GHTTP_H2_FLAG_END_STREAM, 1, block));
+    EXPECT_EQ(Status(r, 1), "400") << "[check: h2-authority-unparsed]";
+    EXPECT_TRUE(r.events.empty());
+    r.Feed(Headers(3, Get()));
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD, 3), 1u);
+    EXPECT_EQ(r.goaway(), -1);
+  }
+}
+
+// RFC 9110 sections 7.4 and 15.5.20, RFC 9113 section 9.1.1: a scheme the
+// connection does not answer for is 421 on that stream alone.
+TEST(H2Head, ASchemeThatIsNotTheConnectionsIs421OnItsStream) {
+  for (int secure : {0, 1}) {
+    Rig r;
+    r.Start();
+    ASSERT_EQ(ghsrv_engine_set_secure(r.e, secure), GHSRV_OK);
+    r.Feed(Preface() + SettingsAck());
+    Fields wrong = Get();
+    wrong[1].second = secure ? "http" : "https";
+    Fields odd = Get();
+    odd[1].second = secure ? "httpx" : "ftp";
+    Fields right = Get();
+    right[1].second = secure ? "https" : "http";
+    r.Feed(Headers(1, wrong) + Headers(3, odd) + Headers(5, right));
+    EXPECT_EQ(r.goaway(), -1) << "[check: h2-421-ends-connection]";
+    EXPECT_EQ(Status(r, 1), "421") << secure;
+    EXPECT_EQ(Status(r, 3), "421") << secure;
+    ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u) << secure;
+    EXPECT_EQ(r.events[0].exchange, 5u);
+    EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN);
+  }
+}
+
+// A connection's own check, which every stream passes: it may refuse, and it
+// may say the effective scheme and authority are not the client's.
+void CheckNames(void * user, const GHSRV_RequestHead * head, int absolute,
+    GHSRV_HeadVerdict * v) {
+  int * asked = static_cast<int *>(user);
+  ++*asked;
+  EXPECT_EQ(absolute, 0);
+  const std::string authority = Str(head->authority, head->authority_len);
+  if (authority == "forwarded.example") {
+    v->authority = "public.example";
+    v->authority_len = 14;
+    v->scheme = "https";
+    v->scheme_len = 5;
+    v->secure = 1;
+  } else if (authority != "example.org") {
+    v->refuse = GHSRV_REFUSE_MISDIRECTED;
+  }
+}
+
+TEST(H2Head, EveryStreamsHeadIsChecked) {
+  Rig r;
+  int asked = 0;
+  r.Start();
+  ghsrv_engine_set_head_check(r.e, CheckNames, &asked);
+  r.Feed(Preface() + SettingsAck());
+  Fields other = Get();
+  other[2].second = "other.example";
+  r.Feed(Headers(1, Get()) + Headers(3, other));
+  EXPECT_EQ(asked, 2);
+  EXPECT_EQ(Status(r, 3), "421") << "[check: h2-later-stream-unchecked]";
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u);
+
+  r.events.clear();
+  Fields forwarded = Get();
+  forwarded[2].second = "forwarded.example";
+  r.Feed(Headers(5, forwarded));
+  ASSERT_GE(r.events.size(), 1u);
+  EXPECT_EQ(r.events[0].scheme, "https");
+  EXPECT_EQ(r.events[0].authority, "public.example");
+  EXPECT_EQ(Value(r.events[0].fields, "host"), "public.example");
+}
+
+// RFC 9110 section 10.1.1: 417 for any expectation but 100-continue, and RFC
+// 9113 section 8.1: the request it cuts short is reset with NO_ERROR.
+TEST(H2Head, AnExpectationThatCannotBeMetIs417) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Post({{"expect", "a-pony"}}), false));
+  EXPECT_EQ(Status(r, 1), "417");
+  ASSERT_NE(HeadersOn(r, 1), nullptr);
+  EXPECT_TRUE(HeadersOn(r, 1)->flags & GHTTP_H2_FLAG_END_STREAM);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_NO_ERROR);
+  EXPECT_TRUE(r.events.empty());
+  r.Feed(Headers(3, Post({{"expect", "100-continue"}}), false));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD, 3), 1u);
+  EXPECT_EQ(Status(r, 3), "");
+  // A request complete when refused needs no reset.
+  r.Feed(Headers(5, Get({{"expect", "a-pony"}})));
+  EXPECT_EQ(Status(r, 5), "417");
+  EXPECT_EQ(r.reset(5), -1);
+}
+
+// An answer of the engine's own carries what any response does: `Date` once a
+// clock is told, and `Strict-Transport-Security` on https but never on 421
+// (RFC 6797 section 7.1).
+TEST(H2Head, TheEnginesOwnAnswersFollowThePolicy) {
+  Rig r;
+  r.Start();
+  ASSERT_EQ(ghsrv_engine_set_secure(r.e, 1), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_set_wall_clock(r.e, 784111777), GHSRV_OK);
+  ghsrv_engine_set_hsts(r.e, "max-age=60");
+  r.Feed(Preface() + SettingsAck());
+  Fields expecting = Get({{"expect", "a-pony"}});
+  expecting[1].second = "https";
+  r.Feed(Headers(1, expecting) + Headers(3, Get()));
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  EXPECT_EQ(Value(r.Sections(1)[0], "date"), "Sun, 06 Nov 1994 08:49:37 GMT");
+  EXPECT_EQ(Value(r.Sections(1)[0], "strict-transport-security"), "max-age=60");
+  EXPECT_EQ(Status(r, 3), "421");
+  EXPECT_EQ(Value(r.Sections(3)[0], "strict-transport-security"), "");
+}
+
+// RFC 9113 section 8.5: a CONNECT names where to connect to and no more.
+TEST(H2Head, AConnectReportsItsAuthorityOnly) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(
+      1, {{":method", "CONNECT"}, {":authority", "example.org:443"}}, false));
+  ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u);
+  EXPECT_EQ(r.events[0].method, "CONNECT");
+  EXPECT_EQ(r.events[0].authority, "example.org:443");
+  EXPECT_EQ(r.events[0].scheme, "");
+  EXPECT_EQ(r.events[0].target, "");
+}
+
+// The client's reset cancels the exchange, which stays known until the
+// application lets it go.
+TEST(H2Head, APeersResetCancelsTheExchange) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Post(), false) + Rst(1, GHTTP_H2_CANCEL));
+  ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+  EXPECT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 0), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(ghsrv_engine_abort(r.e, r.now, 1), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(ghsrv_engine_abort(r.e, r.now, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// A connection that ends cancels what is under way, then says it closed.
+TEST(H2End, AnErrorCancelsEveryExchangeBeforeTheClose) {
+  Rig r;
+  r.limits.linger_max_discard_bytes = 1;
+  r.Open();
+  r.Feed(Headers(1, Post(), false) + Headers(3, Post(), false));
+  r.events.clear();
+  r.Feed(Data(0, "x") + "y");
+  ASSERT_EQ(r.events.size(), 3u);
+  EXPECT_EQ(r.events[0].type, GHSRV_ENGINE_EVENT_CANCELLED);
+  EXPECT_EQ(r.events[0].exchange, 1u);
+  EXPECT_EQ(r.events[1].type, GHSRV_ENGINE_EVENT_CANCELLED);
+  EXPECT_EQ(r.events[1].exchange, 3u);
+  EXPECT_EQ(r.events[2].type, GHSRV_ENGINE_EVENT_CLOSE);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
