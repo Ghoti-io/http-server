@@ -2487,14 +2487,16 @@ plant h2-connection-cap-not-applied src/engine/h2.c testH2_engine \
     '    if (h->unread > 0) {'
 plant h2-stream-credit-before-reading src/engine/h2.c testH2_engine \
     'H2Content.CreditFollowsTheBufferCapsAndTheReader @ h2-stream-credit-before-reading' \
-    '      (void)ghttp_h2_conn_consume_connection(h->codec, s->id, len);' \
-    '      (void)ghttp_h2_conn_consume(h->codec, s->id, len);'
+    '      (void)ghttp_h2_conn_consume_connection(h->codec, s->id, len);
+    } else {' \
+    '      (void)ghttp_h2_conn_consume(h->codec, s->id, len);
+    } else {'
 plant h2-100-not-sent src/engine/h2.c testH2_engine \
     'H2Content.AContinueWhenTheContentIsWanted @ h2-100-not-sent' \
     '  if (action == GHSRV_EXPECT_CONTINUE) {' '  if (action == GHSRV_EXPECT_CLOSE_AFTER) {'
 plant h2-413-not-sent src/engine/h2.c testH2_engine \
     'H2Content.ContentOverTheCapIs413 @ h2-413-not-sent' \
-    '      declared > h->e->limits.body_max_bytes) {' '      0) {'
+    '          declared > h->e->limits.body_max_bytes)) {' '          0)) {'
 
 plant h2-data-past-bound src/engine/h2.c testH2_engine \
     'H2Send.ContentIsBoundedByTheOutputAndByTheCall @ h2-data-past-bound' \
@@ -2756,6 +2758,23 @@ plant h2-empty-host src/engine/h2.c testH2_engine \
     'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h2-empty-host' \
     ' head->authority_len == 0 ||' \
     ''
+
+plant h2-connect-waits-for-content src/engine/h2.c testH2_engine \
+    'H2Head.AConnectIsCompleteWithItsHead @ h2-connect-waits-for-content' \
+    '  const int complete = ended || connect;' \
+    '  const int complete = ended;'
+
+plant h2-connect-data-delivered src/engine/h2.c testH2_engine \
+    'H2Head.AConnectIsCompleteWithItsHead @ h2-connect-capped' \
+    '  if (s->is_connect) {
+    // Let go' \
+    '  if (s->is_connect && s->unread > 0) {
+    // Let go'
+
+plant h2-connect-left-open src/engine/h2.c testH2_engine \
+    'H2Head.AConnectIsCompleteWithItsHead @ h2-connect-left-open' \
+    '  if ((!s->st.content_complete || s->is_connect) &&' \
+    '  if (!s->st.content_complete &&'
 
 plant h2-scheme-case src/engine/h2.c testH2_engine \
     'H2Head.ASchemeIsComparedIgnoringCase @ h2-scheme-case' \

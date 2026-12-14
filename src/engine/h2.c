@@ -940,7 +940,7 @@ static void abandon(H2 * h, H2Stream * s) {
 // stream is reset with NO_ERROR (RFC 9113 section 8.1), and the exchange
 // forgotten.
 static void response_done(H2 * h, H2Stream * s) {
-  if (!s->st.content_complete &&
+  if ((!s->st.content_complete || s->is_connect) &&
       ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_NO_ERROR);
   }
@@ -1266,8 +1266,9 @@ static void on_request(
   // Content declared over the cap is refused before any of it is sent (RFC
   // 9110 section 15.5.14).
   uint64_t declared = 0;
-  if (!declared_length(head, &declared) ||
-      declared > h->e->limits.body_max_bytes) {
+  if (!connect &&
+      (!declared_length(head, &declared) ||
+          declared > h->e->limits.body_max_bytes)) {
     refuse(h, id, GHSRV_REFUSE_BODY, ended, https);
     return;
   }
@@ -1288,9 +1289,12 @@ static void on_request(
   s->expects_continue = wanted == GHSRV_EXPECT_CONTINUE;
   s->st.head_byte_seen = 1;
   s->st.dispatched = 1;
-  s->st.content_complete = ended;
-  s->st.no_content = ended;
-  if (ended) {
+  // What follows a CONNECT's head is a tunnel's, which is not carried: the
+  // request is complete with its head (RFC 9113 section 8.5).
+  const int complete = ended || connect;
+  s->st.content_complete = complete;
+  s->st.no_content = complete;
+  if (complete) {
     s->end_pending = 1;
     h->pending++;
   }
@@ -1341,6 +1345,13 @@ static void on_data(
   const size_t counted = s->partial;
   // The frame is in, padding alone or not.
   s->partial = 0;
+  if (s->is_connect) {
+    // Let go, and the connection's credit with it.
+    if (len > 0) {
+      (void)ghttp_h2_conn_consume_connection(h->codec, s->id, len);
+    }
+    return;
+  }
   if (len > 0) {
     s->st.content_received = 1;
     note_body(h, s, len > counted ? len - counted : 0);
@@ -1371,7 +1382,7 @@ static void on_data(
 static void on_trailers(
     H2 * h, const GHTTP_H2Event * cev, GHSRV_EngineEvent * ev) {
   H2Stream * s = stream_find(h, cev->stream_id);
-  if (s == NULL || s->cancelled) {
+  if (s == NULL || s->cancelled || s->is_connect) {
     return;
   }
   size_t n = 0;

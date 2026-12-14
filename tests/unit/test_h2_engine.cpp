@@ -2470,6 +2470,36 @@ TEST(H2Head, ARequestThatNamesNoPlaceIs400InBothVersions) {
       "head");
 }
 
+// RFC 9113 section 8.5: what follows a CONNECT's head is a tunnel's, which
+// this server does not carry: the request is complete with its head, nothing
+// times content, and what arrives is let go.
+TEST(H2Head, AConnectIsCompleteWithItsHead) {
+  Rig r;
+  Quick(r);
+  r.limits.body_max_bytes = 10;
+  r.Open();
+  r.Feed(Headers(
+      1, {{":method", "CONNECT"}, {":authority", "example.org:443"}}, false));
+  r.Settle();
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_END, 1), 1u)
+      << "[check: h2-connect-waits-for-content]";
+  r.Tick(r.now + 100000);
+  EXPECT_EQ(r.reset(1), -1);
+  // Far more than a connection's window: the credit comes back.
+  const std::string chunk(16000, 'a');
+  for (int i = 0; i < 4; i++) {
+    r.Feed(Data(1, chunk));
+  }
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_BODY), 0u)
+      << "[check: h2-connect-data-delivered]";
+  EXPECT_EQ(Status(r, 1), "") << "[check: h2-connect-capped]";
+  EXPECT_EQ(r.reset(1), -1);
+  EXPECT_EQ(r.goaway(), -1);
+  ASSERT_EQ(Respond(r, 1, Response(403), 1), GHSRV_OK);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_NO_ERROR)
+      << "[check: h2-connect-left-open]";
+}
+
 // RFC 3986 section 3.1: a scheme is compared without regard to case.
 TEST(H2Head, ASchemeIsComparedIgnoringCase) {
   for (int secure : {0, 1}) {
