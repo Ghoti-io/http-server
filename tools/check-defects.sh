@@ -2282,6 +2282,19 @@ plant endpoint-closed-twice src/server/listener.c testTls \
     return 0;
   }'
 
+# A name the listener gave up, resumed all the same.
+plant resumption-past-the-name src/server/listener.c testTls \
+  'TlsReload.ASessionOfferedAfterAnIdentitySwap @ swapped-away-name-refused' \
+  '  b->settings = *s;' \
+  '  b->settings = *s;
+  b->settings.strict_server_name = GNIO_SNI_STRICT_OFF;'
+
+# A resumed connection not held to the certificate chosen for it.
+plant resumed-unjudged src/driver/driver.c testTls \
+  'TlsReload.ASessionOfferedAfterAnIdentitySwap @ resumed-judged-by-the-new-certificate' \
+  '  if (!ghsrv_authority_served(' \
+  '  if (0 && !ghsrv_authority_served('
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

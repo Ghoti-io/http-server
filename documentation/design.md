@@ -1123,6 +1123,19 @@ A listener `net` has closed on its own, after a failed accept, keeps its TLS
 memory until its connections have ended and another listen is made, which
 releases it: `net` reports no event at that point for the server to act on.
 
+A session ticket outlives a reload, since the ticket keys are carried over.
+What a client that offers one then gets is `tls`'s answer:
+
+- a name that no identity of the new settings has is refused as unrecognized,
+  before the ticket is opened, as a full handshake with that name is
+  (`unrecognized_name`, RFC 6066 section 3);
+- a ticket the new settings will not take is passed over, and the handshake is
+  a full one;
+- a ticket taken resumes the session. That includes settings whose identities
+  have no names, which refuse no name. The connection's requests are checked
+  against the certificate of the identity chosen for it from the new settings,
+  so a name that certificate does not cover is answered 421.
+
 Listens, reloads and rotations may run on any thread. A destroy is refused
 while one is running, and refuses any that would begin.
 

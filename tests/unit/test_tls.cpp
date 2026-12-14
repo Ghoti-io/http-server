@@ -1290,6 +1290,102 @@ TEST(TlsReload, AResumedSessionKeepsItsCertificate) {
   gtls_session_free(session);
 }
 
+// A session offered after a swap to another identity. What becomes of it is
+// `tls`'s answer to the name, before it opens the ticket, and to the ticket.
+TEST(TlsReload, ASessionOfferedAfterAnIdentitySwap) {
+  static ServerTls first;
+  static ServerTls elsewhere; // other.test alone, by name
+  static ServerTls refusing;  // toy.test's identity, resuming nothing
+  static ServerTls nameless;  // other.test's certificate, under no name
+  elsewhere.Only(2);
+  refusing.Only(0);
+  refusing.config.ticket_count = 0;
+  tls_files::Pki & p = tls_files::pki();
+  nameless.config.identities = nullptr;
+  nameless.config.identity_count = 0;
+  nameless.config.chain = p.other.chain;
+  nameless.config.chain_lens = p.other.lens;
+  nameless.config.chain_count = 1;
+  nameless.config.key = p.other.key;
+  const unsigned both = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  for (ServerTls * tls : {&first, &elsewhere, &refusing, &nameless}) {
+    tls->config.versions = both;
+  }
+  for (unsigned version : {GTLS_VERSION_TLS13, GTLS_VERSION_TLS12}) {
+    SCOPED_TRACE(version);
+    TlsServer s;
+    s.config.tls = &first.settings;
+    s.Start();
+    auto reload = [&](ServerTls & tls) {
+      ASSERT_EQ(ghsrv_server_reload_tls(
+                    s.srv.server, s.srv.listener, &tls.settings),
+          GHSRV_OK);
+    };
+    GTLS_TicketKey key{};
+    std::memset(key.name, 1, sizeof key.name);
+    std::memset(key.key, 2, sizeof key.key);
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    key.not_before = now - 10;
+    key.not_after = now + 3600;
+    ASSERT_EQ(ghsrv_server_rotate_ticket_key(
+                  s.srv.server, s.srv.listener, &key, now),
+        GHSRV_OK);
+    Offer offer;
+    offer.versions = version;
+    GTLS_Session * session = nullptr;
+    {
+      tls_loopback::Client c;
+      ASSERT_TRUE(c.Connect(s.srv.port, offer));
+      ASSERT_TRUE(c.Send(s.Get()));
+      ASSERT_TRUE(c.ReadResponses(1));
+      ASSERT_GE(gtls_conn_session_count(c.conn), 1u);
+      ASSERT_EQ(gtls_conn_session(c.conn, 0, &session), GTLS_OK);
+    }
+    Offer resuming = offer;
+    resuming.session = session;
+
+    // The name is no longer one the listener has: refused as unrecognized
+    // (RFC 6066 section 3), with a session or without one.
+    reload(elsewhere);
+    for (const Offer * o : {&offer, &resuming}) {
+      tls_loopback::Client c;
+      EXPECT_FALSE(c.Connect(s.srv.port, *o))
+          << (o == &resuming ? "[check: swapped-away-name-refused]" : "");
+      EXPECT_EQ(gtls_conn_peer_alert(c.conn), 112u);
+    }
+
+    // The name stays and the ticket is not taken: a full handshake.
+    reload(refusing);
+    {
+      tls_loopback::Client c;
+      ASSERT_TRUE(c.Connect(s.srv.port, resuming));
+      EXPECT_FALSE(gtls_conn_resumed(c.conn))
+          << "[check: refused-ticket-full-handshake]";
+      ASSERT_TRUE(c.Send(s.Get()));
+      ASSERT_TRUE(c.ReadResponses(1));
+      EXPECT_EQ(Status(c.got), "HTTP/1.1 200 OK");
+    }
+
+    // No names to be strict about: the ticket resumes, and the request is
+    // judged by the certificate the listener now has.
+    reload(nameless);
+    {
+      tls_loopback::Client c;
+      EXPECT_FALSE(c.Connect(s.srv.port, offer)); // its name is not toy.test
+    }
+    {
+      tls_loopback::Client c;
+      ASSERT_TRUE(c.Connect(s.srv.port, resuming));
+      EXPECT_TRUE(gtls_conn_resumed(c.conn));
+      ASSERT_TRUE(c.Send(s.Get()));
+      EXPECT_TRUE(c.ReadToEnd(5000));
+      EXPECT_EQ(Status(c.got), "HTTP/1.1 421 Misdirected Request")
+          << "[check: resumed-judged-by-the-new-certificate]";
+    }
+    gtls_session_free(session);
+  }
+}
+
 // A destroy refused and asked again, and one with a loop of the
 // application's attached and then detached.
 TEST(TlsDestroy, RefusedTwiceAndAfterALoopIsDetached) {
