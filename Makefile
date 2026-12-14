@@ -423,10 +423,13 @@ check-defects: ## Fail unless the tests catch each planted defect
 		tools/check-defects.sh "$(MAKE)" "$(BUILD_DIR)" "$(EXE_EXTENSION)" \
 		BUILD=$(BUILD_TYPE) $(if $(PREFIX),PREFIX=$(PREFIX))
 
-# Interoperability with curl and slowhttptest (tools/oracle/interop.py),
-# against the echo example. These run on a host with a container engine, not
-# in the build image: the example runs in the build image and the peers in
-# their own (tools/oracle/containers/IMAGES), on the host's network. They are
+# Interoperability (tools/oracle/interop.py): curl, slowhttptest, testssl.sh,
+# haproxy, openssl s_client and gnutls-cli against the echo example. These run
+# on a host with a container engine, not in the build image: the example runs
+# in the build image and each peer in the image
+# tools/oracle/containers/IMAGES names, on the host's network. The openssl
+# and gnutls-cli images are built by libs/certificate's and libs/tls's own
+# targets. They are
 # not part of `make test`, which needs no container engine. check-interop
 # fails, never skips, when a peer is not the pinned version; interop-plants
 # requires that each planted defect fail the case written for it.
@@ -437,7 +440,7 @@ INTEROP_ARGS = --tree $(CURDIR) --app-dir $(APP_DIR) $(if $(PREFIX),--prefix $(P
 interop-build: ## Build the pinned interoperability peers' image
 	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_PEERS) tools/oracle/containers/peers
 
-check-interop: ## Run curl and slowhttptest against the echo example (needs a container engine)
+check-interop: ## Run the interoperability peers against the echo example (needs a container engine)
 	$(PYTHON) tools/oracle/interop.py check $(INTEROP_ARGS)
 
 interop-plants: ## Fail unless each planted defect fails its interoperability case

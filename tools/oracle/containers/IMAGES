@@ -1,7 +1,11 @@
 # The interoperability peers, pinned.
 #
-# One line per peer, tab-separated: <name> <image> <dpkg version> <what it
-# answers>. Both name the same image (containers/peers/Containerfile).
+# One line per peer, tab-separated: <name> <image> <version> <what it
+# answers>. curl, slowhttptest, testssl.sh and haproxy are Debian packages of
+# one image built here (containers/peers/Containerfile), and the version is
+# dpkg's. openssl is the image libs/certificate builds and gnutls-cli the one
+# libs/tls builds, so that the libraries ask one of each; their versions are
+# what the program says.
 #
 # The image is built here, so the tag is not a digest of the finished image.
 # What is pinned is everything the build reads - the base by digest and
@@ -17,7 +21,12 @@
 # image's contents can differ.
 #
 # Building it:
-#   make interop-build
+#   make interop-build (the peers' image; the other two are built by their
+#   own libraries' `make oracle-build` and `make oracle-build-gnutls`)
 
-curl	localhost/ghoti-http-server-oracle-peers:deb13-1	8.14.1-2+deb13u5	An HTTP/1.1 and HTTP/1.0 client: methods, Content-Length and chunked uploads, Expect: 100-continue, several requests on one connection
-slowhttptest	localhost/ghoti-http-server-oracle-peers:deb13-1	1.9.0-1+b1	Slow head (-H), slow body (-B) and slow read (-X), over many connections, with a per-second CSV of the connections' states
+curl	localhost/ghoti-http-server-oracle-peers:deb13-2	8.14.1-2+deb13u5	An HTTP/1.1 and HTTP/1.0 client: methods, Content-Length and chunked uploads, Expect: 100-continue, several requests on one connection
+slowhttptest	localhost/ghoti-http-server-oracle-peers:deb13-2	1.9.0-1+b1	Slow head (-H), slow body (-B) and slow read (-X), over many connections, with a per-second CSV of the connections' states
+testssl.sh	localhost/ghoti-http-server-oracle-peers:deb13-2	3.2.1+dfsg-1	The protocols, ALPN and HSTS a TLS listener offers, and its known weaknesses
+haproxy	localhost/ghoti-http-server-oracle-peers:deb13-2	3.0.11-1+deb13u3	A proxy in front: the PROXY protocol, Forwarded and X-Forwarded-*, TLS terminated and TLS again
+openssl	localhost/ghoti-certificate-oracle-openssl:3.5.7	3.5.7	openssl s_client: ALPN, client certificates, close_notify
+gnutls-cli	localhost/ghoti-tls-oracle-gnutls:3.8.9	3.8.9	gnutls-cli: TLS 1.2 and 1.3, server names, ALPN

@@ -10,7 +10,8 @@
 # it under the terms of the GNU Lesser General Public License version 3 as
 # published by the Free Software Foundation.
 #
-"""Interoperability: curl and slowhttptest against the echo example.
+"""Interoperability: independent peers against the echo example (curl,
+slowhttptest, `openssl s_client`, `gnutls-cli`, testssl.sh and haproxy).
 
     interop.py check  --tree DIR --prefix DIR [--app-dir DIR] [--only CASE]... [--repeat N]
     interop.py plants --tree DIR --prefix DIR [--app-dir DIR] [--only PLANT]...
@@ -27,13 +28,13 @@ targets run them all.
 Runs on a host with a container engine (podman or docker; $GHSRV_CONTAINER
 names one), never inside the build image. The echo example runs in the build
 image ($GHSRV_BUILD_IMAGE, default localhost/ghoti-build:gcc16), against the
-libraries under --prefix, and the peers in the image of
-containers/IMAGES; all of them share the host's network, so the peers reach
-the example on 127.0.0.1.
+libraries under --prefix, and each peer in the image containers/IMAGES names
+for it; all of them share the host's network, so the peers reach the example
+on 127.0.0.1.
 
-Before anything runs, the peers' image is asked for the version of each peer
-package (dpkg), and any that is not the version containers/IMAGES names
-fails the run: a drift is never skipped.
+Before anything runs, each peer's image is asked for its version, and any
+that is not the version containers/IMAGES names fails the run: a drift is
+never skipped.
 """
 
 import argparse
@@ -51,120 +52,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import slowhttp  # noqa: E402
+import tls_cases  # noqa: E402
+from common import (ENGINE, EchoServer, Failure, check_pins,  # noqa: E402
+                    engine_args, peers_image)
 
-ENGINE = os.environ.get("GHSRV_CONTAINER") or (
-    shutil.which("podman") and "podman") or "docker"
 BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE",
                              "localhost/ghoti-build:gcc16")
-
-
-class Failure(Exception):
-    pass
-
-
-# ---- The pins ----------------------------------------------------------------
-
-def pins():
-    """containers/IMAGES as {name: (image, version)}."""
-    out = {}
-    with open(os.path.join(HERE, "containers", "IMAGES")) as f:
-        for line in f:
-            if not line.strip() or line.startswith("#"):
-                continue
-            name, image, version, _what = line.rstrip("\n").split("\t")
-            out[name] = (image, version)
-    return out
-
-
-def peers_image():
-    images = {image for image, _ in pins().values()}
-    if len(images) != 1:
-        raise Failure("containers/IMAGES names %d images, not one" % len(images))
-    return images.pop()
-
-
-def check_pins():
-    """Fail unless every peer in the image is the version IMAGES pins."""
-    found = []
-    for name, (image, version) in sorted(pins().items()):
-        r = subprocess.run([ENGINE, "run", "--rm", image, "dpkg-query", "-W",
-                            "-f", "${Version}", name],
-                           capture_output=True, text=True)
-        got = r.stdout.strip()
-        if r.returncode != 0 or got != version:
-            raise Failure("%s: IMAGES says %s and the image has %r (%s)"
-                          % (name, version, got, r.stderr.strip()))
-        found.append("%s %s" % (name, got))
-    return "peers: " + ", ".join(found) + " in " + peers_image()
-
-
-# ---- The server ----------------------------------------------------------------
-
-class EchoServer:
-    """The echo example, running in the build image on the host's network."""
-
-    def __init__(self, tree, prefix, app_dir, args=()):
-        self.exe = os.path.join(tree, app_dir, "examples", "echo_server")
-        if not os.path.exists(self.exe):
-            raise Failure("%s is not built (make examples)" % self.exe)
-        self.cmd = [ENGINE, "run", "--rm", "--init", "--network", "host",
-                    "--userns=keep-id", "-v", "%s:%s:z" % (tree, tree),
-                    "-v", "%s:%s:z" % (prefix, prefix),
-                    "-e", "LD_LIBRARY_PATH=%s/lib/ghoti.io" % prefix,
-                    BUILD_IMAGE, self.exe, "--port", "0"] + list(args)
-        self.proc = None
-        self.port = None
-
-    def __enter__(self):
-        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True)
-        line = self.proc.stdout.readline()
-        m = re.match(r"listening on 127\.0\.0\.1:(\d+)", line)
-        if not m:
-            self.proc.kill()
-            raise Failure("the echo example did not start: %r %s"
-                          % (line, self.proc.stderr.read()))
-        self.port = int(m.group(1))
-        return self
-
-    def url(self, path="/"):
-        return "http://127.0.0.1:%d%s" % (self.port, path)
-
-    def stop(self, sig):
-        """Sends @p sig (through the engine, to the example) and returns its
-        exit status and the seconds it took to exit."""
-        t0 = time.monotonic()
-        self.proc.send_signal(sig)
-        try:
-            rc = self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            raise Failure("the echo example did not stop on signal %d" % sig)
-        return rc, time.monotonic() - t0
-
-    def __exit__(self, *exc):
-        if self.proc.poll() is not None:
-            return
-        # SIGTERM reaches the example through the engine; it stops, drains
-        # and destroys its server, and must exit 0.
-        self.proc.terminate()
-        try:
-            rc = self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            raise Failure("the echo example did not stop on SIGTERM")
-        if exc[0] is None and rc != 0:
-            raise Failure("the echo example exited %d: %s"
-                          % (rc, self.proc.stderr.read()))
-
 
 # ---- curl ------------------------------------------------------------------------
 
 def curl(work, *args):
     """Runs curl in the peers' image; returns (headers, body, stderr)."""
-    cmd = [ENGINE, "run", "--rm", "--network", "host",
+    cmd = [ENGINE, "run", "--rm", "--network", "host"] + engine_args() + [
            "-v", "%s:/work:z" % work, "-w", "/work", peers_image(),
            "curl", "-sS", "-v", "-D", "/work/headers", "-o", "/work/body",
            "--max-time", "30"] + list(args)
@@ -356,8 +255,9 @@ def stop_case(sig, busy):
                 dl = None
                 if busy:
                     dl = subprocess.Popen(
-                        [ENGINE, "run", "--rm", "--network", "host",
-                         "-v", "%s:/work:z" % work, "-w", "/work",
+                        [ENGINE, "run", "--rm", "--network", "host"] +
+                        engine_args() +
+                        ["-v", "%s:/work:z" % work, "-w", "/work",
                          peers_image(), "curl", "-sS", "-D", "/work/headers",
                          "-o", "/work/body", "--limit-rate", STOP_RATE,
                          "--max-time", "30", server.url("/big")],
@@ -425,7 +325,21 @@ CURL_CASES = [
 
 def case_names():
     return ([n for n, _ in CURL_CASES] + [n for n, _ in STOP_CASES] +
-            [n for n, _ in slowhttp.CASES])
+            [n for n, _ in slowhttp.CASES] + [n for n, _ in tls_cases.CASES])
+
+
+def run_tls(tree, prefix, app_dir, only=None):
+    failed = []
+    for name, fn in tls_cases.CASES:
+        if only is not None and name != only:
+            continue
+        try:
+            fn(tree, prefix, app_dir)
+            print("interop: %s: ok" % name)
+        except Failure as why:
+            print("interop: %s: FAILED: %s" % (name, why))
+            failed.append(name)
+    return failed
 
 
 def run_stop(tree, prefix, app_dir, only=None):
@@ -512,6 +426,28 @@ PLANTS = [
     ("interop-stop-without-drain", "examples/echo_server.c", "stop-sigterm-busy",
      [("  (void)ghsrv_server_stop(server, 5000);",
        "  (void)ghsrv_server_stop(server, 0);")]),
+    ("interop-curl-certificate-unchecked", "src/authority/authority.c",
+     "curl-tls-421",
+     [("  return origin->cert != NULL &&\n      gcert_x509_verify_host("
+       "origin->cert, a.host, n, NULL) == GCERT_OK;", "  return 1;")]),
+    ("interop-s_client-no-close-notify", "src/driver/driver.c",
+     "s_client-close-notify",
+     [("    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,\n"
+       "                      d->limits.linger_max_discard_bytes));",
+       "    (void)gone(d, d->tls != NULL ? gnio_conn_close(c, GNIO_END_LOCAL)\n"
+       "        : gnio_conn_close_staged(c, d->timeouts.linger_ms,\n"
+       "              d->limits.linger_max_discard_bytes));")]),
+    ("interop-gnutls-any-name", "examples/echo_server.c", "gnutls-unknown-sni",
+     [("  t->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;",
+       "  t->settings.strict_server_name = GNIO_SNI_STRICT_OFF;")]),
+    ("interop-testssl-hsts-missing", "src/engine/h1.c", "testssl",
+     [("  return !sts || sent || put_sts(h);", "  return 1;")]),
+    ("interop-haproxy-forged-believed", "src/forwarded/forwarded.c",
+     "haproxy-forwarded-gateway",
+     [("return GHSRV_ERR_INVALID;\n      }\n      going = take_node(trust, "
+       "&node, text, out);",
+       "return GHSRV_ERR_INVALID;\n      }\n      (void)take_node(trust, "
+       "&node, text, out);")]),
 ]
 
 
@@ -529,7 +465,7 @@ def copy_sources(tree, copy):
 
 
 def build_example(tree, prefix):
-    cmd = [ENGINE, "run", "--rm", "--init", "--userns=keep-id",
+    cmd = [ENGINE, "run", "--rm", "--init"] + engine_args() + [
            "-v", "%s:%s:z" % (tree, tree), "-v", "%s:%s:z" % (prefix, prefix),
            "-w", tree, "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig" % prefix,
            BUILD_IMAGE, "make", "-j2", "examples", "PREFIX=" + prefix]
@@ -560,6 +496,7 @@ def run_plants(tree, prefix, app_dir, only=None):
             runner = {n: run_curl for n, _ in CURL_CASES}
             runner.update({n: run_stop for n, _ in STOP_CASES})
             runner.update({n: run_slow for n, _ in slowhttp.CASES})
+            runner.update({n: run_tls for n, _ in tls_cases.CASES})
             if case not in runner:
                 raise Failure("no case named %s, nothing was tested" % case)
             failed = runner[case](copy, prefix, app_dir, only=case)
@@ -608,8 +545,12 @@ def main():
             failed = []
             curl_only = [n for n in a.only or [] if n.startswith("curl-")]
             stop_only = [n for n in a.only or [] if n.startswith("stop-")]
+            tls_names = [n for n, _ in tls_cases.CASES]
+            tls_only = [n for n in a.only or [] if n in tls_names]
+            curl_only = [n for n in curl_only if n not in tls_names]
             slow_only = [n for n in a.only or []
-                         if not n.startswith(("curl-", "stop-"))]
+                         if not n.startswith(("curl-", "stop-"))
+                         and n not in tls_names]
             for _ in range(a.repeat):
                 if a.only is None or curl_only:
                     for n in curl_only or [None]:
@@ -620,6 +561,9 @@ def main():
                 if a.only is None or slow_only:
                     for n in slow_only or [None]:
                         failed += run_slow(tree, prefix, a.app_dir, only=n)
+                if a.only is None or tls_only:
+                    for n in tls_only or [None]:
+                        failed += run_tls(tree, prefix, a.app_dir, only=n)
             if failed:
                 print("interop: FAILED: " + ", ".join(failed))
                 return 1

@@ -2,9 +2,11 @@
 # speaks HTTP/1.1 and HTTP/1.0 the way most programs that talk to a server
 # do, and slowhttptest, which opens many connections and sends a request
 # head, or a request body, or reads a response, slowly enough to keep each
-# connection open for as long as the server allows. Both are run against
+# connection open for as long as the server allows; testssl.sh, which probes
+# what a TLS server offers; and haproxy, a proxy in front of one. All are run
+# against
 # this library's echo example (examples/echo_server.c) by
-# tools/oracle/interop.py and tools/oracle/slowhttp.py, and are oracles by
+# tools/oracle/interop.py, slowhttp.py and tls_cases.py, and are oracles by
 # their behavior only.
 #
 # Everything the build reads is pinned. An image built here cannot be pinned
@@ -12,8 +14,8 @@
 # image - so the base is pinned by digest and Debian's packages by full apt
 # version, resolved against a dated snapshot of the archive (so the pins do
 # not expire). What each tool reports at run time is the real guarantee: the
-# harness asks dpkg for both versions before every run and fails, never
-# skips, when either is not the version IMAGES names.
+# harness asks dpkg for each version before every run and fails, never
+# skips, when one is not the version IMAGES names.
 #
 # The URL is http because the slim base carries no CA certificates; apt
 # verifies by signature either way. Check-Valid-Until is off because a dated
@@ -30,4 +32,6 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
     && apt-get install -y --no-install-recommends \
       curl=8.14.1-2+deb13u5 \
       slowhttptest=1.9.0-1+b1 \
+      haproxy=3.0.11-1+deb13u3 \
+      testssl.sh=3.2.1+dfsg-1 \
     && rm -rf /var/lib/apt/lists/*

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#
+# Copyright (C) 2026 Corey Pennycuff
+#
+# This file is part of Ghoti.io HTTP Server.
+#
+# Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Lesser General Public License version 3 as
+# published by the Free Software Foundation.
+#
+"""What the interoperability harnesses share: the container engine, the pins
+of containers/IMAGES, and the echo example run for a case."""
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+ENGINE = os.environ.get("GHSRV_CONTAINER") or (
+    shutil.which("podman") and "podman") or "docker"
+BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE",
+                             "localhost/ghoti-build:gcc16")
+
+
+class Failure(Exception):
+    pass
+
+
+def engine_args(user=True):
+    """The flags the two engines differ in. With @p user, what the container
+    writes is this user's; without, the image's own user runs."""
+    if os.path.basename(ENGINE) == "podman":
+        return ["--userns=keep-id"] if user else []
+    out = ["--log-opt", "max-size=4m", "--log-opt", "max-file=1"]
+    if user:
+        out += ["--user", "%d:%d" % (os.getuid(), os.getgid())]
+    return out
+
+
+def free_port():
+    """A port nothing is listening on now."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+
+
+# ---- The pins ----------------------------------------------------------------
+
+def pins():
+    """containers/IMAGES as {name: (image, version)}."""
+    out = {}
+    with open(os.path.join(HERE, "containers", "IMAGES")) as f:
+        for line in f:
+            if not line.strip() or line.startswith("#"):
+                continue
+            name, image, version, _what = line.rstrip("\n").split("\t")
+            out[name] = (image, version)
+    return out
+
+
+def images():
+    """{peer: image}."""
+    return {name: image for name, (image, _) in pins().items()}
+
+
+def peers_image():
+    """The image built here: curl, slowhttptest, testssl.sh and haproxy."""
+    return images()["curl"]
+
+
+# How a peer that is not one of the peers' image's Debian packages says its
+# version: the command, and what its output must begin with.
+ASKED = {
+    "openssl": (["openssl", "version"], "OpenSSL %s "),
+    "gnutls-cli": (["gnutls-cli", "--version"], "gnutls-cli %s\n"),
+}
+
+
+def check_pins():
+    """Fail unless every peer is the version IMAGES pins."""
+    found = []
+    for name, (image, version) in sorted(pins().items()):
+        if name in ASKED:
+            command, form = ASKED[name]
+            r = subprocess.run([ENGINE, "run", "--rm", image] + command,
+                               capture_output=True, text=True)
+            right = r.returncode == 0 and r.stdout.startswith(form % version)
+            got = r.stdout.split("\n")[0].strip()
+        else:
+            r = subprocess.run([ENGINE, "run", "--rm", image, "dpkg-query",
+                                "-W", "-f", "${Version}", name],
+                               capture_output=True, text=True)
+            got = r.stdout.strip()
+            right = r.returncode == 0 and got == version
+        if not right:
+            raise Failure("%s: IMAGES says %s and %s has %r (%s)"
+                          % (name, version, image, got, r.stderr.strip()))
+        found.append("%s %s" % (name, version))
+    return "peers: " + ", ".join(found)
+
+
+# ---- The server ----------------------------------------------------------------
+
+class EchoServer:
+    """The echo example, running in the build image on the host's network."""
+
+    def __init__(self, tree, prefix, app_dir, args=()):
+        self.exe = os.path.join(tree, app_dir, "examples", "echo_server")
+        if not os.path.exists(self.exe):
+            raise Failure("%s is not built (make examples)" % self.exe)
+        self.cmd = [ENGINE, "run", "--rm", "--init", "--network", "host"] + \
+            engine_args() + ["-v", "%s:%s:z" % (tree, tree),
+                    "-v", "%s:%s:z" % (prefix, prefix),
+                    "-e", "LD_LIBRARY_PATH=%s/lib/ghoti.io" % prefix,
+                    BUILD_IMAGE, self.exe, "--port", "0"] + list(args)
+        self.proc = None
+        self.port = None
+
+    def __enter__(self):
+        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
+        line = self.proc.stdout.readline()
+        m = re.match(r"listening on 127\.0\.0\.1:(\d+)", line)
+        if not m:
+            self.proc.kill()
+            raise Failure("the echo example did not start: %r %s"
+                          % (line, self.proc.stderr.read()))
+        self.port = int(m.group(1))
+        return self
+
+    def url(self, path="/"):
+        return "http://127.0.0.1:%d%s" % (self.port, path)
+
+    def stop(self, sig):
+        """Sends @p sig (through the engine, to the example) and returns its
+        exit status and the seconds it took to exit."""
+        t0 = time.monotonic()
+        self.proc.send_signal(sig)
+        try:
+            rc = self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            raise Failure("the echo example did not stop on signal %d" % sig)
+        return rc, time.monotonic() - t0
+
+    def __exit__(self, *exc):
+        if self.proc.poll() is not None:
+            return
+        # SIGTERM reaches the example through the engine; it stops, drains
+        # and destroys its server, and must exit 0.
+        self.proc.terminate()
+        try:
+            rc = self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            raise Failure("the echo example did not stop on SIGTERM")
+        if exc[0] is None and rc != 0:
+            raise Failure("the echo example exited %d: %s"
+                          % (rc, self.proc.stderr.read()))

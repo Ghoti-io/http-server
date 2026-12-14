@@ -1331,15 +1331,21 @@ back-off is at most 1 s) and the count.
 
 ### Interoperability
 
-`make check-interop` runs two peers against the echo example: curl, which
-speaks HTTP/1.1 and HTTP/1.0 as most programs that talk to a server do, and
-slowhttptest, which holds connections open as long as a server allows. They
-run in an image built from `tools/oracle/containers/peers/Containerfile`
-(`make interop-build`), the example in the build image, all on the host's
-network. Both are oracles by their behavior only. Before each run the
-harness asks the image for each peer's version and fails, never skips, if
-it is not the one `tools/oracle/containers/IMAGES` pins. The target needs a
-container engine, so it is not part of `make test`.
+`make check-interop` runs independent peers against the echo example: curl,
+which speaks HTTP/1.1 and HTTP/1.0 as most programs that talk to a server do;
+slowhttptest, which holds connections open as long as a server allows;
+`openssl s_client` and `gnutls-cli`, two other TLS implementations;
+testssl.sh, which probes what a TLS server offers; and haproxy, a proxy in
+front of one. Each is an oracle by its behavior only. curl, slowhttptest,
+testssl.sh and haproxy run in an image built from
+`tools/oracle/containers/peers/Containerfile` (`make interop-build`); the two
+command-line TLS clients run in the images `libs/certificate` and `libs/tls`
+build for their own oracles (`make oracle-build` in the former, `make
+oracle-build-gnutls` in the latter). The example runs in the build image, all
+of them on the host's network. Before each run the harness asks each image for
+its peer's version and fails, never skips, if it is not the one
+`tools/oracle/containers/IMAGES` pins. The target needs a container engine, so
+it is not part of `make test`.
 
 curl's cases: `GET`, `HEAD` twice on one connection, a 300 kB upload with
 `Content-Length` and a 200 kB chunked upload (each echoed byte for byte, by
@@ -1385,12 +1391,31 @@ each connection at 30 s, inside the bound; with it raised, the rate floor
 is the only rule that can. Without that, a server missing the floor passed
 the case, which `make interop-plants` showed.
 
-`make interop-plants` copies the tree once for each of six defects (the
-100 never sent, the head timer never armed, the head timer at a quarter of
-its time, the body rate floor removed, the write rate floor removed, the
-example stopping with no drain), builds the example in the copy, and
-requires the case written for it to fail. The early head timer is there for
-the lower bound: every connection still closes inside the upper one.
+The TLS and proxy cases, over the test hierarchy of `tests/data/tls`:
+
+| Peer | What it requires |
+| --- | --- |
+| curl | a `GET` and a 200 kB upload over TLS 1.3 and 1.2; HTTP/1.0 and a client offering no protocol served; `Strict-Transport-Security` once; a `Host` the certificate does not cover answered 421, and one that differs only in case and a trailing dot served |
+| `openssl s_client` | ALPN `http/1.1`; `h2` alone refused with `no_application_protocol`; a client certificate reported, and its absence; `close_notify` when an idle connection is closed |
+| `gnutls-cli` | TLS 1.3 and 1.2 with the certificate verified; an unknown server name refused |
+| testssl.sh | TLS 1.3 offered and a simulated client served over 1.2; no SSL 2 or 3 or TLS 1.0 or 1.1; ALPN `http/1.1`; HSTS for a year; no HIGH or CRITICAL finding outside the list below |
+| haproxy | PROXY versions 1 and 2 into a TLS listener, the client taken from the header; `Forwarded` and `X-Forwarded-*` from a proxy that terminates TLS in front of a cleartext listener (a gateway); TLS terminated and opened again with `Forwarded`; a `Forwarded` or `X-Forwarded-For` the client sent itself not believed |
+
+The testssl.sh findings accepted, each for its reason: its own TLS 1.2
+ClientHello offers no extended master secret, which the server requires (RFC
+7627 section 5.3), so the signature algorithms it reads are none and its
+`TLS1_2` line reads "not offered"; the test certificates are signed by a
+private root, have no CRL or OCSP address, and are valid for thirty years.
+
+`make interop-plants` copies the tree once for each planted defect, builds the
+example in the copy, and requires the case written for it to fail: the 100
+never sent, the head timer never armed, the head timer at a quarter of its
+time, the body rate floor removed, the write rate floor removed, the example
+stopping with no drain, a certificate not checked against the request's
+authority, no `close_notify` on an idle close, an unknown server name served,
+`Strict-Transport-Security` never written, and a forwarded element left of the
+listed proxies believed. The early head timer is there for the lower bound:
+every connection still closes inside the upper one.
 
 ## Plants
 
