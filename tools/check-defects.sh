@@ -2762,6 +2762,12 @@ plant h1-length-list src/engine/h1.c testH2_engine \
     '      !ghsrv_policy_one_length(h->x.head.fields, h->x.head.field_count)) {' \
     '      h->x.head.field_count > SIZE_MAX / 2) {'
 
+plant h2-expect-before-bound src/engine/h2.c testH2_engine \
+    'H2Refusals.TheDispatchBoundIsJudgedBeforeTheExpectationAndTheLength @ h2-expect-before-bound' \
+    '  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {' \
+    '  if (at_head != GHSRV_EXPECT_FAILED &&
+      h->stream_count >= h->e->limits.h2_max_dispatched_streams) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

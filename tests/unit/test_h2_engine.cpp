@@ -2486,6 +2486,23 @@ TEST(H2Parity, AContentLengthThatIsAListIsRefusedByBothVersions) {
   }
 }
 
+// a request over the dispatch bound is refused as one, whatever
+// else is wrong with what it asks.
+TEST(H2Refusals, TheDispatchBoundIsJudgedBeforeTheExpectationAndTheLength) {
+  Rig r;
+  r.limits.h2_max_dispatched_streams = 1;
+  r.limits.body_max_bytes = 10;
+  r.Open();
+  r.Feed(Headers(1, Post(), false) + Rst(1, GHTTP_H2_CANCEL));
+  r.Feed(Headers(3, Get({{"expect", "a-pony"}})));
+  EXPECT_EQ(r.reset(3), GHTTP_H2_REFUSED_STREAM)
+      << "[check: h2-expect-before-bound]";
+  EXPECT_EQ(Status(r, 3), "");
+  r.Feed(Headers(5, Post({{"content-length", "11"}}), false));
+  EXPECT_EQ(r.reset(5), GHTTP_H2_REFUSED_STREAM)
+      << "[check: h2-length-before-bound]";
+}
+
 // ---- What the clocks and counts must still do ---------------------------------
 
 // Short write timers, with a stall long enough that only the rate floor acts

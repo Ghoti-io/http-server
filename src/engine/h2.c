@@ -1255,6 +1255,14 @@ static void on_request(
     refuse(h, id, GHSRV_REFUSE_INTERNAL, ended, https);
     return;
   }
+  // A handler holds its place until the response has ended or, canceled, until
+  // the application lets the exchange go, whatever the client has reset by
+  // then (CVE-2023-44487). RFC 9113 section 8.7: nothing has been done with a
+  // request refused here, so the client may send it again.
+  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
+    refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);
+    return;
+  }
   // Content declared over the cap is refused before any of it is sent (RFC
   // 9110 section 15.5.14).
   uint64_t declared = 0;
@@ -1267,14 +1275,6 @@ static void on_request(
   // 10.1.1).
   if (at_head == GHSRV_EXPECT_FAILED) {
     answer(h, id, 417, ended, https);
-    return;
-  }
-  // A handler holds its place until the response has ended or, canceled, until
-  // the application lets the exchange go, whatever the client has reset by
-  // then (CVE-2023-44487). RFC 9113 section 8.7: nothing has been done with a
-  // request refused here, so the client may send it again.
-  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
-    refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);
     return;
   }
   H2Stream * s = stream_add(h, id);
