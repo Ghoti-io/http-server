@@ -603,8 +603,10 @@ TEST(TlsClose, ATruncatedUploadIsNeverReportedComplete) {
   EXPECT_EQ(read.failures.load(), 1);
 }
 
-// A response the application abandons ends without close_notify, so that
-// one delimited by the close cannot be taken for complete.
+// A response the application abandons, once its content has begun. Chunked
+// content shows its own truncation, so the connection closes in order, with
+// close_notify; content delimited by the close would look whole, so that
+// connection ends without one. What was written arrives either way.
 TEST(TlsClose, ACutOffResponseEndsWithoutCloseNotify) {
   TlsServer s;
   s.handle = [](GHSRV_Request * r) {
@@ -617,15 +619,64 @@ TEST(TlsClose, ACutOffResponseEndsWithoutCloseNotify) {
   };
   s.Start();
   for (const char * version : {"1.1", "1.0"}) {
+    const bool chunked = std::string(version) == "1.1";
     tls_loopback::Client c;
     ASSERT_TRUE(c.Connect(s.srv.port));
     ASSERT_TRUE(c.Send(std::string("GET / HTTP/") + version + "\r\n" +
         s.Host() + "\r\n"));
     EXPECT_TRUE(c.ReadToEnd(5000)) << version;
-    EXPECT_FALSE(c.ClosedCleanly())
-        << "[check: abort-no-close-notify] " << version;
+    EXPECT_NE(c.got.find("part"), std::string::npos)
+        << "[check: cut-part-arrives] " << version << " " << c.got;
+    EXPECT_EQ(c.got.find("0\r\n\r\n"), std::string::npos) << version;
+    if (chunked) {
+      EXPECT_TRUE(c.ClosedCleanly()) << "[check: cut-framed-close-notify]";
+    } else {
+      EXPECT_FALSE(c.ClosedCleanly()) << "[check: abort-no-close-notify]";
+    }
     ASSERT_TRUE(s.Idle());
   }
+}
+
+// Abandoned before any head: there is nothing to mistake for a whole
+// response, and the close is orderly.
+TEST(TlsClose, ARequestAbandonedUnansweredClosesInOrder) {
+  TlsServer s;
+  s.handle = [](GHSRV_Request * r) {
+    EXPECT_EQ(ghsrv_request_abort(r, nullptr), GHSRV_OK);
+    ghsrv_request_release(r);
+  };
+  s.Start();
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(s.Get()));
+  EXPECT_TRUE(c.ReadToEnd(5000));
+  EXPECT_EQ(c.got, "");
+  EXPECT_TRUE(c.ClosedCleanly()) << "[check: cut-unanswered-close-notify]";
+}
+
+// A response cut off behind a large one still on its way: the close is
+// staged, so the first arrives whole though the client's later bytes are
+// never read.
+TEST(TlsClose, ACutOffResponseDiscardsNothingAlreadyQueued) {
+  static const size_t big = 4u << 20;
+  TlsServer s;
+  std::atomic<int> n{0};
+  s.handle = [&](GHSRV_Request * r) {
+    if (n++ == 0) {
+      TlsServer::Ok(r, std::string(big, 'a'));
+    } else {
+      EXPECT_EQ(ghsrv_request_abort(r, nullptr), GHSRV_OK);
+    }
+    ghsrv_request_release(r);
+  };
+  s.Start();
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(s.Get() + s.Get() + std::string(16384, 'x')));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_TRUE(c.ReadToEnd(20000));
+  EXPECT_GE(c.got.size(), big) << "[check: cut-keeps-queued]";
+  EXPECT_TRUE(c.ClosedCleanly()) << "[check: cut-keeps-queued]";
 }
 
 // A client that goes without close_notify while its content is due: the

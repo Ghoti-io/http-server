@@ -632,6 +632,7 @@ GHSRV_Result ghsrv_session_create(
     return r;
   }
   (void)ghsrv_engine_set_secure(s->engine, config->secure);
+  s->engine->keep_cut_output = config->secure;
   ghsrv_engine_set_hsts(s->engine, config->hsts);
   ghsrv_engine_set_head_check(
       s->engine, config->head_check, config->head_check_user);

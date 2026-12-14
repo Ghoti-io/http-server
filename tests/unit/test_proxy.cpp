@@ -245,6 +245,19 @@ TEST(Proxy, HstsBehindAGatewayFollowsTheEffectiveScheme) {
     EXPECT_EQ(c.got.find("Strict-Transport-Security"), std::string::npos)
         << "[check: no-hsts-in-the-clear] " << target;
   }
+  // What the client wrote in its target is not what the gateway says.
+  c.got.clear();
+  ASSERT_TRUE(c.Send("GET https://a/own HTTP/1.1\r\nHost: a\r\n\r\n"));
+  ASSERT_TRUE(c.ReadUntil([](const std::string & s) {
+    return loopback::HasResponses(s, 1);
+  }));
+  EXPECT_EQ(c.got.find("Strict-Transport-Security"), std::string::npos)
+      << "[check: gateway-no-hsts-on-a-written-https] " << c.got;
+  c.got.clear();
+  ASSERT_TRUE(c.Send("GET https://a:99999/ HTTP/1.1\r\nHost: a\r\n\r\n"));
+  ASSERT_TRUE(c.ReadToEnd(5000));
+  EXPECT_EQ(c.got.find("Strict-Transport-Security"), std::string::npos)
+      << "[check: gateway-no-hsts-on-a-bad-target] " << c.got;
 }
 
 // ---- A PROXY listener ----------------------------------------------------------

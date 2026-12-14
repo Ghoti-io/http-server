@@ -61,6 +61,9 @@ typedef struct GHSRV_HeadVerdict {
   /** Valid until the next head is checked. */
   const char * authority;
   size_t authority_len;
+  /** The client's connection is TLS: as this one's, unless a listed proxy
+   *  says otherwise of its own. */
+  int secure;
 } GHSRV_HeadVerdict;
 
 /**
@@ -149,9 +152,15 @@ struct GHSRV_Engine {
   /** The `Strict-Transport-Security` value to send; NULL for none.
    *  Borrowed. */
   const char * hsts;
-  /** A response was abandoned part way: its connection must not end as a
-   *  complete stream would (a TLS connection sends no close_notify). */
+  /** A response delimited by the close was abandoned part way: its connection
+   *  must not end as a complete stream would (a TLS connection sends no
+   *  close_notify). */
   int response_cut;
+  /** The transport can end a cut-off close-delimited response without
+   *  discarding what was written, and does when ::response_cut is set: the
+   *  close state is then ::GHSRV_ENGINE_CLOSED rather than
+   *  ::GHSRV_ENGINE_ABORTED. */
+  int keep_cut_output;
   GHSRV_HeadCheckFn head_check; ///< NULL for none.
   void * head_check_user;
 };

@@ -1883,6 +1883,29 @@ TEST(H1Secure, StrictTransportSecurityFollowsTheScheme) {
   }
 }
 
+// RFC 6797 section 7.2: it is the transport that must be secure, and the
+// "https" a client writes in an absolute-form target does not make it so.
+TEST(H1Secure, ATargetsSchemeAloneNeverSendsAPolicyInTheClear) {
+  {
+    Conn c;
+    ghsrv_engine_set_hsts(c.e, "max-age=7");
+    auto evs = c.Feed("GET https://h/ HTTP/1.1\r\nHost: h\r\n\r\n");
+    ASSERT_FALSE(evs.empty());
+    EXPECT_EQ(evs[0].scheme, "https");
+    ASSERT_EQ(c.Respond(evs[0].exchange, 200, 1,
+                  {{"Strict-Transport-Security", "max-age=1"}}),
+        GHSRV_OK);
+    EXPECT_FALSE(Has(c.Out(), "max-age"))
+        << "[check: no-hsts-on-a-written-https]";
+  }
+  Conn c;
+  ghsrv_engine_set_hsts(c.e, "max-age=7");
+  c.Feed("GET https://h:99999/ HTTP/1.1\r\nHost: h\r\n\r\n");
+  const std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 400 Bad Request");
+  EXPECT_FALSE(Has(out, "max-age")) << "[check: no-hsts-on-a-bad-target]";
+}
+
 // A policy belongs to the head of a response: a trailer may not carry it.
 TEST(H1Secure, StrictTransportSecurityIsNoTrailer) {
   Conn c;

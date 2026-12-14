@@ -437,8 +437,9 @@ plant short-body-complete src/engine/h1.c testH1_engine \
 # peer would take it as complete.
 plant close-delimited-not-reset src/engine/h1.c testH1_engine \
   'H1MidBody.ACloseDelimitedResponseIsReset' \
-  '  int abortive = h->x.wr == H1_WRITE_BODY && h->x.close_delimited;' \
-  '  int abortive = 0;'
+  '      delimited ? cut_close(h) : GHSRV_ENGINE_CLOSED;' \
+  '      GHSRV_ENGINE_CLOSED;
+  (void)delimited;'
 
 # Content-Length on a 204.
 plant length-on-204 src/engine/h1.c testH1_engine \
@@ -981,12 +982,12 @@ plant te-in-1xx src/engine/h1.c testH1_engine \
 plant last-chunk-after-refusal src/engine/h1.c testH1_engine \
   'H1MidBody.ARefusalMidBodyCancelsAndClosesWithoutAStatus' \
   '  case GHSRV_OUTCOME_CLOSE:
-    if (h->x.id != 0' \
+    if (close_delimited_body(h)) {' \
   '  case GHSRV_OUTCOME_CLOSE:
     if (h->x.chunked) {
       out_str(h, "0\r\n\r\n");
     }
-    if (h->x.id != 0'
+    if (close_delimited_body(h)) {'
 
 # The last chunk written when the application fails a response it began.
 plant last-chunk-after-fail src/engine/h1.c testH1_engine \
@@ -1021,9 +1022,9 @@ plant last-chunk-after-release src/session/session.c testSession \
 # order, which ends its content as if complete.
 plant close-outcome-not-abortive src/engine/h1.c testH1_engine \
   'H1MidBody.ATimeoutInACloseDelimitedResponseResets' \
-  '    if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY && h->x.close_delimited) {
-      close_now(h, GHSRV_ENGINE_ABORTED);' \
-  '    if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY && h->x.close_delimited) {
+  '    if (close_delimited_body(h)) {
+      close_now(h, cut_close(h));' \
+  '    if (close_delimited_body(h)) {
       close_now(h, GHSRV_ENGINE_CLOSED);'
 
 # A failure with no head answered 500 and Connection: close, but neither
@@ -1712,21 +1713,15 @@ plant abort-sends-close-notify src/driver/driver.c testTls \
 # A policy sent over a non-secure transport (RFC 6797 section 7.2).
 plant hsts-cleartext src/engine/h1.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-stripped-in-the-clear' \
-  '    return h->x.head.scheme_len == 5;
-  }
-  return h->e->secure;' \
-  '    return 1;
-  }
-  return 1;'
+  '  return h->x.https_known ? h->x.https : h->e->secure;' \
+  '  return h != NULL;'
 
 # Behind a gateway, the transport's scheme decides instead of the
 # request's.
 plant hsts-gateway-transport src/engine/h1.c testProxy \
   'Proxy.HstsBehindAGatewayFollowsTheEffectiveScheme @ hsts-behind-gateway' \
-  '    return h->x.head.scheme_len == 5;
-' \
-  '    return h->e->secure;
-'
+  '  return h->x.https_known ? h->x.https : h->e->secure;' \
+  '  return h->e->secure;'
 
 # The listener's policy never added.
 plant hsts-missing src/engine/h1.c testTls \
@@ -2005,6 +2000,45 @@ plant truncated-as-complete src/session/session.c testTls \
   '    ghsrv_call_deliver_read(c, result, NULL, 0, 0);' \
   '    (void)result;
     ghsrv_call_deliver_read(c, GHSRV_OK, NULL, 0, 1);'
+
+# A cut-off response that shows its own truncation, or that never began,
+# ended as one the close delimits.
+plant framed-cut-without-close-notify src/engine/h1.c testTls \
+  'TlsClose.ARequestAbandonedUnansweredClosesInOrder @ cut-unanswered-close-notify' \
+  '  if (delimited) {
+    h->e->response_cut = 1;
+  }' \
+  '  h->e->response_cut = 1;
+  (void)delimited;'
+
+# What a cut-off close-delimited response had written, dropped.
+plant cut-drops-written src/session/session.c testTls \
+  'TlsClose.ACutOffResponseEndsWithoutCloseNotify @ cut-part-arrives' \
+  '  s->engine->keep_cut_output = config->secure;' \
+  '  s->engine->keep_cut_output = 0;'
+
+# A client's "https" in its target taken for its transport's.
+plant written-https-sends-policy src/engine/h1.c testH1_engine \
+  'H1Secure.ATargetsSchemeAloneNeverSendsAPolicyInTheClear @ no-hsts-on-a-written-https' \
+  '  h->x.https =
+      secure && (h->x.head.scheme == NULL || h->x.head.scheme_len == 5);' \
+  '  h->x.https =
+      h->x.head.scheme == NULL ? secure : h->x.head.scheme_len == 5;'
+
+# A target refused part read, its scheme believed.
+plant bad-target-sends-policy src/engine/h1.c testH1_engine \
+  'H1Secure.ATargetsSchemeAloneNeverSendsAPolicyInTheClear @ no-hsts-on-a-bad-target' \
+  '  return h->x.https_known ? h->x.https : h->e->secure;' \
+  '  if (h->x.https_known) {
+    return h->x.https;
+  }
+  return h->x.head.scheme != NULL ? h->x.head.scheme_len == 5 : h->e->secure;'
+
+# What a proxy said of the client's transport, not passed to the engine.
+plant proxy-transport-ignored src/driver/driver.c testProxy \
+  'Proxy.HstsBehindAGatewayFollowsTheEffectiveScheme @ hsts-behind-gateway' \
+  '    v->secure = d->forwarded.https;' \
+  '    (void)v;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

@@ -575,8 +575,11 @@ the reasons:
   nothing; a response ended short of it is cut off. Trailers go out only with
   chunked content, and are dropped otherwise.
 - **A response cut off** mid-content is never completed: no last chunk, no
-  remaining bytes. A close-delimited response is cut off with an abortive
-  close, because an orderly close would end it as if whole.
+  remaining bytes. Chunked content and a declared length show the truncation
+  themselves, so the connection closes in order after what was written. A
+  close-delimited response would be ended as if whole by an orderly close: in
+  the clear it is cut off with an abortive one, and over TLS without a
+  `close_notify`.
 - **Timers.** The head timeout runs from the request's first byte, so a head
   dripped a byte at a time is bounded however it is paced. The idle timeout
   runs from the connection's start and from the end of each response, and
@@ -960,7 +963,7 @@ driver carries it out:
 | open | nothing |
 | write-done (the response said close; the peer may still be sending) | once the session's output is all handed on, a staged close: the FIN once the connection's own buffer is written, then reading and discarding until the peer closes, within 2 s and 64 KiB (`linger_ms`, `linger_max_discard_bytes`; RFC 9112 section 9.6) |
 | closed (the peer closed its side, or the engine is done reading) | the same: the output first, then the staged close. Closing with the peer's bytes unread resets the connection (RFC 9293 section 3.6), and the reset can destroy the response before the peer reads it |
-| aborted (the response is cut off, or none can be sent) | closed at once and abortively, so the peer cannot take part of a response for all of it |
+| aborted (a close-delimited response is cut off in the clear, or the peer is not taking output and its time is up) | closed at once and abortively, so the peer cannot take part of a response for all of it |
 
 The lingering close's end is the connection's: `GNIO_END_LINGER_TIMEOUT` at
 2 s and `GNIO_END_LINGER_LIMIT` past 64 KiB, the second a reset.
@@ -1207,13 +1210,19 @@ With `hsts.enabled`, every `https` response carries one
 one, else the listener's, including the responses the server writes itself
 (400, 503 and the rest). None is sent over a non-secure transport (section 7.2),
 on a 1xx or on a 421, an application's own included, and none in a trailer
-section.
+section. A request whose absolute-form target says `https` but whose
+connection is not TLS has no secure transport, so its response carries none.
 
 ### Closure over TLS
 
 A connection the server ends in order sends `close_notify` before its FIN (RFC
-9112 section 9.8). A response that is cut off ends without one, so that a
-response delimited by the close is not taken for complete. A client's
+9112 section 9.8). One response ends without it: a close-delimited one whose
+content has begun and cannot be completed, so that it is not taken for
+complete; what was written is sent first. A response cut off with chunked
+content, a declared length or no head at all shows its own truncation, and its
+connection closes in stages like any other, discarding nothing queued. A
+connection ended because the peer is not taking output, or because a drain's
+time is up, is closed abortively. A client's
 connection ending without `close_notify` cancels what is unfinished: content is
 never reported ended unless its framing said so.
 

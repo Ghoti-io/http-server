@@ -125,6 +125,8 @@ typedef struct H1Exchange {
   int chunked;              ///< The response is chunked.
   int close_delimited;      ///< The response's content ends with the connection.
   int closing;              ///< The response says `Connection: close`.
+  int https;                ///< The request came from its client over TLS.
+  int https_known;          ///< `https` is set: the head's target was read.
 } H1Exchange;
 
 /** The engine's state. */
@@ -487,13 +489,11 @@ static int put_u64_field(H1 * h, const char * name, uint64_t v) {
   return n > 0 && (size_t)n < sizeof line && out_put(h, line, (size_t)n);
 }
 
-// Whether the request in hand is https: the scheme of its head once it has
-// one, else the transport's.
+// Whether the response goes to an https request over a secure transport,
+// the only one a policy may be sent on (RFC 6797 sections 7.1 and 7.2): as
+// the head was read, else the transport's.
 static int https_exchange(const H1 * h) {
-  if (h->x.head.scheme != NULL) {
-    return h->x.head.scheme_len == 5;
-  }
-  return h->e->secure;
+  return h->x.https_known ? h->x.https : h->e->secure;
 }
 
 static int put_sts(H1 * h) {
@@ -559,6 +559,18 @@ static void linger_start_if_flushed(H1 * h) {
   }
 }
 
+// Whether a response whose content ends with the connection has begun it.
+static int close_delimited_body(const H1 * h) {
+  return h->x.id != 0 && h->x.wr == H1_WRITE_BODY && h->x.close_delimited;
+}
+
+// How the connection ends when such a response cannot be completed: in order
+// it would read as complete, so it is reset, unless the transport has another
+// way to say so and keeps what was written.
+static GHSRV_EngineCloseState cut_close(const H1 * h) {
+  return h->e->keep_cut_output ? GHSRV_ENGINE_CLOSED : GHSRV_ENGINE_ABORTED;
+}
+
 // Ends the connection now: CLOSED writes what is waiting, ABORTED drops it.
 static void close_now(H1 * h, GHSRV_EngineCloseState how) {
   GHSRV_EngineCloseState was = h->e->close_state;
@@ -572,7 +584,7 @@ static void close_now(H1 * h, GHSRV_EngineCloseState how) {
   h->e->close_state = how;
   h->rd = H1_READ_STOPPED;
   h->linger_running = 0;
-  if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY) {
+  if (close_delimited_body(h)) {
     h->e->response_cut = 1;
   }
   if (how == GHSRV_ENGINE_ABORTED) {
@@ -598,13 +610,18 @@ static void staged_close(H1 * h) {
 }
 
 // A response cut off mid-content: the peer must see it
-// incomplete. Content that ends with the connection would read as complete
-// if the connection ended in order, so that one is reset instead.
+// incomplete. Chunked content and a declared length show that themselves, so
+// the connection closes in order; content that ends with the connection
+// would read as complete (RFC 9112 section 8).
 static void cut_off_response(H1 * h) {
-  int abortive = h->x.wr == H1_WRITE_BODY && h->x.close_delimited;
-  h->e->response_cut = 1;
+  int delimited = close_delimited_body(h);
+  if (delimited) {
+    h->e->response_cut = 1;
+  }
+  GHSRV_EngineCloseState how =
+      delimited ? cut_close(h) : GHSRV_ENGINE_CLOSED;
   exchange_forget(h);
-  close_now(h, abortive ? GHSRV_ENGINE_ABORTED : GHSRV_ENGINE_CLOSED);
+  close_now(h, how);
 }
 
 static void cancel_exchange(H1 * h) {
@@ -625,8 +642,7 @@ static void internal_failure(H1 * h) {
     return;
   }
   if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY) {
-    close_now(h,
-        h->x.close_delimited ? GHSRV_ENGINE_ABORTED : GHSRV_ENGINE_CLOSED);
+    close_now(h, h->x.close_delimited ? cut_close(h) : GHSRV_ENGINE_CLOSED);
     return;
   }
   h->rd = H1_READ_STOPPED;
@@ -676,8 +692,8 @@ static void apply_outcome(H1 * h, const GHSRV_Outcome * o) {
     staged_close(h);
     return;
   case GHSRV_OUTCOME_CLOSE:
-    if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY && h->x.close_delimited) {
-      close_now(h, GHSRV_ENGINE_ABORTED);
+    if (close_delimited_body(h)) {
+      close_now(h, cut_close(h));
     } else {
       close_now(h, GHSRV_ENGINE_CLOSED);
     }
@@ -1052,6 +1068,7 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
     refuse(h, target < 0 ? GHSRV_REFUSE_OUT_OF_MEMORY : GHSRV_REFUSE_MALFORMED);
     return;
   }
+  int secure = h->e->secure;
   if (h->e->head_check != NULL) {
     GHSRV_HeadVerdict v;
     v.refuse = 0;
@@ -1059,6 +1076,7 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
     v.scheme_len = h->x.head.scheme_len;
     v.authority = h->x.head.authority;
     v.authority_len = h->x.head.authority_len;
+    v.secure = secure;
     GHTTP_TargetForm form = GHTTP_TARGET_ORIGIN;
     (void)ghttp_request_target_form(req, &form);
     h->e->head_check(h->e->head_check_user, &h->x.head,
@@ -1067,11 +1085,20 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
     h->x.head.scheme_len = v.scheme_len;
     h->x.head.authority = v.authority;
     h->x.head.authority_len = v.authority_len;
+    secure = v.secure;
     if (v.refuse != 0) {
+      h->x.https = secure &&
+          (h->x.head.scheme == NULL || h->x.head.scheme_len == 5);
+      h->x.https_known = 1;
       refuse(h, (GHSRV_RefusalCause)v.refuse);
       return;
     }
   }
+  // An "https" the client wrote in its target is no evidence of its
+  // transport: both are asked.
+  h->x.https =
+      secure && (h->x.head.scheme == NULL || h->x.head.scheme_len == 5);
+  h->x.https_known = 1;
   // HTTP/1.0 is answered with the connection closed (RFC 9112 appendix
   // C.2.2), and so is a request that says close (section 9.6).
   h->x.request_close = h->x.version_minor == 0 || close_token;

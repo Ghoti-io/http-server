@@ -37,10 +37,12 @@
  * rule for that tail, so that a peer that stops reading cannot hold a
  * closing connection open.
  *
- * **A cut-off response over TLS** must not end as a complete stream does,
- * since a response delimited by the close would then look whole: the
- * connection is ended without a close_notify, once what was written has been
- * taken.
+ * **A cut-off response over TLS** that the close delimits must not end as a
+ * complete stream does, since it would then look whole: once its content has
+ * begun, the connection is ended without a close_notify, after what was
+ * written has been taken. Every other response shows its own truncation (RFC
+ * 9112 section 9.8), and its connection closes in stages with a
+ * close_notify, discarding nothing queued.
  *
  * **Protocol hooks.** A connection whose ALPN selected a hook's protocol has
  * no session: every callback goes to the hook's handler.
@@ -170,8 +172,8 @@ static void close_in_stages(GHSRV_Driver * d) {
   }
 }
 
-// Ends a cut-off TLS response's connection once everything written has been
-// taken, with no close_notify.
+// Ends the connection of a cut-off close-delimited TLS response once
+// everything written has been taken, with no close_notify.
 static void cut_when_drained(GHSRV_Driver * d) {
   if (gnio_conn_output_buffered(d->conn) == 0) {
     (void)gone(d, gnio_conn_close(d->conn, GNIO_END_LOCAL));
@@ -330,6 +332,9 @@ static void head_check(void * user, const GHSRV_RequestHead * head,
                                      : GHSRV_REFUSE_MALFORMED;
       return;
     }
+  }
+  if (d->forwarded.has_scheme) {
+    v->secure = d->forwarded.https;
   }
   // A CONNECT has no scheme, and its authority is where to connect to, not
   // the origin asked (RFC 9110 section 9.3.6): only the client is taken.
