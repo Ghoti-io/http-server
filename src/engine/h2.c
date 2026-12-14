@@ -103,6 +103,7 @@ typedef struct H2Stream {
   uint64_t write_spent; ///< Time held back in this rate window.
   uint64_t write_grace; ///< What the first window has before the floor.
   uint64_t write_bytes; ///< Content taken in this rate window.
+  uint64_t sent_end;    ///< Where the content taken ends in the output.
   /** Heads and a trailer section waiting for room in the output: NULL for
    *  none. */
   GHTTP_Response * held_interim;
@@ -515,10 +516,11 @@ static H2Timer next_timer(const H2 * h) {
     }
     uint64_t due = e->now_ms;
     const uint64_t window = s->write_grace + t->write_rate_window_ms;
-    if (s->write_stall < t->write_stall_ms &&
-        s->write_spent < window) {
+    // The stall allows for the way there and back, as the floor does.
+    const uint64_t stall = add_sat(t->write_stall_ms, t->write_rate_grace_ms);
+    if (s->write_stall < stall && s->write_spent < window) {
       due = s->write_since +
-          min_u64(t->write_stall_ms - s->write_stall, window - s->write_spent);
+          min_u64(stall - s->write_stall, window - s->write_spent);
     }
     earliest(&best, GHSRV_TIMEOUT_WRITE_PROGRESS, s->id, due);
   }
@@ -651,8 +653,10 @@ static void time_writes(H2 * h) {
   const uint64_t now = h->e->now_ms;
   for (size_t i = 0; i < h->stream_count; i++) {
     H2Stream * s = &h->streams[i];
-    const int shut =
-        h->e->close_state == GHSRV_ENGINE_OPEN && stream_shut(h, s);
+    // Content still in the output has not reached the client, which cannot
+    // open its window for what it has not had.
+    const int shut = h->e->close_state == GHSRV_ENGINE_OPEN &&
+        h->out_total >= s->sent_end && stream_shut(h, s);
     if (shut && !s->write_begun) {
       s->write_begun = 1;
       s->write_grace = h->e->timeouts.write_rate_grace_ms;
@@ -1864,6 +1868,7 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
   count_write_time(s, e->now_ms);
   if (taken > 0) {
     h->data_end = h->out_total + output_waiting(h);
+    s->sent_end = h->data_end;
     s->write_bytes += taken;
     s->write_stall = 0;
   }

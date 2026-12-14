@@ -2724,6 +2724,16 @@ plant fuzz-h2-unread-bound src/engine/h2.c fuzz-replay \
     '    if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
     '    if (h->unread < SIZE_MAX) {'
 
+plant h2-write-clock-before-data-left src/engine/h2.c testH2_engine \
+    'H2Clocks.AnHonestSlowLinkIsNotResetForContentStillQueued @ h2-write-clock-before-data-left' \
+    'h->out_total >= s->sent_end && stream_shut(h, s);' \
+    'stream_shut(h, s);'
+
+plant h2-write-stall-without-slack src/engine/h2.c testH2_engine \
+    'H2Clocks.TheStallRunsFromWhenTheContentHasLeft @ h2-write-stall-without-slack' \
+    'add_sat(t->write_stall_ms, t->write_rate_grace_ms);' \
+    't->write_stall_ms;'
+
 plant h2-padding-partial-kept src/engine/h2.c testH2_engine \
     'H2Clocks.APaddingOnlyFrameLeavesNoFrameHalfCounted @ h2-padding-partial-kept' \
     '  // The frame is in, padding alone or not.

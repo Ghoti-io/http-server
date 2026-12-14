@@ -1143,14 +1143,15 @@ void QuickWrites(Rig & r) {
 TEST(H2Clocks, AWindowLeftShutResetsItsStream) {
   Rig r;
   QuickWrites(r);
-  r.timeouts.write_rate_grace_ms = 60000;
+  r.timeouts.write_rate_window_ms = 90000;
   r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
   r.Feed(Headers(1, Get()) + Headers(3, Get()));
   ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
   ASSERT_EQ(Send(r, 1, "hello", 1), 0);
-  r.Tick(kStart + 2999);
+  // The stall, and the grace that allows for the way there and back.
+  r.Tick(kStart + 3499);
   EXPECT_EQ(r.reset(1), -1);
-  r.Tick(kStart + 3000);
+  r.Tick(kStart + 3500);
   EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL) << "[check: h2-write-not-timed]";
   EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
   EXPECT_EQ(r.reset(3), -1);
@@ -2367,6 +2368,73 @@ size_t Fill(Rig & r, uint64_t id, size_t total) {
     at += static_cast<size_t>(took);
   }
   return at;
+}
+
+// A response's last DATA may wait in the engine's output behind other
+// streams'. The time a client has to open its window starts when that DATA has
+// left, or an honest client on a slow link is reset for content it has not
+// been sent.
+TEST(H2Clocks, AnHonestSlowLinkIsNotResetForContentStillQueued) {
+  constexpr int kStreams = 8;
+  constexpr size_t kEach = 40000;
+  Rig r;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 16384}});
+  r.Feed(WindowUpdate(0, 1u << 30));
+  r.hold_output = true;
+  std::vector<size_t> left(kStreams, kEach);
+  for (int i = 0; i < kStreams; i++) {
+    r.Feed(Headers(1 + 2 * i, Get()));
+    ASSERT_EQ(Respond(r, 1 + 2 * i, Response(200), 0), GHSRV_OK);
+  }
+  size_t seen = 0;
+  size_t got = 0;
+  for (int second = 0; second < 400 && got < kStreams * kEach; second++) {
+    for (int i = 0; i < kStreams; i++) {
+      if (left[i] > 0) {
+        left[i] -= Fill(r, 1 + 2 * i, left[i]);
+      }
+    }
+    r.Write(1500);
+    for (; seen < r.frames.size(); seen++) {
+      const Frame & f = r.frames[seen];
+      if (f.type == GHTTP_H2_DATA && !f.payload.empty()) {
+        got += f.payload.size();
+        r.Feed(WindowUpdate(
+            f.stream, static_cast<uint32_t>(f.payload.size())));
+      }
+    }
+    r.Tick(r.now + 1000);
+    ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED), 0u)
+        << second << " [check: h2-write-clock-before-data-left]";
+  }
+  EXPECT_EQ(got, kStreams * kEach);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// Once the DATA has left, the client has the stall time and the grace the rate
+// floor gives it, to the millisecond.
+TEST(H2Clocks, TheStallRunsFromWhenTheContentHasLeft) {
+  Rig r;
+  r.timeouts.write_stall_ms = 3000;
+  r.timeouts.write_rate_window_ms = 90000;
+  r.timeouts.write_rate_grace_ms = 500;
+  r.timeouts.write_min_bytes_per_second = 1;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 5000}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.hold_output = true;
+  ASSERT_EQ(Fill(r, 1, 6000), 5000u);
+  while (r.waiting() > 0) {
+    r.Tick(r.now + 500);
+    r.Write(1000);
+    ASSERT_EQ(r.reset(1), -1);
+  }
+  r.hold_output = false;
+  const uint64_t left_at = r.now;
+  r.Tick(left_at + 3499);
+  EXPECT_EQ(r.reset(1), -1) << "[check: h2-write-stall-without-slack]";
+  r.Tick(left_at + 3500);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
 }
 
 // A DATA frame of padding alone, arriving in two parts, leaves nothing

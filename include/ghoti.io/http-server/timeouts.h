@@ -98,7 +98,10 @@ typedef struct GHSRV_Timeouts {
   uint32_t body_rate_window_ms;
   /** Request content: how long after the start the floor applies. */
   uint32_t body_rate_grace_ms;
-  /** Response writing: no byte taken by the peer for this long. */
+  /**
+   * Response writing: no byte taken by the peer for this long. An HTTP/2
+   * stream held by its own window has write_rate_grace_ms over it.
+   */
   uint32_t write_stall_ms;
   /** Response writing: the floor on the rate, in bytes per second. */
   uint32_t write_min_bytes_per_second;
