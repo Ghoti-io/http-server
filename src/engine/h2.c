@@ -83,6 +83,15 @@ typedef struct H2Stream {
   uint64_t received;     ///< Octets of request content so far.
   size_t unread;         ///< Of them, reported and not yet taken.
   size_t credit_held;    ///< Of them, without connection credit given back.
+  /** The clocks on the request content, run while the client can send it. */
+  unsigned body_running : 1;
+  unsigned body_failed : 1; ///< A window came in under the floor.
+  unsigned body_begun : 1;  ///< The grace has been given.
+  uint64_t body_last;       ///< When content last arrived.
+  uint64_t body_grace_end;
+  uint64_t body_win_start;
+  uint64_t body_win_bytes;
+  size_t partial; ///< Octets of the DATA frame arriving, already counted.
   /** Heads and a trailer section waiting for room in the output: NULL for
    *  none. */
   GHTTP_Response * held_interim;
@@ -116,6 +125,12 @@ typedef struct H2 {
   GHSRV_RequestHead head;
   GHSRV_Field * fields;
   size_t fields_cap;
+  /** What the peer has begun and not finished: where it starts in the input,
+   *  and when its first octet arrived. */
+  int begun;
+  int block; ///< It is a header block.
+  uint64_t begun_at;
+  uint64_t begun_time;
   /** A name and a value, NUL-terminated, on their way into the codec. */
   char * scratch;
   size_t scratch_cap;
@@ -229,6 +244,7 @@ static void stream_cancel(H2 * h, H2Stream * s) {
     return;
   }
   s->cancelled = 1;
+  s->body_running = 0; // No clock runs on an exchange that has ended.
   forget_content(h, s);
   release_held(h, s);
   h->pending -= s->end_pending;
@@ -346,64 +362,203 @@ static int codec_failed(const H2 * h) {
 
 // ---- Timers -----------------------------------------------------------------
 
-// The connection-level timers that are running, earliest first by the order
-// they are listed in: the first that has passed acts.
 typedef struct H2Timer {
   GHSRV_TimeoutKind kind;
+  uint32_t stream; ///< 0 for the connection's.
   uint64_t deadline;
 } H2Timer;
 
-#define H2_CONNECTION_TIMERS 3
+// The earliest timer seen; the first of equals keeps its place.
+static void earliest(H2Timer * best, GHSRV_TimeoutKind kind, uint32_t stream,
+    uint64_t deadline) {
+  if (deadline < best->deadline) {
+    best->kind = kind;
+    best->stream = stream;
+    best->deadline = deadline;
+  }
+}
 
-static size_t connection_timers(const H2 * h, H2Timer * out) {
+// The timer that is due first; its deadline is GHSRV_DEADLINE_NONE when none
+// is running. A deadline of "now" is one already failed.
+static H2Timer next_timer(const H2 * h) {
   const GHSRV_Engine * e = h->e;
   const GHSRV_Timeouts * t = &e->timeouts;
-  size_t n = 0;
+  H2Timer best = {GHSRV_TIMEOUT_LINGER, 0, GHSRV_DEADLINE_NONE};
   if (e->close_state == GHSRV_ENGINE_WRITE_DONE) {
     if (h->linger_running) {
-      out[n].kind = GHSRV_TIMEOUT_LINGER;
-      out[n++].deadline = add_sat(h->linger_start, t->linger_ms);
+      earliest(&best, GHSRV_TIMEOUT_LINGER, 0,
+          add_sat(h->linger_start, t->linger_ms));
     }
-    return n;
+    return best;
   }
   if (e->close_state != GHSRV_ENGINE_OPEN) {
-    return n;
+    return best;
   }
   if (!h->settings_seen) {
-    out[n].kind = GHSRV_TIMEOUT_H2_PREFACE;
-    out[n++].deadline = add_sat(e->start_ms, t->h2_header_block_ms);
+    earliest(&best, GHSRV_TIMEOUT_H2_PREFACE, 0,
+        add_sat(e->start_ms, t->h2_header_block_ms));
   }
   if (!h->settings_acked) {
-    out[n].kind = GHSRV_TIMEOUT_H2_SETTINGS_ACK;
-    out[n++].deadline = add_sat(e->start_ms, t->h2_settings_ack_ms);
+    earliest(&best, GHSRV_TIMEOUT_H2_SETTINGS_ACK, 0,
+        add_sat(e->start_ms, t->h2_settings_ack_ms));
   }
-  return n;
+  // A header block, head or trailers, from the first octet of its HEADERS
+  // frame: nothing else may arrive until it ends (RFC 9113 section 4.3).
+  if (h->begun && h->block) {
+    earliest(&best, GHSRV_TIMEOUT_H2_HEADER_BLOCK, 0,
+        add_sat(h->begun_time, t->h2_header_block_ms));
+  }
+  for (size_t i = 0; i < h->stream_count; i++) {
+    const H2Stream * s = &h->streams[i];
+    if (!s->body_running) {
+      continue;
+    }
+    uint64_t due = e->now_ms;
+    if (!s->body_failed) {
+      due = min_u64(add_sat(s->body_last, t->body_stall_ms),
+          add_sat(s->body_win_start, t->body_rate_window_ms));
+    }
+    earliest(&best, GHSRV_TIMEOUT_BODY_PROGRESS, s->id, due);
+  }
+  return best;
+}
+
+// Closes the rate windows that have passed, noting one under the floor.
+static void roll_windows(H2 * h, uint64_t now) {
+  const GHSRV_Timeouts * t = &h->e->timeouts;
+  for (size_t i = 0; i < h->stream_count; i++) {
+    H2Stream * s = &h->streams[i];
+    while (s->body_running && !s->body_failed &&
+        now >= add_sat(s->body_win_start, t->body_rate_window_ms)) {
+      if (s->body_win_bytes * 1000u <
+          (uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms) {
+        s->body_failed = 1;
+      } else {
+        s->body_win_start += t->body_rate_window_ms;
+        s->body_win_bytes = 0;
+      }
+    }
+  }
+}
+
+// Whether the client owes content and can send it: not while it waits for a
+// 100 (RFC 9110 section 10.1.1), nor while a window this end has not reopened
+// keeps it from sending (RFC 9113 section 5.2).
+static int body_due(const H2 * h, const H2Stream * s) {
+  if (h->e->close_state != GHSRV_ENGINE_OPEN || s->cancelled ||
+      s->st.content_complete) {
+    return 0;
+  }
+  if (s->expects_continue && !s->st.continue_sent && !s->st.content_received &&
+      !s->responded) {
+    return 0;
+  }
+  int64_t send = 0;
+  int64_t recv = 0;
+  if (ghttp_h2_conn_stream_windows(h->codec, s->id, &send, &recv) !=
+      GHTTP_OK) {
+    return 0;
+  }
+  return recv > 0 && ghttp_h2_conn_connection_recv_window(h->codec) > 0;
+}
+
+static void note_body(H2 * h, H2Stream * s, size_t n) {
+  s->body_last = h->e->now_ms;
+  s->body_win_bytes += n;
+}
+
+// Starts and stops each stream's content clocks as it becomes the client's
+// turn, and stops being.
+static void time_bodies(H2 * h) {
+  const uint64_t now = h->e->now_ms;
+  for (size_t i = 0; i < h->stream_count; i++) {
+    H2Stream * s = &h->streams[i];
+    const int due = body_due(h, s);
+    if (due && !s->body_running) {
+      // The grace is one request's, from when it was first its turn.
+      if (!s->body_begun) {
+        s->body_begun = 1;
+        s->body_grace_end =
+            add_sat(now, h->e->timeouts.body_rate_grace_ms);
+      }
+      s->body_last = now;
+      s->body_win_start = now > s->body_grace_end ? now : s->body_grace_end;
+      s->body_win_bytes = 0;
+      s->body_failed = 0;
+    }
+    s->body_running = due;
+  }
+}
+
+// What the input so far has begun and not finished. A DATA frame's octets
+// count as they arrive, or an honest client sending a large frame slowly
+// would be held to have sent nothing.
+static void note_pending(H2 * h) {
+  GHTTP_H2Pending p;
+  if (ghttp_h2_conn_pending(h->codec, &p) != GHTTP_OK ||
+      p.type == GHTTP_H2_PENDING_NONE) {
+    h->begun = 0;
+    return;
+  }
+  if (!h->begun || p.offset != h->begun_at) {
+    h->begun = 1;
+    h->begun_at = p.offset;
+    h->begun_time = h->e->now_ms;
+  }
+  h->block = p.type == GHTTP_H2_PENDING_HEADER_BLOCK;
+  if (p.type == GHTTP_H2_PENDING_FRAME && p.frame_type == GHTTP_H2_DATA &&
+      p.received > GHTTP_H2_FRAME_HEADER_SIZE) {
+    H2Stream * s = stream_find(h, p.stream_id);
+    const size_t got = (size_t)p.received - GHTTP_H2_FRAME_HEADER_SIZE;
+    if (s != NULL && got > s->partial) {
+      note_body(h, s, got - s->partial);
+      s->partial = got;
+    }
+  }
+}
+
+// What every call that reads or answers leaves the clocks to see.
+static void retime(H2 * h) {
+  note_pending(h);
+  time_bodies(h);
+}
+
+// Ends one stream on a clock: reset, counted against the peer as its own
+// resets are, and the handler canceled.
+static void stream_timeout(H2 * h, H2Stream * s, const GHSRV_Outcome * o) {
+  if (o->action != GHSRV_OUTCOME_RESET_STREAM) {
+    h->e->internal_errors++;
+  }
+  (void)ghttp_h2_conn_refuse_stream(h->codec, s->id, o->code);
+  stream_cancel(h, s);
+  if (codec_failed(h)) {
+    staged_close(h);
+  }
 }
 
 // Acts on one timer that has passed; non-zero if one had.
 static int run_timers(H2 * h, uint64_t now) {
-  H2Timer timers[H2_CONNECTION_TIMERS];
-  size_t n = connection_timers(h, timers);
-  size_t due = n;
-  for (size_t i = 0; i < n; i++) {
-    if (timers[i].deadline <= now &&
-        (due == n || timers[i].deadline < timers[due].deadline)) {
-      due = i;
-    }
-  }
-  if (due == n) {
+  roll_windows(h, now);
+  const H2Timer due = next_timer(h);
+  if (due.deadline == GHSRV_DEADLINE_NONE || due.deadline > now) {
     return 0;
   }
+  H2Stream * s = due.stream != 0 ? stream_find(h, due.stream) : NULL;
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);
+  if (s != NULL) {
+    state = s->st;
+  }
   GHSRV_Outcome o;
   if (ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
-          timers[due].kind, &state, &o) != GHSRV_OK) {
+          due.kind, &state, &o) != GHSRV_OK) {
     h->e->internal_errors++;
     close_now(h, GHSRV_ENGINE_ABORTED);
     return 1;
   }
-  if (o.action == GHSRV_OUTCOME_GOAWAY) {
+  if (s != NULL) {
+    stream_timeout(h, s, &o);
+  } else if (o.action == GHSRV_OUTCOME_GOAWAY) {
     end_connection(h, o.code);
   } else {
     close_now(h, GHSRV_ENGINE_CLOSED);
@@ -892,6 +1047,8 @@ static void on_data(
   const size_t len = cev->data_len;
   if (len > 0) {
     s->st.content_received = 1;
+    note_body(h, s, len > s->partial ? len - s->partial : 0);
+    s->partial = 0;
     s->received += len;
     if (s->received > h->e->limits.body_max_bytes) {
       content_too_large(h, s);
@@ -1027,6 +1184,7 @@ static GHSRV_Result h2_feed(GHSRV_Engine * e, uint64_t now_ms,
     }
   }
   *out_consumed = used;
+  retime(h);
   if (ev->type == GHSRV_ENGINE_EVENT_NONE) {
     (void)pop_event(h, ev);
   }
@@ -1113,13 +1271,7 @@ static uint64_t h2_next_deadline(const GHSRV_Engine * e) {
   if (events_wait(h)) {
     return e->now_ms;
   }
-  H2Timer timers[H2_CONNECTION_TIMERS];
-  size_t n = connection_timers(h, timers);
-  uint64_t d = GHSRV_DEADLINE_NONE;
-  for (size_t i = 0; i < n; i++) {
-    d = min_u64(d, timers[i].deadline);
-  }
-  return d;
+  return next_timer(h).deadline;
 }
 
 // ---- Application calls ------------------------------------------------------
@@ -1138,6 +1290,7 @@ static GHSRV_Result settled(H2 * h, GHSRV_Result r) {
   if (codec_failed(h)) {
     staged_close(h);
   }
+  time_bodies(h);
   return r;
 }
 

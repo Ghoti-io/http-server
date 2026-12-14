@@ -771,6 +771,15 @@ and cancels the exchange. A response that ends before its request has is
 followed by `RST_STREAM NO_ERROR` (RFC 9113 section 8.1). `abort` resets with
 `CANCEL` and `fail` with `INTERNAL_ERROR`, neither counted against the client.
 
+**Time on what has begun.** A header block, head or trailers, has
+`h2_header_block_ms` from the first octet of its `HEADERS` frame to the frame
+that ends it, else `GOAWAY ENHANCE_YOUR_CALM`: nothing else may arrive until it
+does (RFC 9113 section 4.3). Each stream's content has the stall gap and the
+rate floor HTTP/1.1's has, the octets of a `DATA` frame counted as they arrive,
+and past either the stream is reset `CANCEL` and counted against the client.
+They run only while the client can send: not before a 100 it waits for, and
+not while its stream's window or the connection's is shut.
+
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
 what arrives is read and discarded, up to `linger_max_discard_bytes` and

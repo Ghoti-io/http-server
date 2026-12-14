@@ -2511,6 +2511,25 @@ plant h2-tiny-data-frame src/engine/h2.c testH2_engine \
     'H2Send.ATinyWindowDrawsNoTinyFrames @ h2-tiny-data-frame' \
     '  if (window < least) {' '  if (window == 0) {'
 
+plant h2-block-untimed src/engine/h2.c testH2_engine \
+    'H2Clocks.AHeaderBlockIsTimedFromItsFirstOctet @ h2-block-untimed' \
+    '  if (h->begun && h->block) {' '  if (h->begun && h->block && h->peer_eof) {'
+plant h2-block-timed-from-the-last-one src/engine/h2.c testH2_engine \
+    'H2Clocks.AHeaderBlockIsTimedFromItsFirstOctet @ h2-block-timed-from-the-last-one' \
+    '  if (!h->begun || p.offset != h->begun_at) {' '  if (!h->begun) {'
+plant h2-body-not-timed src/engine/h2.c testH2_engine \
+    'H2Clocks.ContentThatStopsResetsItsStream @ h2-body-not-timed' \
+    '    s->body_running = due;' '    s->body_running = due && h->peer_eof;'
+plant h2-partial-data-not-progress src/engine/h2.c testH2_engine \
+    'H2Clocks.ALargeFrameArrivingSlowlyIsProgress @ h2-partial-data-not-progress' \
+    '  if (p.type == GHTTP_H2_PENDING_FRAME && p.frame_type == GHTTP_H2_DATA &&' \
+    '  if (p.type == GHTTP_H2_PENDING_NONE && p.frame_type == GHTTP_H2_DATA &&'
+plant h2-blocked-stream-blamed src/engine/h2.c testH2_engine \
+    'H2Clocks.AClientThatCannotSendIsNotBlamed @ h2-blocked-stream-blamed' \
+    '  return recv > 0 && ghttp_h2_conn_connection_recv_window(h->codec) > 0;' \
+    '  (void)recv;
+  return 1;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

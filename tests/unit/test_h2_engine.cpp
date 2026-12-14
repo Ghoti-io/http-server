@@ -977,6 +977,159 @@ TEST(H2Send, ATinyWindowDrawsNoTinyFrames) {
   EXPECT_EQ(Send(one, 1, big, 0), 1);
 }
 
+// ---- The clocks on what the client has begun --------------------------------
+
+/** Short timers, each with its own period, so that one cannot pass for
+ *  another. */
+void Quick(Rig & r) {
+  r.timeouts.h2_header_block_ms = 1000;
+  r.timeouts.h2_settings_ack_ms = 90000;
+  r.timeouts.body_stall_ms = 3000;
+  r.timeouts.body_rate_window_ms = 2000;
+  r.timeouts.body_rate_grace_ms = 500;
+  r.timeouts.body_min_bytes_per_second = 100;
+}
+
+// RFC 9113 section 4.3: a header block is one thing until END_HEADERS, timed
+// from the first octet of its HEADERS frame, head or trailers.
+TEST(H2Clocks, AHeaderBlockIsTimedFromItsFirstOctet) {
+  const std::string head = Headers(1, Get(), true, false);
+  const std::string whole = Headers(1, Get());
+  // Cut once the frame's type is in, inside its payload, and before the
+  // CONTINUATION that ends it.
+  for (const std::string & part :
+      {whole.substr(0, 4), whole.substr(0, 20), head}) {
+    Rig r;
+    Quick(r);
+    r.Open();
+    r.now = kStart + 10;
+    r.Feed(part.substr(0, 1));
+    r.now = kStart + 900;
+    r.Feed(part.substr(1));
+    r.Tick(kStart + 1009);
+    EXPECT_EQ(r.goaway(), -1) << part.size();
+    r.Tick(kStart + 1010);
+    EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+        << part.size() << " [check: h2-block-untimed]";
+    EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  }
+  // Trailers are a block like any other.
+  Rig t;
+  Quick(t);
+  t.Open();
+  t.Feed(Headers(1, Post(), false) +
+      Headers(1, {{"x-a", "1"}}).substr(0, 10));
+  t.Tick(kStart + 1000);
+  EXPECT_EQ(t.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM);
+  // A block is timed from its own first octet, not from that of the frame the
+  // input was cut in before it.
+  Rig after;
+  Quick(after);
+  after.Open();
+  after.Feed(Ping().substr(0, 4));
+  after.now = kStart + 999;
+  after.Feed(Ping().substr(4) + whole.substr(0, 5));
+  after.Tick(kStart + 1998);
+  EXPECT_EQ(after.goaway(), -1) << "[check: h2-block-timed-from-the-last-one]";
+  after.Tick(kStart + 1999);
+  EXPECT_EQ(after.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM);
+  // One that ends in time is not held against the connection, nor is the
+  // next one timed from the first.
+  Rig r;
+  Quick(r);
+  r.Open();
+  r.Feed(head.substr(0, 4));
+  r.now = kStart + 999;
+  r.Feed(head.substr(4) +
+      MakeFrame(GHTTP_H2_CONTINUATION, GHTTP_H2_FLAG_END_HEADERS, 1, "") +
+      Headers(3, Get()).substr(0, 5));
+  r.Tick(kStart + 1998);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// Content that stops is the stream's failure and no other's.
+TEST(H2Clocks, ContentThatStopsResetsItsStream) {
+  Rig r;
+  Quick(r);
+  r.timeouts.body_rate_grace_ms = 60000;
+  r.Open();
+  r.Feed(Headers(1, Post(), false) + Headers(3, Post(), false));
+  r.now = kStart + 2000;
+  r.Feed(Data(3, "more"));
+  r.Tick(kStart + 2999);
+  EXPECT_EQ(r.reset(1), -1);
+  r.Tick(kStart + 3000);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL) << "[check: h2-body-not-timed]";
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+  EXPECT_EQ(r.reset(3), -1);
+  EXPECT_EQ(r.goaway(), -1);
+  EXPECT_EQ(r.deadline(), kStart + 5000);
+}
+
+// A rate floor beside the stall: an octet now and then keeps no stream.
+TEST(H2Clocks, ContentUnderTheRateFloorResetsItsStream) {
+  Rig r;
+  Quick(r);
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  uint64_t at = kStart;
+  while (at < kStart + 2400) {
+    at += 400;
+    r.now = at;
+    r.Feed(Data(1, "x"));
+    ASSERT_EQ(r.reset(1), -1) << at;
+  }
+  r.Tick(kStart + 2500);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
+}
+
+// The octets of a DATA frame count as they arrive.
+TEST(H2Clocks, ALargeFrameArrivingSlowlyIsProgress) {
+  Rig r;
+  Quick(r);
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  const std::string frame = Data(1, std::string(16384, 'd'), true);
+  size_t at = 0;
+  for (int i = 1; at < frame.size() && i < 100; i++) {
+    r.now = kStart + static_cast<uint64_t>(i) * 1000;
+    const size_t n = std::min<size_t>(400, frame.size() - at);
+    r.Feed(frame.substr(at, n));
+    at += n;
+    ASSERT_EQ(r.reset(1), -1) << i << " [check: h2-partial-data-not-progress]";
+  }
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_END, 1), 1u);
+}
+
+// A client is not held to content it cannot send: not before the 100 it
+// waits for, nor while its window is shut.
+TEST(H2Clocks, AClientThatCannotSendIsNotBlamed) {
+  Rig r;
+  Quick(r);
+  r.limits.h2_max_stream_buffered_bytes = 1000;
+  r.Open();
+  r.Feed(Headers(1, Post({{"expect", "100-continue"}}), false));
+  r.Feed(Headers(3, Post(), false) + Data(3, std::string(1000, 'x')));
+  r.Tick(kStart + 100000);
+  EXPECT_EQ(r.reset(1), -1);
+  EXPECT_EQ(r.reset(3), -1) << "[check: h2-blocked-stream-blamed]";
+  // Once it can, it is timed from then.
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 3, 1000), GHSRV_OK);
+  r.Drain();
+  // Stream 3 has had its grace, so its first window ends two seconds on;
+  // stream 1, first timed now, has the grace before it.
+  r.Tick(kStart + 101999);
+  EXPECT_EQ(r.reset(1), -1);
+  EXPECT_EQ(r.reset(3), -1);
+  r.Tick(kStart + 102000);
+  EXPECT_EQ(r.reset(3), GHTTP_H2_CANCEL);
+  r.Tick(kStart + 102499);
+  EXPECT_EQ(r.reset(1), -1);
+  r.Tick(kStart + 102500);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
