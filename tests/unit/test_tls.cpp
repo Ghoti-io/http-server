@@ -1039,6 +1039,7 @@ TEST(Tls, TheRecordIsItsOwnCopy) {
   EXPECT_EQ(i->client_chain.count, 0u);
   ghsrv_request_release(held);
   s.srv.StopAndJoin();
+  (void)gnio_tls_ref_release(trust);
 }
 
 TEST(Tls, ARequiredClientCertificateIsRequired) {
@@ -1067,6 +1068,8 @@ TEST(Tls, ARequiredClientCertificateIsRequired) {
   ASSERT_TRUE(c.Send(s.Get()));
   ASSERT_TRUE(c.ReadResponses(1));
   EXPECT_EQ(Status(c.got), "HTTP/1.1 200 OK");
+  s.srv.StopAndJoin();
+  (void)gnio_tls_ref_release(trust);
 }
 
 // CONNECT has no scheme of its own: the request's is its transport's.
