@@ -1763,6 +1763,8 @@ plant breaks:
   checked at creation.
 - **The HTTP/2 engine's cost**: every open stream looked at again for each
   frame.
+- **The HTTP/2 engine's ends**: a CONNECT answered after its head left half
+  open; one whose client had ended it not counted.
 - **Stopping**: the sessions given no drain deadline, so a handler that never
   answers holds its connection until `net`'s backstop; the drain deadline
   replaced by the moment of the stop; the stop never reaching the sessions,

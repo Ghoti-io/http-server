@@ -2591,6 +2591,15 @@ plant h2-refused-after-response src/engine/h2.c testH2_engine \
     '  if (s == NULL || s->cancelled || s->responded) {' \
     '  if (s == NULL || s->cancelled) {'
 
+plant h2-refused-connect-left-open src/engine/h2.c testH2_engine \
+    'H2Refusals.AConnectAnsweredAfterItsHeadIsNotLeftOpen @ h2-refused-connect-left-open' \
+    'cause, s->st.content_complete && !s->is_connect,' \
+    'cause, s->st.content_complete,'
+plant h2-ended-connect-uncounted src/engine/h2.c testH2_engine \
+    'H2Refusals.AConnectAnsweredAfterItsHeadIsNotLeftOpen @ h2-ended-connect-uncounted' \
+    '  } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {' \
+    '  } else if (!ended) {'
+
 plant h2-foreign-ping-ack src/engine/h2.c testH2_engine \
     'H2Drain.AShutdownIsTwoGoaways @ h2-foreign-ping-ack' \
     '        memcmp(cev->data, kDrainPing, sizeof kDrainPing) == 0) {' \
@@ -2975,9 +2984,9 @@ plant h2-unfinished-refusal-uncounted src/engine/h2.c testH2_engine \
 plant h2-unsent-refusal-uncounted src/engine/h2.c testH2_engine \
   'H2Abuse.RefusalsOfEveryShapeAreCounted_CVE_2025_8671 @ h2-unsent-refusal-uncounted' \
     '    (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
-  } else if (!ended) {' \
+  } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {' \
     '    (void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
-  } else if (!ended) {'
+  } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {'
 
 plant h2-part-counted-twice src/engine/h2.c testH2_engine \
   'H2Clocks.AFrameInPartsCountsItsContentOnce @ h2-part-counted-twice' \

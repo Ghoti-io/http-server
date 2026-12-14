@@ -1326,6 +1326,35 @@ TEST(H2Refusals, ARefusalTheClientProvokesIsCounted) {
       << "[check: h2-refusals-uncounted]";
 }
 
+// RFC 9113 sections 8.1 and 8.5: a CONNECT is reported whole with its head,
+// so one answered afterwards is reset, or its stream would stay half open and
+// hold the credit of whatever the client sent on it. One whose client had
+// ended the stream is counted as any answer is.
+TEST(H2Refusals, AConnectAnsweredAfterItsHeadIsNotLeftOpen) {
+  const Fields connect = {
+      {":method", "CONNECT"}, {":authority", "example.org:443"}};
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, connect, false));
+  ASSERT_EQ(ghsrv_h2_out_of_memory(r.e, r.now, 1), GHSRV_OK);
+  r.Settle();
+  EXPECT_EQ(Status(r, 1), "503");
+  EXPECT_EQ(r.reset(1), GHTTP_H2_NO_ERROR)
+      << "[check: h2-refused-connect-left-open]";
+
+  Rig ended;
+  ended.Open();
+  for (uint32_t id = 1; id < 1001 && ended.goaway() < 0; id += 2) {
+    ended.Feed(Headers(id, connect, true));
+    (void)ghsrv_h2_out_of_memory(ended.e, ended.now, id);
+    ended.Drain();
+    (void)ghsrv_engine_abort(ended.e, ended.now, id);
+    ended.Settle();
+  }
+  EXPECT_EQ(ended.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-ended-connect-uncounted]";
+}
+
 // The server's owner refuses a request it cannot carry, before any handler
 // sees it.
 TEST(H2Refusals, ARequestThatCannotBeCarriedIsRefused) {

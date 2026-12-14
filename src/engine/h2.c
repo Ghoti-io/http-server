@@ -1331,7 +1331,7 @@ static void answer(
   // A failure past a limit is the codec's, and seen by the caller.
   if (sent != GHTTP_OK) {
     (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
-  } else if (!ended) {
+  } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {
     (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_NO_ERROR);
   } else {
     (void)ghttp_h2_conn_count_refusal(h->codec);
@@ -1933,7 +1933,10 @@ static GHSRV_Result refuse_reported(GHSRV_Engine * engine, uint64_t now_ms,
   engine->now_ms = now_ms;
   tell_time(h, now_ms);
   if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
-    refuse(h, s->id, cause, s->st.content_complete, s->https);
+    // A CONNECT is complete with its head, though the client has not ended
+    // its stream.
+    refuse(h, s->id, cause, s->st.content_complete && !s->is_connect,
+        s->https);
   }
   stream_cancel(h, s);
   return settled(h, exchange, GHSRV_OK);
