@@ -2734,6 +2734,13 @@ plant h2-padding-partial-kept src/engine/h2.c testH2_engine \
   }
 '
 
+plant h2-idle-not-restarted src/engine/h2.c testH2_engine \
+    'H2Clocks.ARequestTheEngineAnswersRestartsTheIdleTime @ h2-idle-not-restarted' \
+    '  // A request all the same: the connection has not been idle.
+  h->idle_since = h->e->now_ms;
+' \
+    ''
+
 plant h2-connect-without-port src/engine/h2.c testH2_engine \
     'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h2-connect-without-port' \
     '          head->authority, head->authority_len, connect) ||' \

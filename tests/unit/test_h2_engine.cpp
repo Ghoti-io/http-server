@@ -2539,6 +2539,26 @@ TEST(H2Parity, AContentLengthThatIsAListIsRefusedByBothVersions) {
   }
 }
 
+// A request the engine answers itself is a request: the connection is not
+// idle for having had one.
+TEST(H2Clocks, ARequestTheEngineAnswersRestartsTheIdleTime) {
+  Rig r;
+  r.timeouts.h2_idle_ms = 7000;
+  r.Open();
+  uint32_t id = 1;
+  for (int i = 1; i <= 6; i++, id += 2) {
+    r.Tick(kStart + i * 3000);
+    ASSERT_EQ(r.goaway(), -1) << i << " [check: h2-idle-not-restarted]";
+    // One answered with a status, and one that is only reset.
+    r.Feed(Headers(id, Get({{"expect", "a-pony"}})));
+    EXPECT_EQ(Status(r, id), "417");
+  }
+  r.Tick(kStart + 18000 + 6999);
+  EXPECT_EQ(r.goaway(), -1);
+  r.Tick(kStart + 18000 + 7000);
+  EXPECT_EQ(r.goaway(), GHTTP_H2_NO_ERROR);
+}
+
 // a request over the dispatch bound is refused as one, whatever
 // else is wrong with what it asks.
 TEST(H2Refusals, TheDispatchBoundIsJudgedBeforeTheExpectationAndTheLength) {

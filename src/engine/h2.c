@@ -1053,6 +1053,8 @@ static void answer(
     sent = ghttp_h2_conn_send_response(h->codec, id, r, 1);
     ghttp_response_destroy(r);
   }
+  // A request all the same: the connection has not been idle.
+  h->idle_since = h->e->now_ms;
   // A failure past a limit is the codec's, and seen by the caller.
   if (sent != GHTTP_OK) {
     (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
@@ -1066,6 +1068,7 @@ static void answer(
 // What the shared table says of a request refused before it is handed on.
 static void refuse(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
     int https) {
+  h->idle_since = h->e->now_ms;
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);
   GHSRV_Outcome o;
