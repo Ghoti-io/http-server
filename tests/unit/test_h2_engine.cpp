@@ -1524,6 +1524,67 @@ TEST(H2End, ARenegotiationEndsTheConnection) {
   EXPECT_EQ(ghsrv_h2_renegotiation(NULL, r.now), GHSRV_ERR_INVALID);
 }
 
+// A connection already on its way out has said what ends it, and a
+// renegotiation adds nothing to it.
+TEST(H2End, ARenegotiationAfterTheEndWritesNothing) {
+  Rig r;
+  r.Open();
+  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, r.now + 5000), GHSRV_OK);
+  r.Drain();
+  r.Write();
+  r.Feed(Ping("ghsrvdrn", true));
+  r.Settle();
+  ASSERT_NE(r.state(), GHSRV_ENGINE_OPEN);
+  r.Write();
+  const size_t written = r.frames.size();
+  ASSERT_EQ(ghsrv_h2_renegotiation(r.e, r.now), GHSRV_OK);
+  r.Write();
+  EXPECT_EQ(r.frames.size(), written) << "[check: h2-renegotiation-after-the-end]";
+}
+
+// A head held for room is written when room comes. If that fails the
+// connection, the engine says so there and then.
+TEST(H2End, AFailureWhileAHeldHeadIsWrittenEndsTheConnectionAtOnce) {
+  int failed = 0;
+  for (long at = 0; at < 24; at++) {
+    SCOPED_TRACE(at);
+    Counting memory;
+    Rig r;
+    r.allocator = &memory.allocator;
+    r.limits.output_max_bytes = 1;
+    r.Open();
+    r.Feed(Headers(1, Get()));
+    r.hold_output = true;
+    r.Feed(Ping());
+    const std::vector<GHSRV_Field> own = {
+        Field("x-long", std::string(9000, 'h').c_str())};
+    ASSERT_EQ(Respond(r, 1, Response(200, own), 1), GHSRV_OK);
+    size_t n = 0;
+    (void)ghsrv_engine_output(r.e, &n);
+    ASSERT_GT(n, 0u);
+    memory.sticky = true;
+    memory.fail_at = static_cast<long>(memory.allocations.load()) + at;
+    ASSERT_EQ(ghsrv_engine_output_consume(r.e, r.now, n), GHSRV_OK);
+    const GHSRV_EngineCloseState state = r.state();
+    memory.fail_at = -1;
+    memory.sticky = false;
+    const uint8_t * out = ghsrv_engine_output(r.e, &n);
+    bool goaway = false;
+    for (size_t i = 0; i + 9 <= n;) {
+      const size_t length = (size_t{out[i]} << 16) | (size_t{out[i + 1]} << 8) |
+          out[i + 2];
+      goaway = goaway || out[i + 3] == GHTTP_H2_GOAWAY;
+      i += 9 + length;
+    }
+    if (goaway) {
+      failed++;
+      EXPECT_NE(state, GHSRV_ENGINE_OPEN)
+          << "[check: h2-held-write-failure-unnoticed]";
+    }
+  }
+  EXPECT_GT(failed, 0);
+}
+
 // ---- Published attacks ------------------------------------------------------
 //
 // One test a class, each against the CVE record that names it (tools/specs),

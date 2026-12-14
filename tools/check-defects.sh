@@ -3208,6 +3208,23 @@ plant fuzz-h2-cancel-untold src/engine/h2.c fuzz-replay \
 }' \
   '}'
 
+plant h2-renegotiation-after-the-end src/engine/h2.c testH2_engine \
+    'H2End.ARenegotiationAfterTheEndWritesNothing @ h2-renegotiation-after-the-end' \
+    '  if (engine->close_state == GHSRV_ENGINE_OPEN) {
+    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);' \
+    '  if (engine != NULL) {
+    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);'
+
+plant h2-held-write-failure-unnoticed src/engine/h2.c testH2_engine \
+    'H2End.AFailureWhileAHeldHeadIsWrittenEndsTheConnectionAtOnce @ h2-held-write-failure-unnoticed' \
+    '    flush_held(h);
+    if (codec_failed(h)) {
+      staged_close(h);
+    }
+' \
+    '    flush_held(h);
+'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
