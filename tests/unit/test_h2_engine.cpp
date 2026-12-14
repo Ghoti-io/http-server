@@ -2556,6 +2556,38 @@ TEST(H2Refusals, TheDispatchBoundIsJudgedBeforeTheExpectationAndTheLength) {
       << "[check: h2-length-before-bound]";
 }
 
+// A trailer section is as large as a head, so it waits for room as one does.
+TEST(H2Response, TrailersWaitForRoomAsHeadsDo) {
+  Rig r;
+  r.limits.output_max_bytes = 20000;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1u << 20}});
+  for (int i = 0; i < 10; i++) {
+    r.Feed(Headers(1 + 2 * i, Get()));
+    ASSERT_EQ(Respond(r, 1 + 2 * i, Response(200), 0), GHSRV_OK);
+  }
+  r.hold_output = true;
+  const std::string value(14000, '~');
+  const GHSRV_Field sum = {"x-sum", 5, value.data(), value.size()};
+  for (int i = 0; i < 10; i++) {
+    ASSERT_EQ(
+        ghsrv_engine_send_trailers(r.e, r.now, 1 + 2 * i, &sum, 1), GHSRV_OK);
+    // Ended once: nothing more may be said of the response.
+    EXPECT_EQ(Send(r, 1 + 2 * i, "x", 0), -1 - GHSRV_ERR_INVALID) << i;
+  }
+  EXPECT_LT(r.waiting(), 20000u + 14100u) << "[check: h2-trailers-unbounded]";
+  r.hold_output = false;
+  for (int i = 0; i < 20 && r.waiting() > 0; i++) {
+    r.Write();
+  }
+  for (int i = 0; i < 10; i++) {
+    const std::vector<Fields> sections = r.Sections(1 + 2 * i);
+    ASSERT_EQ(sections.size(), 2u) << i << " [check: h2-held-trailers-lost]";
+    EXPECT_EQ(Value(sections[1], "x-sum"), value);
+    EXPECT_EQ(ghsrv_engine_abort(r.e, r.now, 1 + 2 * i), GHSRV_ERR_INVALID)
+        << "the exchange is over once its trailers are written";
+  }
+}
+
 // What the peer's close leaves undone is done whether or not an event waited.
 TEST(H2End, AClientsCloseWithAnEventWaitingIsStillAClose) {
   Rig r;

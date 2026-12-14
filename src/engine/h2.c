@@ -222,7 +222,8 @@ static H2Stream * stream_add(H2 * h, uint32_t id) {
 }
 
 static int holds(const H2Stream * s) {
-  return s->held_interim != NULL || s->held_final != NULL;
+  return s->held_interim != NULL || s->held_final != NULL ||
+      s->held_trailers != NULL;
 }
 
 static void release_held(H2 * h, H2Stream * s) {
@@ -979,12 +980,13 @@ static void flush_held(H2 * h) {
                            h->codec, s->id, s->held_interim, 0))) {
       continue;
     }
-    if (s->held_final == NULL) {
+    if (s->held_final == NULL && s->held_trailers == NULL) {
       release_held(h, s);
       continue;
     }
     const int ends = s->end_held && s->held_trailers == NULL;
-    if (!written(h, s, ghttp_h2_conn_send_response(h->codec, s->id,
+    if (s->held_final != NULL &&
+        !written(h, s, ghttp_h2_conn_send_response(h->codec, s->id,
                            s->held_final, ends || s->no_data))) {
       continue;
     }
@@ -1763,7 +1765,10 @@ static GHSRV_Result h2_request(GHSRV_Engine * e, uint64_t now_ms,
 static GHSRV_Result responding(H2 * h, uint64_t exchange, H2Stream ** out) {
   GHSRV_Result k = known(h, exchange, out);
   if (k == GHSRV_OK &&
-      (!(*out)->responded || ((*out)->held_final != NULL && (*out)->end_held))) {
+      (!(*out)->responded ||
+          ((*out)->end_held &&
+              ((*out)->held_final != NULL ||
+                  (*out)->held_trailers != NULL)))) {
     return GHSRV_ERR_INVALID;
   }
   return k;
@@ -1903,7 +1908,13 @@ static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
       }
     }
   }
-  if (s->held_final != NULL) {
+  // A section is as large as a head, so it waits for room as one does.
+  if (s->held_final != NULL ||
+      (trailers != NULL && (h->held > 0 || !output_has_room(h)))) {
+    if (!holds(s)) {
+      h->held++;
+      s->held_seq = h->held_next++;
+    }
     s->held_trailers = trailers;
     s->end_held = 1;
     return GHSRV_OK;

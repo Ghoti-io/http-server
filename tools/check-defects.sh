@@ -2797,6 +2797,16 @@ plant h2-expect-before-bound src/engine/h2.c testH2_engine \
     '  if (at_head != GHSRV_EXPECT_FAILED &&
       h->stream_count >= h->e->limits.h2_max_dispatched_streams) {'
 
+plant h2-trailers-unbounded src/engine/h2.c testH2_engine \
+    'H2Response.TrailersWaitForRoomAsHeadsDo @ h2-trailers-unbounded' \
+    '      (trailers != NULL && (h->held > 0 || !output_has_room(h)))) {' \
+    '      (trailers != NULL && h->peer_eof)) {'
+
+plant h2-held-trailers-lost src/engine/h2.c testH2_engine \
+    'H2Response.TrailersWaitForRoomAsHeadsDo @ h2-held-trailers-lost' \
+    '    if (s->held_final == NULL && s->held_trailers == NULL) {' \
+    '    if (s->held_final == NULL) {'
+
 plant h2-finish-swallowed src/engine/h2.c testH2_engine \
     'H2End.AClientsCloseWithAnEventWaitingIsStillAClose @ h2-finish-swallowed' \
     '  h->peer_eof = 1;
