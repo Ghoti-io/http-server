@@ -868,7 +868,7 @@ plant reserve-dropped src/engine/h1.c testH1_engine \
 # The connection layer's want of memory answered as a failed handler, 500.
 plant session-oom-as-500 src/session/session.c testSession \
   'Session.ContentThatCannotBeKeptIs503AndTheReadIsTold' \
-    '  if (ghsrv_h1_out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {' \
+    '  if (s->engine->ops->out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {' \
     '  if (1) {'
 
 # Content let into a 205.
@@ -1052,6 +1052,23 @@ plant content-buffer-past-bound src/session/session.c testSession \
     n = most;
   }' \
     '  (void)most;'
+
+# A session over HTTP/2 that says its requests came by HTTP/1.1, holds their
+# content to HTTP/1.1's bound, or asks HTTP/1.1's engine to refuse them.
+plant h2-session-protocol src/request/request.c testSession \
+  'H2Session.ARequestIsHandledAndAnswered @ h2-session-protocol' \
+    '  if (request->version_major == 2) {' \
+    '  if (request->version_major == 3) {'
+plant h2-session-unread-bound src/session/session.c testSession \
+  'H2Session.ContentBuffersFollowTheStreamsBound @ h2-session-unread-bound' \
+    '  s->unread_max = s->engine->ops->unread_bound(s->engine);' \
+    '  s->unread_max = s->engine->limits.h1_max_unread_body_bytes;'
+plant h2-session-pressed src/session/session.c testSession \
+  'H2Session.APressedServerRefusesTheStreamAlone @ h2-session-pressed' \
+    '    if (s->engine->ops->over_budget(s->engine, now(s), ev->exchange) !=
+        GHSRV_OK) {' \
+    '    if (ghsrv_h1_over_budget(s->engine, now(s), ev->exchange) !=
+        GHSRV_OK) {'
 
 # The bytes kept to recognize the HTTP/2 preface taken from the first feed
 # of a head only, so a preface cut in two is refused with 505 instead of

@@ -341,6 +341,9 @@ const char * ghsrv_request_protocol(const GHSRV_Request * request) {
   if (request == NULL || request->loop == NULL) {
     return NULL;
   }
+  if (request->version_major == 2) {
+    return "HTTP/2";
+  }
   return request->version_minor == 0 ? "HTTP/1.0" : "HTTP/1.1";
 }
 

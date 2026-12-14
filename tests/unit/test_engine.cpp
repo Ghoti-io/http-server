@@ -336,6 +336,11 @@ const GHSRV_EngineOps kRecording = {
     RecAbort,
     RecFail,
     RecShutdown,
+    1,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
 };
 
 GHSRV_Engine * MakeRecorded(

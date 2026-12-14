@@ -14,6 +14,7 @@
 #include <ghoti.io/http-server/http-server.h>
 
 #include "../../src/session/session_internal.h"
+#include "../h2_rig.h"
 
 #include <ghoti.io/cutil/thread.h>
 
@@ -95,8 +96,12 @@ struct Server {
   std::function<void(GHSRV_Request *)> on_request;
   int wakes = 0;
 
+  // Whether the memory budget reads as pressed.
+  bool pressed = false;
+
   explicit Server(GHSRV_Limits * limits = nullptr,
-      GHSRV_Timeouts * timeouts = nullptr) {
+      GHSRV_Timeouts * timeouts = nullptr,
+      GHSRV_EngineKind kind = GHSRV_ENGINE_HTTP1) {
     counting.allocator.ctx = &counting;
     counting.allocator.malloc_fn = CountingMalloc;
     counting.allocator.calloc_fn = CountingCalloc;
@@ -104,7 +109,11 @@ struct Server {
     counting.allocator.free_fn = CountingFree;
     EXPECT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
     GHSRV_SessionConfig c{};
-    c.kind = GHSRV_ENGINE_HTTP1;
+    c.kind = kind;
+    c.pressed = [](void * u) {
+      return static_cast<Server *>(u)->pressed ? 1 : 0;
+    };
+    c.pressed_user = this;
     c.limits = limits;
     c.timeouts = timeouts;
     c.allocator = &counting.allocator;
@@ -1222,4 +1231,137 @@ TEST(Session, ContentThatCannotBeKeptIs503AndTheReadIsTold) {
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+// ---- HTTP/2 -----------------------------------------------------------------
+
+namespace {
+
+using h2rig::Data;
+using h2rig::Fields;
+using h2rig::Get;
+using h2rig::Headers;
+using h2rig::Post;
+
+// The same connection layer over an HTTP/2 engine, and the client's view of
+// what it writes.
+struct H2Server : Server {
+  h2rig::Reader wire;
+
+  explicit H2Server(GHSRV_Limits * limits = nullptr)
+      : Server(limits, nullptr, GHSRV_ENGINE_HTTP2) {}
+
+  void Take() { wire.Add(Out()); }
+
+  void Open() {
+    Take();
+    Send(h2rig::Preface() + h2rig::SettingsAck());
+  }
+
+  void Send(const std::string & bytes) {
+    In(bytes);
+    Take();
+  }
+
+  std::string Status(uint32_t stream) const {
+    const std::vector<Fields> s = wire.Sections(stream);
+    return s.empty() || s[0].empty() ? std::string() : s[0][0].second;
+  }
+
+  std::string Content(uint32_t stream) const {
+    std::string out;
+    for (const h2rig::Frame & f : wire.Of(GHTTP_H2_DATA, stream)) {
+      out += f.payload;
+    }
+    return out;
+  }
+};
+
+}  // namespace
+
+// A request on a stream reaches the handler as one on HTTP/1.1 does, says it
+// came by HTTP/2, and what the handler writes goes out on its stream.
+TEST(H2Session, ARequestIsHandledAndAnswered) {
+  H2Server srv;
+  srv.Open();
+  srv.Send(Headers(1, Get({}, "/a?b")));
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  EXPECT_STREQ(ghsrv_request_protocol(r), "HTTP/2")
+      << "[check: h2-session-protocol]";
+  unsigned major = 0;
+  unsigned minor = 9;
+  EXPECT_EQ(ghsrv_request_version(r, &major, &minor), GHSRV_OK);
+  EXPECT_EQ(major, 2u);
+  EXPECT_EQ(minor, 0u);
+  const GHSRV_RequestHead * h = ghsrv_request_head(r);
+  EXPECT_EQ(std::string(h->target, h->target_len), "/a?b");
+  EXPECT_EQ(std::string(h->authority, h->authority_len), "example.org");
+
+  const GHSRV_ResponseHead head = Sized(200, 2);
+  ASSERT_EQ(ghsrv_request_respond(r, &head, 0, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(r, "hi", 2, 1, nullptr), GHSRV_OK);
+  srv.Take();
+  EXPECT_EQ(srv.Status(1), "200");
+  EXPECT_EQ(srv.Content(1), "hi");
+  EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_OPEN);
+}
+
+// Content and trailers come to the handler's reads.
+TEST(H2Session, ContentAndTrailersAreRead) {
+  H2Server srv;
+  srv.Open();
+  srv.Send(Headers(1, Post(), false));
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  Reads reads;
+  ASSERT_EQ(Read(r, &reads), GHSRV_OK);
+  srv.Send(Data(1, "abc"));
+  srv.Spin();
+  ASSERT_EQ(Read(r, &reads), GHSRV_OK);
+  srv.Send(Data(1, "def") + Headers(1, {{"x-sum", "6"}}));
+  srv.Spin();
+  EXPECT_EQ(reads.content, "abcdef");
+  EXPECT_EQ(reads.ended, 1);
+  size_t n = 0;
+  const GHSRV_Field * f = ghsrv_request_trailers(r, &n);
+  ASSERT_EQ(n, 1u);
+  EXPECT_EQ(std::string(f[0].value, f[0].value_len), "6");
+}
+
+// A stream reports content up to its window ahead of the reads, which is what
+// the session's buffers are held to: not HTTP/1.1's bound.
+TEST(H2Session, ContentBuffersFollowTheStreamsBound) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.h1_max_unread_body_bytes = 1000;
+  limits.h2_max_stream_buffered_bytes = 100000;
+  H2Server srv(&limits);
+  srv.Open();
+  srv.Send(Headers(1, Post(), false));
+  ASSERT_EQ(srv.got.size(), 1u);
+  for (size_t sent = 0; sent < 100000; sent += 10000) {
+    srv.Send(Data(1, std::string(10000, 'a')));
+  }
+  EXPECT_EQ(srv.got[0]->body_len, size_t{100000});
+  EXPECT_EQ(srv.got[0]->body_cap, size_t{100000})
+      << "[check: h2-session-unread-bound]";
+}
+
+// Under memory pressure a new request is refused on its stream, and the
+// connection goes on.
+TEST(H2Session, APressedServerRefusesTheStreamAlone) {
+  H2Server srv;
+  srv.Open();
+  srv.pressed = true;
+  srv.Send(Headers(1, Get()));
+  EXPECT_EQ(srv.got.size(), 0u);
+  // Refused as not processed, so the client may send it again (RFC 9113
+  // section 8.7).
+  EXPECT_EQ(srv.wire.reset(1), GHTTP_H2_REFUSED_STREAM)
+      << "[check: h2-session-pressed]";
+  srv.pressed = false;
+  srv.Send(Headers(3, Get()));
+  ASSERT_EQ(srv.got.size(), 1u);
+  EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_OPEN);
 }

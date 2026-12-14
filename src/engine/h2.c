@@ -2480,6 +2480,16 @@ static void h2_stop(GHSRV_Engine * e) {
   e->state = NULL;
 }
 
+static unsigned h2_request_minor(const GHSRV_Engine * e) {
+  (void)e;
+  return 0;
+}
+
+// What a stream's window lets the client send before any of it is read.
+static size_t h2_unread_bound(const GHSRV_Engine * e) {
+  return e->limits.h2_max_stream_buffered_bytes;
+}
+
 const GHSRV_EngineOps ghsrv_h2_server_ops = {
     .start = h2_start,
     .stop = h2_stop,
@@ -2498,4 +2508,9 @@ const GHSRV_EngineOps ghsrv_h2_server_ops = {
     .abort = h2_abort,
     .fail = h2_fail,
     .shutdown = h2_shutdown,
+    .major = 2,
+    .request_minor = h2_request_minor,
+    .unread_bound = h2_unread_bound,
+    .over_budget = ghsrv_h2_over_budget,
+    .out_of_memory = ghsrv_h2_out_of_memory,
 };

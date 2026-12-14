@@ -128,6 +128,21 @@ typedef struct GHSRV_EngineOps {
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
   GHSRV_Result (*shutdown)(
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t deadline_ms);
+  // What the connection layer asks of a server's engine besides.
+  /** The HTTP version of its requests: ::major, and the minor of the one
+   *  whose head was reported last. */
+  unsigned major;
+  unsigned (*request_minor)(const GHSRV_Engine * engine);
+  /** The most content of one exchange it reports ahead of
+   *  ghsrv_engine_consume(). */
+  size_t (*unread_bound)(const GHSRV_Engine * engine);
+  /** The exchange arrived while the memory budget is pressed: refused, 503,
+   *  before the application has it. */
+  GHSRV_Result (*over_budget)(
+      GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+  /** The connection layer could not carry the exchange for want of memory. */
+  GHSRV_Result (*out_of_memory)(
+      GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
 } GHSRV_EngineOps;
 
 /** @brief An engine: what every protocol shares, then the protocol's own. */

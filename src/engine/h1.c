@@ -2170,6 +2170,10 @@ void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault) {
   }
 }
 
+static size_t h1_unread_bound(const GHSRV_Engine * e) {
+  return e->limits.h1_max_unread_body_bytes;
+}
+
 const GHSRV_EngineOps ghsrv_h1_server_ops = {
     h1_start,
     h1_stop,
@@ -2188,4 +2192,9 @@ const GHSRV_EngineOps ghsrv_h1_server_ops = {
     h1_abort,
     h1_fail,
     h1_shutdown,
+    1,
+    ghsrv_h1_request_minor,
+    h1_unread_bound,
+    ghsrv_h1_over_budget,
+    ghsrv_h1_out_of_memory,
 };

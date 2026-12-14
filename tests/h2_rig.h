@@ -231,7 +231,116 @@ inline Fields Post(const Fields & extra = {}, const std::string & path = "/") {
 
 // ---- The rig ----------------------------------------------------------------
 
-class Rig {
+/** The server's side of a connection, as frames and header sections. */
+class Reader {
+ public:
+  std::vector<Frame> frames;
+
+  Reader() = default;
+  ~Reader() { ghttp_hpack_decoder_destroy(hpack_); }
+  Reader(const Reader &) = delete;
+  Reader & operator=(const Reader &) = delete;
+
+  /** Take more of what the server wrote. */
+  void Add(const std::string & bytes) {
+    wire_ += bytes;
+    Cut();
+  }
+
+  /** The frames of a type, in order; on @p stream only, unless it is -1. */
+  std::vector<Frame> Of(uint8_t type, int64_t stream = -1) const {
+    std::vector<Frame> out;
+    for (const Frame & f : frames) {
+      if (f.type == type && (stream < 0 || f.stream == stream)) {
+        out.push_back(f);
+      }
+    }
+    return out;
+  }
+
+  /** The error code of the last GOAWAY written; -1 for none. */
+  int64_t goaway() const {
+    const std::vector<Frame> g = Of(GHTTP_H2_GOAWAY);
+    return g.empty() ? -1 : static_cast<int64_t>(Read32(g.back().payload, 4));
+  }
+  int64_t goaway_last() const {
+    const std::vector<Frame> g = Of(GHTTP_H2_GOAWAY);
+    return g.empty() ? -1 : static_cast<int64_t>(Read32(g.back().payload, 0));
+  }
+  /** The code of the RST_STREAM written for @p stream; -1 for none. */
+  int64_t reset(uint32_t stream) const {
+    const std::vector<Frame> r = Of(GHTTP_H2_RST_STREAM, stream);
+    return r.empty() ? -1 : static_cast<int64_t>(Read32(r.back().payload, 0));
+  }
+
+  /** The header sections written on @p stream, decoded, in order. */
+  std::vector<Fields> Sections(uint32_t stream) const {
+    std::vector<Fields> out;
+    for (const auto & s : sections_) {
+      if (s.first == stream) {
+        out.push_back(s.second);
+      }
+    }
+    return out;
+  }
+
+ private:
+  // Cuts what has been written into frames, and decodes each header block in
+  // the order written, which HPACK's state requires.
+  void Cut() {
+    while (wire_.size() >= 9) {
+      const size_t len = (static_cast<size_t>(static_cast<uint8_t>(wire_[0])) << 16) |
+          (static_cast<size_t>(static_cast<uint8_t>(wire_[1])) << 8) |
+          static_cast<uint8_t>(wire_[2]);
+      if (wire_.size() < 9 + len) {
+        return;
+      }
+      Frame f;
+      f.type = static_cast<uint8_t>(wire_[3]);
+      f.flags = static_cast<uint8_t>(wire_[4]);
+      f.stream = Read32(wire_, 5);
+      f.payload = wire_.substr(9, len);
+      wire_.erase(0, 9 + len);
+      frames.push_back(f);
+      if (f.type == GHTTP_H2_HEADERS || f.type == GHTTP_H2_CONTINUATION) {
+        block_ += f.payload;
+        if (f.flags & GHTTP_H2_FLAG_END_HEADERS) {
+          Decode(f.stream);
+        }
+      }
+    }
+  }
+
+  void Decode(uint32_t stream) {
+    if (hpack_ == nullptr) {
+      GHTTP_HpackLimits hl;
+      ghttp_hpack_limits_default(&hl);
+      ASSERT_EQ(ghttp_hpack_decoder_create(nullptr, &hl, 4096, &hpack_),
+          GHTTP_OK);
+    }
+    GHTTP_Headers * h = nullptr;
+    ASSERT_EQ(ghttp_headers_create(nullptr, &h), GHTTP_OK);
+    ASSERT_EQ(ghttp_hpack_decode(hpack_, block_.data(), block_.size(), h),
+        GHTTP_OK);
+    Fields fields;
+    for (size_t i = 0; i < ghttp_headers_count(h); i++) {
+      GHTTP_Field field;
+      ASSERT_EQ(ghttp_headers_at(h, i, &field), GHTTP_OK);
+      fields.emplace_back(Str(field.name, field.name_len),
+          Str(field.value, field.value_len));
+    }
+    ghttp_headers_destroy(h);
+    sections_.emplace_back(stream, fields);
+    block_.clear();
+  }
+
+  std::string wire_;
+  std::string block_;
+  std::vector<std::pair<uint32_t, Fields>> sections_;
+  GHTTP_HpackDecoder * hpack_ = nullptr;
+};
+
+class Rig : public Reader {
  public:
   GHSRV_Engine * e = nullptr;
   uint64_t now = kStart;
@@ -242,7 +351,6 @@ class Rig {
   size_t cut = SIZE_MAX;
   /** Leave the engine's output unwritten, as a client that does not read. */
   bool hold_output = false;
-  std::vector<Frame> frames;
   std::vector<Event> events;
 
   Rig() {
@@ -252,7 +360,6 @@ class Rig {
   ~Rig() {
     Consistent();
     ghsrv_engine_destroy(e);
-    ghttp_hpack_decoder_destroy(hpack_);
   }
   Rig(const Rig &) = delete;
   Rig & operator=(const Rig &) = delete;
@@ -338,9 +445,9 @@ class Rig {
     if (n == 0) {
       return;
     }
-    wire_.append(reinterpret_cast<const char *>(out), n);
+    const std::string taken(reinterpret_cast<const char *>(out), n);
     ASSERT_EQ(ghsrv_engine_output_consume(e, now, n), GHSRV_OK);
-    Cut();
+    Add(taken);
   }
 
   void Drain() {
@@ -358,32 +465,6 @@ class Rig {
   uint64_t deadline() const { return ghsrv_engine_next_deadline(e); }
   GHSRV_EngineCloseState state() const { return ghsrv_engine_close_state(e); }
 
-  /** The frames of a type, in order; on @p stream only, unless it is -1. */
-  std::vector<Frame> Of(uint8_t type, int64_t stream = -1) const {
-    std::vector<Frame> out;
-    for (const Frame & f : frames) {
-      if (f.type == type && (stream < 0 || f.stream == stream)) {
-        out.push_back(f);
-      }
-    }
-    return out;
-  }
-
-  /** The error code of the last GOAWAY written; -1 for none. */
-  int64_t goaway() const {
-    const std::vector<Frame> g = Of(GHTTP_H2_GOAWAY);
-    return g.empty() ? -1 : static_cast<int64_t>(Read32(g.back().payload, 4));
-  }
-  int64_t goaway_last() const {
-    const std::vector<Frame> g = Of(GHTTP_H2_GOAWAY);
-    return g.empty() ? -1 : static_cast<int64_t>(Read32(g.back().payload, 0));
-  }
-  /** The code of the RST_STREAM written for @p stream; -1 for none. */
-  int64_t reset(uint32_t stream) const {
-    const std::vector<Frame> r = Of(GHTTP_H2_RST_STREAM, stream);
-    return r.empty() ? -1 : static_cast<int64_t>(Read32(r.back().payload, 0));
-  }
-
   size_t Count(GHSRV_EngineEventType type, int64_t exchange = -1) const {
     size_t n = 0;
     for (const Event & ev : events) {
@@ -391,17 +472,6 @@ class Rig {
           (exchange < 0 || ev.exchange == static_cast<uint64_t>(exchange));
     }
     return n;
-  }
-
-  /** The header sections written on @p stream, decoded, in order. */
-  std::vector<Fields> Sections(uint32_t stream) const {
-    std::vector<Fields> out;
-    for (const auto & s : sections_) {
-      if (s.first == stream) {
-        out.push_back(s.second);
-      }
-    }
-    return out;
   }
 
  private:
@@ -419,59 +489,6 @@ class Rig {
     }
   }
 
-  // Cuts what has been written into frames, and decodes each header block in
-  // the order written, which HPACK's state requires.
-  void Cut() {
-    while (wire_.size() >= 9) {
-      const size_t len = (static_cast<size_t>(static_cast<uint8_t>(wire_[0])) << 16) |
-          (static_cast<size_t>(static_cast<uint8_t>(wire_[1])) << 8) |
-          static_cast<uint8_t>(wire_[2]);
-      if (wire_.size() < 9 + len) {
-        return;
-      }
-      Frame f;
-      f.type = static_cast<uint8_t>(wire_[3]);
-      f.flags = static_cast<uint8_t>(wire_[4]);
-      f.stream = Read32(wire_, 5);
-      f.payload = wire_.substr(9, len);
-      wire_.erase(0, 9 + len);
-      frames.push_back(f);
-      if (f.type == GHTTP_H2_HEADERS || f.type == GHTTP_H2_CONTINUATION) {
-        block_ += f.payload;
-        if (f.flags & GHTTP_H2_FLAG_END_HEADERS) {
-          Decode(f.stream);
-        }
-      }
-    }
-  }
-
-  void Decode(uint32_t stream) {
-    if (hpack_ == nullptr) {
-      GHTTP_HpackLimits hl;
-      ghttp_hpack_limits_default(&hl);
-      ASSERT_EQ(ghttp_hpack_decoder_create(nullptr, &hl, 4096, &hpack_),
-          GHTTP_OK);
-    }
-    GHTTP_Headers * h = nullptr;
-    ASSERT_EQ(ghttp_headers_create(nullptr, &h), GHTTP_OK);
-    ASSERT_EQ(ghttp_hpack_decode(hpack_, block_.data(), block_.size(), h),
-        GHTTP_OK);
-    Fields fields;
-    for (size_t i = 0; i < ghttp_headers_count(h); i++) {
-      GHTTP_Field field;
-      ASSERT_EQ(ghttp_headers_at(h, i, &field), GHTTP_OK);
-      fields.emplace_back(Str(field.name, field.name_len),
-          Str(field.value, field.value_len));
-    }
-    ghttp_headers_destroy(h);
-    sections_.emplace_back(stream, fields);
-    block_.clear();
-  }
-
-  std::string wire_;
-  std::string block_;
-  std::vector<std::pair<uint32_t, Fields>> sections_;
-  GHTTP_HpackDecoder * hpack_ = nullptr;
   size_t unread_ = 0;
 };
 

@@ -26,9 +26,11 @@
  * **Content.** A request's content is copied from the engine's events into
  * the request's buffer as it arrives, and handed to the application a read
  * at a time; the engine is told it was taken (::ghsrv_engine_consume) when
- * the read after it gives the view back. The engine stops reading once
- * GHSRV_Limits::h1_max_unread_body_bytes are reported and not taken, so the
- * content held, arrived and delivered together, is bounded by that limit.
+ * the read after it gives the view back. The engine reports no more than its
+ * bound on unread content ahead of that (GHSRV_Limits::h1_max_unread_body_bytes
+ * for HTTP/1.1, which stops reading at it, and h2_max_stream_buffered_bytes
+ * for HTTP/2, the window it gives a stream), so the content held for one
+ * request, arrived and delivered together, is bounded by that limit.
  * It is held in two buffers (the view delivered, and what arrived after
  * it), each grown to at most the limit, so their memory is at most twice
  * it.
@@ -176,7 +178,8 @@ static void fail_exchange(GHSRV_Session * s, GHSRV_Request * r) {
   // An exchange the engine has already ended answers INVALID, which leaves
   // nothing to do.
   if (!ghsrv_request_memory_refused(r) ||
-      ghsrv_h1_out_of_memory(s->engine, now(s), r->exchange) != GHSRV_OK) {
+      s->engine->ops->out_of_memory(s->engine, now(s), r->exchange) !=
+          GHSRV_OK) {
     (void)ghsrv_engine_fail(s->engine, now(s), r->exchange);
   }
   let_go(s, r);
@@ -191,7 +194,7 @@ static void out_of_memory(GHSRV_Session * s, GHSRV_Request * r,
   if (r != NULL) {
     fail_waiting(r, GHSRV_ERR_OOM);
   }
-  if (ghsrv_h1_out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {
+  if (s->engine->ops->out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {
     (void)ghsrv_engine_fail(s->engine, now(s), exchange);
   }
   if (r != NULL) {
@@ -205,15 +208,17 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   // A server whose budget is pressed starts no new exchange: the memory left
   // goes to those under way, whose finishing frees it.
   if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {
-    if (ghsrv_h1_over_budget(s->engine, now(s), ev->exchange) != GHSRV_OK) {
+    if (s->engine->ops->over_budget(s->engine, now(s), ev->exchange) !=
+        GHSRV_OK) {
       (void)ghsrv_engine_fail(s->engine, now(s), ev->exchange);
     }
     return;
   }
-  unsigned minor = ghsrv_h1_request_minor(s->engine);
+  const unsigned major = s->engine->ops->major;
+  const unsigned minor = s->engine->ops->request_minor(s->engine);
   GHSRV_Request * r = NULL;
   if (ghsrv_request_dispatched(s, s->allocator, s->loop, ev->exchange,
-          ev->request, 1, minor, &r) != GHSRV_OK) {
+          ev->request, major, minor, &r) != GHSRV_OK) {
     // No request to hand over: the client is told the server is short of
     // memory, as the engine tells it when the engine itself is.
     out_of_memory(s, NULL, ev->exchange);
@@ -611,9 +616,6 @@ GHSRV_Result ghsrv_session_create(
       config->handler == NULL || config->now_ms == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  if (config->kind != GHSRV_ENGINE_HTTP1) {
-    return GHSRV_ERR_UNSUPPORTED;
-  }
   const GHSRV_Allocator * a = config->allocator != NULL
       ? config->allocator
       : ghsrv_allocator_default();
@@ -636,7 +638,7 @@ GHSRV_Result ghsrv_session_create(
   ghsrv_engine_set_hsts(s->engine, config->hsts);
   ghsrv_engine_set_head_check(
       s->engine, config->head_check, config->head_check_user);
-  s->unread_max = s->engine->limits.h1_max_unread_body_bytes;
+  s->unread_max = s->engine->ops->unread_bound(s->engine);
   if (config->peer != NULL && config->local != NULL) {
     s->has_addresses = 1;
     s->peer = *config->peer;
