@@ -792,6 +792,15 @@ and cancels the exchange. A response that ends before its request has is
 followed by `RST_STREAM NO_ERROR` (RFC 9113 section 8.1). `abort` resets with
 `CANCEL` and `fail` with `INTERNAL_ERROR`, neither counted against the client.
 
+**What a frame costs.** A call looks at the exchanges it names and at those
+whose clock or wait has come due, whatever number is open. What the engine has
+to find among the rest, the clock due first, the next event, the oldest held
+section, is kept in order as each exchange changes, so no frame and no call
+walks them all. Only what changes every stream does: the client's `SETTINGS`
+and its acknowledgement of this end's, which the codec bounds in number, and
+the connection's window shutting or opening again, which takes half a window of
+content.
+
 **Time on what has begun.** A header block, head or trailers, has
 `h2_header_block_ms` from the first octet of its `HEADERS` frame to the frame
 that ends it, else `GOAWAY ENHANCE_YOUR_CALM`: nothing else may arrive until it
@@ -1752,6 +1761,8 @@ plant breaks:
   the budget; the destroy refusal blind to held requests, or to open
   connections; a listener made once stopping; this library's settings not
   checked at creation.
+- **The HTTP/2 engine's cost**: every open stream looked at again for each
+  frame.
 - **Stopping**: the sessions given no drain deadline, so a handler that never
   answers holds its connection until `net`'s backstop; the drain deadline
   replaced by the moment of the stop; the stop never reaching the sessions,

@@ -1556,8 +1556,8 @@ TEST(H2End, AFailureWhileAHeldHeadIsWrittenEndsTheConnectionAtOnce) {
     r.Feed(Headers(1, Get()));
     r.hold_output = true;
     r.Feed(Ping());
-    const std::vector<GHSRV_Field> own = {
-        Field("x-long", std::string(9000, 'h').c_str())};
+    const std::string large(9000, 'h');
+    const std::vector<GHSRV_Field> own = {Field("x-long", large.c_str())};
     ASSERT_EQ(Respond(r, 1, Response(200, own), 1), GHSRV_OK);
     size_t n = 0;
     (void)ghsrv_engine_output(r.e, &n);
@@ -4150,4 +4150,35 @@ TEST(H2Response, TheApplicationsStrictTransportSecurityIsTheOnlyOne) {
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+// ---- Cost -------------------------------------------------------------------
+
+namespace {
+
+// How often exchanges are looked at again over the same frames on stream 1,
+// with @p others more streams open beside it.
+uint64_t VisitsWith(unsigned others) {
+  Rig rig;
+  rig.Open();
+  for (unsigned i = 0; i <= others; i++) {
+    rig.Feed(Headers(1 + 2 * i, Post(), false));
+  }
+  const uint64_t before = ghsrv_h2_test_visits(rig.e);
+  for (int i = 0; i < 20; i++) {
+    rig.Feed(Data(1, "x") + WindowUpdate(1, 1) + WindowUpdate(0, 1));
+    EXPECT_EQ(ghsrv_engine_consume(rig.e, rig.now, 1, 1), GHSRV_OK);
+    rig.Drain();
+    rig.Tick(rig.now + 1);
+  }
+  EXPECT_EQ(rig.state(), GHSRV_ENGINE_OPEN);
+  return ghsrv_h2_test_visits(rig.e) - before;
+}
+
+} // namespace
+
+TEST(H2Cost, AFrameCostsNothingForTheStreamsItDoesNotName) {
+  const uint64_t alone = VisitsWith(0);
+  EXPECT_GT(alone, 0u);
+  EXPECT_EQ(VisitsWith(98), alone) << "[check: h2-every-stream-retimed]";
 }

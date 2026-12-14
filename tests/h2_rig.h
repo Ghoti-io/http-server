@@ -250,6 +250,7 @@ class Rig {
     ghsrv_timeouts_default(&timeouts);
   }
   ~Rig() {
+    Consistent();
     ghsrv_engine_destroy(e);
     ghttp_hpack_decoder_destroy(hpack_);
   }
@@ -330,6 +331,7 @@ class Rig {
 
   /** Write the engine's output, @p most of it at most. */
   void Write(size_t most = SIZE_MAX) {
+    Consistent();
     size_t n = 0;
     const uint8_t * out = ghsrv_engine_output(e, &n);
     n = std::min(n, most);
@@ -403,7 +405,15 @@ class Rig {
   }
 
  private:
+  // What the engine keeps about its exchanges is what they are.
+  void Consistent() const {
+    if (e != nullptr) {
+      EXPECT_EQ(ghsrv_h2_test_disagreements(e), 0u);
+    }
+  }
+
   void Keep(const GHSRV_EngineEvent & ev) {
+    Consistent();
     if (ev.type != GHSRV_ENGINE_EVENT_NONE) {
       events.push_back(Copy(ev));
     }

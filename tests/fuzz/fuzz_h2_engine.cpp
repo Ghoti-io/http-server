@@ -726,6 +726,10 @@ struct Run {
       Pump();
     }
     Tick();
+    // What the engine keeps about its exchanges is what they are.
+    if (ghsrv_h2_test_disagreements(e) != 0) {
+      Broken("the engine's account of its exchanges is wrong");
+    }
   }
 };
 

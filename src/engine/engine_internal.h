@@ -261,6 +261,17 @@ GHSRV_Result ghsrv_h2_over_budget(
  */
 GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms);
 
+/** How many times an HTTP/2 server engine has looked at one of its exchanges
+ *  to bring its clocks up to date, so that the tests can hold that what one
+ *  exchange does costs the others nothing. */
+uint64_t ghsrv_h2_test_visits(const GHSRV_Engine * engine);
+
+/** How much of what an HTTP/2 server engine keeps about its exchanges differs
+ *  from what they are: 0 for an engine in order. The tests and the fuzz
+ *  harness ask after their calls; it walks every exchange, so nothing else
+ *  should. */
+size_t ghsrv_h2_test_disagreements(const GHSRV_Engine * engine);
+
 /** Faults the tests can plant in an HTTP/1.1 server engine. */
 typedef enum GHSRV_H1Fault {
   GHSRV_H1_FAULT_NONE = 0,

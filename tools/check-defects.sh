@@ -248,90 +248,90 @@ PY
 # A 100 sent when the content is wanted although content has already arrived.
 plant expect-100-after-content src/message/message.c testMessage \
   'MessageExpect.NoHundredAfterContentHasArrivedOrTheResponseStarted' \
-  '          !state->content_received && !state->content_complete &&
+    '          !state->content_received && !state->content_complete &&
           !state->no_content) {' \
-  '          !state->no_content) {'
+    '          !state->no_content) {'
 
 # A 100 sent to an HTTP/1.0 request.
 plant expect-100-to-http10 src/message/message.c testMessage \
   'MessageExpect.HttpOneZeroIgnoresEveryExpectation' \
-  '  if (request->kind == GHSRV_ENGINE_HTTP1 && request->version_minor == 0) {' \
-  '  if (0) {'
+    '  if (request->kind == GHSRV_ENGINE_HTTP1 && request->version_minor == 0) {' \
+    '  if (0) {'
 
 # A final response without a 100 does not close.
 plant expect-no-close-after src/message/message.c testMessage \
   'MessageExpect.AFinalResponseWithoutAHundredClosesHttp1' \
-  '      a = GHSRV_EXPECT_CLOSE_AFTER;' \
-  '      a = GHSRV_EXPECT_NONE;'
+    '      a = GHSRV_EXPECT_CLOSE_AFTER;' \
+    '      a = GHSRV_EXPECT_NONE;'
 
 # A 204 framed as content, so Content-Length goes on it.
 plant content-length-on-204 src/message/message.c testMessage \
   'MessageContent.HeadOneXxTwoOhFourAndThreeOhFourCarryNone' \
-  '  if (s < 200 || s == 204 || s == 304 || method_is(response, "HEAD")) {' \
-  '  if (s < 200 || s == 304 || method_is(response, "HEAD")) {'
+    '  if (s < 200 || s == 204 || s == 304 || method_is(response, "HEAD")) {' \
+    '  if (s < 200 || s == 304 || method_is(response, "HEAD")) {'
 
 # A 2xx to CONNECT framed as content, so it gets Transfer-Encoding.
 plant te-on-connect-2xx src/message/message.c testMessage \
   'MessageContent.ATwoXxToConnectIsATunnelAndOnlyThat' \
-  '  } else if (s < 300 && method_is(response, "CONNECT")) {' \
-  '  } else if (0) {'
+    '  } else if (s < 300 && method_is(response, "CONNECT")) {' \
+    '  } else if (0) {'
 
 # A handler's Content-Length let through to the head.
 plant handler-content-length-honored src/message/message.c testMessage \
   'MessageFields.TheFramingAndConnectionFieldsAreTheLibrarys' \
-  '  static const char * const always[] = {"content-length",
+    '  static const char * const always[] = {"content-length",
       "transfer-encoding",' \
-  '  static const char * const always[] = {
+    '  static const char * const always[] = {
       "transfer-encoding",'
 
 # Each limit's status mapped wrong.
 plant status-414-wrong src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
-  '  case GHSRV_REFUSE_TARGET:
+    '  case GHSRV_REFUSE_TARGET:
     return 414;' \
-  '  case GHSRV_REFUSE_TARGET:
+    '  case GHSRV_REFUSE_TARGET:
     return 400;'
 plant status-501-method-wrong src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
-  '  case GHSRV_REFUSE_METHOD:
+    '  case GHSRV_REFUSE_METHOD:
     return 501;' \
-  '  case GHSRV_REFUSE_METHOD:
+    '  case GHSRV_REFUSE_METHOD:
     return 400;'
 plant status-431-wrong src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
-  '  case GHSRV_REFUSE_FIELDS:
+    '  case GHSRV_REFUSE_FIELDS:
     return 431;' \
-  '  case GHSRV_REFUSE_FIELDS:
+    '  case GHSRV_REFUSE_FIELDS:
     return 400;'
 plant status-413-wrong src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
-  '  case GHSRV_REFUSE_BODY:
+    '  case GHSRV_REFUSE_BODY:
     return 413;' \
-  '  case GHSRV_REFUSE_BODY:
+    '  case GHSRV_REFUSE_BODY:
     return 400;'
 plant status-505-wrong src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
-  '  case GHSRV_REFUSE_VERSION:
+    '  case GHSRV_REFUSE_VERSION:
     return 505;' \
-  '  case GHSRV_REFUSE_VERSION:
+    '  case GHSRV_REFUSE_VERSION:
     return 400;'
 plant status-chunk-line-wrong src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
-  '  case GHSRV_REFUSE_CHUNK_LINE:
+    '  case GHSRV_REFUSE_CHUNK_LINE:
     return 400;' \
-  '  case GHSRV_REFUSE_CHUNK_LINE:
+    '  case GHSRV_REFUSE_CHUNK_LINE:
     return 413;'
 plant status-trailers-wrong src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
-  '  case GHSRV_REFUSE_TRAILERS:
+    '  case GHSRV_REFUSE_TRAILERS:
     return 431;' \
-  '  case GHSRV_REFUSE_TRAILERS:
+    '  case GHSRV_REFUSE_TRAILERS:
     return 413;'
 plant status-oom-not-503 src/message/message.c testMessage \
   'MessageRefusal.EachCauseHasItsStatusAndClosesHttp1' \
-  '  case GHSRV_REFUSE_OUT_OF_MEMORY:
+    '  case GHSRV_REFUSE_OUT_OF_MEMORY:
     return 503;' \
-  '  case GHSRV_REFUSE_OUT_OF_MEMORY:
+    '  case GHSRV_REFUSE_OUT_OF_MEMORY:
     return 500;'
 
 # ---- The HTTP/1.1 engine ---------------------------------------------------------
@@ -339,58 +339,58 @@ plant status-oom-not-503 src/message/message.c testMessage \
 # A client engine given the server's table: the role decides the protocol.
 plant role-h1-client-runs-server src/engine/engine.c testEngine \
   'EngineUnbuilt.EveryProtocolCallIsUnsupportedAndWritesNothing' \
-  '    return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops : NULL;' \
-  '    (void)role;
+    '    return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops : NULL;' \
+    '    (void)role;
     return &ghsrv_h1_server_ops;'
 
 # Reading goes on while a response is outstanding: a pipelined request is
 # taken before the one ahead of it is answered.
 plant pipelined-out-of-order src/engine/h1.c testH1_engine \
   'H1Pipelining.AnswersPipelinedRequestsInOrder' \
-  '  h->x.st.content_complete = 1;
+    '  h->x.st.content_complete = 1;
   h->rd = H1_READ_WAIT;' \
-  '  h->x.st.content_complete = 1;
+    '  h->x.st.content_complete = 1;
   h->rd = H1_READ_IDLE;'
 
 # Content written in a response to HEAD.
 plant body-to-head src/engine/h1.c testH1_engine \
   'H1Framing.NoContentToHead' \
-  '      take = len;
+    '      take = len;
     } else if (h->x.no_response_content) {' \
-  '      take = len;
+    '      take = len;
       out_put(h, data, len);
     } else if (h->x.no_response_content) {'
 
 # Transfer-Encoding: chunked to an HTTP/1.0 client.
 plant chunked-to-http10 src/engine/h1.c testH1_engine \
   'H1Framing.NoTransferEncodingToHttp10' \
-  '    } else if (h->x.version_minor >= 1) {' \
-  '    } else if (1) {'
+    '    } else if (h->x.version_minor >= 1) {' \
+    '    } else if (1) {'
 
 # HTTP/1.0 kept alive.
 plant http10-kept-alive src/engine/h1.c testH1_engine \
   'H1Persistence.ClosesAfterAnHttp10Request' \
-  '  h->x.request_close = h->x.version_minor == 0 || close_token;' \
-  '  h->x.request_close = close_token;'
+    '  h->x.request_close = h->x.version_minor == 0 || close_token;' \
+    '  h->x.request_close = close_token;'
 
 # A request read after `Connection: close`.
 plant request-after-close src/engine/h1.c testH1_engine \
   'H1Persistence.NoRequestIsReadAfterConnectionClose' \
-  '  h->x.request_close = h->x.version_minor == 0 || close_token;' \
-  '  h->x.request_close = h->x.version_minor == 0 || (close_token & 0);'
+    '  h->x.request_close = h->x.version_minor == 0 || close_token;' \
+    '  h->x.request_close = h->x.version_minor == 0 || (close_token & 0);'
 
 # After a parse error the bytes are skipped and parsing starts again: a
 # resynchronized stream.
 plant resynchronized-parse-error src/engine/h1.c testH1_engine \
   'H1Refusal.RefusedBytesAreNeverParsedAgain' \
-  '      *out_consumed = used_total;
+    '      *out_consumed = used_total;
       refuse_codec(h, r);' \
-  '      *out_consumed = cap;
+    '      *out_consumed = cap;
       refuse_codec(h, r);' \
-  '  case GHTTP_ERR_CORRUPT:
+    '  case GHTTP_ERR_CORRUPT:
     refuse(h, GHSRV_REFUSE_MALFORMED);
     return;' \
-  '  case GHTTP_ERR_CORRUPT: {
+    '  case GHTTP_ERR_CORRUPT: {
     GHTTP_Parser * fresh = NULL;
     if (ghttp_parser_create(GHTTP_PARSE_REQUEST, NULL, h->e->allocator,
             &fresh) == GHTTP_OK) {
@@ -406,23 +406,23 @@ plant resynchronized-parse-error src/engine/h1.c testH1_engine \
 # The rest of an unread body left in the stream on a kept connection.
 plant unread-body-kept src/engine/h1.c testH1_engine \
   'H1Drain.DiscardsAnUnreadBodyWithinTheBoundAndKeepsTheConnection' \
-  '    h->rd = H1_READ_DISCARD;
+    '    h->rd = H1_READ_DISCARD;
     // The discarding is timed from now' \
-  '    h->rd = H1_READ_IDLE;
+    '    h->rd = H1_READ_IDLE;
     // The discarding is timed from now'
 
 # Any unread length is drained: the bound is not applied.
 plant drain-bound-ignored src/engine/h1.c testH1_engine \
   'H1Drain.ClosesWhenTheUnreadBodyIsOverTheBound' \
-  '  return remaining > (uint64_t)h->e->limits.h1_max_drain_bytes;' \
-  '  return remaining > UINT64_MAX - 1;'
+    '  return remaining > (uint64_t)h->e->limits.h1_max_drain_bytes;' \
+    '  return remaining > UINT64_MAX - 1;'
 
 # The last chunk written after a mid-body failure.
 plant last-chunk-after-failure src/engine/h1.c testH1_engine \
   'H1MidBody.ACutChunkedResponseHasNoLastChunk' \
-  '  // The peer sees no response, or an incomplete one.
+    '  // The peer sees no response, or an incomplete one.
   cut_off_response(h);' \
-  '  if (h->x.chunked) {
+    '  if (h->x.chunked) {
     out_str(h, "0\r\n\r\n");
   }
   cut_off_response(h);'
@@ -430,93 +430,93 @@ plant last-chunk-after-failure src/engine/h1.c testH1_engine \
 # A body shorter than its Content-Length sent as complete.
 plant short-body-complete src/engine/h1.c testH1_engine \
   'H1MidBody.AShortDeclaredBodyIsCutOff' \
-  '  if (ghsrv_message_length_end(&h->x.sent) != GHSRV_OK) {' \
-  '  if (0) {'
+    '  if (ghsrv_message_length_end(&h->x.sent) != GHSRV_OK) {' \
+    '  if (0) {'
 
 # Content that ends with the connection, cut off by an orderly close: the
 # peer would take it as complete.
 plant close-delimited-not-reset src/engine/h1.c testH1_engine \
   'H1MidBody.ACloseDelimitedResponseIsReset' \
-  '      delimited ? cut_close(h) : GHSRV_ENGINE_CLOSED;' \
-  '      GHSRV_ENGINE_CLOSED;
+    '      delimited ? cut_close(h) : GHSRV_ENGINE_CLOSED;' \
+    '      GHSRV_ENGINE_CLOSED;
   (void)delimited;'
 
 # Content-Length on a 204.
 plant length-on-204 src/engine/h1.c testH1_engine \
   'H1Framing.NoLengthOrCodingOn204' \
-  '      (status == 204 || (status == 205 && head->content_length > 0))) {' \
-  '      (status == 205 && head->content_length > 0)) {'
+    '      (status == 204 || (status == 205 && head->content_length > 0))) {' \
+    '      (status == 205 && head->content_length > 0)) {'
 
 # The output bound not applied to content.
 plant output-bound-ignored src/engine/h1.c testH1_engine \
   'H1Framing.ContentTakesWhatTheOutputBoundAllows' \
-  '      size_t room = h->out_len < bound ? bound - h->out_len : 0;' \
-  '      size_t room = SIZE_MAX + 0 * bound;'
+    '      size_t room = h->out_len < bound ? bound - h->out_len : 0;' \
+    '      size_t room = SIZE_MAX + 0 * bound;'
 
 # Reading never stops for an application that does not take the content.
 plant unread-bound-ignored src/engine/h1.c testH1_engine \
   'H1Backpressure.StopsReadingAtTheUnreadBound' \
-  '    if (cap > lim - h->x.unread) {' \
-  '    if (0) {'
+    '    if (cap > lim - h->x.unread) {' \
+    '    if (0) {'
 
 # `Date` missing from the engine's own 4xx and 5xx.
 plant date-missing-on-4xx src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
-  '  int ok = put_status_line(h, status) && put_date(h) &&
+    '  int ok = put_status_line(h, status) && put_date(h) &&
       put_sts' \
-  '  int ok = put_status_line(h, status) &&
+    '  int ok = put_status_line(h, status) &&
       put_sts'
 
 # The codec refusals mapped wrong at the engine: a long target as fields,
 # a transfer coding accepted, and the codec running out of memory as 500.
 plant engine-414-wrong src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
-  '    case GHTTP_LIMIT_PART_TARGET:
+    '    case GHTTP_LIMIT_PART_TARGET:
       refuse(h, GHSRV_REFUSE_TARGET);' \
-  '    case GHTTP_LIMIT_PART_TARGET:
+    '    case GHTTP_LIMIT_PART_TARGET:
       refuse(h, GHSRV_REFUSE_FIELDS);'
 plant engine-501-coding-accepted src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
-  '      (codings.count != 1 || codings.other)) {' \
-  '      (codings.count == 0)) {'
+    '      (codings.count != 1 || codings.other)) {' \
+    '      (codings.count == 0)) {'
 plant engine-oom-not-503 src/engine/h1.c testH1_engine \
   'H1Refusal.OutOfMemoryIs503' \
-  '  if (!fields_from(h, ghttp_request_headers_const(req), &h->fields,
+    '  if (!fields_from(h, ghttp_request_headers_const(req), &h->fields,
           &h->fields_cap, &n)) {
     refuse(h, GHSRV_REFUSE_OUT_OF_MEMORY);' \
-  '  if (!fields_from(h, ghttp_request_headers_const(req), &h->fields,
+    '  if (!fields_from(h, ghttp_request_headers_const(req), &h->fields,
           &h->fields_cap, &n)) {
     refuse(h, GHSRV_REFUSE_INTERNAL);' \
-  '  case GHTTP_ERR_OOM:
+    '  case GHTTP_ERR_OOM:
     refuse(h, GHSRV_REFUSE_OUT_OF_MEMORY);' \
-  '  case GHTTP_ERR_OOM:
+    '  case GHTTP_ERR_OOM:
     refuse(h, GHSRV_REFUSE_INTERNAL);'
 
 # The HTTP/2 preface answered as a request.
 plant h2-preface-answered src/engine/h1.c testH1_engine \
   'H1Refusal.TheHttp2PrefaceIsClosedSilently' \
-  '        memcmp(h->prefix, kH2Preface, sizeof kH2Preface - 1) == 0) {' \
-  '        memcmp(h->prefix, kH2Preface, sizeof kH2Preface - 1) == 99) {'
+    '        memcmp(h->prefix, kH2Preface, sizeof kH2Preface - 1) == 0) {' \
+    '        memcmp(h->prefix, kH2Preface, sizeof kH2Preface - 1) == 99) {'
 
 # A handler run for a request refused at its head (an expectation that
 # cannot be met).
 plant handler-run-for-417 src/engine/h1.c testH1_engine \
   'H1Continue.AnswersAnUnknownExpectationWith417' \
-  '  if (expect == GHSRV_EXPECT_FAILED) {' \
-  '  if (0) {'
+    '  if (expect == GHSRV_EXPECT_FAILED) {' \
+    '  if (0) {'
 
 # No 100 when the content is wanted.
 plant no-100-when-wanted src/engine/h1.c testH1_engine \
   'H1Continue.SendsHundredWhenTheContentIsWanted' \
-  '  if (expect == GHSRV_EXPECT_CONTINUE) {' \
-  '  if (0) {'
+    '  if (expect == GHSRV_EXPECT_CONTINUE) {' \
+    '  if (0) {'
 
 # The authority of an absolute-form target taken from Host.
 plant absolute-authority-from-host src/engine/h1.c testH1_engine \
   'H1Target.AbsoluteFormTakesTheAuthorityFromTheTarget' \
-  '  case GHTTP_TARGET_ABSOLUTE:
+    '  case GHTTP_TARGET_ABSOLUTE:
     return absolute_target(h, t, tn);' \
-  '  case GHTTP_TARGET_ABSOLUTE: {
+    '  case GHTTP_TARGET_ABSOLUTE: {
     int r = absolute_target(h, t, tn);
     h->x.head.authority = host != NULL ? host : "";
     h->x.head.authority_len = host_len;
@@ -528,10 +528,10 @@ plant absolute-authority-from-host src/engine/h1.c testH1_engine \
 # The head timeout restarted by each byte (slowloris).
 plant head-timeout-per-byte src/engine/h1.c testH1_engine \
   'H1Timeout.TheHeadTimeoutRunsFromTheFirstByte' \
-  '  case H1_READ_HEAD:
+    '  case H1_READ_HEAD:
   case H1_READ_DISCARD:
     break;' \
-  '  case H1_READ_HEAD:
+    '  case H1_READ_HEAD:
     h->head_start = now_ms;
     break;
   case H1_READ_DISCARD:
@@ -540,23 +540,23 @@ plant head-timeout-per-byte src/engine/h1.c testH1_engine \
 # No body stall timeout.
 plant body-stall-missing src/engine/h1.c testH1_engine \
   'H1Timeout.ABodyStallTimesOutAt30Seconds' \
-  '      (h->body_failed || now >= add_sat(h->body_last, t->body_stall_ms))) {' \
-  '      (h->body_failed)) {'
+    '      (h->body_failed || now >= add_sat(h->body_last, t->body_stall_ms))) {' \
+    '      (h->body_failed)) {'
 
 # The body rate floor never applied.
 plant body-floor-missing src/engine/h1.c testH1_engine \
   'H1Timeout.TheBodyRateFloorApplies' \
-  '        h->body_failed = 1;
+    '        h->body_failed = 1;
         break;' \
-  '        break;'
+    '        break;'
 
 # The write window measured from the last write rather than its own start.
 plant write-window-from-last-call src/engine/h1.c testH1_engine \
   'H1Timeout.WriteProgressIsMeasuredOverAWindow' \
-  '  if (h->write_win_running && now_ms >= h->write_win_start) {
+    '  if (h->write_win_running && now_ms >= h->write_win_start) {
     h->write_win_bytes += n;
   }' \
-  '  if (h->write_win_running && now_ms >= h->write_win_start) {
+    '  if (h->write_win_running && now_ms >= h->write_win_start) {
     h->write_win_start = now_ms;
     h->write_win_bytes = n;
   }'
@@ -564,32 +564,32 @@ plant write-window-from-last-call src/engine/h1.c testH1_engine \
 # No write stall timeout.
 plant write-stall-missing src/engine/h1.c testH1_engine \
   'H1Timeout.AWriteStallCancelsAndResets' \
-  '      (h->write_failed || now >= add_sat(h->write_last, t->write_stall_ms))) {' \
-  '      (h->write_failed)) {'
+    '      (h->write_failed || now >= add_sat(h->write_last, t->write_stall_ms))) {' \
+    '      (h->write_failed)) {'
 
 # The idle timeout never closing.
 plant idle-never-closes src/engine/h1.c testH1_engine \
   'H1Timeout.IdleStagesACloseWithoutAResponse' \
-  '  if (h->rd == H1_READ_IDLE && h->out_len == 0 &&
+    '  if (h->rd == H1_READ_IDLE && h->out_len == 0 &&
       now >= add_sat(h->idle_start, t->h1_idle_ms)) {' \
-  '  if (0) {'
+    '  if (0) {'
 
 # The lingering close past its 2 s and past its 64 KiB.
 plant linger-past-2s src/engine/h1.c testH1_engine \
   'H1Timeout.TheLingeringCloseEndsAfterTwoSeconds' \
-  '    if (h->linger_running && now >= add_sat(h->linger_start, t->linger_ms)) {' \
-  '    if (h->linger_running &&
+    '    if (h->linger_running && now >= add_sat(h->linger_start, t->linger_ms)) {' \
+    '    if (h->linger_running &&
         now >= add_sat(h->linger_start, 2 * (uint64_t)t->linger_ms)) {'
 plant linger-past-64k src/engine/h1.c testH1_engine \
   'H1Timeout.TheLingeringCloseEndsAfter64KiB' \
-  '    if (h->linger_discarded >= bound) {' \
-  '    if (h->linger_discarded > bound) {'
+    '    if (h->linger_discarded >= bound) {' \
+    '    if (h->linger_discarded > bound) {'
 
 # The drain deadline not enforced.
 plant drain-deadline-missing src/engine/h1.c testH1_engine \
   'H1Timeout.TheDrainDeadlineCancelsAndResets' \
-  '  if (h->draining && now >= h->drain_deadline) {' \
-  '  if (0) {'
+    '  if (h->draining && now >= h->drain_deadline) {' \
+    '  if (0) {'
 
 # ---- The request object and the connection layer ------------------------------
 
@@ -597,51 +597,51 @@ plant drain-deadline-missing src/engine/h1.c testH1_engine \
 # caller's thread, instead of being carried to the connection's loop.
 plant cross-thread-call-run-inline src/request/request.c testSession \
   'Session.ACallFromAnotherThreadRunsOnTheConnectionsThread' \
-  '  if (gcu_thread_get_current_id() == r->loop_thread) {' \
-  '  if (1) {'
+    '  if (gcu_thread_get_current_id() == r->loop_thread) {' \
+    '  if (1) {'
 
 # The library's letting go taking the application's references with it: the
 # request is freed while the handler still holds it.
 plant request-freed-while-held src/request/request.c testSession \
   'Session.ARequestHeldByTheHandlerIsNotFreedUnderIt' \
-  '  request->session = NULL;
+    '  request->session = NULL;
   clear_bits(request, GHSRV_REF_LIBRARY);' \
-  '  request->session = NULL;
+    '  request->session = NULL;
   clear_bits(request, SIZE_MAX);'
 
 # A completion run inside the call that reports it, rather than posted.
 plant completion-run-inline src/request/request.c testSession \
   'Session.ACompletionIsPostedNotRunInline' \
-  '  if (call->done.fn == NULL) {
+    '  if (call->done.fn == NULL) {
     call_free(call);' \
-  '  if (call->done.fn == NULL ||
+    '  if (call->done.fn == NULL ||
       (call->done.fn(call->request, result, call->done.user_data), 1)) {
     call_free(call);'
 
 # A request the application let go of without a response left unanswered.
 plant release-without-response-ignored src/session/session.c testSession \
   'Session.ReleasedWithoutAResponseIs500AndClose' \
-  '  // handler failed, and the client is told so rather than left waiting.
+    '  // handler failed, and the client is told so rather than left waiting.
   fail_exchange(s, r);' \
-  '  // handler failed, and the client is told so rather than left waiting.
+    '  // handler failed, and the client is told so rather than left waiting.
   let_go(s, r);'
 
 # The first read not asking for the content: no 100 (Continue).
 plant first-read-no-100 src/session/session.c testSession \
   'Session.TheFirstReadSendsHundred' \
-  '    GHSRV_Result k = ghsrv_engine_consume(s->engine, now(s), r->exchange, 0);' \
-  '    GHSRV_Result k = GHSRV_OK;'
+    '    GHSRV_Result k = ghsrv_engine_consume(s->engine, now(s), r->exchange, 0);' \
+    '    GHSRV_Result k = GHSRV_OK;'
 
 # Content taken from the engine as it arrives rather than as it is read, so
 # a reader that never reads no longer holds the peer back.
 plant content-taken-on-arrival src/session/session.c testSession \
   'Session.ContentNotTakenStopsTheReading' \
-  '  memcpy(r->body + r->body_len, ev->data, ev->len);
+    '  memcpy(r->body + r->body_len, ev->data, ev->len);
   r->body_len += ev->len;' \
-  '  memcpy(r->body + r->body_len, ev->data, ev->len);
+    '  memcpy(r->body + r->body_len, ev->data, ev->len);
   r->body_len += ev->len;
   (void)ghsrv_engine_consume(s->engine, now(s), r->exchange, ev->len);' \
-  '  if (r->slice_len > 0) {
+    '  if (r->slice_len > 0) {
     GHSRV_Result k =
         ghsrv_engine_consume(s->engine, now(s), r->exchange, r->slice_len);
     if (k != GHSRV_OK) {
@@ -649,21 +649,21 @@ plant content-taken-on-arrival src/session/session.c testSession \
     }
     r->slice_len = 0;
   }' \
-  '  r->slice_len = 0;'
+    '  r->slice_len = 0;'
 
 # Handed-over content never given back.
 plant handover-never-released src/request/request.c testSession \
   'Session.HandedOverContentIsReleasedOnce' \
-  '    release((void *)call->data, call->release_user);' \
-  '    (void)release;'
+    '    release((void *)call->data, call->release_user);' \
+    '    (void)release;'
 
 # The allocation-failure path that leaks: the request object kept when its
 # head cannot be copied.
 plant oom-leaks-the-request src/request/request.c testSession \
   'Session.EachAllocationRefusedLeaksNothing' \
-  '  if (block == NULL) {
+    '  if (block == NULL) {
     gcu_allocator_free(allocator, r);' \
-  '  if (block == NULL) {'
+    '  if (block == NULL) {'
 
 
 # ---- The HTTP/1.1 engine's invariants, through its fuzz harness -----------------
@@ -671,9 +671,9 @@ plant oom-leaks-the-request src/request/request.c testSession \
 # A cancel reported twice for one exchange.
 plant fuzz-cancel-twice src/engine/h1.c fuzz-replay \
   'a cancel delivered twice' \
-  '    h->x.cancelled = 1;
+    '    h->x.cancelled = 1;
     push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);' \
-  '    h->x.cancelled = 1;
+    '    h->x.cancelled = 1;
     push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);
     push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);'
 
@@ -682,21 +682,21 @@ plant fuzz-cancel-twice src/engine/h1.c fuzz-replay \
 # write nothing more.
 plant fuzz-write-after-close src/engine/h1.c fuzz-replay \
   'a write after close' \
-  '  int written = put_simple_response(h, 500);
+    '  int written = put_simple_response(h, 500);
   exchange_forget(h);' \
-  '  int written = put_simple_response(h, 500);'
+    '  int written = put_simple_response(h, 500);'
 
 # A request refused with 417 handed to the application as well.
 plant fuzz-handler-for-refused src/engine/h1.c fuzz-replay \
   'a handler run for a refused request' \
-  '    if (!put_simple_response(h, 417)) {
+    '    if (!put_simple_response(h, 417)) {
       close_now(h, GHSRV_ENGINE_CLOSED);
       return;
     }
     staged_close(h);
     return;
   }' \
-  '    if (!put_simple_response(h, 417)) {
+    '    if (!put_simple_response(h, 417)) {
       close_now(h, GHSRV_ENGINE_CLOSED);
       return;
     }
@@ -706,49 +706,49 @@ plant fuzz-handler-for-refused src/engine/h1.c fuzz-replay \
 # Content reported past the unread bound.
 plant fuzz-unread-bound src/engine/h1.c fuzz-replay \
   'limit exceeded' \
-  '    if (cap > lim - h->x.unread) {' \
-  '    if (0) {'
+    '    if (cap > lim - h->x.unread) {' \
+    '    if (0) {'
 
 # The next request read before the one ahead of it is answered.
 plant fuzz-responses-out-of-order src/engine/h1.c fuzz-replay \
   'responses out of order' \
-  '  h->x.st.content_complete = 1;
+    '  h->x.st.content_complete = 1;
   h->rd = H1_READ_WAIT;' \
-  '  h->x.st.content_complete = 1;
+    '  h->x.st.content_complete = 1;
   h->rd = H1_READ_IDLE;'
 
 # The allocation-failure path that leaks: the parser kept when the output
 # buffer cannot be reserved.
 plant oom-leaks-the-parser src/engine/h1.c testH1_engine \
   'H1Refusal.EachAllocationRefusedLeaksNothing' \
-  '  if (!out_reserve(h, 0)) {
+    '  if (!out_reserve(h, 0)) {
     ghttp_parser_destroy(h->parser);' \
-  '  if (!out_reserve(h, 0)) {'
+    '  if (!out_reserve(h, 0)) {'
 
 # ---- Review follow-ups: time, timers, Expect ---------------------------------
 
 # A call the protocol refuses keeps its time.
 plant time-kept-on-refusal src/engine/engine.c testH1_engine \
   'H1Exchange.ARefusedCallKeepsNoTime' \
-  '  if (r != GHSRV_OK) {
+    '  if (r != GHSRV_OK) {
     engine->now_ms = before;' \
-  '  if (0) {
+    '  if (0) {
     engine->now_ms = before;'
 
 # The rest of an unread body discarded on the rate window begun before the
 # response, possibly long past.
 plant discard-window-stale src/engine/h1.c testH1_engine \
   'H1Timeout.DiscardingRestartsTheRateWindow' \
-  '    if (h->body_on) {
+    '    if (h->body_on) {
       body_timers_restart(h, h->e->now_ms);' \
-  '    if (h->body_on) {
+    '    if (h->body_on) {
       h->body_last = h->e->now_ms;'
 
 # Output waiting in a closed connection is never bounded.
 plant write-stall-closed src/engine/h1.c testH1_engine \
   'H1Timeout.AHalfClosedPeerThatNeverReadsIsAbortedAtTheStall' \
-  '  // Write progress first, and in a closing state too: output the peer does' \
-  '  if (cs == GHSRV_ENGINE_CLOSED) {
+    '  // Write progress first, and in a closing state too: output the peer does' \
+    '  if (cs == GHSRV_ENGINE_CLOSED) {
     return 0;
   }
   // Write progress first, and in a closing state too: output the peer does'
@@ -757,11 +757,11 @@ plant write-stall-closed src/engine/h1.c testH1_engine \
 # timed.
 plant failed-flag-spins src/engine/h1.c testH1_engine \
   'H1Timeout.AFailedBodyWindowDoesNotSpinAfterTheResponse' \
-  '  if (h->pending_count > 0) {
+    '  if (h->pending_count > 0) {
     return e->now_ms;
   }
   GHSRV_EngineCloseState cs = e->close_state;' \
-  '  if (h->pending_count > 0 || h->body_failed) {
+    '  if (h->pending_count > 0 || h->body_failed) {
     return e->now_ms;
   }
   GHSRV_EngineCloseState cs = e->close_state;'
@@ -769,30 +769,30 @@ plant failed-flag-spins src/engine/h1.c testH1_engine \
 # The body timers start at the head while the client waits for its 100.
 plant body-timers-before-hundred src/engine/h1.c testH1_engine \
   'H1Continue.TheBodyTimersWaitForTheHundred' \
-  '  if (framing != GHTTP_FRAMING_NONE && !continue_owed(h)) {' \
-  '  if (framing != GHTTP_FRAMING_NONE) {'
+    '  if (framing != GHTTP_FRAMING_NONE && !continue_owed(h)) {' \
+    '  if (framing != GHTTP_FRAMING_NONE) {'
 
 # A body stall after the response head answers 408 into the response.
 plant stall-after-head-408 src/message/message.c testH1_engine \
   'H1Timeout.ABodyStallAfterTheHeadClosesWithoutAStatus' \
-  '  case GHSRV_TIMEOUT_BODY_PROGRESS:
+    '  case GHSRV_TIMEOUT_BODY_PROGRESS:
     if (state->response_started) {' \
-  '  case GHSRV_TIMEOUT_BODY_PROGRESS:
+    '  case GHSRV_TIMEOUT_BODY_PROGRESS:
     if (0) {'
 
 # Output taken does not push the write stall back.
 plant write-stall-not-reset src/engine/h1.c testH1_engine \
   'H1Timeout.OutputTakenPushesTheWriteStallBack' \
-  '  roll_windows(h, now_ms);
+    '  roll_windows(h, now_ms);
   h->write_last = now_ms;' \
-  '  roll_windows(h, now_ms);'
+    '  roll_windows(h, now_ms);'
 
 # The engine keeps the first calendar it was given.
 plant date-frozen src/engine/engine.c testH1_engine \
   'H1Framing.DateFollowsANewWallClock' \
-  '  engine->has_wall_clock = 1;
+    '  engine->has_wall_clock = 1;
   engine->wall_clock_s = unix_seconds;' \
-  '  if (!engine->has_wall_clock) {
+    '  if (!engine->has_wall_clock) {
     engine->wall_clock_s = unix_seconds;
   }
   engine->has_wall_clock = 1;'
@@ -800,108 +800,108 @@ plant date-frozen src/engine/engine.c testH1_engine \
 # The session reads the calendar once.
 plant date-frozen-session src/session/session.c testSession \
   'Session.DateFollowsTheCalendar' \
-  '  if (s->config.unix_s != NULL) {' \
-  '  if (s->config.unix_s != NULL && !s->engine->has_wall_clock) {'
+    '  if (s->config.unix_s != NULL) {' \
+    '  if (s->config.unix_s != NULL && !s->engine->has_wall_clock) {'
 
 # The body floor taken as 1000 bytes a second rather than 1024.
 plant floor-1000 src/engine/h1.c testH1_engine \
   'H1Timeout.TheBodyFloorIsExactly10240BytesAWindow' \
-  '(uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms)' \
-  '(uint64_t)1000 * t->body_rate_window_ms)'
+    '(uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms)' \
+    '(uint64_t)1000 * t->body_rate_window_ms)'
 
 # Exactly the drain bound left unread closes.
 plant drain-bound-ge src/engine/h1.c testH1_engine \
   'H1Drain.ExactlyTheBoundIsDrained' \
-  '  return remaining > (uint64_t)h->e->limits.h1_max_drain_bytes;' \
-  '  return remaining >= (uint64_t)h->e->limits.h1_max_drain_bytes;'
+    '  return remaining > (uint64_t)h->e->limits.h1_max_drain_bytes;' \
+    '  return remaining >= (uint64_t)h->e->limits.h1_max_drain_bytes;'
 
 # The codec's 16 MiB chunk cap kept under a larger content cap.
 plant chunk-cap-16mib src/engine/h1.c testH1_engine \
   'H1Limits.AChunkIsBoundedByTheContentCapOnly' \
-  '  cl.max_chunk_size = e->limits.body_max_bytes;' \
-  '  if (cl.max_chunk_size > cl.max_body_bytes) {
+    '  cl.max_chunk_size = e->limits.body_max_bytes;' \
+    '  if (cl.max_chunk_size > cl.max_body_bytes) {
     cl.max_chunk_size = cl.max_body_bytes;
   }'
 
 # An expectation on a request with no content closes after the response.
 plant no-content-expect-closes src/message/message.c testH1_engine \
   'H1Continue.NoContentNeedsNoHundredAndNoClose' \
-  '        !state->continue_sent && !state->content_complete &&
+    '        !state->continue_sent && !state->content_complete &&
         !state->no_content) {' \
-  '        !state->continue_sent && !state->content_complete) {'
+    '        !state->continue_sent && !state->content_complete) {'
 
 # A 100 to a request with no content.
 plant no-content-hundred src/message/message.c testSession \
   'Session.NoHundredForARequestWithNoContent' \
-  '          !state->content_received && !state->content_complete &&
+    '          !state->content_received && !state->content_complete &&
           !state->no_content) {' \
-  '          !state->content_received && !state->content_complete) {'
+    '          !state->content_received && !state->content_complete) {'
 
 # The 100 waits for a read the handler may never make.
 plant hundred-only-at-read src/session/session.c testSession \
   'Session.AHandlerThatReturnsSendsHundred' \
-  '  if (r != NULL && !r->head_sent && !r->content_wanted) {' \
-  '  if (r != NULL && 0) {'
+    '  if (r != NULL && !r->head_sent && !r->content_wanted) {' \
+    '  if (r != NULL && 0) {'
 
 # ---- Review follow-ups: errors, memory, framing, targets -------------------
 
 # An error of the library's own while reading, not counted.
 plant invalid-uncounted src/engine/h1.c testH1_engine \
   'H1Internal.AnErrorWhileReadingIs500AndClose' \
-  '    // library called it wrong.
+    '    // library called it wrong.
     h->e->internal_errors++;' \
-  '    // library called it wrong.'
+    '    // library called it wrong.'
 
 # An error of the library's own before the response head, closed without
 # the 500.
 plant internal-failure-unanswered src/engine/h1.c testH1_engine \
   'H1Internal.AnErrorInACallBeforeTheHeadIs500AndClose' \
-  '  if (cs != GHSRV_ENGINE_OPEN || !put_simple_response(h, 500)) {' \
-  '  if (1) {'
+    '  if (cs != GHSRV_ENGINE_OPEN || !put_simple_response(h, 500)) {' \
+    '  if (1) {'
 
 # The room for the engine's own responses not kept above the output.
 plant reserve-dropped src/engine/h1.c testH1_engine \
   'H1Refusal.The503IsWrittenWhenTheOutputIsFull' \
-  '    more += H1_OUTPUT_RESERVE;' \
-  '    more += h->out_cap == 0 ? H1_OUTPUT_RESERVE : 0;'
+    '    more += H1_OUTPUT_RESERVE;' \
+    '    more += h->out_cap == 0 ? H1_OUTPUT_RESERVE : 0;'
 
 # The connection layer's want of memory answered as a failed handler, 500.
 plant session-oom-as-500 src/session/session.c testSession \
   'Session.ContentThatCannotBeKeptIs503AndTheReadIsTold' \
-  '  if (ghsrv_h1_out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {' \
-  '  if (1) {'
+    '  if (ghsrv_h1_out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {' \
+    '  if (1) {'
 
 # Content let into a 205.
 plant content-in-205 src/engine/h1.c testH1_engine \
   'H1Framing.NoContentIn205' \
-  '    } else if (h->x.no_response_content) {
+    '    } else if (h->x.no_response_content) {
       return GHSRV_ERR_INVALID;' \
-  '    } else if (0) {
+    '    } else if (0) {
       return GHSRV_ERR_INVALID;'
 
 # A line too long for its target answered 400.
 plant long-line-target-400 src/engine/h1.c testH1_engine \
   'H1Refusal.ALineTooLongForItsTargetIs414' \
-  '          h->line_target_len + kShortestLineAround > h->max_line) {' \
-  '          h->line_target_len + kShortestLineAround == 0) {'
+    '          h->line_target_len + kShortestLineAround > h->max_line) {' \
+    '          h->line_target_len + kShortestLineAround == 0) {'
 
 # Content-Type let into a trailer section.
 plant trailer-content-type src/message/message.c testH1_engine \
   'H1Framing.TrailersRefuseFieldsTheHeadMustCarry' \
-  '      "content-type", "content-encoding",' \
-  '      "content-encoding",'
+    '      "content-type", "content-encoding",' \
+    '      "content-encoding",'
 
 # Any scheme taken in an absolute-form target.
 plant absolute-any-scheme src/engine/h1.c testH1_engine \
   'H1Target.AbsoluteFormTakesOnlyHttpSchemes' \
-  '  if (name_is(t, i, "http")) {' \
-  '  if (!name_is(t, i, "https")) {'
+    '  if (name_is(t, i, "http")) {' \
+    '  if (!name_is(t, i, "https")) {'
 
 # The notice of a release that could not be posted, never made up for.
 plant released-unseen-ignored src/session/session.c testSession \
   'Session.AReleaseWhoseNoticeCannotBePostedIsFoundLater' \
-  '    if (!r->response_ended && ghsrv_request_released_unseen(r)) {' \
-  '    if (0) {'
+    '    if (!r->response_ended && ghsrv_request_released_unseen(r)) {' \
+    '    if (0) {'
 
 # ---- Review follow-ups: calls from other threads, refusals, the wire ---------
 
@@ -909,20 +909,20 @@ plant released-unseen-ignored src/session/session.c testSession \
 # than copied at the call, so the caller's later change is what is sent.
 plant write-not-copied src/request/request.c testSession \
   'Session.AWriteFromAnotherThreadIsCopiedAtTheCall' \
-  '      memcpy(call_extra(c), data, len);
+    '      memcpy(call_extra(c), data, len);
     }
     c->data = (const uint8_t *)call_extra(c);' \
-  '    }
+    '    }
     c->data = (const uint8_t *)data;'
 
 # Handed-over content whose call fails on the connection's thread, after
 # the caller's thread was told it was accepted, never released.
 plant handover-offthread-refused-not-released src/request/request.c testSession \
   'Session.HandedOverFromAnotherThreadIsReleasedOnTheConnectionsThread' \
-  '    } else {
+    '    } else {
       ghsrv_call_complete(c, r);
     }' \
-  '    } else {
+    '    } else {
       c->release = NULL;
       ghsrv_call_complete(c, r);
     }'
@@ -931,10 +931,10 @@ plant handover-offthread-refused-not-released src/request/request.c testSession 
 # too large.
 plant chunk-size-as-body src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
-  '    case GHTTP_LIMIT_PART_CHUNK_SIZE:
+    '    case GHTTP_LIMIT_PART_CHUNK_SIZE:
     case GHTTP_LIMIT_PART_CHUNK_EXTENSION:
       refuse(h, GHSRV_REFUSE_CHUNK_LINE);' \
-  '    case GHTTP_LIMIT_PART_CHUNK_SIZE:
+    '    case GHTTP_LIMIT_PART_CHUNK_SIZE:
       refuse(h, GHSRV_REFUSE_BODY);
       return;
     case GHTTP_LIMIT_PART_CHUNK_EXTENSION:
@@ -943,35 +943,35 @@ plant chunk-size-as-body src/engine/h1.c testH1_engine \
 # The codec's content cap mapped to 400 rather than 413.
 plant codec-body-not-413 src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
-  '    case GHTTP_LIMIT_PART_BODY:
+    '    case GHTTP_LIMIT_PART_BODY:
       refuse(h, GHSRV_REFUSE_BODY);' \
-  '    case GHTTP_LIMIT_PART_BODY:
+    '    case GHTTP_LIMIT_PART_BODY:
       refuse(h, GHSRV_REFUSE_MALFORMED);'
 
 # The codec's field-section cap mapped to 400 rather than 431.
 plant codec-fields-not-431 src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
-  '    case GHTTP_LIMIT_PART_FIELD_SECTION:
+    '    case GHTTP_LIMIT_PART_FIELD_SECTION:
       refuse(h, GHSRV_REFUSE_FIELDS);' \
-  '    case GHTTP_LIMIT_PART_FIELD_SECTION:
+    '    case GHTTP_LIMIT_PART_FIELD_SECTION:
       refuse(h, GHSRV_REFUSE_MALFORMED);'
 
 # The codec's method cap mapped to 400 rather than 501.
 plant codec-method-not-501 src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
-  '    case GHTTP_LIMIT_PART_METHOD:
+    '    case GHTTP_LIMIT_PART_METHOD:
       refuse(h, GHSRV_REFUSE_METHOD);' \
-  '    case GHTTP_LIMIT_PART_METHOD:
+    '    case GHTTP_LIMIT_PART_METHOD:
       refuse(h, GHSRV_REFUSE_MALFORMED);'
 
 # Transfer-Encoding written in a 1xx response, which has no content.
 plant te-in-1xx src/engine/h1.c testH1_engine \
   'H1Framing.NoContentOn304OrInA1xx' \
-  '        !put_response_fields(h, head->fields, head->field_count, status) ||
+    '        !put_response_fields(h, head->fields, head->field_count, status) ||
         !out_str(h, "\r\n")) {
       h->out_len = before;
       return GHSRV_ERR_OOM;' \
-  '        !put_response_fields(h, head->fields, head->field_count, status) ||
+    '        !put_response_fields(h, head->fields, head->field_count, status) ||
         !out_str(h, "Transfer-Encoding: chunked\r\n") ||
         !out_str(h, "\r\n")) {
       h->out_len = before;
@@ -981,9 +981,9 @@ plant te-in-1xx src/engine/h1.c testH1_engine \
 # response already begun.
 plant last-chunk-after-refusal src/engine/h1.c testH1_engine \
   'H1MidBody.ARefusalMidBodyCancelsAndClosesWithoutAStatus' \
-  '  case GHSRV_OUTCOME_CLOSE:
+    '  case GHSRV_OUTCOME_CLOSE:
     if (close_delimited_body(h)) {' \
-  '  case GHSRV_OUTCOME_CLOSE:
+    '  case GHSRV_OUTCOME_CLOSE:
     if (h->x.chunked) {
       out_str(h, "0\r\n\r\n");
     }
@@ -992,12 +992,12 @@ plant last-chunk-after-refusal src/engine/h1.c testH1_engine \
 # The last chunk written when the application fails a response it began.
 plant last-chunk-after-fail src/engine/h1.c testH1_engine \
   'H1MidBody.AFailedChunkedResponseHasNoLastChunk' \
-  '  if (h->x.wr != H1_WRITE_NONE) {
+    '  if (h->x.wr != H1_WRITE_NONE) {
     cut_off_response(h);
     return GHSRV_OK;
   }
   // No head yet' \
-  '  if (h->x.wr != H1_WRITE_NONE) {
+    '  if (h->x.wr != H1_WRITE_NONE) {
     if (h->x.chunked) {
       out_str(h, "0\r\n\r\n");
     }
@@ -1010,9 +1010,9 @@ plant last-chunk-after-fail src/engine/h1.c testH1_engine \
 # chunk, rather than cut off.
 plant last-chunk-after-release src/session/session.c testSession \
   'Session.ReleasedMidResponseCutsItOff' \
-  '  // handler failed, and the client is told so rather than left waiting.
+    '  // handler failed, and the client is told so rather than left waiting.
   fail_exchange(s, r);' \
-  '  // handler failed, and the client is told so rather than left waiting.
+    '  // handler failed, and the client is told so rather than left waiting.
   if (r->head_sent) {
     (void)ghsrv_engine_send_trailers(s->engine, now(s), r->exchange, NULL, 0);
   }
@@ -1022,9 +1022,9 @@ plant last-chunk-after-release src/session/session.c testSession \
 # order, which ends its content as if complete.
 plant close-outcome-not-abortive src/engine/h1.c testH1_engine \
   'H1MidBody.ATimeoutInACloseDelimitedResponseResets' \
-  '    if (close_delimited_body(h)) {
+    '    if (close_delimited_body(h)) {
       close_now(h, cut_close(h));' \
-  '    if (close_delimited_body(h)) {
+    '    if (close_delimited_body(h)) {
       close_now(h, GHSRV_ENGINE_CLOSED);'
 
 # A failure with no head answered 500 and Connection: close, but neither
@@ -1032,14 +1032,14 @@ plant close-outcome-not-abortive src/engine/h1.c testH1_engine \
 # the application may still write. Seen from outside, on the wire.
 plant fuzz-fail-keeps-exchange src/engine/h1.c fuzz-replay \
   'a write after close\|a handler run after the connection said it closes' \
-  '  int written = put_simple_response(h, 500);
+    '  int written = put_simple_response(h, 500);
   exchange_forget(h);
   if (!written) {
     close_now(h, GHSRV_ENGINE_CLOSED);
     return GHSRV_OK;
   }
   staged_close(h);' \
-  '  int written = put_simple_response(h, 500);
+    '  int written = put_simple_response(h, 500);
   if (!written) {
     close_now(h, GHSRV_ENGINE_CLOSED);
     return GHSRV_OK;
@@ -1048,18 +1048,18 @@ plant fuzz-fail-keeps-exchange src/engine/h1.c fuzz-replay \
 # A session whose content buffer grows by doubling past the unread bound.
 plant content-buffer-past-bound src/session/session.c testSession \
   'Session.ContentBuffersStayWithinTheUnreadBound' \
-  '  if (n > most && need <= most) {
+    '  if (n > most && need <= most) {
     n = most;
   }' \
-  '  (void)most;'
+    '  (void)most;'
 
 # The bytes kept to recognize the HTTP/2 preface taken from the first feed
 # of a head only, so a preface cut in two is refused with 505 instead of
 # closed silently.
 plant split-loses-prefix src/engine/h1.c testH1_engine \
   'H1Split.EveryCutGivesTheUncutResult' \
-  '  size_t room = H1_PREFIX_BYTES - h->prefix_len;' \
-  '  if (h->prefix_len > 0) {
+    '  size_t room = H1_PREFIX_BYTES - h->prefix_len;' \
+    '  if (h->prefix_len > 0) {
     return;
   }
   size_t room = H1_PREFIX_BYTES - h->prefix_len;'
@@ -1068,25 +1068,25 @@ plant split-loses-prefix src/engine/h1.c testH1_engine \
 # output a closed connection still has to write is never bounded.
 plant session-tick-stops-at-close src/session/session.c testSession \
   'Session.AClosedConnectionsOutputIsStillBoundedByTheWriteRule' \
-  '  for (int i = 0; i < TICK_ROUNDS; i++) {' \
-  '  for (int i = 0; i < TICK_ROUNDS && !s->closed; i++) {'
+    '  for (int i = 0; i < TICK_ROUNDS; i++) {' \
+    '  for (int i = 0; i < TICK_ROUNDS && !s->closed; i++) {'
 
 # A call from another thread on a request the library has let go of,
 # posted to the connection's loop, which may be gone by then.
 plant post-after-let-go src/request/request.c testSession \
   'Session.ACallAfterTheLibraryLetGoFailsAtOnceFromAnyThread' \
-  '  if (!r->attached) {
+    '  if (!r->attached) {
     // The library has let go' \
-  '  if (0) {
+    '  if (0) {
     // The library has let go'
 
 # A call refused for want of memory forgotten, so a handler that gives up
 # after it is blamed with 500 for what was the server's want of memory.
 plant memory-refusal-blamed-on-handler src/request/request.c testSession \
   'Session.AHandlerThatGivesUpAfterARefusalForMemoryIs503' \
-  '  if (result == GHSRV_ERR_OOM) {
+    '  if (result == GHSRV_ERR_OOM) {
     gcu_atomic_size_store(&request->memory_refused, 1);' \
-  '  if (0) {
+    '  if (0) {
     gcu_atomic_size_store(&request->memory_refused, 1);'
 
 # ---- The connection driver ---------------------------------------------------
@@ -1096,24 +1096,24 @@ plant memory-refusal-blamed-on-handler src/request/request.c testSession \
 # without end is read without end.
 plant read-during-pipelined-response src/driver/driver.c testDriver \
   'H1Socket.PipelinedRequestIsNotReadWhileAResponseIsOutstanding' \
-  '    int want = ghsrv_session_wants_read(s);' \
-  '    int want = 1;
+    '    int want = ghsrv_session_wants_read(s);' \
+    '    int want = 1;
     (void)ghsrv_session_wants_read;'
 plant paused-read-unbounded src/driver/driver.c testDriver \
   'H1Socket.PausedReadIsBoundedByTheHoldBuffer' \
-  '    int want = ghsrv_session_wants_read(s);' \
-  '    int want = 1;
+    '    int want = ghsrv_session_wants_read(s);' \
+    '    int want = 1;
     (void)ghsrv_session_wants_read;'
 
 # A response that says close, followed by an abortive close: unread bytes
 # from the peer turn it into a reset that can destroy the response.
 plant write-done-closes-at-once src/driver/driver.c testDriver \
   'H1Socket.WriteDoneHalfClosesThenLingers' \
-  '    // stages once it is written.
+    '    // stages once it is written.
     if (pending == 0) {
       close_in_stages(d);
     }' \
-  '    // stages once it is written.
+    '    // stages once it is written.
     if (pending == 0) {
       (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));
     }'
@@ -1122,26 +1122,26 @@ plant write-done-closes-at-once src/driver/driver.c testDriver \
 # response has been handed on.
 plant closed-drops-output src/driver/driver.c testDriver \
   'H1Socket.ClosedWritesTheResponseFirst' \
-  '    // side is let go as soon as the FIN is out.
+    '    // side is let go as soon as the FIN is out.
     if (pending == 0) {' \
-  '    // side is let go as soon as the FIN is out.
+    '    // side is let go as soon as the FIN is out.
     if (pending == 0 || pending > 0) {'
 
 # A response the engine abandoned, closed as if it were whole: the FIN
 # lets the peer take the part sent for all of it.
 plant aborted-closes-orderly src/driver/driver.c testDriver \
   'H1Socket.AbortedResetsAtOnce' \
-  '    // unread resets the connection.
+    '    // unread resets the connection.
     (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));' \
-  '    // unread resets the connection.
+    '    // unread resets the connection.
     close_in_stages(d);'
 
 # The connection's deadline set once and never again, so every timer after
 # the first fires at the wrong time.
 plant deadline-not-rearmed src/driver/driver.c testDriver \
   'H1Socket.DeadlineFollowsTheSessionAfterEveryFlush' \
-  '  (void)gnio_conn_set_deadline(c, at == GHSRV_DEADLINE_NONE ? GNIO_NEVER : at);' \
-  '  if (d->ticks == 0 && gnio_conn_deadline(c) == GNIO_NEVER) {
+    '  (void)gnio_conn_set_deadline(c, at == GHSRV_DEADLINE_NONE ? GNIO_NEVER : at);' \
+    '  if (d->ticks == 0 && gnio_conn_deadline(c) == GNIO_NEVER) {
     (void)gnio_conn_set_deadline(c, at == GHSRV_DEADLINE_NONE ? GNIO_NEVER : at);
   }'
 
@@ -1149,8 +1149,8 @@ plant deadline-not-rearmed src/driver/driver.c testDriver \
 # connection's next call.
 plant deadline-fires-in-flush src/driver/driver.c testDriver \
   'H1Socket.PastDeadlineFiresAtTheNextCall' \
-  '  uint64_t at = ghsrv_session_next_deadline(s);' \
-  '  uint64_t at = ghsrv_session_next_deadline(s);
+    '  uint64_t at = ghsrv_session_next_deadline(s);' \
+    '  uint64_t at = ghsrv_session_next_deadline(s);
   if (at != GHSRV_DEADLINE_NONE && at <= clock_ms(d)) {
     (void)ghsrv_session_tick(s);
     at = ghsrv_session_next_deadline(s);
@@ -1160,8 +1160,8 @@ plant deadline-fires-in-flush src/driver/driver.c testDriver \
 # requests sent before a half-close go unanswered.
 plant hangup-cancels src/driver/driver.c testDriver \
   'H1Socket.PipelinedRequestsThenHalfCloseGetEveryResponse' \
-  '  if (d->is_hook && d->hook.on_hangup != NULL) {' \
-  '  (void)held;
+    '  if (d->is_hook && d->hook.on_hangup != NULL) {' \
+    '  (void)held;
   if (!d->is_hook) {
     (void)gnio_conn_close(conn, GNIO_END_LOCAL);
     return;
@@ -1171,39 +1171,39 @@ plant hangup-cancels src/driver/driver.c testDriver \
 # More handed to the connection than it has room for.
 plant output-past-room src/driver/driver.c testDriver \
   'H1Socket.FlushNeverExceedsTheOutputRoom' \
-  '    size_t n = len < room ? len : room;' \
-  '    size_t n = room > 0 ? len : 0;'
+    '    size_t n = len < room ? len : room;' \
+    '    size_t n = room > 0 ? len : 0;'
 
 # The session told that all of its output was taken when the connection
 # took only part of it.
 plant consume-more-than-written src/driver/driver.c testDriver \
   'H1Socket.ConsumeIsExactlyWhatNetTook' \
-  '    if (ghsrv_session_output_consume(s, n) != GHSRV_OK) {' \
-  '    if (ghsrv_session_output_consume(s, len) != GHSRV_OK) {'
+    '    if (ghsrv_session_output_consume(s, n) != GHSRV_OK) {' \
+    '    if (ghsrv_session_output_consume(s, len) != GHSRV_OK) {'
 
 # The lingering close's two bounds passed in each other's places.
 plant linger-bounds-swapped src/driver/driver.c testDriver \
   'H1Socket.LingeringCloseIsBoundedAtTwoSecondsAndSixtyFourKiB' \
-  '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
+    '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
                       d->limits.linger_max_discard_bytes));' \
-  '    (void)gone(d, gnio_conn_close_staged(c, d->limits.linger_max_discard_bytes,
+    '    (void)gone(d, gnio_conn_close_staged(c, d->limits.linger_max_discard_bytes,
                       d->timeouts.linger_ms));'
 
 # The session kept past the connection's end, so a read the application
 # has waiting is never told and later calls are taken as if it were live.
 plant session-after-end src/driver/driver.c testDriver \
   'H1Socket.NothingRunsAfterTheConnectionEnds @ session-ended-with-connection' \
-  '  d->session = NULL;
+    '  d->session = NULL;
   ghsrv_session_destroy(s);' \
-  '  d->session = NULL;
+    '  d->session = NULL;
   (void)s;'
 
 # The tail of a staged close left without the write rule, so a peer that
 # takes none of it holds the closing connection for ever.
 plant staged-tail-unbounded src/driver/driver.c testDriver \
   'H1Socket.StagedCloseTailIsBoundedByTheWriteRule' \
-  '  GNIO_Result ruled = gnio_conn_set_write_progress(c, &rule);' \
-  '  GNIO_Result ruled = GNIO_OK;
+    '  GNIO_Result ruled = gnio_conn_set_write_progress(c, &rule);' \
+    '  GNIO_Result ruled = GNIO_OK;
   (void)rule;'
 
 # ---- The server -----------------------------------------------------------------
@@ -1212,13 +1212,13 @@ plant staged-tail-unbounded src/driver/driver.c testDriver \
 # waits for the next connection event.
 plant wake-ignored src/driver/driver.c testServer \
   'Server.ResponseFromAnotherThreadIsWritten' \
-  '  GHSRV_Driver * d = (GHSRV_Driver *)user;
+    '  GHSRV_Driver * d = (GHSRV_Driver *)user;
   if (d->ended || d->session == NULL) {
     return;
   }
   enter(d);
   flush(d);' \
-  '  GHSRV_Driver * d = (GHSRV_Driver *)user;
+    '  GHSRV_Driver * d = (GHSRV_Driver *)user;
   if (d != NULL) {
     return;
   }
@@ -1229,63 +1229,63 @@ plant wake-ignored src/driver/driver.c testServer \
 # proxy as the client.
 plant peer-address-from-socket src/driver/driver.c testServer \
   'Server.RequestPeerIsTheProxyClientOnAProxyListener' \
-  '    d->info = *config->info;' \
-  '    d->info = *config->info;
+    '    d->info = *config->info;' \
+    '    d->info = *config->info;
     d->info.peer = config->info->socket_peer;
     d->info.local = config->info->socket_local;'
 
 # Connections and requests allocated outside the server's budget.
 plant budget-not-charged src/server/server.c testServer \
   'Budget.SessionsAndRequestsAreChargedToTheServerBudget' \
-  '  c.allocator = gnio_budget_allocator(gnio_server_budget(s->net));' \
-  '  c.allocator = s->base;'
+    '  c.allocator = gnio_budget_allocator(gnio_server_budget(s->net));' \
+    '  c.allocator = s->base;'
 
 # The driver made on the default allocator instead of the one it is given
 # (the server's budget), so its memory is never charged.
 plant driver-not-charged src/driver/driver.c testServer \
   'Budget.AConnectionsDriverSessionAndHeadAreChargedThenGivenBack @ driver-charged-to-budget' \
-  '  GHSRV_Driver * d = gcu_allocator_calloc(a, 1, sizeof *d);' \
-  '  GHSRV_Driver * d = gcu_allocator_calloc(ghsrv_allocator_default(), 1, sizeof *d);' \
-  '  gcu_allocator_free(d->allocator, d);' \
-  '  gcu_allocator_free(ghsrv_allocator_default(), d);'
+    '  GHSRV_Driver * d = gcu_allocator_calloc(a, 1, sizeof *d);' \
+    '  GHSRV_Driver * d = gcu_allocator_calloc(ghsrv_allocator_default(), 1, sizeof *d);' \
+    '  gcu_allocator_free(d->allocator, d);' \
+    '  gcu_allocator_free(ghsrv_allocator_default(), d);'
 
 # Attaching a loop that does nothing, so the server has no loop to accept
 # on.
 plant attach-loop-stubbed src/server/server.c testServer \
   'Server.AnAttachedLoopServesAndIsWaitedForByDestroy @ attached-loop-listens' \
-  '  GNIO_Result r = gnio_server_attach_loop(server->net, loop, &l);' \
-  '  GNIO_Result r = GNIO_OK;'
+    '  GNIO_Result r = gnio_server_attach_loop(server->net, loop, &l);' \
+    '  GNIO_Result r = GNIO_OK;'
 
 # Adopting a listener that does nothing, so nothing accepts on it.
 plant adopt-listener-stubbed src/server/server.c testServer \
   'Server.AnAdoptedListenerServes @ adopted-listener-serves' \
-  '      : gnio_server_adopt_listener(
+    '      : gnio_server_adopt_listener(
             server->net, on->native, on->family, &lc, &listener);' \
-  '      : GNIO_OK;'
+    '      : GNIO_OK;'
 
 # One server thread whatever the count asked for.
 plant run-threads-one src/server/server.c testLoopback \
   'Loopback.ManyClientsOverSeveralThreads @ clients-spread-over-loops' \
-  '  GNIO_Result r = gnio_server_run_threads(server->net, count);' \
-  '  GNIO_Result r = gnio_server_run_threads(server->net, 1);'
+    '  GNIO_Result r = gnio_server_run_threads(server->net, count);' \
+    '  GNIO_Result r = gnio_server_run_threads(server->net, 1);'
 
 # A pressed budget not consulted at a new head, so it is served.
 plant pressure-not-read-at-head src/session/session.c testServer \
   'Budget.PressureAtTheDefaultShareIsExactToTheByte @ pressure-at-share-refused' \
-  '  if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {' \
-  '  if (0) {'
+    '  if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {' \
+    '  if (0) {'
 
 # The same, under load: sixteen clients whose responses come from worker
 # threads wait for an event that never comes.
 plant wake-ignored-under-load src/driver/driver.c testLoopback \
   'LoopbackWorkers.HandlersAnsweringFromOtherThreadsUnderLoad @ worker-responses-under-load' \
-  '  GHSRV_Driver * d = (GHSRV_Driver *)user;
+    '  GHSRV_Driver * d = (GHSRV_Driver *)user;
   if (d->ended || d->session == NULL) {
     return;
   }
   enter(d);
   flush(d);' \
-  '  GHSRV_Driver * d = (GHSRV_Driver *)user;
+    '  GHSRV_Driver * d = (GHSRV_Driver *)user;
   if (d != NULL) {
     return;
   }
@@ -1298,33 +1298,33 @@ plant wake-ignored-under-load src/driver/driver.c testLoopback \
 # on the request's memory and reports it as the one thing held.)
 plant destroy-counts-request-twice src/server/server.c testServer \
   'Server.DestroyIsRefusedWhileTheApplicationHoldsARequest' \
-  '  if (requests > 0 && net_held == 1) {' \
-  '  if (requests > 0 && net_held == 1 && 0) {'
+    '  if (requests > 0 && net_held == 1) {' \
+    '  if (requests > 0 && net_held == 1 && 0) {'
 # ...and the refusal blind to open connections.
 plant destroy-ignores-connections src/server/server.c testServer \
   'Server.DestroyIsRefusedWhileConnectionsRun' \
-  '  return gcu_atomic_size_load(&server->connections) +' \
-  '  return 0 +'
+    '  return gcu_atomic_size_load(&server->connections) +' \
+    '  return 0 +'
 
 # A listener made once the server is stopping.
 plant listen-after-stop src/server/server.c testServer \
   'Server.ListenAfterStopIsRefused' \
-  '  if (server->stopping || server->destroying) {
+    '  if (server->stopping || server->destroying) {
     (void)GCU_MUTEX_UNLOCK(server->lock);' \
-  '  if (server->destroying) {
+    '  if (server->destroying) {
     (void)GCU_MUTEX_UNLOCK(server->lock);' \
-  '    ghsrv_listener_free(record);
+    '    ghsrv_listener_free(record);
     return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);' \
-  '    ghsrv_listener_free(record);
+    '    ghsrv_listener_free(record);
     return from_net(r);'
 
 # This library's limits and timeouts not checked when the server is made.
 plant config-unchecked src/server/server.c testServer \
   'Server.ConfigIsValidatedByBothLayers' \
-  '  if (config == NULL || out_server == NULL || config->handler == NULL ||
+    '  if (config == NULL || out_server == NULL || config->handler == NULL ||
       ghsrv_limits_validate(&config->limits) != GHSRV_OK ||
       ghsrv_timeouts_validate(&config->timeouts) != GHSRV_OK) {' \
-  '  if (config == NULL || out_server == NULL || config->handler == NULL) {'
+    '  if (config == NULL || out_server == NULL || config->handler == NULL) {'
 
 # ---- Stopping ----------------------------------------------------------------------
 
@@ -1332,71 +1332,71 @@ plant config-unchecked src/server/server.c testServer \
 # answers holds its connection until net's backstop.
 plant stop-waits-on-handler src/driver/driver.c testServer_stop \
   'ServerStop.FinishesAtTheDrainDeadlineWithAHandlerThatNeverResponds' \
-  '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {' \
-  '  (void)deadline;
+    '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {' \
+    '  (void)deadline;
   if (ghsrv_session_shutdown(d->session, UINT64_MAX / 2) != GHSRV_OK) {'
 
 # The drain deadline never reaching the sessions: they cancel at the stop.
 plant drain-deadline-ignored src/driver/driver.c testServer_stop \
   'ServerStop.EngineDrainDeadlineCancelsBeforeNetsBackstop @ answered-within-drain' \
-  '  uint64_t deadline = d->config.hooks.drain_deadline != NULL' \
-  '  uint64_t deadline = 0 != 0' 
+    '  uint64_t deadline = d->config.hooks.drain_deadline != NULL' \
+    '  uint64_t deadline = 0 != 0' 
 
 # net's backstop set to a fixed hour, so a connection nothing else will end
 # outlives the drain and the linger.
 plant backstop-fixed-hour src/server/server.c testServer_stop \
   'ServerStop.NetsBackstopIsTheDrainPlusTheLinger @ backstop-not-past-drain-plus-linger' \
-  '  return from_net(gnio_server_stop(server->net, net_ms));' \
-  '  (void)net_ms;
+    '  return from_net(gnio_server_stop(server->net, net_ms));' \
+    '  (void)net_ms;
   return from_net(gnio_server_stop(server->net, 3600000));'
 
 # net's backstop set to the drain alone, so a lingering close is cut off at
 # the drain deadline.
 plant backstop-drain-alone src/server/server.c testServer_stop \
   'ServerStop.NetsBackstopIsTheDrainPlusTheLinger @ backstop-not-before-drain-plus-linger' \
-  '  return from_net(gnio_server_stop(server->net, net_ms));' \
-  '  (void)net_ms;
+    '  return from_net(gnio_server_stop(server->net, net_ms));' \
+    '  (void)net_ms;
   return from_net(gnio_server_stop(server->net, drain_ms < room ? drain_ms : room));'
 
 # The engine given a drain deadline a second later than the stop's.
 plant drain-deadline-late src/driver/driver.c testServer_stop \
   'ServerStop.EngineDrainDeadlineCancelsBeforeNetsBackstop @ drain-deadline-is-the-engines' \
-  '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {' \
-  '  if (ghsrv_session_shutdown(d->session, deadline + 1000) != GHSRV_OK) {'
+    '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {' \
+    '  if (ghsrv_session_shutdown(d->session, deadline + 1000) != GHSRV_OK) {'
 
 # A draining engine starting a new request: the stop reaches the session,
 # but a head that completes during the drain is served.
 plant drain-serves-new-head src/engine/h1.c testServer_stop \
   'ServerStop.HeadDuringDrainGets503AndClose @ drain-head-not-served' \
-  '  if (h->draining) {
+    '  if (h->draining) {
     refuse(h, GHSRV_REFUSE_DRAINING);' \
-  '  if (0) {
+    '  if (0) {
     refuse(h, GHSRV_REFUSE_DRAINING);'
 
 # The stop never reaching the sessions: an idle connection is not closed at
 # the stop, and nothing is drained.
 plant stop-not-reaching-sessions src/driver/driver.c testServer_stop \
   'ServerStop.IdleConnectionIsClosedAtOnce @ idle-closed-at-stop' \
-  '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {
+    '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {
     internal_error(d);
   }' \
-  '  (void)deadline;'
+    '  (void)deadline;'
 
 # A second stop moving the drain deadline.
 plant second-stop-extends src/server/server.c testServer_stop \
   'ServerStop.SecondStopKeepsTheEarlierDeadline' \
-  '  if (first) {' \
-  '  if (1) {'
+    '  if (first) {' \
+    '  if (1) {'
 
 # The allocation-failure path that leaks: a driver whose session could not
 # be made never freed when its connection ends.
 plant driver-oom-leaks-the-driver src/driver/driver.c testDriver \
   'H1Socket.EveryAllocationRefusedInTurnLeaksNothing' \
-  '  GHSRV_Session * s = d->session;
+    '  GHSRV_Session * s = d->session;
   d->session = NULL;
   ghsrv_session_destroy(s);
   driver_free(d);' \
-  '  GHSRV_Session * s = d->session;
+    '  GHSRV_Session * s = d->session;
   d->session = NULL;
   if (s == NULL) {
     return;
@@ -1408,26 +1408,26 @@ plant driver-oom-leaks-the-driver src/driver/driver.c testDriver \
 # a server that met it is never destroyed.
 plant accept-oom-counts-a-connection src/server/server.c testBudget_pressure \
   'Budget.EveryAllocationOfAConnectionRefusedInTurn' \
-  '  if (r != GHSRV_OK) {
+    '  if (r != GHSRV_OK) {
     (void)gcu_atomic_size_fetch_sub(&s->connections, 1);' \
-  '  if (r != GHSRV_OK) {'
+    '  if (r != GHSRV_OK) {'
 
 # A handler's own call, made inside a call from outside every driver call,
 # flushing from inside the session: the connection ends there and the session
 # is freed under the handler's caller.
 plant session-wakes-inside-its-own-frames src/session/session.c testDriver \
   'H1Socket.SyncEndInsideAHandlerWaitsForTheOutermostCall @ sync-end-under-handler' \
-  '  enter(s);
+    '  enter(s);
   GHSRV_Result result = perform(s, c);' \
-  '  GHSRV_Result result = perform(s, c);
+    '  GHSRV_Result result = perform(s, c);
   enter(s);'
 
 # The drain deadline saturated to UINT64_MAX, which the engine refuses as
 # no deadline: a stop with an endless drain drains nothing.
 plant drain-deadline-unclamped src/server/server.c testServer_stop \
   'ServerStop.AnEndlessDrainStillDrains @ endless-drain-idle-closed' \
-  '    server->drain_deadline = now + (drain_ms < room ? drain_ms : room);' \
-  '    server->drain_deadline =
+    '    server->drain_deadline = now + (drain_ms < room ? drain_ms : room);' \
+    '    server->drain_deadline =
         drain_ms > UINT64_MAX - now ? UINT64_MAX : now + drain_ms;'
 
 # A driver made without checking its timeouts: a zero write window and stall
@@ -1435,62 +1435,62 @@ plant drain-deadline-unclamped src/server/server.c testServer_stop \
 # the closing connection's tail unbounded.
 plant driver-timeouts-unchecked src/driver/driver.c testDriver \
   'H1Socket.NoDriverIsMadeWithAWriteRuleTheConnectionRefuses @ write-rule-zero-refused' \
-  '  if (ghsrv_limits_validate(&limits) != GHSRV_OK ||
+    '  if (ghsrv_limits_validate(&limits) != GHSRV_OK ||
       ghsrv_timeouts_validate(&timeouts) != GHSRV_OK) {' \
-  '  if (ghsrv_limits_validate(&limits) != GHSRV_OK) {'
+    '  if (ghsrv_limits_validate(&limits) != GHSRV_OK) {'
 
 # The timers of RFC 9112 section 9.5 as a peer on a socket meets them: each
 # deadline the engine arms for one, removed, so that the connection is
 # woken for it late or never.
 plant head-deadline-not-armed src/engine/h1.c testDriver \
   'H1Socket.HeadTimeoutClosesAtTenSeconds @ head-408-at-ten-seconds' \
-  '    d = min_u64(d, add_sat(h->head_start, t->h1_head_ms));' \
-  '    (void)0;'
+    '    d = min_u64(d, add_sat(h->head_start, t->h1_head_ms));' \
+    '    (void)0;'
 
 plant body-window-not-armed src/engine/h1.c testDriver \
   'H1Socket.SlowBodyClosedByTheRateFloor @ slow-body-408-at-floor' \
-  '    d = min_u64(d, add_sat(h->body_win_start, t->body_rate_window_ms));' \
-  '    (void)0;'
+    '    d = min_u64(d, add_sat(h->body_win_start, t->body_rate_window_ms));' \
+    '    (void)0;'
 
 plant write-window-not-armed src/engine/h1.c testDriver \
   'H1Socket.SlowReaderClosedByTheWriteRule @ slow-reader-ended-at-floor' \
-  '      d = min_u64(d, add_sat(h->write_win_start, t->write_rate_window_ms));' \
-  '      (void)0;'
+    '      d = min_u64(d, add_sat(h->write_win_start, t->write_rate_window_ms));' \
+    '      (void)0;'
 
 # The engine reading bytes without first running the timers that have
 # passed, so a deadline that passed while nothing called the connection is
 # not acted on when an application call enters.
 plant timers-not-run-at-entry src/engine/h1.c testDriver \
   'H1Socket.ATimerPassedWhenAnApplicationCallEntersActsInThatCall @ passed-timer-acts-in-the-call' \
-  '  // outcome reports nothing (a staged close) lets them be read after it.
+    '  // outcome reports nothing (a staged close) lets them be read after it.
   if (run_timers(h, now_ms) && pop_event(h, ev)) {' \
-  '  // outcome reports nothing (a staged close) lets them be read after it.
+    '  // outcome reports nothing (a staged close) lets them be read after it.
   if (0 && run_timers(h, now_ms) && pop_event(h, ev)) {'
 
 # The library's own errors not counted.
 plant internal-errors-not-counted src/driver/driver.c testDriver \
   'H1Socket.AnInternalErrorIsCounted @ internal-error-counted' \
-  '    (void)gcu_atomic_size_fetch_add(d->config.hooks.internal_errors, 1);' \
-  '    (void)0;'
+    '    (void)gcu_atomic_size_fetch_add(d->config.hooks.internal_errors, 1);' \
+    '    (void)0;'
 
 # A call queued to the connection's loop just before the library let go,
 # cancelled when that loop is destroyed: its completion, due on the same
 # loop, which takes no more posts, is dropped instead of run there.
 plant completion-lost-at-loop-destroy src/request/request.c testDriver \
   'H1Socket.ACallQueuedAsTheLoopIsDestroyedIsStillReported @ queued-call-reported-at-loop-destroy' \
-  '  if (refused == GCU_LOOP_ERR_STATE && loop == call->request->loop &&' \
-  '  if (refused == GCU_LOOP_ERR_STATE && 0 && loop == call->request->loop &&'
+    '  if (refused == GCU_LOOP_ERR_STATE && loop == call->request->loop &&' \
+    '  if (refused == GCU_LOOP_ERR_STATE && 0 && loop == call->request->loop &&'
 
 # A connection whose session cannot be made for want of memory left open
 # and silent, with neither a response nor a close.
 plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
   'Budget.EveryAllocationOfAConnectionRefusedInTurn @ sweep-arm-silent' \
-  '    (void)gone(d, gnio_conn_close(conn,
+    '    (void)gone(d, gnio_conn_close(conn,
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
     return;
   }
   flush(d);' \
-  '    (void)conn;
+    '    (void)conn;
     return;
   }
   flush(d);'
@@ -1502,10 +1502,10 @@ plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
 # with no close.
 plant 503-without-close src/engine/h1.c testBudget_pressure \
   'Budget.PressedServerAnswers503WithConnectionClose' \
-  '  engine->now_ms = now_ms;
+    '  engine->now_ms = now_ms;
   refuse(h, GHSRV_REFUSE_OVER_BUDGET);
   return GHSRV_OK;' \
-  '  engine->now_ms = now_ms;
+    '  engine->now_ms = now_ms;
   cancel_exchange(h);
   size_t before = h->out_len;
   h->own_write = 1;
@@ -1522,8 +1522,8 @@ plant 503-without-close src/engine/h1.c testBudget_pressure \
 # library's part is passing the limits through.
 plant net-limits-dropped src/server/server.c testBudget_pressure \
   'Budget.PressedServerRefusesAccepts @ net-limits-passed-through' \
-  '  nc.limits = config->net_limits;' \
-  '  gnio_limits_default(&nc.limits);'
+    '  nc.limits = config->net_limits;' \
+    '  gnio_limits_default(&nc.limits);'
 
 # ---- The echo example -----------------------------------------------------------
 
@@ -1531,9 +1531,9 @@ plant net-limits-dropped src/server/server.c testBudget_pressure \
 # Expect: 100-continue is never asked for its content.
 plant echo-answers-before-reading examples/echo.h testEcho \
   'EchoLoopback.ExpectContinueIsAskedForTheContent' \
-  '  x->head = h;
+    '  x->head = h;
   if (ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK) {' \
-  '  x->head = h;
+    '  x->head = h;
   x->responded = 1;
   if (ghsrv_request_respond(request, &h, 0, NULL) != GHSRV_OK ||
       ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK) {'
@@ -1542,9 +1542,9 @@ plant echo-answers-before-reading examples/echo.h testEcho \
 # empty, so its response is chunked and carries a body.
 plant echo-get-without-content-read examples/echo.h testEcho \
   'EchoLoopback.HeadAndGetWithoutContentAreEmpty @ get-without-content-is-empty' \
-  '  if (is_head || !has_content) {
+    '  if (is_head || !has_content) {
     h.declares_length = 1;' \
-  '  if (is_head || (0 && !has_content)) {
+    '  if (is_head || (0 && !has_content)) {
     h.declares_length = 1;'
 
 # The echo reading its next piece before the last is taken into the
@@ -1552,10 +1552,10 @@ plant echo-get-without-content-read examples/echo.h testEcho \
 # the body until the budget refuses one.
 plant echo-reads-ahead-of-its-writes examples/echo.h testEcho \
   'EchoBounded.ALargeBodyIsEchoedWithinASmallerBudget @ echo-within-budget' \
-  '  if (ghsrv_request_write(request, data, len, end, &done) != GHSRV_OK) {
+    '  if (ghsrv_request_write(request, data, len, end, &done) != GHSRV_OK) {
     echo_done(x);
   }' \
-  '  if (ghsrv_request_write(request, data, len, end, end ? &done : NULL) !=
+    '  if (ghsrv_request_write(request, data, len, end, end ? &done : NULL) !=
           GHSRV_OK ||
       (!end && ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK)) {
     echo_done(x);
@@ -1566,122 +1566,122 @@ plant echo-reads-ahead-of-its-writes examples/echo.h testEcho \
 # `h2` advertised by a listener of HTTP/1.1 alone.
 plant alpn-h2-offered src/server/listener.c testTls \
   'TlsAlpn.AnH1ListenerDoesNotOfferH2 @ h2-not-offered-by-h1' \
-  '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
+    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
     b->alpn[n++] = "h2";' \
-  '  {
+    '  {
     b->alpn[n++] = "h2";'
 
 # `http/1.0` left off the list, so a client offering it alone is
 # refused.
 plant alpn-http10-dropped src/server/listener.c testTls \
   'TlsAlpn.NoProtocolAndHttp10AreServedInHttp1 @ http10-advertised' \
-  '    b->alpn[n++] = "http/1.0";
+    '    b->alpn[n++] = "http/1.0";
 ' \
-  ''
+    ''
 
 # A caller's ALPN list silently replaced instead of refused.
 plant alpn-by-hand src/server/listener.c testListener \
   'ListenerConfig.TheAlpnListIsTheServers @ alpn-in-settings-refused' \
-  '    *why = "the ALPN list is the server'"'"'s to build";
+    '    *why = "the ALPN list is the server'"'"'s to build";
     return GHSRV_ERR_INVALID;
 ' \
-  ''
+    ''
 
 # A caller's `net.tls` accepted.
 plant tls-field-passed src/server/listener.c testListener \
   'ListenerConfig.NetsFieldsTheServerSetsMustBeUnset @ net-tls-refused' \
-  '  if (c->net.tls != NULL) {' \
-  '  if (0) {'
+    '  if (c->net.tls != NULL) {' \
+    '  if (0) {'
 
 # A listener of no protocol accepted.
 plant empty-set-accepted src/server/listener.c testListener \
   'ListenerConfig.TheProtocolsAreKnownAndSome @ empty-set-refused' \
-  '  if (c->protocols == 0 || (c->protocols & ~known) != 0) {' \
-  '  if ((c->protocols & ~known) != 0) {'
+    '  if (c->protocols == 0 || (c->protocols & ~known) != 0) {' \
+    '  if ((c->protocols & ~known) != 0) {'
 
 # The public entry takes HTTP/2, which nothing serves.
 plant h2-accepted-early src/server/listener.c testListener \
   'ListenerConfig.Http2IsUnsupportedUntilItIsBuilt @ h2-refused-publicly' \
-  '  if (!unbuilt && (config->protocols & GHSRV_PROTOCOL_HTTP2) != 0) {' \
-  '  if (!unbuilt && 0) {'
+    '  if (!unbuilt && (config->protocols & GHSRV_PROTOCOL_HTTP2) != 0) {' \
+    '  if (!unbuilt && 0) {'
 
 # RFC 9113 section 9.2.2's suite not asked for.
 plant h2-suite-unchecked src/server/listener.c testListener \
   'ListenerConfig.Http2OverTls12NeedsItsSuiteAndGroup @ h2-suite-required' \
-  '    if (!has_h2_suite(c)) {' \
-  '    if (!has_h2_suite(c) && 0) {'
+    '    if (!has_h2_suite(c)) {' \
+    '    if (!has_h2_suite(c) && 0) {'
 
 # RFC 9113 section 9.2.2's group not asked for.
 plant h2-group-unchecked src/server/listener.c testListener \
   'ListenerConfig.Http2OverTls12NeedsItsSuiteAndGroup @ h2-group-required' \
-  '    if (!has_h2_group(c)) {' \
-  '    if (!has_h2_group(c) && 0) {'
+    '    if (!has_h2_group(c)) {' \
+    '    if (!has_h2_group(c) && 0) {'
 
 # A listener that can serve nothing accepted.
 plant h2-rsa-unchecked src/server/listener.c testListener \
   'ListenerConfig.AnH2ListenerThatCouldServeNothingIsRefused @ h2-rsa-required' \
-  '(c->versions & GTLS_VERSION_TLS13) == 0 && h2_needs_narrowing(c)) {' \
-  '(c->versions & GTLS_VERSION_TLS13) == 0 && 0 && h2_needs_narrowing(c)) {'
+    '(c->versions & GTLS_VERSION_TLS13) == 0 && h2_needs_narrowing(c)) {' \
+    '(c->versions & GTLS_VERSION_TLS13) == 0 && 0 && h2_needs_narrowing(c)) {'
 
 # `h2` selected on TLS 1.2 by a server with no RSA key.
 plant h2-narrowing-dropped src/server/listener.c testTls \
   'TlsAlpn.WithoutAnRsaKeyH2IsSelectedUnderTls13Only @ no-rsa-no-h2-on-tls12' \
-  'b->config.alpn_tls13_only_count = 1;' \
-  'b->config.alpn_tls13_only_count = 0;'
+    'b->config.alpn_tls13_only_count = 1;' \
+    'b->config.alpn_tls13_only_count = 0;'
 
 # Early data accepted with nothing built to take it.
 plant early-data-accepted src/server/listener.c testListener \
   'ListenerConfig.EarlyDataAndPostHandshakeAuthAreNotBuilt @ early-data-refused' \
-  '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
-  '  if (c->anti_replay != NULL) {'
+    '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
+    '  if (c->anti_replay != NULL) {'
 
 # Post-handshake authentication accepted with nothing built to ask for
 # it.
 plant pha-accepted src/server/listener.c testListener \
   'ListenerConfig.EarlyDataAndPostHandshakeAuthAreNotBuilt @ pha-refused' \
-  '  if (c->post_handshake_auth != 0) {' \
-  '  if (0) {'
+    '  if (c->post_handshake_auth != 0) {' \
+    '  if (0) {'
 
 # A reload that skips the listener's own checks.
 plant reload-unchecked src/server/listener.c testTls \
   'TlsReload.ARefusedReloadChangesNothing @ reload-checked' \
-  '  if (result != GHSRV_OK) {
+    '  if (result != GHSRV_OK) {
     return result;
   }
   GHSRV_TlsBlock * b' \
-  '  (void)result;
+    '  (void)result;
   GHSRV_TlsBlock * b'
 
 # A client with no ALPN served HTTP/1.1 by an HTTP/2-only listener.
 plant h2only-serves-h1 src/server/dispatch.c testTls \
   'TlsAlpn.AnH2OnlyListenerNeverServesHttp1 @ h2only-serves-nothing-in-h1' \
-  'return h1 ? GHSRV_DISPATCH_H1 : GHSRV_DISPATCH_CLOSE;' \
-  'return h1 ? GHSRV_DISPATCH_H1 : GHSRV_DISPATCH_H1;'
+    'return h1 ? GHSRV_DISPATCH_H1 : GHSRV_DISPATCH_CLOSE;' \
+    'return h1 ? GHSRV_DISPATCH_H1 : GHSRV_DISPATCH_H1;'
 
 # The HTTP/2 preface answered with a response the client cannot read.
 plant preface-505 src/engine/h1.c testTls \
   'TlsAlpn.TheH2PrefaceOnAnH1SessionIsClosedWithNoResponse @ preface-unanswered-over-tls' \
-  '    if (h->prefix_len >= sizeof kH2Preface - 1 &&' \
-  '    if (0 && h->prefix_len >= sizeof kH2Preface - 1 &&'
+    '    if (h->prefix_len >= sizeof kH2Preface - 1 &&' \
+    '    if (0 && h->prefix_len >= sizeof kH2Preface - 1 &&'
 
 # The preface closed quietly in the clear alone.
 plant preface-answered-tls src/engine/h1.c testTls \
   'TlsAlpn.TheH2PrefaceOnAnH1SessionIsClosedWithNoResponse @ preface-unanswered-over-tls' \
-  '    if (h->prefix_len >= sizeof kH2Preface - 1 &&' \
-  '    if (!h->e->secure && h->prefix_len >= sizeof kH2Preface - 1 &&'
+    '    if (h->prefix_len >= sizeof kH2Preface - 1 &&' \
+    '    if (!h->e->secure && h->prefix_len >= sizeof kH2Preface - 1 &&'
 
 # A connection handed to another protocol's hook.
 plant hook-misrouted src/server/dispatch.c testTls \
   'TlsHook.AHookHasTheConnectionItsProtocolSelects @ hook-own-handler' \
-  '        *out_hook = i;' \
-  '        *out_hook = 0;'
+    '        *out_hook = i;' \
+    '        *out_hook = 0;'
 
 # A hook's timer with no handler swallowed.
 plant hook-timeout-ignored src/driver/driver.c testTls \
   'TlsHook.ANullOnTimeoutEndsTheConnectionAsNetWould @ hook-timeout-ends' \
-  '  if (d->is_hook && d->hook.on_timeout != NULL) {
+    '  if (d->is_hook && d->hook.on_timeout != NULL) {
     d->hook.on_timeout(conn, d->hook_ctx, which);' \
-  '  if (d->is_hook) {
+    '  if (d->is_hook) {
     if (d->hook.on_timeout != NULL) {
       d->hook.on_timeout(conn, d->hook_ctx, which);
     }'
@@ -1689,159 +1689,159 @@ plant hook-timeout-ignored src/driver/driver.c testTls \
 # Every TLS connection ended without `close_notify`.
 plant idle-no-close-notify src/driver/driver.c testTls \
   'TlsClose.AnIdleTimeoutSendsCloseNotify @ idle-close-notify' \
-  '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
+    '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
                       d->limits.linger_max_discard_bytes));' \
-  '    (void)gone(d, d->tls != NULL ? gnio_conn_close(c, GNIO_END_LOCAL)
+    '    (void)gone(d, d->tls != NULL ? gnio_conn_close(c, GNIO_END_LOCAL)
         : gnio_conn_close_staged(c, d->timeouts.linger_ms,
               d->limits.linger_max_discard_bytes));'
 
 # A response cut off ended as if it were whole.
 plant abort-sends-close-notify src/driver/driver.c testTls \
   'TlsClose.ACutOffResponseEndsWithoutCloseNotify @ abort-no-close-notify' \
-  '      if (d->tls != NULL && ghsrv_session_response_cut(s)) {' \
-  '      if (d->tls != NULL && ghsrv_session_response_cut(s) && 0) {'
+    '      if (d->tls != NULL && ghsrv_session_response_cut(s)) {' \
+    '      if (d->tls != NULL && ghsrv_session_response_cut(s) && 0) {'
 
 # A cut-off response's connection reset, losing what had not yet been sent.
 plant cut-resets-unsent src/driver/driver.c testTls \
   'TlsClose.ACutOffCloseDelimitedResponseSendsAllThatWasWritten @ cut-sends-all' \
-  '  GNIO_Result r = gnio_conn_close_truncated(c, GNIO_NEVER,
+    '  GNIO_Result r = gnio_conn_close_truncated(c, GNIO_NEVER,
       d->timeouts.linger_ms, d->limits.linger_max_discard_bytes);' \
-  '  GNIO_Result r = gnio_conn_close(c, GNIO_END_LOCAL);'
+    '  GNIO_Result r = gnio_conn_close(c, GNIO_END_LOCAL);'
 
 # A policy sent over a non-secure transport (RFC 6797 section 7.2).
 plant hsts-cleartext src/engine/h1.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-stripped-in-the-clear' \
-  '  return h->x.https_known ? h->x.https : h->e->secure;' \
-  '  return h != NULL;'
+    '  return h->x.https_known ? h->x.https : h->e->secure;' \
+    '  return h != NULL;'
 
 # Behind a gateway, the transport's scheme decides instead of the
 # request's.
 plant hsts-gateway-transport src/engine/h1.c testProxy \
   'Proxy.HstsBehindAGatewayFollowsTheEffectiveScheme @ hsts-behind-gateway' \
-  '  return h->x.https_known ? h->x.https : h->e->secure;' \
-  '  return h->e->secure;'
+    '  return h->x.https_known ? h->x.https : h->e->secure;' \
+    '  return h->e->secure;'
 
 # The listener's policy never added.
 plant hsts-missing src/engine/policy.c testTls \
   'TlsHsts.ItIsOnEveryHttpsResponseOnce @ hsts-sent' \
-  '  if (!sent && ghsrv_policy_hsts(engine, https, status, &own)) {' \
-  '  if (!sent && 0 && ghsrv_policy_hsts(engine, https, status, &own)) {'
+    '  if (!sent && ghsrv_policy_hsts(engine, https, status, &own)) {' \
+    '  if (!sent && 0 && ghsrv_policy_hsts(engine, https, status, &own)) {'
 
 # A response the engine writes itself has no policy.
 plant hsts-missing-on-refusal src/engine/h1.c testTls \
   'TlsHsts.ItIsOnEveryHttpsResponseOnce @ hsts-on-refusal' \
-  '      put_sts(h, status) &&
+    '      put_sts(h, status) &&
 ' \
-  ''
+    ''
 
 # An application's second field sent.
 plant hsts-twice src/engine/policy.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-second-dropped' \
-  '      if (!sts || sent) {' \
-  '      if (!sts) {'
+    '      if (!sts || sent) {' \
+    '      if (!sts) {'
 
 # The listener's policy added beside the application's.
 plant hsts-added-twice src/engine/policy.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-not-added-twice' \
-  '  if (!sent && ghsrv_policy_hsts(engine, https, status, &own)) {' \
-  '  if (ghsrv_policy_hsts(engine, https, status, &own)) {'
+    '  if (!sent && ghsrv_policy_hsts(engine, https, status, &own)) {' \
+    '  if (ghsrv_policy_hsts(engine, https, status, &own)) {'
 
 # A policy on an interim response.
 plant hsts-on-1xx src/engine/policy.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ no-hsts-on-1xx' \
-  '  return status >= 200 && status != 421 && https;' \
-  '  return status != 421 && https;'
+    '  return status >= 200 && status != 421 && https;' \
+    '  return status != 421 && https;'
 
 # A policy for an origin the connection does not answer for.
 plant hsts-on-421 src/engine/policy.c testTls \
   'Tls421.ARequestForAnotherOriginIsRefusedAndTheConnectionClosed @ no-hsts-on-421' \
-  '  return status >= 200 && status != 421 && https;' \
-  '  return status >= 200 && https;'
+    '  return status >= 200 && status != 421 && https;' \
+    '  return status >= 200 && https;'
 
 # The policy allowed in a trailer section.
 plant hsts-in-trailers src/message/message.c testH1_engine \
   'H1Secure.StrictTransportSecurityIsNoTrailer @ hsts-not-in-trailers' \
-  '      "strict-transport-security"};' \
-  '      "x-never-sent"};'
+    '      "strict-transport-security"};' \
+    '      "x-never-sent"};'
 
 # A request over TLS called `http`.
 plant scheme-from-config src/engine/h1.c testH1_engine \
   'H1Secure.TheSchemeIsTheTransports @ secure-scheme' \
-  '  h->x.head.scheme = h->e->secure ? "https" : "http";
+    '  h->x.head.scheme = h->e->secure ? "https" : "http";
   h->x.head.scheme_len = h->e->secure ? 5 : 4;' \
-  '  h->x.head.scheme = "http";
+    '  h->x.head.scheme = "http";
   h->x.head.scheme_len = 4;'
 
 # An invalid authority in the target served.
 plant host-syntax-accepted src/engine/h1.c testH1_engine \
   'H1Secure.AnInvalidAuthorityInTheTargetIsRefused @ target-authority-parsed' \
-  '  if (ghttp_authority_parse(t + a, b - a, &parsed) != GHTTP_OK) {' \
-  '  if (ghttp_authority_parse(t + a, b - a, &parsed) != GHTTP_OK && 0) {'
+    '  if (ghttp_authority_parse(t + a, b - a, &parsed) != GHTTP_OK) {' \
+    '  if (ghttp_authority_parse(t + a, b - a, &parsed) != GHTTP_OK && 0) {'
 
 # The certificate's names not asked.
 plant uncovered-served src/authority/authority.c testAuthority \
   'Authority.ANameOutsideTheCertificateIsNotServed @ uncovered-refused' \
-  '  return origin->cert != NULL &&
+    '  return origin->cert != NULL &&
       gcert_x509_verify_host(origin->cert, a.host, n, NULL) == GCERT_OK;' \
-  '  return 1;'
+    '  return 1;'
 
 # Any port served.
 plant port-unchecked src/authority/authority.c testAuthority \
   'Authority.ListedPortsReplaceTheLocalPort @ listed-ports-only' \
-  '  if (!port_accepted(origin, a.has_port ? a.port : HTTPS_PORT)) {' \
-  '  if (!port_accepted(origin, a.has_port ? a.port : HTTPS_PORT) && 0) {'
+    '  if (!port_accepted(origin, a.has_port ? a.port : HTTPS_PORT)) {' \
+    '  if (!port_accepted(origin, a.has_port ? a.port : HTTPS_PORT) && 0) {'
 
 # No port taken for the listener's instead of 443.
 plant port-default-local src/authority/authority.c testAuthority \
   'Authority.TheDefaultPortIsTheSchemes @ default-port-443' \
-  'a.has_port ? a.port : HTTPS_PORT' \
-  'a.has_port ? a.port : origin->local_port'
+    'a.has_port ? a.port : HTTPS_PORT' \
+    'a.has_port ? a.port : origin->local_port'
 
 # One trailing dot makes it another name.
 plant dot-defeats src/authority/authority.c testAuthority \
   'Authority.CaseAndOneTrailingDotAreTheSameName @ trailing-dot' \
-  '  if (n > 0 && a.host[n - 1] == '"'"'.'"'"') {
+    '  if (n > 0 && a.host[n - 1] == '"'"'.'"'"') {
     n--;
   }
 ' \
-  ''
+    ''
 
 # An IPv6 literal looked up with its brackets.
 plant brackets-defeat src/authority/authority.c testAuthority \
   'Authority.ANameAndAddressOfTheCertificateAreServed @ brackets-removed' \
-  'gcert_x509_verify_host(origin->cert, a.host, n, NULL)' \
-  'gcert_x509_verify_host(origin->cert,
+    'gcert_x509_verify_host(origin->cert, a.host, n, NULL)' \
+    'gcert_x509_verify_host(origin->cert,
           a.host_kind == GHTTP_HOST_IPV6 ? a.host - 1 : a.host,
           a.host_kind == GHTTP_HOST_IPV6 ? n + 2 : n, NULL)'
 
 # `https` served over a connection that has no TLS.
 plant scheme-unchecked src/authority/authority.c testAuthority \
   'Authority.TheSchemeMustBeTheTransports @ https-in-clear' \
-  '  if (!https != !origin->tls) {' \
-  '  if (!https != !origin->tls && 0) {'
+    '  if (!https != !origin->tls) {' \
+    '  if (!https != !origin->tls && 0) {'
 
 # A CONNECT's authority replaced as an origin's.
 plant connect-checked src/driver/driver.c testProxy \
   'Proxy.AConnectTakesTheClientAlone @ connect-not-checked' \
-  '  if (v->scheme_len == 0) {
+    '  if (v->scheme_len == 0) {
     return;
   }
 ' \
-  ''
+    ''
 
 # The origin check's answer ignored.
 plant misdirected-served src/driver/driver.c testTls \
   'Tls421.ARequestForAnotherOriginIsRefusedAndTheConnectionClosed @ misdirected-421' \
-  '    v->refuse = GHSRV_REFUSE_MISDIRECTED;
+    '    v->refuse = GHSRV_REFUSE_MISDIRECTED;
 ' \
-  ''
+    ''
 
 # The origin checked against a certificate that is not the connection's.
 plant stale-identity src/driver/driver.c testTls \
   'TlsReload.NewConnectionsUseTheNewSettingsAndOldOnesKeepTheirs @ origin-of-own-certificate' \
-  '  d->has_cert = 1;
+    '  d->has_cert = 1;
   return 1;' \
-  '  static unsigned char kept[4096];
+    '  static unsigned char kept[4096];
   static size_t kept_len;
   if (kept_len == 0 && len <= sizeof kept) {
     memcpy(kept, der, len);
@@ -1856,74 +1856,74 @@ plant stale-identity src/driver/driver.c testTls \
 # The fields believed from any peer.
 plant forwarded-untrusted src/driver/driver.c testProxy \
   'Proxy.AnUnlistedPeerIsBelievedAboutNothing @ unlisted-not-believed' \
-  '    d->from_proxy = l != NULL &&
+    '    d->from_proxy = l != NULL &&
         gnio_prefix_match(
             l->trust.proxies, l->trust.proxy_count, &d->info.socket_peer);' \
-  '    d->from_proxy = l != NULL;'
+    '    d->from_proxy = l != NULL;'
 
 # The gateway's exemption given to unlisted peers.
 plant gateway-unconditional src/driver/driver.c testProxy \
   'Proxy.AnUnlistedPeerIsBelievedAboutNothing @ gateway-only-for-listed' \
-  '  origin.gateway = d->from_proxy && l->trust.gateway;' \
-  '  origin.gateway = l != NULL && l->trust.gateway;'
+    '  origin.gateway = d->from_proxy && l->trust.gateway;' \
+    '  origin.gateway = l != NULL && l->trust.gateway;'
 
 # A forwarded host put over an absolute-form target's authority.
 plant forwarded-host-over-target src/driver/driver.c testProxy \
   'Proxy.AListedProxyIsBelievedAboutTheClientAndHost @ absolute-form-over-forwarded-host' \
-  '  if (!absolute) {
+    '  if (!absolute) {
     if (d->forwarded.host' \
-  '  if (!absolute || 1) {
+    '  if (!absolute || 1) {
     if (d->forwarded.host'
 
 # A proxy's connections capped as one client's.
 plant caps-not-passed src/server/server.c testProxy \
   'Proxy.AProxysConnectionsAreCappedAsAProxys @ proxy-cap-not-client-cap' \
-  '  lc.forwarding_proxies = record->trust.proxies;
+    '  lc.forwarding_proxies = record->trust.proxies;
   lc.forwarding_proxy_count = record->trust.proxy_count;
 ' \
-  ''
+    ''
 
 # A line's elements walked from the client's end.
 plant forwarded-leftmost src/forwarded/forwarded.c testForwarded \
   'Forwarded.TheClientIsTheFirstHopThatIsNoListedProxy @ walk-from-the-right' \
-  '      size_t start = scratch->spans[2 * (k - 1)];
+    '      size_t start = scratch->spans[2 * (k - 1)];
       size_t stop = scratch->spans[2 * (k - 1) + 1];' \
-  '      size_t start = scratch->spans[2 * (count - k)];
+    '      size_t start = scratch->spans[2 * (count - k)];
       size_t stop = scratch->spans[2 * (count - k) + 1];'
 
 # The walk goes on past a hop that is no listed proxy.
 plant forwarded-past-stop src/forwarded/forwarded.c testForwarded \
   'Forwarded.LinesAreWalkedFromTheLast @ unreached-not-read' \
-  'return GHSRV_ERR_INVALID;
+    'return GHSRV_ERR_INVALID;
       }
       going = take_node(trust, &node, text, out);' \
-  'return GHSRV_ERR_INVALID;
+    'return GHSRV_ERR_INVALID;
       }
       (void)take_node(trust, &node, text, out);'
 
 # The same, caught by the fuzz harness's invariant.
 plant forwarded-past-stop-fuzz src/forwarded/forwarded.c fuzz-replay \
   'a line left of the stop was read' \
-  'return GHSRV_ERR_INVALID;
+    'return GHSRV_ERR_INVALID;
       }
       going = take_node(trust, &node, text, out);' \
-  'return GHSRV_ERR_INVALID;
+    'return GHSRV_ERR_INVALID;
       }
       (void)take_node(trust, &node, text, out);'
 
 # `X-Forwarded-For` walked past a hop that is no listed proxy.
 plant xff-leftmost src/forwarded/forwarded.c testForwarded \
   'Forwarded.XForwardedForIsWalkedFromTheRight @ xff-from-the-right' \
-  '        going = take_node(trust, &node, text, out);' \
-  '        (void)take_node(trust, &node, text, out);'
+    '        going = take_node(trust, &node, text, out);' \
+    '        (void)take_node(trust, &node, text, out);'
 
 # A malformed value falls back to the proxy's address.
 plant forwarded-malformed-ignored src/forwarded/forwarded.c testForwarded \
   'Forwarded.AReachedValueThatIsMalformedIsRefused @ forwarded-malformed' \
-  '      if (!read_node(text, &node)) {
+    '      if (!read_node(text, &node)) {
         return GHSRV_ERR_INVALID;
       }' \
-  '      if (!read_node(text, &node)) {
+    '      if (!read_node(text, &node)) {
         out->source = GHSRV_CLIENT_DIRECT;
         break;
       }'
@@ -1931,15 +1931,15 @@ plant forwarded-malformed-ignored src/forwarded/forwarded.c testForwarded \
 # The scheme of the ending element dropped.
 plant proto-of-the-first-element src/forwarded/forwarded.c testForwarded \
   'Forwarded.SchemeAndHostComeFromTheElementTheWalkEndsOn @ proto-of-the-ending-element' \
-  '  if (end.has_proto && !parse_scheme(' \
-  '  if (end.has_proto && 0 && !parse_scheme('
+    '  if (end.has_proto && !parse_scheme(' \
+    '  if (end.has_proto && 0 && !parse_scheme('
 
 # The syntax the listener did not choose honored.
 plant both-syntaxes-read src/forwarded/forwarded.c testProxy \
   'Proxy.XForwardedReadsWhatIsDeclared @ one-syntax-read' \
-  '      : walk_x(trust, fields, field_count, scratch, out);
+    '      : walk_x(trust, fields, field_count, scratch, out);
 ' \
-  '      : walk_x(trust, fields, field_count, scratch, out);
+    '      : walk_x(trust, fields, field_count, scratch, out);
   if (r == GHSRV_OK && trust->syntax == GHSRV_FORWARDED_X_FORWARDED) {
     r = walk_forwarded(trust, fields, field_count, allocator, scratch,
         scratch->text, out);
@@ -1949,12 +1949,12 @@ plant both-syntaxes-read src/forwarded/forwarded.c testProxy \
 # The first value of a list taken, which the client can write.
 plant xproto-first-value src/forwarded/forwarded.c testForwarded \
   'Forwarded.XForwardedProtoAndHostTakeTheLastValue @ x-last-value' \
-  '      size_t start = f->value_len;
+    '      size_t start = f->value_len;
       while (start > 0 && f->value[start - 1] != '"'"','"'"') {
         start--;
       }
       *out = trim(f->value + start, f->value_len - start);' \
-  '      size_t stop = 0;
+    '      size_t stop = 0;
       while (stop < f->value_len && f->value[stop] != '"'"','"'"') {
         stop++;
       }
@@ -1963,58 +1963,58 @@ plant xproto-first-value src/forwarded/forwarded.c testForwarded \
 # An undeclared field read.
 plant undeclared-field-read src/forwarded/forwarded.c testForwarded \
   'Forwarded.OnlyWhatIsDeclaredIsRead @ undeclared-not-read' \
-  '  if (trust->x_fields & GHSRV_X_FORWARDED_HOST) {' \
-  '  if (1) {'
+    '  if (trust->x_fields & GHSRV_X_FORWARDED_HOST) {' \
+    '  if (1) {'
 
 # The record points into the connection's memory.
 plant record-aliases-connection src/driver/tls_info.c testTls \
   'Tls.AClientCertificateIsReportedAfterTheConnectionIsGone @ client-leaf-copied' \
-  '    info->client_chain.der[i] = keep(&at, chain.der[i], chain.der_len[i]);' \
-  '    info->client_chain.der[i] = chain.der[i];'
+    '    info->client_chain.der[i] = keep(&at, chain.der[i], chain.der_len[i]);' \
+    '    info->client_chain.der[i] = chain.der[i];'
 
 # An endpoint forgotten and not destroyed.
 plant endpoint-leaked src/server/listener.c testTls \
   'TlsDestroy.TheServerDestroysItsEndpoints @ destroy-with-tls' \
-  '  if (gnio_tls_endpoint_destroy(record->endpoint, NULL) != GNIO_OK) {
+    '  if (gnio_tls_endpoint_destroy(record->endpoint, NULL) != GNIO_OK) {
     return 0;
   }
 ' \
-  ''
+    ''
 
 # A canceled request's read reported as the end of its content.
 plant truncated-as-complete src/session/session.c testTls \
   'TlsClose.ATruncatedUploadIsNeverReportedComplete @ truncated-not-complete' \
-  '    ghsrv_call_deliver_read(c, result, NULL, 0, 0);' \
-  '    (void)result;
+    '    ghsrv_call_deliver_read(c, result, NULL, 0, 0);' \
+    '    (void)result;
     ghsrv_call_deliver_read(c, GHSRV_OK, NULL, 0, 1);'
 
 # A cut-off response that shows its own truncation, or that never began,
 # ended as one the close delimits.
 plant framed-cut-without-close-notify src/engine/h1.c testTls \
   'TlsClose.ARequestAbandonedUnansweredClosesInOrder @ cut-unanswered-close-notify' \
-  '  if (delimited) {
+    '  if (delimited) {
     h->e->response_cut = 1;
   }' \
-  '  h->e->response_cut = 1;
+    '  h->e->response_cut = 1;
   (void)delimited;'
 
 # What a cut-off close-delimited response had written, dropped.
 plant cut-drops-written src/session/session.c testTls \
   'TlsClose.ACutOffResponseEndsWithoutCloseNotify @ cut-part-arrives' \
-  '  s->engine->keep_cut_output = config->secure;' \
-  '  s->engine->keep_cut_output = 0;'
+    '  s->engine->keep_cut_output = config->secure;' \
+    '  s->engine->keep_cut_output = 0;'
 
 # A client's "https" in its target taken for its transport's.
 plant written-https-sends-policy src/engine/policy.c testH1_engine \
   'H1Secure.ATargetsSchemeAloneNeverSendsAPolicyInTheClear @ no-hsts-on-a-written-https' \
-  '  *out_https = secure && (head->scheme == NULL || head->scheme_len == 5);' \
-  '  *out_https = head->scheme == NULL ? secure : head->scheme_len == 5;'
+    '  *out_https = secure && (head->scheme == NULL || head->scheme_len == 5);' \
+    '  *out_https = head->scheme == NULL ? secure : head->scheme_len == 5;'
 
 # A target refused part read, its scheme believed.
 plant bad-target-sends-policy src/engine/h1.c testH1_engine \
   'H1Secure.ATargetsSchemeAloneNeverSendsAPolicyInTheClear @ no-hsts-on-a-bad-target' \
-  '  return h->x.https_known ? h->x.https : h->e->secure;' \
-  '  if (h->x.https_known) {
+    '  return h->x.https_known ? h->x.https : h->e->secure;' \
+    '  if (h->x.https_known) {
     return h->x.https;
   }
   return h->x.head.scheme != NULL ? h->x.head.scheme_len == 5 : h->e->secure;'
@@ -2022,79 +2022,79 @@ plant bad-target-sends-policy src/engine/h1.c testH1_engine \
 # What a proxy said of the client's transport, not passed to the engine.
 plant proxy-transport-ignored src/driver/driver.c testProxy \
   'Proxy.HstsBehindAGatewayFollowsTheEffectiveScheme @ hsts-behind-gateway' \
-  '    v->secure = d->forwarded.https;' \
-  '    (void)v;'
+    '    v->secure = d->forwarded.https;' \
+    '    (void)v;'
 
 # A destroy going ahead while a reload releases the listener it used.
 plant destroy-during-reload src/server/server.c testTls \
   'TlsDestroy.NotWhileAReloadReleasesAClosedListener @ destroy-waits-for-a-release' \
-  '    r->users++;
+    '    r->users++;
     server->calls++;' \
-  '    r->users++;' \
-  '  (void)GCU_MUTEX_LOCK(server->lock);
+    '    r->users++;' \
+    '  (void)GCU_MUTEX_LOCK(server->lock);
   server->calls--;
   (void)GCU_MUTEX_UNLOCK(server->lock);
 }' \
-  '  (void)GCU_MUTEX_LOCK(server->lock);
+    '  (void)GCU_MUTEX_LOCK(server->lock);
   (void)GCU_MUTEX_UNLOCK(server->lock);
 }'
 
 # A destroy going ahead while a listen runs.
 plant destroy-during-listen src/server/server.c testTls \
   'TlsDestroy.NotWhileAListenRuns @ destroy-waits-for-a-listen' \
-  '  server->calls++;
+    '  server->calls++;
   (void)GCU_MUTEX_UNLOCK(server->lock);
   result = listen_made(server, on, config, out_listener);
   (void)GCU_MUTEX_LOCK(server->lock);
   server->calls--;' \
-  '  (void)GCU_MUTEX_UNLOCK(server->lock);
+    '  (void)GCU_MUTEX_UNLOCK(server->lock);
   result = listen_made(server, on, config, out_listener);
   (void)GCU_MUTEX_LOCK(server->lock);'
 
 # A closed listener never released.
 plant closed-tls-kept src/server/server.c testTls \
   'TlsDestroy.AClosedListenersTlsIsReleased @ closed-tls-released' \
-  '  lc.on_closed = on_closed;' \
-  '  (void)on_closed;'
+    '  lc.on_closed = on_closed;' \
+    '  (void)on_closed;'
 
 # A closed listener released only as far as its endpoint.
 plant closed-copies-kept src/server/listener.c testTls \
   'TlsDestroy.AClosedCleartextListenerReleasesItsCopies @ closed-cleartext-released' \
-  '  gcu_allocator_free(a, (void *)record->trust.proxies);
+    '  gcu_allocator_free(a, (void *)record->trust.proxies);
   record->trust.proxies = NULL;' \
-  '  (void)0;'
+    '  (void)0;'
 
 # A listener released under the reload that is using it.
 plant closed-released-under-reload src/server/server.c testTls \
   'TlsDestroy.ClosedDuringAReloadIsReleasedAfterIt @ closed-waits-for-a-reload' \
-  '  const int unused = record->users == 0;' \
-  '  const int unused = 1;'
+    '  const int unused = record->users == 0;' \
+    '  const int unused = 1;'
 
 # A listener that closed during a reload, left to the server's destroy.
 plant closed-during-reload-kept src/server/server.c testTls \
   'TlsDestroy.ClosedDuringAReloadIsReleasedAfterIt @ reload-releases-the-closed' \
-  '  if (last) {' \
-  '  if (last && !last) {'
+    '  if (last) {' \
+    '  if (last && !last) {'
 
 # A closed listener reloaded all the same.
 plant closed-reloaded src/server/server.c testTls \
   'TlsDestroy.AClosedListenersTlsIsReleased @ closed-reload-refused' \
-  '      : server->stopping || server->destroying || r->closed' \
-  '      : server->stopping || server->destroying'
+    '      : server->stopping || server->destroying || r->closed' \
+    '      : server->stopping || server->destroying'
 
 # The application's own `on_closed` taken and then overwritten.
 plant net-on-closed-taken src/server/listener.c testListener \
   'ListenerConfig.NetsFieldsTheServerSetsMustBeUnset @ net-on-closed-refused' \
-  '  if (c->net.on_accept != NULL || c->net.on_closed != NULL ||' \
-  '  if (c->net.on_accept != NULL ||'
+    '  if (c->net.on_accept != NULL || c->net.on_closed != NULL ||' \
+    '  if (c->net.on_accept != NULL ||'
 
 # An ended connection's callback passed over, as if nothing had ended it.
 plant loop-end-ignored src/driver/driver.c testServer \
   'Server.ADestroyedLoopEndsAConnectionItHadPaused @ loop-destroy-ends-paused' \
-  '  d->ended = 1;
+    '  d->ended = 1;
   d->conn = NULL;
   enter(d);' \
-  '  if (reason == GNIO_END_IO) {
+    '  if (reason == GNIO_END_IO) {
     return;
   }
   d->ended = 1;
@@ -2104,28 +2104,28 @@ plant loop-end-ignored src/driver/driver.c testServer \
 # An empty last line passed over for an earlier one the client wrote.
 plant xfield-empty-last-skipped src/forwarded/forwarded.c testForwarded \
   'Forwarded.AnEmptyLastXForwardedValueIsMalformed @ x-empty-last' \
-  '      return out->n > 0 ? 1 : -1;' \
-  '      if (out->n > 0) {
+    '      return out->n > 0 ? 1 : -1;' \
+    '      if (out->n > 0) {
         return 1;
       }'
 
 # An X-Forwarded-For ending in nothing walked from an earlier member.
 plant xff-empty-last-skipped src/forwarded/forwarded.c testForwarded \
   'Forwarded.AnEmptyLastXForwardedForValueIsMalformed @ xff-empty-last' \
-  '        if (member.n == 0) {
+    '        if (member.n == 0) {
           return GHSRV_ERR_INVALID;
         }' \
-  '        if (member.n == 0) {
+    '        if (member.n == 0) {
           continue;
         }'
 
 # An empty member passed over once a listed proxy has been passed.
 plant xff-empty-reached-skipped src/forwarded/forwarded.c testForwarded \
   'Forwarded.AnEmptyXForwardedForMemberTheWalkReachesIsMalformed @ xff-empty-reached' \
-  '        if (member.n == 0) {
+    '        if (member.n == 0) {
           return GHSRV_ERR_INVALID;
         }' \
-  '        if (member.n == 0) {
+    '        if (member.n == 0) {
           if (out->source != GHSRV_CLIENT_DIRECT) {
             continue;
           }
@@ -2135,10 +2135,10 @@ plant xff-empty-reached-skipped src/forwarded/forwarded.c testForwarded \
 # A parameter given twice compared against every one before it.
 plant forwarded-quadratic src/forwarded/forwarded.c testForwarded \
   'Forwarded.ManyParametersAreCheckedInLinearTime @ parameters-linear' \
-  '    if (!add_name(scratch->names, &used, p.name)) {
+    '    if (!add_name(scratch->names, &used, p.name)) {
       return GHSRV_ERR_INVALID;
     }' \
-  '    size_t j = 0;
+    '    size_t j = 0;
     Pair q;
     while (next_pair(s, n, &j, &q) == 1 && q.name.p != p.name.p) {
       if (q.name.n == p.name.n && memcmp(q.name.p, p.name.p, p.name.n) == 0) {
@@ -2152,35 +2152,35 @@ plant forwarded-quadratic src/forwarded/forwarded.c testForwarded \
 # The client's `Host` left beside an authority that is not it.
 plant host-not-replaced src/engine/policy.c testH1_engine \
   'H1Secure.TheHostReportedIsTheTargetsAuthority @ host-is-the-targets' \
-  '      fields[i].value = authority;
+    '      fields[i].value = authority;
       fields[i].value_len = len;' \
-  '      (void)authority;
+    '      (void)authority;
       (void)len;'
 
 plant host-not-added src/engine/h1.c testH1_engine \
   'H1Secure.TheHostReportedIsTheTargetsAuthority @ host-added' \
-  '  if (found || len == 0) {' \
-  '  if (found || len == 0 || h != NULL) {'
+    '  if (found || len == 0) {' \
+    '  if (found || len == 0 || h != NULL) {'
 
 plant host-not-forwarded src/engine/h1.c testProxy \
   'Proxy.TheHostReadIsTheForwardedOne @ host-is-forwarded' \
-  '  if (form != GHTTP_TARGET_AUTHORITY && !agree_host(h)) {' \
-  '  if (form == GHTTP_TARGET_ABSOLUTE && !agree_host(h)) {'
+    '  if (form != GHTTP_TARGET_AUTHORITY && !agree_host(h)) {' \
+    '  if (form == GHTTP_TARGET_ABSOLUTE && !agree_host(h)) {'
 
 # ---- What the first review found no test would see ------------------------
 
 # A proxy's host not held to the certificate: the client's is checked instead.
 plant forwarded-host-unchecked src/driver/driver.c testProxy \
   'Proxy.WhatIsForwardedOverTlsIsCheckedToo @ forwarded-host-checked' \
-  '          &origin, v->scheme_len == 5, v->authority, v->authority_len)) {' \
-  '          &origin, v->scheme_len == 5, head->authority, head->authority_len)) {'
+    '          &origin, v->scheme_len == 5, v->authority, v->authority_len)) {' \
+    '          &origin, v->scheme_len == 5, head->authority, head->authority_len)) {'
 
 # The scratch's text grown without keeping the new block.
 plant scratch-not-kept src/forwarded/forwarded.c testForwarded \
   'Forwarded.TheScratchGrows @ scratch-regrown' \
-  '  s->text = p;
+    '  s->text = p;
   s->text_cap = need;' \
-  '  if (s->text == NULL) {
+    '  if (s->text == NULL) {
     s->text = p;
   }
   s->text_cap = need;'
@@ -2188,125 +2188,125 @@ plant scratch-not-kept src/forwarded/forwarded.c testForwarded \
 # A quoted-pair left as written.
 plant quoted-pair-kept src/forwarded/forwarded.c testForwarded \
   'Forwarded.AQuotedPairIsUndone @ quoted-pair' \
-  '    if (p->quoted && p->value.p[i] == '"'"'\\'"'"' && i + 1 < p->value.n) {' \
-  '    if (0 && p->value.p[i] == '"'"'\\'"'"' && i + 1 < p->value.n) {'
+    '    if (p->quoted && p->value.p[i] == '"'"'\\'"'"' && i + 1 < p->value.n) {' \
+    '    if (0 && p->value.p[i] == '"'"'\\'"'"' && i + 1 < p->value.n) {'
 
 # A reload that forgets the hooks' protocols.
 plant reload-drops-hooks src/server/listener.c testTls \
   'TlsHook.AReloadKeepsTheProtocols @ reload-keeps-hooks' \
-  '      record->hooks, record->hook_count, record->allocator);' \
-  '      NULL, 0, record->allocator);'
+    '      record->hooks, record->hook_count, record->allocator);' \
+    '      NULL, 0, record->allocator);'
 
 # A reload that frees the settings the endpoint now reads.
 plant reload-frees-current src/server/listener.c testTls \
   'TlsReload.ARotationAfterAReload @ rotation-after-reload' \
-  '    record->block = b;
+    '    record->block = b;
     b = old;' \
-  '    (void)old;'
+    '    (void)old;'
 
 # A hook not told what happens to its connection.
 plant hook-timeout-closes src/driver/driver.c testTls \
   'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-timeout' \
-  '    d->hook.on_timeout(conn, d->hook_ctx, which);' \
-  '    (void)gone(d, gnio_conn_close(conn, timeout_reason(which)));'
+    '    d->hook.on_timeout(conn, d->hook_ctx, which);' \
+    '    (void)gone(d, gnio_conn_close(conn, timeout_reason(which)));'
 
 plant hook-drain-unsaid src/driver/driver.c testTls \
   'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-drain' \
-  '      d->hook.on_drain(conn, d->hook_ctx);' \
-  '      (void)conn;'
+    '      d->hook.on_drain(conn, d->hook_ctx);' \
+    '      (void)conn;'
 
 plant hook-eof-unsaid src/driver/driver.c testTls \
   'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-read-eof' \
-  '      d->hook.on_read_eof(conn, d->hook_ctx);' \
-  '      (void)conn;'
+    '      d->hook.on_read_eof(conn, d->hook_ctx);' \
+    '      (void)conn;'
 
 plant hook-hangup-unsaid src/driver/driver.c testTls \
   'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-hangup' \
-  '    d->hook.on_hangup(conn, d->hook_ctx, held);' \
-  '    (void)conn;
+    '    d->hook.on_hangup(conn, d->hook_ctx, held);' \
+    '    (void)conn;
     (void)held;'
 
 plant hook-stop-unsaid src/driver/driver.c testTls \
   'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-stop' \
-  '      d->hook.on_stop(conn, d->hook_ctx);' \
-  '      (void)conn;'
+    '      d->hook.on_stop(conn, d->hook_ctx);' \
+    '      (void)conn;'
 
 # The caller's arrays kept instead of copied.
 plant ports-aliased src/server/listener.c testTls \
   'TlsListen.TheListenerCopiesItsPorts @ ports-copied' \
-  '  r->ports = copy(allocator, config->authority_ports,
+    '  r->ports = copy(allocator, config->authority_ports,
       config->authority_port_count, sizeof *r->ports, &failed);' \
-  '  r->ports = (uint16_t *)config->authority_ports;' \
-  '  gcu_allocator_free(a, record->ports);' \
-  ''
+    '  r->ports = (uint16_t *)config->authority_ports;' \
+    '  gcu_allocator_free(a, record->ports);' \
+    ''
 
 plant prefixes-aliased src/server/listener.c testProxy \
   'Proxy.TheListenerCopiesItsPrefixes @ prefixes-copied' \
-  '  r->trust.proxies = copy(allocator, config->trust.proxies,
+    '  r->trust.proxies = copy(allocator, config->trust.proxies,
       config->trust.proxy_count, sizeof *r->trust.proxies, &failed);' \
-  '  r->trust.proxies = config->trust.proxies;' \
-  '  gcu_allocator_free(a, (void *)record->trust.proxies);' \
-  ''
+    '  r->trust.proxies = config->trust.proxies;' \
+    '  gcu_allocator_free(a, (void *)record->trust.proxies);' \
+    ''
 
 # The TLS record pointing into the connection, or saying less.
 plant record-identity-lost src/driver/tls_info.c testTls \
   'Tls.TheRecordIsItsOwnCopy @ record-identity' \
-  '  info->identity = identity;' \
-  '  info->identity = 0;
+    '  info->identity = identity;' \
+    '  info->identity = 0;
   (void)identity;'
 
 plant record-alpn-aliased src/driver/tls_info.c testTls \
   'Tls.TheRecordIsItsOwnCopy @ record-alpn-copied' \
-  '  info->alpn = keep(&at, alpn, alpn_len);' \
-  '  info->alpn = alpn;'
+    '  info->alpn = keep(&at, alpn, alpn_len);' \
+    '  info->alpn = alpn;'
 
 plant record-name-aliased src/driver/tls_info.c testTls \
   'Tls.TheRecordIsItsOwnCopy @ record-name-copied' \
-  '  info->server_name = keep(&at, name, name_len);' \
-  '  info->server_name = name;'
+    '  info->server_name = keep(&at, name, name_len);' \
+    '  info->server_name = name;'
 
 plant record-declined-lost src/driver/tls_info.c testTls \
   'Tls.TheRecordIsItsOwnCopy @ record-declined' \
-  '  info->client_auth = auth;' \
-  '  info->client_auth = auth == GTLS_CLIENT_AUTH_DECLINED
+    '  info->client_auth = auth;' \
+    '  info->client_auth = auth == GTLS_CLIENT_AUTH_DECLINED
       ? GTLS_CLIENT_AUTH_NOT_REQUESTED : auth;'
 
 plant failed-listen-kept src/server/server.c testTls \
   'TlsListen.AFailedListenLeavesNothingHeld @ failed-listen-freed' \
-  '    ghsrv_listener_free(record);
+    '    ghsrv_listener_free(record);
     return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);' \
-  '    return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);'
+    '    return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);'
 
 plant endpoint-outside-budget src/server/listener.c testTls \
   'TlsListen.TlsMemoryIsTheBudgets @ endpoint-in-budget' \
-  '      ec.allocator = budget;' \
-  '      ec.allocator = NULL;
+    '      ec.allocator = budget;' \
+    '      ec.allocator = NULL;
       (void)budget;'
 
 plant tls-record-outside-budget src/driver/driver.c testTls \
   'TlsListen.TlsMemoryIsTheBudgets @ tls-record-in-budget' \
-  '  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &d->tls);' \
-  '  GHSRV_Result r = ghsrv_tls_record_create(
+    '  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &d->tls);' \
+    '  GHSRV_Result r = ghsrv_tls_record_create(
       conn, ghsrv_allocator_default(), &d->tls);'
 
 # A hook's protocol preferred to HTTP's.
 plant hooks-preferred src/server/listener.c testTls \
   'TlsHook.TheServersPreferenceDecides @ prefers-http-to-hooks' \
-  '    b->alpn[n++] = hooks[i].alpn;' \
-  '    memmove(b->alpn + 1, b->alpn, n * sizeof b->alpn[0]);
+    '    b->alpn[n++] = hooks[i].alpn;' \
+    '    memmove(b->alpn + 1, b->alpn, n * sizeof b->alpn[0]);
     b->alpn[0] = hooks[i].alpn;
     n++;'
 
 plant connect-scheme-lost src/session/session.c testTls \
   'Tls.AConnectOverTlsIsHttps @ connect-scheme' \
-  '  r->scheme = ev->request->scheme_len == 0 ? s->config.scheme' \
-  '  r->scheme = ev->request->scheme_len == 0 ? "http"'
+    '  r->scheme = ev->request->scheme_len == 0 ? s->config.scheme' \
+    '  r->scheme = ev->request->scheme_len == 0 ? "http"'
 
 plant target-scheme-replaced src/driver/driver.c testProxy \
   'Proxy.AProxysProtoLeavesATargetsSchemeAlone @ target-scheme-kept' \
-  '  if (!absolute) {
+    '  if (!absolute) {
     if (d->forwarded.host != NULL) {' \
-  '  if (absolute && d->forwarded.has_scheme) {
+    '  if (absolute && d->forwarded.has_scheme) {
     v->scheme = d->forwarded.https ? "https" : "http";
     v->scheme_len = d->forwarded.https ? 5 : 4;
   }
@@ -2315,69 +2315,69 @@ plant target-scheme-replaced src/driver/driver.c testProxy \
 
 plant refusal-policy-by-transport src/engine/h1.c testProxy \
   'Proxy.ARefusalBehindAGatewayCarriesThePolicy @ hsts-on-a-refusal' \
-  '  return !ghsrv_policy_hsts(h->e, https_exchange(h), status, &f) ||' \
-  '  return !ghsrv_policy_hsts(h->e, h->e->secure, status, &f) ||'
+    '  return !ghsrv_policy_hsts(h->e, https_exchange(h), status, &f) ||' \
+    '  return !ghsrv_policy_hsts(h->e, h->e->secure, status, &f) ||'
 
 plant single-key-not-narrowed src/server/listener.c testTls \
   'TlsAlpn.ASingleKeyThatIsNotRsaNarrowsH2 @ single-key-no-h2-on-tls12' \
-  '    return gcert_key_kind(config->key) != GCERT_X509_RSA;' \
-  '    return 0;'
+    '    return gcert_key_kind(config->key) != GCERT_X509_RSA;' \
+    '    return 0;'
 
 plant anti-replay-alone-taken src/server/listener.c testTls \
   'TlsListen.AntiReplayAloneIsRefused @ anti-replay-refused' \
-  '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
-  '  if (c->max_early_data != 0) {'
+    '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
+    '  if (c->max_early_data != 0) {'
 
 plant ipv6-bits-unchecked src/server/listener.c testProxy \
   'Proxy.AnIpv6PrefixOverItsBitsIsRefused @ ipv6-bits' \
-  '  return p->address.family == GCU_SOCKET_IPV6 && p->bits <= 128;' \
-  '  return p->address.family == GCU_SOCKET_IPV6 && p->bits <= 255;'
+    '  return p->address.family == GCU_SOCKET_IPV6 && p->bits <= 128;' \
+    '  return p->address.family == GCU_SOCKET_IPV6 && p->bits <= 255;'
 
 plant mapped-peer-unlisted src/driver/driver.c testProxy \
   'Proxy.AnIpv4MappedPeerIsListed @ mapped-peer-listed' \
-  '    d->from_proxy = l != NULL &&' \
-  '    d->from_proxy = l != NULL &&
+    '    d->from_proxy = l != NULL &&' \
+    '    d->from_proxy = l != NULL &&
         d->info.socket_peer.family == GCU_SOCKET_IPV4 &&'
 
 # No close_notify on an orderly close.
 plant staged-close-hard src/driver/driver.c testTls \
   'TlsClose.AnOrderlyCloseSendsCloseNotify @ close-token-close-notify' \
-  '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
+    '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
                       d->limits.linger_max_discard_bytes));' \
-  '    (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));'
+    '    (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));'
 
 # A listener with no endpoint taken for one that cannot be released.
 plant cleartext-copies-kept src/server/listener.c testTls \
   'TlsDestroy.AClosedCleartextListenerReleasesItsCopies @ closed-cleartext-released' \
-  '  if (record->endpoint == NULL) {
+    '  if (record->endpoint == NULL) {
     return 1;
   }' \
-  '  if (record->endpoint == NULL) {
+    '  if (record->endpoint == NULL) {
     return 0;
   }'
 
 # A name the listener gave up, resumed all the same.
 plant resumption-past-the-name src/server/listener.c testTls \
   'TlsReload.ASessionOfferedAfterAnIdentitySwap @ swapped-away-name-refused' \
-  '  b->settings = *s;' \
-  '  b->settings = *s;
+    '  b->settings = *s;' \
+    '  b->settings = *s;
   b->settings.strict_server_name = GNIO_SNI_STRICT_OFF;'
 
 # A resumed connection not held to the certificate chosen for it.
 plant resumed-unjudged src/driver/driver.c testTls \
   'TlsReload.ASessionOfferedAfterAnIdentitySwap @ resumed-judged-by-the-new-certificate' \
-  '  if (!ghsrv_authority_served(' \
-  '  if (0 && !ghsrv_authority_served('
+    '  if (!ghsrv_authority_served(' \
+    '  if (0 && !ghsrv_authority_served('
 
 # ---- HTTP/2: the limits --------------------------------------------------------
 
 # A connection buffer that cannot hold one stream's content.
 plant h2-connection-cap-below-stream src/core/settings.c testLimits \
   'Limits.ValidateRefusesAConnectionBufferBelowItsFloors @ h2-connection-cap-below-stream-cap' \
-  '  if (limits->h2_max_connection_buffered_bytes <
+    '  if (limits->h2_max_connection_buffered_bytes <
           limits->h2_max_stream_buffered_bytes ||
       limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {' \
-  '  if (limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {'
+    '  if (limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {'
 
 # ---- A failed request's answer ------------------------------------------------
 
@@ -2385,9 +2385,9 @@ plant h2-connection-cap-below-stream src/core/settings.c testLimits \
 # transport's scheme.
 plant fail-answer-forgets-scheme src/engine/h1.c testH1_engine \
   'H1Secure.TheAnswerToAFailedRequestFollowsItsScheme @ fail-no-hsts-on-a-forwarded-http' \
-  '  int written = put_simple_response(h, 500);
+    '  int written = put_simple_response(h, 500);
   exchange_forget(h);' \
-  '  exchange_forget(h);
+    '  exchange_forget(h);
   int written = put_simple_response(h, 500);'
 
 # ---- HTTP/2: the outcome tables ------------------------------------------------
@@ -2395,27 +2395,34 @@ plant fail-answer-forgets-scheme src/engine/h1.c testH1_engine \
 # A request the server is over budget for answered 503, not refused unprocessed.
 plant h2-over-budget-answered src/message/message.c testMessage \
   'MessageRefusal.Http2OutcomesAreTheTable @ h2-unprocessed-is-refused-stream' \
-  '  if (unprocessed &&
+    '  if (unprocessed &&
       (cause == GHSRV_REFUSE_OVER_BUDGET || cause == GHSRV_REFUSE_DRAINING)) {' \
-  '  if (unprocessed && cause == GHSRV_REFUSE_DRAINING) {'
+    '  if (unprocessed && cause == GHSRV_REFUSE_DRAINING) {'
 
 # One slow stream takes the connection with it.
 plant h2-write-timeout-ends-connection src/message/message.c testMessage \
   'MessageTimeout.Http2OutcomesAreTheTable @ h2-write-timeout-is-a-stream' \
-  '  case GHSRV_TIMEOUT_H2_HEADER_BLOCK:
+    '  case GHSRV_TIMEOUT_H2_HEADER_BLOCK:
   case GHSRV_TIMEOUT_H2_CONNECTION_WRITE:
     // Nothing else' \
-  '  case GHSRV_TIMEOUT_WRITE_PROGRESS:
+    '  case GHSRV_TIMEOUT_WRITE_PROGRESS:
   case GHSRV_TIMEOUT_H2_HEADER_BLOCK:
   case GHSRV_TIMEOUT_H2_CONNECTION_WRITE:
     // Nothing else' \
-  '  case GHSRV_TIMEOUT_BODY_PROGRESS:
+    '  case GHSRV_TIMEOUT_BODY_PROGRESS:
   case GHSRV_TIMEOUT_WRITE_PROGRESS:
   case GHSRV_TIMEOUT_WS_CLOSE:' \
-  '  case GHSRV_TIMEOUT_BODY_PROGRESS:
+    '  case GHSRV_TIMEOUT_BODY_PROGRESS:
   case GHSRV_TIMEOUT_WS_CLOSE:'
 
 # The engine's HTTP/2 connection: its timers, and the codec's clock.
+plant h2-every-stream-retimed src/engine/h2.c testH2_engine \
+    'H2Cost.AFrameCostsNothingForTheStreamsItDoesNotName @ h2-every-stream-retimed' \
+    '  finish_drain(h);
+  const int shut' '  finish_drain(h);
+  restate_all(h);
+  const int shut'
+
 plant h2-preface-not-timed src/engine/h2.c testH2_engine \
     'H2Start.ThePrefaceIsTimed @ h2-preface-not-timed' \
     '  if (!h->peer_eof && !h->settings_seen) {' '  if (h->peer_eof && !h->settings_seen) {'
@@ -2466,8 +2473,8 @@ plant h2-respond-fails-backpressure src/engine/h2.c testH2_engine \
   }'
 plant h2-held-out-of-order src/engine/h2.c testH2_engine \
     'H2Response.HeadsWaitForRoomAndKeepTheirOrder @ h2-held-out-of-order' \
-    '          (s == NULL || h->streams[i].held_seq < s->held_seq)) {' \
-    '          s == NULL) {'
+    'order_set(h, H2_BY_HELD, s, holds(s), s->held_seq);' \
+    'order_set(h, H2_BY_HELD, s, holds(s), s->id);'
 plant h2-101-sent src/engine/engine.c testH2_engine \
     'H2Response.InterimResponsesAndTheOnesNotSent @ h2-101-sent' \
     '  if (head->status == 101 && engine->kind == GHSRV_ENGINE_HTTP2) {' \
@@ -2522,7 +2529,10 @@ plant h2-block-timed-from-the-last-one src/engine/h2.c testH2_engine \
     '  if (!h->begun || p.offset != h->begun_at) {' '  if (!h->begun) {'
 plant h2-body-not-timed src/engine/h2.c testH2_engine \
     'H2Clocks.ContentThatStopsResetsItsStream @ h2-body-not-timed' \
-    '    s->body_running = due;' '    s->body_running = due && h->peer_eof;'
+    '  s->body_running = due;
+  order_set(h, H2_BY_BODY, s, due,' \
+    '  s->body_running = due && h->peer_eof;
+  order_set(h, H2_BY_BODY, s, s->body_running,'
 plant h2-partial-data-not-progress src/engine/h2.c testH2_engine \
     'H2Clocks.ALargeFrameArrivingSlowlyIsProgress @ h2-partial-data-not-progress' \
     '  if (p.type == GHTTP_H2_PENDING_FRAME && p.frame_type == GHTTP_H2_DATA &&' \
@@ -2534,11 +2544,14 @@ plant h2-blocked-stream-blamed src/engine/h2.c testH2_engine \
 
 plant h2-write-not-timed src/engine/h2.c testH2_engine \
     'H2Clocks.AWindowLeftShutResetsItsStream @ h2-write-not-timed' \
-    '    s->write_running = shut;' '    s->write_running = shut && h->peer_eof;'
+    '  s->write_running = held;
+  order_set(h, H2_BY_WRITE, s, held,' \
+    '  s->write_running = held && h->peer_eof;
+  order_set(h, H2_BY_WRITE, s, s->write_running,'
 plant h2-write-floor src/engine/h2.c testH2_engine \
     'H2Clocks.AWindowOpenedALittleDoesNotRenewTheFloor @ h2-write-floor' \
-    '        s->write_bytes * 1000u >= write_floor) {' \
-    '        s->write_bytes <= UINT64_MAX - write_floor) {'
+    's->write_bytes * 1000u >= floor) {' \
+    's->write_bytes <= UINT64_MAX - floor) {'
 plant h2-stream-blamed-for-socket src/engine/h2.c testH2_engine \
     'H2Clocks.ASlowStreamIsOnlyOneItsOwnWindowHolds @ h2-stream-blamed-for-socket' \
     '      send < (int64_t)least_worth(h, s->write_left);' '      send >= 0;'
@@ -2547,14 +2560,16 @@ plant h2-connection-write src/engine/h2.c testH2_engine \
     '  h->sending = waiting;' '  h->sending = waiting && h->peer_eof;'
 plant h2-ping-counts-as-write src/engine/h2.c testH2_engine \
     'H2Clocks.AnswersToPingAreNotProgressPastAShutConnectionWindow @ h2-ping-counts-as-write' \
-    '      return content < n ? (size_t)content : n;' '      (void)content;
-      return n;'
+    '    return content < n ? (size_t)content : n;' \
+    '    (void)content;
+    return n;'
 plant h2-ping-restarts-idle src/engine/h2.c testH2_engine \
     'H2Clocks.AnIdleConnectionIsClosed @ h2-ping-restarts-idle' \
     '  if (!busy && !h->idle) {' '  if (!busy) {'
 plant h2-busy-is-idle src/engine/h2.c testH2_engine \
     'H2Clocks.AnIdleConnectionIsClosed @ h2-busy-is-idle' \
-    '    busy = !h->streams[i].cancelled;' '    busy = 0;'
+    '  const int busy = h->live > 0;' \
+    '  const int busy = 0;'
 
 plant h2-rapid-reset src/engine/h2.c testH2_engine \
     'H2Refusals.AHandlerHoldsItsPlaceUntilTheApplicationLetsGo @ h2-rapid-reset' \
@@ -2605,7 +2620,26 @@ plant h2-eof-incomplete-kept src/engine/h2.c testH2_engine \
     '        if (!s->cancelled && !s->st.content_complete) {' '        if (0) {'
 plant h2-eof-waits-for-window src/engine/h2.c testH2_engine \
     'H2End.AClosedClientIsServedWhatItSentWhole @ h2-eof-waits-for-window' \
-    '    if (!s->cancelled && h->peer_eof &&' '    if (!s->cancelled && !h->peer_eof &&'
+    '  while (h->peer_eof && (s = first(h, H2_BY_SHUT)) != NULL) {
+    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
+    stream_cancel(h, s);
+  }
+  while (h->peer_eof && any_connection_shut(h)) {
+    s = first(h, H2_BY_NEED);
+    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
+    stream_cancel(h, s);
+  }
+' \
+    '  while (!h->peer_eof && (s = first(h, H2_BY_SHUT)) != NULL) {
+    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
+    stream_cancel(h, s);
+  }
+  while (!h->peer_eof && any_connection_shut(h)) {
+    s = first(h, H2_BY_NEED);
+    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
+    stream_cancel(h, s);
+  }
+'
 plant h2-renegotiation-ignored src/engine/h2.c testH2_engine \
     'H2End.ARenegotiationEndsTheConnection @ h2-renegotiation-ignored' \
     '    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);' '    (void)h;'
@@ -2643,7 +2677,10 @@ plant h2-internal-buffering src/engine/h2.c testH2_engine \
     '  const size_t room = bound > queued ? bound - queued : 0;'
 plant h2-stalled-streams-kept src/engine/h2.c testH2_engine \
     'H2Abuse.ShutWindowsHoldNoContent @ h2-stalled-streams-kept' \
-    '    s->write_running = shut;' '    s->write_running = shut && s->id == 1;'
+    '  s->write_running = held;
+  order_set(h, H2_BY_WRITE, s, held,' \
+    '  s->write_running = held && s->id == 1;
+  order_set(h, H2_BY_WRITE, s, s->write_running,'
 plant h2-empty-data src/engine/h2.c testH2_engine \
     'H2Abuse.FramesThatCarryNothingEndTheConnection @ h2-empty-data' \
     '  cl->manual_flow_control = 1;' '  cl->manual_flow_control = 1;
@@ -2668,18 +2705,18 @@ plant h2-field-count src/engine/h2.c testH2_engine \
   cl->max_header_count = UINT32_MAX;'
 plant h2-window-update-restarts-rate src/engine/h2.c testH2_engine \
     'H2Abuse.WindowUpdatesDoNotRenewAHeldStreamsTime @ h2-window-update-restarts-rate' \
-    '    count_write_time(s, now);
-    s->write_running = shut;' '    count_write_time(s, now);
-    s->write_running = shut;
-    if (!shut) {
-      s->write_spent = 0;
-    }'
+    '  count_write_time(s, now);
+  s->write_running = held;' \
+    '  count_write_time(s, now);
+  if (!held) {
+    s->write_spent = 0;
+  }
+  s->write_running = held;'
 plant h2-teardown-leak src/engine/h2.c testH2_engine \
     'H2Abuse.AConnectionTornDownInAnyStateLeaksNothing @ h2-teardown-leak' \
-    '    release_held(h, &h->streams[i]);
-  }
-  gcu_allocator_free(e->allocator, h->streams);' '  }
-  gcu_allocator_free(e->allocator, h->streams);'
+    '    release_held(h, h->streams[i]);
+    gcu_allocator_free(e->allocator, h->streams[i]);' \
+    '    gcu_allocator_free(e->allocator, h->streams[i]);'
 plant h2-honest-client-ended src/engine/h2.c testH2_engine \
     'H2Abuse.AnHonestLongConnectionIsNotEnded @ h2-honest-client-ended' \
     '  ghttp_h2_conn_tick(h->codec, now);
@@ -2725,8 +2762,8 @@ plant fuzz-h2-unread-bound src/engine/h2.c fuzz-replay \
 
 plant h2-write-clock-before-data-left src/engine/h2.c testH2_engine \
     'H2Clocks.AnHonestSlowLinkIsNotResetForContentStillQueued @ h2-write-clock-before-data-left' \
-    'h->out_total >= s->sent_end && stream_shut(h, s);' \
-    'stream_shut(h, s);'
+    'open && h->out_total >= s->sent_end && blocked;' \
+    'open && blocked;'
 
 plant h2-write-stall-without-slack src/engine/h2.c testH2_engine \
     'H2Clocks.TheStallRunsFromWhenTheContentHasLeft @ h2-write-stall-without-slack' \
@@ -2835,8 +2872,8 @@ plant h2-expect-before-bound src/engine/h2.c testH2_engine \
 
 plant h2-trailers-unbounded src/engine/h2.c testH2_engine \
     'H2Response.TrailersWaitForRoomAsHeadsDo @ h2-trailers-unbounded' \
-    '      (trailers != NULL && (h->held > 0 || !output_has_room(h)))) {' \
-    '      (trailers != NULL && h->peer_eof)) {'
+    '(h->order[H2_BY_HELD].n > 0 || !output_has_room(h)))) {' \
+    'h->peer_eof)) {'
 
 plant h2-held-trailers-lost src/engine/h2.c testH2_engine \
     'H2Response.TrailersWaitForRoomAsHeadsDo @ h2-held-trailers-lost' \
@@ -2863,350 +2900,353 @@ plant h1-finish-swallowed src/engine/h1.c testH2_engine \
 
 plant h2-cancel-keeps-end src/engine/h2.c testH2_engine \
   'H2Refusals.ACancelTakesTheWaitingEndWithIt @ h2-end-after-cancel' \
-  '  h->pending -= s->end_pending;
-  s->end_pending = 0;
+    '  s->end_pending = 0;
   s->cancel_pending = 1;' \
-  '  s->cancel_pending = 1;'
+    '  s->cancel_pending = 1;'
 
 plant h2-dropped-content-counted src/engine/h2.c testH2_engine \
   'H2Content.AnUploadLeftUnreadReturnsTheRoomItHeld @ h2-dropped-content-still-counted' \
-  '  forget_content(h, s);
+    '  forget_content(h, s);
   release_held(h, s);
-  h->pending -= (size_t)s->end_pending' \
-  '  release_held(h, s);
-  h->pending -= (size_t)s->end_pending'
+  for (int o' \
+    '  release_held(h, s);
+  for (int o'
 
 plant h2-part-ends-content src/engine/h2.c testH2_engine \
   'H2Send.ContentTakenInPartIsNotEnded @ h2-part-ended' \
-  's->id, data, take, end && take == len, &taken);' \
-  's->id, data, take, end, &taken);'
+    's->id, data, take, end && take == len, &taken);' \
+    's->id, data, take, end, &taken);'
 
 plant h2-part-ends-exchange src/engine/h2.c testH2_engine \
   'H2Send.ContentTakenInPartIsNotEnded @ h2-part-done' \
-  '  if (end && taken == len) {
+    '  if (end && taken == len) {
     response_done(h, s);' \
-  '  if (end) {
+    '  if (end) {
     response_done(h, s);'
 
 plant h2-write-bytes-kept src/engine/h2.c testH2_engine \
   'H2Clocks.AFastFirstWindowDoesNotPayForATrickle @ h2-write-bytes-kept' \
-  '      s->write_grace = 0;
-      s->write_bytes = 0;' \
-  '      s->write_grace = 0;'
+    '    s->write_grace = 0;
+    s->write_bytes = 0;' \
+    '    s->write_grace = 0;'
 
 plant h2-write-window-never-rolls src/engine/h2.c testH2_engine \
   'H2Clocks.ADownloadThroughASmallWindowGoesOn @ h2-honest-download-reset' \
-  's->write_bytes * 1000u >= write_floor) {' \
-  's->write_bytes * 1000u >= write_floor && 0) {'
+    's->write_bytes * 1000u >= floor) {' \
+    's->write_bytes * 1000u >= floor && 0) {'
 
 plant h2-body-bytes-kept src/engine/h2.c testH2_engine \
   'H2Clocks.AFastUploadThenATrickleIsReset @ h2-body-bytes-kept' \
-  '      s->body_win_start += t->body_rate_window_ms;
-      s->body_win_bytes = 0;' \
-  '      s->body_win_start += t->body_rate_window_ms;'
+    '    s->body_win_start += t->body_rate_window_ms;
+    s->body_win_bytes = 0;' \
+    '    s->body_win_start += t->body_rate_window_ms;'
 
 plant h2-connection-bytes-kept src/engine/h2.c testH2_engine \
   'H2Clocks.ATransportUnderTheFloorEndsTheConnection @ h2-connection-bytes-kept' \
-  '    h->send_window_start += t->write_rate_window_ms;
+    '    h->send_window_start += t->write_rate_window_ms;
     h->send_window_bytes = 0;' \
-  '    h->send_window_start += t->write_rate_window_ms;'
+    '    h->send_window_start += t->write_rate_window_ms;'
 
 plant h2-early-content-untimed src/engine/h2.c testH2_engine \
   'H2Clocks.ContentSentBeforeThe100IsStillTimed @ h2-early-content-untimed' \
-  '!s->st.continue_sent && !s->st.content_received &&
+    '!s->st.continue_sent && !s->st.content_received &&
       !s->responded) {' \
-  '!s->st.continue_sent &&
+    '!s->st.continue_sent &&
       !s->responded) {'
 
 plant h2-sliver-at-the-bound src/engine/h2.c testH2_engine \
   'H2Send.NoSliverAtTheOutputBound @ h2-sliver' \
-  'return min_size(take, room > H2_MIN_DATA ? room : H2_MIN_DATA);' \
-  'return min_size(take, room);'
+    'return min_size(take, room > H2_MIN_DATA ? room : H2_MIN_DATA);' \
+    'return min_size(take, room);'
 
 plant h2-stream-error-ignored src/engine/h2.c testH2_engine \
   'H2Content.AStreamErrorAfterDispatchCancelsTheExchange @ h2-stream-error-ignored' \
-  '  case GHTTP_H2_EVENT_STREAM_RESET:
+    '  case GHTTP_H2_EVENT_STREAM_RESET:
   case GHTTP_H2_EVENT_STREAM_ERROR:
 ' \
-  '  case GHTTP_H2_EVENT_STREAM_RESET:
+    '  case GHTTP_H2_EVENT_STREAM_RESET:
 '
 
 plant h2-unfinished-refusal-uncounted src/engine/h2.c testH2_engine \
   'H2Abuse.RefusalsOfEveryShapeAreCounted_CVE_2025_8671 @ h2-unfinished-refusal-uncounted' \
-  '(void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_NO_ERROR);' \
-  '(void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_NO_ERROR);'
+    '(void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_NO_ERROR);' \
+    '(void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_NO_ERROR);'
 
 plant h2-unsent-refusal-uncounted src/engine/h2.c testH2_engine \
   'H2Abuse.RefusalsOfEveryShapeAreCounted_CVE_2025_8671 @ h2-unsent-refusal-uncounted' \
-  '    (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
+    '    (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
   } else if (!ended) {' \
-  '    (void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
+    '    (void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
   } else if (!ended) {'
 
 plant h2-part-counted-twice src/engine/h2.c testH2_engine \
   'H2Clocks.AFrameInPartsCountsItsContentOnce @ h2-part-counted-twice' \
-  'note_body(h, s, got - s->partial);' \
-  'note_body(h, s, got);'
+    'note_body(h, s, got - s->partial);' \
+    'note_body(h, s, got);'
 
 plant h2-whole-frame-counted-again src/engine/h2.c testH2_engine \
   'H2Clocks.AFrameInPartsCountsItsContentOnce @ h2-part-counted-twice' \
-  'note_body(h, s, len > counted ? len - counted : 0);' \
-  'note_body(h, s, len + 0 * counted);'
+    'note_body(h, s, len > counted ? len - counted : 0);' \
+    'note_body(h, s, len + 0 * counted);'
 
 plant h2-empty-trailers-reported src/engine/h2.c testH2_engine \
   'H2Content.AnEmptyTrailerSectionIsNotReported @ h2-empty-trailers-reported' \
-  '  if (n > 0) {
+    '  if (n > 0) {
     ev->type = GHSRV_ENGINE_EVENT_TRAILERS;' \
-  '  if (1) {
+    '  if (1) {
     ev->type = GHSRV_ENGINE_EVENT_TRAILERS;'
 
 plant h2-cap-off-by-one src/engine/h2.c testH2_engine \
   'H2Content.ContentAtTheDeclaredCapIsTaken @ h2-cap-off-by-one' \
-  'declared > h->e->limits.body_max_bytes)) {' \
-  'declared >= h->e->limits.body_max_bytes)) {'
+    'declared > h->e->limits.body_max_bytes)) {' \
+    'declared >= h->e->limits.body_max_bytes)) {'
 
 plant h2-hsts-on-421 src/engine/policy.c testH2_engine \
   'H2Head.A421CarriesNoStrictTransportSecurity @ h2-hsts-on-421' \
-  'return status >= 200 && status != 421 && https;' \
-  'return status >= 200 && https;'
+    'return status >= 200 && status != 421 && https;' \
+    'return status >= 200 && https;'
 
 plant h2-hsts-twice src/engine/policy.c testH2_engine \
   'H2Response.TheApplicationsStrictTransportSecurityIsTheOnlyOne @ h2-hsts-twice' \
-  'if (!sts || sent) {' \
-  'if (!sts) {'
+    'if (!sts || sent) {' \
+    'if (!sts) {'
 
 plant h2-drain-only-while-open src/engine/h2.c testH2_engine \
   'H2Drain.TheDeadlineBoundsTheStagedClose @ h2-drain-only-while-open' \
-  'if (h->draining && e->close_state != GHSRV_ENGINE_CLOSED) {' \
-  'if (h->draining && e->close_state == GHSRV_ENGINE_OPEN) {'
+    'if (h->draining && e->close_state != GHSRV_ENGINE_CLOSED) {' \
+    'if (h->draining && e->close_state == GHSRV_ENGINE_OPEN) {'
 
 plant h2-close-before-timers src/engine/h2.c testH2_engine \
   'H2Clocks.ATimerThatHasPassedActsBeforeTheClose @ h2-late-close' \
-  '      (run_timers(h, now_ms) && pop_event(h, ev));
+    '      (run_timers(h, now_ms) && pop_event(h, ev));
   h->peer_eof = 1;' \
-  '      0;
+    '      0;
   h->peer_eof = 1;'
 
 plant h2-bytes-before-timers src/engine/h2.c testH2_engine \
   'H2Clocks.ATimerThatHasPassedActsBeforeTheBytes @ h2-late-preface' \
-  '  // A timer that has passed acts before the bytes are read.
+    '  // A timer that has passed acts before the bytes are read.
   if (run_timers(h, now_ms) && pop_event(h, ev)) {
     return GHSRV_OK;
   }
 ' \
-  ''
+    ''
 
 plant h2-linger-kept-after-close src/engine/h2.c testH2_engine \
   'H2End.AClientsCloseEndsTheLinger @ h2-linger-kept' \
-  '  } else if (e->close_state == GHSRV_ENGINE_WRITE_DONE) {
+    '  } else if (e->close_state == GHSRV_ENGINE_WRITE_DONE) {
     close_now(h, GHSRV_ENGINE_CLOSED);
   }
   retime_sending(h);
   if (!reported) {' \
-  '  }
+    '  }
   retime_sending(h);
   if (!reported) {'
 
 plant h2-cut-output-kept src/engine/h2.c testH2_engine \
   'H2End.ACutConnectionDropsItsOutput @ h2-cut-output-kept' \
-  '  if (how == GHSRV_ENGINE_ABORTED) {
+    '  if (how == GHSRV_ENGINE_ABORTED) {
     ghttp_h2_conn_output_consume(h->codec, output_waiting(h));
   }
 ' \
-  ''
+    ''
 
 plant h2-write-deadline-no-window src/engine/h2.c testH2_engine \
   'H2Clocks.EachWriteClockIsAnnouncedAtItsOwnEnd @ h2-write-deadline' \
-  'min_u64(stall - s->write_stall, window - s->write_spent);' \
-  'stall - s->write_stall;'
+    '      min_u64(write_stall_allowed(h) - s->write_stall,
+          s->write_grace + h->e->timeouts.write_rate_window_ms -
+              s->write_spent);' \
+    '      (write_stall_allowed(h) - s->write_stall);'
 
 plant h2-write-deadline-no-stall src/engine/h2.c testH2_engine \
   'H2Clocks.EachWriteClockIsAnnouncedAtItsOwnEnd @ h2-write-deadline' \
-  'min_u64(stall - s->write_stall, window - s->write_spent);' \
-  'window - s->write_spent;'
+    '      min_u64(write_stall_allowed(h) - s->write_stall,
+          s->write_grace + h->e->timeouts.write_rate_window_ms -
+              s->write_spent);' \
+    '      (s->write_grace + h->e->timeouts.write_rate_window_ms - s->write_spent);'
 
 plant h2-write-grace-every-window src/engine/h2.c testH2_engine \
   'H2Clocks.TheWriteGraceIsGivenOnce @ h2-write-grace-renewed' \
-  '      s->write_grace = 0;
-      s->write_bytes = 0;' \
-  '      s->write_bytes = 0;'
+    '    s->write_grace = 0;
+    s->write_bytes = 0;' \
+    '    s->write_bytes = 0;'
 
 plant h2-write-grace-every-shut src/engine/h2.c testH2_engine \
   'H2Clocks.TheWriteGraceIsGivenOnce @ h2-write-grace-on-reshut' \
-  '    if (shut && !s->write_begun) {' \
-  '    if (shut && !s->write_running) {'
+    '  if (held && !s->write_begun) {' \
+    '  if (held && !s->write_running) {'
 
 plant h2-open-window-timed src/engine/h2.c testH2_engine \
   'H2Clocks.AWindowWithRoomForAFrameIsNotShut @ h2-open-window-timed' \
-  'send < (int64_t)least_worth(h, s->write_left);' \
-  'send <= (int64_t)least_worth(h, s->write_left);'
+    'send < (int64_t)least_worth(h, s->write_left);' \
+    'send <= (int64_t)least_worth(h, s->write_left);'
 
 plant h2-own-window-blamed src/engine/h2.c testH2_engine \
   'H2Clocks.AStreamShutByItsOwnWindowDoesNotBlameTheConnection @ h2-own-window-blamed-on-connection' \
-  '!s->cancelled && s->write_pending && !stream_shut(h, s) &&' \
-  '!s->cancelled && s->write_pending &&'
+    'order_set(h, H2_BY_NEED, s, writing && !blocked,' \
+    'order_set(h, H2_BY_NEED, s, writing,'
 
 plant h2-idle-with-output src/engine/h2.c testH2_engine \
   'H2Clocks.AConnectionWithOutputWaitingIsNotIdle @ h2-idle-with-output' \
-  'if (h->idle && output_waiting(h) == 0 && !h->announced && !h->final_sent) {' \
-  'if (h->idle && !h->announced && !h->final_sent) {'
+    'if (h->idle && output_waiting(h) == 0 && !h->announced && !h->final_sent) {' \
+    'if (h->idle && !h->announced && !h->final_sent) {'
 
 plant h2-third-goaway src/engine/h2.c testH2_engine \
   'H2Drain.ADrainIsTwoGoawaysAndNoThird @ h2-third-goaway' \
-  '  if (h->final_sent) {
+    '  if (h->final_sent) {
     staged_close(h);' \
-  '  if (0) {
+    '  if (0) {
     staged_close(h);'
 
 plant h2-closed-client-awaited src/engine/h2.c testH2_engine \
   'H2End.AClosedClientsConnectionWindowIsNotWaitedFor @ h2-closed-client-awaited' \
-  '(stream_shut(h, s) || connection_shut(h, s))) {' \
-  'stream_shut(h, s)) {'
+    '  while (h->peer_eof && any_connection_shut(h)) {' \
+    '  while (h->peer_eof && 0) {'
 
 plant h2-ack-awaited-after-close src/engine/h2.c testH2_engine \
   'H2End.AClosedClientIsNotWaitedOnForItsAcknowledgement @ h2-ack-awaited-after-close' \
-  'if (!h->peer_eof && !h->settings_acked) {' \
-  'if (!h->settings_acked) {'
+    'if (!h->peer_eof && !h->settings_acked) {' \
+    'if (!h->settings_acked) {'
 
 plant h2-ping-past-the-deadline src/engine/h2.c testH2_engine \
   'H2Drain.ASoonerDeadlineStopsTheWaitForThePing @ h2-ping-past-deadline' \
-  '  h->ping_deadline = min_u64(h->ping_deadline, h->drain_deadline);
+    '  h->ping_deadline = min_u64(h->ping_deadline, h->drain_deadline);
 ' \
-  ''
+    ''
 
 plant h2-timeouts-uncounted src/engine/h2.c testH2_engine \
   'H2Abuse.TimedOutStreamsAreCounted_CVE_2025_8671 @ h2-timeouts-uncounted' \
-  '(void)ghttp_h2_conn_refuse_stream(h->codec, s->id, o->code);' \
-  '(void)ghttp_h2_conn_reset_stream(h->codec, s->id, o->code);'
+    '(void)ghttp_h2_conn_refuse_stream(h->codec, s->id, o->code);' \
+    '(void)ghttp_h2_conn_reset_stream(h->codec, s->id, o->code);'
 
 plant h2-codec-stream-bound src/engine/h2.c testH2_engine \
   'H2Refusals.MoreStreamsThanTheCodecsDefaultAreTaken @ h2-codec-stream-bound' \
-  '  cl->max_streams = (uint32_t)l->h2_max_dispatched_streams;
+    '  cl->max_streams = (uint32_t)l->h2_max_dispatched_streams;
 ' \
-  ''
+    ''
 
 plant h2-codec-body-cap src/engine/h2.c testH2_engine \
   'H2Content.ContentPastTheCodecsDefaultCapIsTaken @ h2-codec-body-cap' \
-  '  cl->max_body_bytes = UINT64_MAX;
+    '  cl->max_body_bytes = UINT64_MAX;
 ' \
-  ''
+    ''
 
 plant h2-no-control-room src/engine/h2.c testH2_engine \
   'H2Send.ControlFramesHaveRoomPastAWideOutputBound @ h2-no-slack' \
-  '      : output + H2_OUTPUT_SLACK;' \
-  '      : output;'
+    '      : output + H2_OUTPUT_SLACK;' \
+    '      : output;'
 
 plant h2-connect-scheme-checked src/engine/h2.c testH2_engine \
   'H2Head.AConnectOverTlsIsDispatched @ h2-connect-scheme-checked' \
-  'if (cause == 0 && h->e->head_check == NULL && !connect &&' \
-  'if (cause == 0 && h->e->head_check == NULL &&'
+    'if (cause == 0 && h->e->head_check == NULL && !connect &&' \
+    'if (cause == 0 && h->e->head_check == NULL &&'
 
 plant h2-held-past-the-bound src/engine/h2.c testH2_engine \
   'H2Response.HeldHeadsGoOneAtATimeUnderTheBound @ h2-held-past-bound' \
-  'while (h->held > 0 && h->e->close_state == GHSRV_ENGINE_OPEN &&
-      output_has_room(h)) {' \
-  'while (h->held > 0 && h->e->close_state == GHSRV_ENGINE_OPEN) {'
+    'while (h->e->close_state == GHSRV_ENGINE_OPEN && output_has_room(h) &&' \
+    'while (h->e->close_state == GHSRV_ENGINE_OPEN &&'
 
 plant h2-interim-replaced src/engine/h2.c testH2_engine \
   'H2Response.ALaterInterimDoesNotReplaceTheWaitingOne @ h2-interim-replaced' \
-  'if (s->held_interim != NULL && head->status != 100) {
+    'if (s->held_interim != NULL && head->status != 100) {
     return GHSRV_OK;
   }
 ' \
-  ''
+    ''
 
 plant h2-interim-dated src/engine/h2.c testH2_engine \
   'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-interim-date' \
-  'if (ok && status >= 200) {' \
-  'if (ok) {'
+    'if (ok && status >= 200) {' \
+    'if (ok) {'
 
 plant h2-interim-declares-length src/engine/h2.c testH2_engine \
   'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-interim-length' \
-  'if (status == 100 || head->declares_length) {' \
-  'if (status == 100) {'
+    'if (status == 100 || head->declares_length) {' \
+    'if (status == 100) {'
 
 plant h2-205-length src/engine/h2.c testH2_engine \
   'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-205-length' \
-  '(status == 204 || (status == 205 && head->content_length > 0))) {' \
-  '(status == 204)) {'
+    '(status == 204 || (status == 205 && head->content_length > 0))) {' \
+    '(status == 204)) {'
 
 plant h2-205-content src/engine/h2.c testH2_engine \
   'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-205-content' \
-  's->no_data = rule == GHSRV_CONTENT_NONE || status == 205;' \
-  's->no_data = rule == GHSRV_CONTENT_NONE;'
+    's->no_data = rule == GHSRV_CONTENT_NONE || status == 205;' \
+    's->no_data = rule == GHSRV_CONTENT_NONE;'
 
 plant h2-answered-expectation-untimed src/engine/h2.c testH2_engine \
   'H2Clocks.ContentIsTimedOnceAResponseStandsInForThe100 @ h2-answered-expectation-untimed' \
-  '!s->st.content_received &&
+    '!s->st.content_received &&
       !s->responded) {' \
-  '!s->st.content_received) {'
+    '!s->st.content_received) {'
 
 plant h2-held-head-end-lost src/engine/h2.c testH2_engine \
   'H2Response.AHeldHeadTakesAnEmptyTrailerSection @ h2-held-head-end-lost' \
-  '  if (s->held_final != NULL ||
+    '  if (s->held_final != NULL ||
       (trailers != NULL' \
-  '  if ((0 && s->held_final != NULL) ||
+    '  if ((0 && s->held_final != NULL) ||
       (trailers != NULL'
 
 plant h2-credit-back-at-the-cap src/engine/h2.c testH2_engine \
   'H2Content.TheConnectionsCreditStopsAtTheCap @ h2-credit-back-at-the-cap' \
-  'h->unread >= h->e->limits.h2_max_connection_buffered_bytes) {' \
-  'h->unread > h->e->limits.h2_max_connection_buffered_bytes) {'
+    'h->unread >= h->e->limits.h2_max_connection_buffered_bytes) {' \
+    'h->unread > h->e->limits.h2_max_connection_buffered_bytes) {'
 
 plant h2-credit-at-the-cap src/engine/h2.c testH2_engine \
   'H2Content.TheConnectionsCreditStopsAtTheCap @ h2-credit-at-the-cap' \
-  'if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
-  'if (h->unread <= h->e->limits.h2_max_connection_buffered_bytes) {'
+    'if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
+    'if (h->unread <= h->e->limits.h2_max_connection_buffered_bytes) {'
 
 plant h2-unknown-flood src/engine/h2.c testH2_engine \
   'H2Abuse.AFloodOfUnknownFramesEndsTheConnection @ h2-unknown-flood' \
-  '  cl->max_body_bytes = UINT64_MAX;
+    '  cl->max_body_bytes = UINT64_MAX;
 ' \
-  '  cl->max_body_bytes = UINT64_MAX;
+    '  cl->max_body_bytes = UINT64_MAX;
   cl->max_extension_per_interval = UINT32_MAX;
 '
 
 plant h2-closed-stream-flood src/engine/h2.c testH2_engine \
   'H2Abuse.AFloodOfFramesForClosedStreamsEndsTheConnection_CVE_2025_8671 @ h2-closed-window-update-flood' \
-  '  cl->max_body_bytes = UINT64_MAX;
+    '  cl->max_body_bytes = UINT64_MAX;
 ' \
-  '  cl->max_body_bytes = UINT64_MAX;
+    '  cl->max_body_bytes = UINT64_MAX;
   cl->max_ignored_window_updates_per_interval = UINT32_MAX;
 '
 
 plant h2-counts-never-renewed src/engine/h2.c testH2_engine \
   'H2Abuse.WhatEachIntervalAllowsIsAllowedAgain @ h2-honest-rate-ended' \
-  '  ghttp_h2_conn_tick(h->codec, now);
+    '  ghttp_h2_conn_tick(h->codec, now);
 ' \
-  '  (void)h;
+    '  (void)h;
   (void)now;
 '
 
 plant h2-bomb-time-renewed src/engine/h2.c testH2_engine \
   'H2Abuse.ManyFieldsAndAHeldWindowTogetherCostABoundedTime_CVE_2026_49975 @ h2-bomb-streams-kept' \
-  '    s->write_stall = 0;
+    '    s->write_stall = 0;
   }
   s->write_pending' \
-  '    s->write_stall = 0;
+    '    s->write_stall = 0;
     s->write_spent = 0;
   }
   s->write_pending'
 
 plant h2-trailer-fields-lost src/engine/h2.c testH2_engine \
   'H2Parity.ARequestIsReportedAsHttp1ReportsIt @ h2-trailers-told' \
-  '    ev->fields = h->fields;
+    '    ev->fields = h->fields;
     ev->field_count = n;
 ' \
-  '    ev->fields = h->fields;
+    '    ev->fields = h->fields;
     ev->field_count = 0;
 '
 
 plant fuzz-h2-cancel-untold src/engine/h2.c fuzz-replay \
   'an exchange with neither an end nor a cancel' \
-  '  s->cancel_pending = 1;
-  h->pending++;
+    '  s->cancel_pending = 1;
+  restate(h, s);
 }' \
-  '}'
+    '  restate(h, s);
+}'
 
 plant h2-renegotiation-after-the-end src/engine/h2.c testH2_engine \
     'H2End.ARenegotiationAfterTheEndWritesNothing @ h2-renegotiation-after-the-end' \

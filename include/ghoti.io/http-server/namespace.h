@@ -204,6 +204,9 @@
 #define ghsrv_h2_renegotiation GHOTIIO_HTTP_SERVER(ghsrv_h2_renegotiation)
 #define ghsrv_h2_over_budget GHOTIIO_HTTP_SERVER(ghsrv_h2_over_budget)
 #define ghsrv_h2_out_of_memory GHOTIIO_HTTP_SERVER(ghsrv_h2_out_of_memory)
+#define ghsrv_h2_test_visits GHOTIIO_HTTP_SERVER(ghsrv_h2_test_visits)
+#define ghsrv_h2_test_disagreements \
+  GHOTIIO_HTTP_SERVER(ghsrv_h2_test_disagreements)
 #define ghsrv_message_check_fields GHOTIIO_HTTP_SERVER(ghsrv_message_check_fields)
 #define ghsrv_message_check_trailers GHOTIIO_HTTP_SERVER(ghsrv_message_check_trailers)
 #define ghsrv_message_content_rule GHOTIIO_HTTP_SERVER(ghsrv_message_content_rule)
