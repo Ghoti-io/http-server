@@ -74,6 +74,9 @@ typedef struct H2Stream {
   unsigned end_held : 1;  ///< The response ends once its head is written.
   GHSRV_ExchangeState st;
   GHSRV_SentLength sent; ///< The content given against the declared length.
+  uint64_t received;     ///< Octets of request content so far.
+  size_t unread;         ///< Of them, reported and not yet taken.
+  size_t credit_held;    ///< Of them, without connection credit given back.
   /** Heads and a trailer section waiting for room in the output: NULL for
    *  none. */
   GHTTP_Response * held_interim;
@@ -98,7 +101,10 @@ typedef struct H2 {
   size_t stream_count;
   size_t stream_cap;
   size_t pending; ///< Exchange events waiting to be reported.
-  size_t held;    ///< Exchanges with a head waiting to be written.
+  /** Request content reported and not yet taken, over every stream. */
+  size_t unread;
+  size_t credit_held; ///< Connection credit being held back.
+  size_t held;        ///< Exchanges with a head waiting to be written.
   uint64_t held_next;
   /** The head of the last request reported. */
   GHSRV_RequestHead head;
@@ -174,7 +180,36 @@ static void release_held(H2 * h, H2Stream * s) {
   s->held_trailers = NULL;
 }
 
+// The connection's credit for content is given back as it is buffered, while
+// what waits to be read is under the cap, so that one unread body does not
+// stall the others; what was held back past it goes once the total is under.
+static void return_credit(H2 * h) {
+  if (h->credit_held == 0 ||
+      h->unread >= h->e->limits.h2_max_connection_buffered_bytes) {
+    return;
+  }
+  for (size_t i = 0; i < h->stream_count; i++) {
+    H2Stream * s = &h->streams[i];
+    if (s->credit_held > 0) {
+      (void)ghttp_h2_conn_consume_connection(h->codec, s->id, s->credit_held);
+      s->credit_held = 0;
+    }
+  }
+  h->credit_held = 0;
+}
+
+// A stream that will be read no more. Its connection credit is the codec's to
+// give back, as it does for a stream that closes.
+static void forget_content(H2 * h, H2Stream * s) {
+  h->unread -= s->unread;
+  h->credit_held -= s->credit_held;
+  s->unread = 0;
+  s->credit_held = 0;
+  return_credit(h);
+}
+
 static void stream_drop(H2 * h, H2Stream * s) {
+  forget_content(h, s);
   release_held(h, s);
   h->pending -= (size_t)s->end_pending + s->cancel_pending;
   size_t after = (size_t)(h->streams + h->stream_count - s) - 1;
@@ -188,6 +223,7 @@ static void stream_cancel(H2 * h, H2Stream * s) {
     return;
   }
   s->cancelled = 1;
+  forget_content(h, s);
   release_held(h, s);
   h->pending -= s->end_pending;
   s->end_pending = 0;
@@ -537,6 +573,7 @@ static void hold(H2 * h, H2Stream * s, GHTTP_Response * r, int interim) {
     s->held_seq = h->held_next++;
   }
   if (interim) {
+    ghttp_response_destroy(s->held_interim);
     s->held_interim = r;
   } else {
     s->held_final = r;
@@ -547,7 +584,8 @@ static void hold(H2 * h, H2Stream * s, GHTTP_Response * r, int interim) {
 // already keeps its place, and a further one is dropped, as any may be.
 static GHSRV_Result send_interim(
     H2 * h, H2Stream * s, const GHSRV_ResponseHead * head) {
-  if (s->held_interim != NULL) {
+  // A 100 is awaited by the client, so it takes the place of any other.
+  if (s->held_interim != NULL && head->status != 100) {
     return GHSRV_OK;
   }
   GHTTP_Response * r = build_response(
@@ -642,6 +680,33 @@ static int take_fields(H2 * h, const GHTTP_Headers * list, size_t * out_n) {
     h->fields[i] = to;
   }
   *out_n = n;
+  return 1;
+}
+
+// The `content-length` of a head, 0 when it has none. The codec has refused
+// one that is not a length, or two that differ; zero for one too large to
+// read.
+static int declared_length(
+    const GHSRV_RequestHead * head, uint64_t * out_length) {
+  *out_length = 0;
+  for (size_t i = 0; i < head->field_count; i++) {
+    const GHSRV_Field * f = &head->fields[i];
+    if (!bytes_are(f->name, f->name_len, "content-length")) {
+      continue;
+    }
+    uint64_t v = 0;
+    for (size_t j = 0; j < f->value_len; j++) {
+      unsigned d = (unsigned char)f->value[j] - (unsigned)'0';
+      if (d > 9) {
+        break; // A list of the same length again, which the codec allows.
+      }
+      if (v > (UINT64_MAX - d) / 10) {
+        return 0;
+      }
+      v = v * 10 + d;
+    }
+    *out_length = v;
+  }
   return 1;
 }
 
@@ -744,6 +809,14 @@ static void on_request(
     refuse(h, id, GHSRV_REFUSE_INTERNAL, ended, https);
     return;
   }
+  // Content declared over the cap is refused before any of it is sent (RFC
+  // 9110 section 15.5.14).
+  uint64_t declared = 0;
+  if (!declared_length(head, &declared) ||
+      declared > h->e->limits.body_max_bytes) {
+    refuse(h, id, GHSRV_REFUSE_BODY, ended, https);
+    return;
+  }
   // An expectation other than 100-continue cannot be met (RFC 9110 section
   // 10.1.1).
   if (at_head == GHSRV_EXPECT_FAILED) {
@@ -772,6 +845,91 @@ static void on_request(
   ev->request = head;
 }
 
+// Content over `body_max_bytes`, known by count: 413 if no response has been
+// given, else the stream is reset. The handler is canceled either way.
+static void content_too_large(H2 * h, H2Stream * s) {
+  GHSRV_Outcome o;
+  if (ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
+          GHSRV_REFUSE_BODY, &s->st, &o) != GHSRV_OK) {
+    h->e->internal_errors++;
+    abandon(h, s);
+    return;
+  }
+  uint32_t code = o.code;
+  if (o.action == GHSRV_OUTCOME_RESPOND_AND_RESET) {
+    GHTTP_Response * r =
+        build_response(h, s->https, o.status, NULL, 0, NULL);
+    if (r == NULL ||
+        ghttp_h2_conn_send_response(h->codec, s->id, r, 1) != GHTTP_OK) {
+      code = GHTTP_H2_INTERNAL_ERROR;
+    }
+    ghttp_response_destroy(r);
+  }
+  if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
+    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, code);
+  }
+  stream_cancel(h, s);
+}
+
+static void content_ended(H2 * h, H2Stream * s) {
+  s->st.content_complete = 1;
+  s->end_pending = 1;
+  h->pending++;
+}
+
+static void on_data(
+    H2 * h, const GHTTP_H2Event * cev, GHSRV_EngineEvent * ev) {
+  H2Stream * s = stream_find(h, cev->stream_id);
+  if (s == NULL || s->cancelled) {
+    return;
+  }
+  const size_t len = cev->data_len;
+  if (len > 0) {
+    s->st.content_received = 1;
+    s->received += len;
+    if (s->received > h->e->limits.body_max_bytes) {
+      content_too_large(h, s);
+      return;
+    }
+    s->unread += len;
+    h->unread += len;
+    if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {
+      (void)ghttp_h2_conn_consume_connection(h->codec, s->id, len);
+    } else {
+      s->credit_held += len;
+      h->credit_held += len;
+    }
+    ev->type = GHSRV_ENGINE_EVENT_BODY;
+    ev->exchange = s->id;
+    ev->data = cev->data;
+    ev->len = len;
+  }
+  if (cev->end_stream) {
+    content_ended(h, s);
+  }
+}
+
+// A trailer section, reported as HTTP/1.1's is: not at all when it is empty.
+static void on_trailers(
+    H2 * h, const GHTTP_H2Event * cev, GHSRV_EngineEvent * ev) {
+  H2Stream * s = stream_find(h, cev->stream_id);
+  if (s == NULL || s->cancelled) {
+    return;
+  }
+  size_t n = 0;
+  if (!take_fields(h, ghttp_h2_conn_trailers(h->codec), &n)) {
+    abandon(h, s);
+    return;
+  }
+  if (n > 0) {
+    ev->type = GHSRV_ENGINE_EVENT_TRAILERS;
+    ev->exchange = s->id;
+    ev->fields = h->fields;
+    ev->field_count = n;
+  }
+  content_ended(h, s);
+}
+
 // The stream is closed: the peer reset it, or the codec did for a stream
 // error of the peer's.
 static void on_stream_gone(H2 * h, uint32_t id) {
@@ -792,6 +950,12 @@ static void on_codec_event(
     break;
   case GHTTP_H2_EVENT_HEADERS:
     on_request(h, cev, ev);
+    break;
+  case GHTTP_H2_EVENT_DATA:
+    on_data(h, cev, ev);
+    break;
+  case GHTTP_H2_EVENT_TRAILERS:
+    on_trailers(h, cev, ev);
     break;
   case GHTTP_H2_EVENT_STREAM_RESET:
   case GHTTP_H2_EVENT_STREAM_ERROR:
@@ -1205,8 +1369,42 @@ static GHSRV_Result h2_consume(
   H2Stream * s = NULL;
   tell_time(h, now_ms);
   GHSRV_Result k = known(h, exchange, &s);
-  (void)n;
-  return k == GHSRV_OK ? GHSRV_ERR_UNSUPPORTED : k;
+  if (k != GHSRV_OK) {
+    return k;
+  }
+  if (n > s->unread) {
+    return GHSRV_ERR_INVALID;
+  }
+  // Stream credit follows the application's reading.
+  if (n > 0) {
+    s->unread -= n;
+    h->unread -= n;
+    (void)ghttp_h2_conn_consume_stream(h->codec, s->id, n);
+    return_credit(h);
+  }
+  // The application wants the content: a 100 is due now if it is expected and
+  // not yet answered (RFC 9110 section 10.1.1).
+  static const GHSRV_Field expect = {"expect", 6, "100-continue", 12};
+  GHSRV_MessageInfo info;
+  rules_info(s, &info);
+  info.fields = &expect;
+  info.field_count = s->expects_continue;
+  GHSRV_ExpectAction action;
+  if (ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
+          GHSRV_EXPECT_AT_CONTENT_WANTED, &s->st, &action) != GHSRV_OK) {
+    e->internal_errors++;
+    abandon(h, s);
+    return settled(h, GHSRV_ERR_INVALID);
+  }
+  if (action == GHSRV_EXPECT_CONTINUE) {
+    const GHSRV_ResponseHead head = {100, NULL, 0, 0, 0};
+    GHSRV_Result sent = send_interim(h, s, &head);
+    if (sent != GHSRV_OK) {
+      return settled(h, sent);
+    }
+    s->st.continue_sent = 1;
+  }
+  return settled(h, GHSRV_OK);
 }
 
 // Ends an exchange short: a live one's stream is reset, and the exchange is

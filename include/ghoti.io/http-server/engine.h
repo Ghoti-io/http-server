@@ -75,8 +75,8 @@
  * **What is built.** HTTP/1.1 in the server role: requests read and
  * responses written as RFC 9112 and RFC 9110 have it, with its timeouts. Of
  * HTTP/2 in the server role (RFC 9113), the connection (its preface and
- * SETTINGS, the time limits on both, and its end with GOAWAY), request heads
- * and responses; request content is not built yet. The client role
+ * SETTINGS, the time limits on both, and its end with GOAWAY), requests and
+ * responses. The client role
  * is declared and not built yet: creating such an
  * engine succeeds and reports the role and protocol it was given, it has no
  * output and no deadline, and every call that would run the protocol checks
@@ -628,7 +628,9 @@ GHSRV_API GHSRV_Result ghsrv_engine_send_trailers(GHSRV_Engine * engine,
  * `100-continue` is sent its 100 (RFC 9110 section 10.1.1), when one is due.
  * An HTTP/1.1 engine reports content ahead of the application's reads up to
  * GHSRV_Limits::h1_max_unread_body_bytes, and then stops reading until
- * some of it is taken.
+ * some of it is taken. An HTTP/2 engine gives the client a stream's
+ * flow-control credit back as content is taken, and the connection's as it
+ * is buffered, up to GHSRV_Limits::h2_max_connection_buffered_bytes.
  *
  * @param engine The engine.
  * @param now_ms The monotonic clock, in milliseconds.

@@ -755,6 +755,168 @@ TEST(H2Response, AnExchangeEndedShortIsResetByWhatTheApplicationSaid) {
   EXPECT_EQ(Value(r.Sections(5).at(0), ":status"), "403");
 }
 
+// ---- Request content --------------------------------------------------------
+
+/** The sum of the WINDOW_UPDATE increments written for @p stream. */
+uint64_t Credit(const Rig & r, uint32_t stream) {
+  uint64_t sum = 0;
+  for (const Frame & f : r.Of(GHTTP_H2_WINDOW_UPDATE, stream)) {
+    sum += Read32(f.payload, 0);
+  }
+  return sum;
+}
+
+TEST(H2Content, ContentAndTrailersAreReportedWithTheEndAfterThem) {
+  for (size_t cut : {SIZE_MAX, size_t{1}}) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    r.Feed(Headers(1, Post(), false) + Data(1, "abc") + Data(1, "de", true));
+    r.Feed(Headers(3, Post(), false) + Data(3, "fg") +
+        Headers(3, {{"x-sum", "1"}}, true) + Headers(5, Post(), false) +
+        Data(5, "", true));
+    std::string data[3];
+    std::vector<GHSRV_EngineEventType> types[3];
+    for (const Event & ev : r.events) {
+      const size_t i = (ev.exchange - 1) / 2;
+      data[i] += ev.data;
+      // At one octet a call the codec reports a frame whole all the same.
+      if (types[i].empty() || types[i].back() != ev.type) {
+        types[i].push_back(ev.type);
+      }
+      if (ev.type == GHSRV_ENGINE_EVENT_TRAILERS) {
+        EXPECT_EQ(Value(ev.fields, "x-sum"), "1");
+      }
+    }
+    EXPECT_EQ(data[0], "abcde") << cut;
+    EXPECT_EQ(data[1], "fg") << cut;
+    EXPECT_EQ(types[0],
+        (std::vector<GHSRV_EngineEventType>{GHSRV_ENGINE_EVENT_HEAD,
+            GHSRV_ENGINE_EVENT_BODY, GHSRV_ENGINE_EVENT_END}));
+    EXPECT_EQ(types[1],
+        (std::vector<GHSRV_EngineEventType>{GHSRV_ENGINE_EVENT_HEAD,
+            GHSRV_ENGINE_EVENT_BODY, GHSRV_ENGINE_EVENT_TRAILERS,
+            GHSRV_ENGINE_EVENT_END}));
+    EXPECT_EQ(types[2],
+        (std::vector<GHSRV_EngineEventType>{
+            GHSRV_ENGINE_EVENT_HEAD, GHSRV_ENGINE_EVENT_END}));
+  }
+}
+
+// RFC 9113 sections 5.2 and 6.9: the connection's credit follows buffering up
+// to the cap, and a stream's follows the application's reading.
+TEST(H2Content, CreditFollowsTheBufferCapsAndTheReader) {
+  Rig r;
+  r.limits.h2_max_stream_buffered_bytes = 65535;
+  r.limits.h2_max_connection_buffered_bytes = 65535;
+  r.Open();
+  const std::string chunk(16000, 'a');
+  r.Feed(Headers(1, Post(), false) + Headers(3, Post(), false));
+  r.Feed(Data(1, chunk) + Data(1, chunk) + Data(1, chunk));
+  EXPECT_EQ(Credit(r, 0), 48000u) << "[check: h2-connection-credit-held]";
+  r.Feed(Data(3, chunk) + Data(3, chunk) + Data(3, chunk));
+  EXPECT_EQ(Credit(r, 0), 48000u) << "[check: h2-connection-cap-not-applied]";
+  EXPECT_EQ(Credit(r, 1), 0u) << "[check: h2-stream-credit-before-reading]";
+  EXPECT_EQ(Credit(r, 3), 0u);
+
+  EXPECT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 48001), GHSRV_ERR_INVALID);
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 48000), GHSRV_OK);
+  r.Drain();
+  EXPECT_EQ(Credit(r, 1), 48000u);
+  EXPECT_EQ(Credit(r, 0), 96000u) << "[check: h2-held-credit-not-returned]";
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// A stream that goes away takes what it held with it, and the credit held
+// back for the others is given.
+TEST(H2Content, AResetStreamsContentIsNoLongerCounted) {
+  Rig r;
+  r.limits.h2_max_stream_buffered_bytes = 65535;
+  r.limits.h2_max_connection_buffered_bytes = 65535;
+  r.Open();
+  const std::string chunk(16000, 'a');
+  r.Feed(Headers(1, Post(), false) + Headers(3, Post(), false));
+  r.Feed(Data(1, chunk) + Data(1, chunk) + Data(1, chunk));
+  r.Feed(Data(3, chunk) + Data(3, chunk) + Data(3, chunk));
+  ASSERT_EQ(Credit(r, 0), 48000u);
+  r.Feed(Rst(1, GHTTP_H2_CANCEL));
+  // Stream 1's credit comes back as the codec closes it, and stream 3's now
+  // that the total is under the cap.
+  EXPECT_EQ(Credit(r, 0), 96000u);
+}
+
+// RFC 9110 section 10.1.1: the 100 goes when the content is wanted, once, and
+// not to a client already sending.
+TEST(H2Content, AContinueWhenTheContentIsWanted) {
+  Rig r;
+  r.Open();
+  const Fields expecting = Post({{"expect", "100-continue"}});
+  r.Feed(Headers(1, expecting, false) + Headers(3, expecting, false) +
+      Headers(5, Post(), false));
+  EXPECT_TRUE(r.Of(GHTTP_H2_HEADERS).empty());
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 5, 0), GHSRV_OK);
+  r.Drain();
+  ASSERT_EQ(r.Sections(1).size(), 1u) << "[check: h2-100-not-sent]";
+  EXPECT_EQ(Value(r.Sections(1)[0], ":status"), "100");
+  EXPECT_TRUE(r.Sections(5).empty());
+  r.Feed(Data(3, "early"));
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 3, 5), GHSRV_OK);
+  r.Drain();
+  EXPECT_TRUE(r.Sections(3).empty());
+}
+
+// The same with no room in the output: the 100 takes a held interim's place.
+TEST(H2Content, AHeldContinueTakesAnotherInterimsPlace) {
+  Rig r;
+  r.limits.output_max_bytes = 1;
+  r.Open();
+  r.Feed(Headers(1, Post({{"expect", "100-continue"}}), false));
+  r.hold_output = true;
+  r.Feed(Ping());
+  ASSERT_EQ(Respond(r, 1, Response(103), 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 0), GHSRV_OK);
+  r.hold_output = false;
+  r.Write();
+  r.Write();
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  EXPECT_EQ(Value(r.Sections(1)[0], ":status"), "100");
+}
+
+// RFC 9110 section 15.5.14: content over the cap is 413, from the length
+// declared or by count, and RFC 9113 section 8.1 resets what was not wanted.
+TEST(H2Content, ContentOverTheCapIs413) {
+  Rig r;
+  r.limits.body_max_bytes = 10;
+  r.Open();
+  r.Feed(Headers(1, Post({{"content-length", "11"}}), false));
+  EXPECT_EQ(Status(r, 1), "413") << "[check: h2-413-not-sent]";
+  EXPECT_EQ(r.reset(1), GHTTP_H2_NO_ERROR);
+  EXPECT_TRUE(r.events.empty());
+  r.Feed(Headers(3, Post({{"content-length", "99999999999999999999999"}}),
+      false));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u);
+
+  r.Feed(Headers(5, Post(), false) + Data(5, "0123456789"));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_BODY, 5), 1u);
+  EXPECT_EQ(Status(r, 5), "");
+  r.Feed(Data(5, "x"));
+  EXPECT_EQ(Status(r, 5), "413");
+  EXPECT_EQ(r.reset(5), GHTTP_H2_NO_ERROR);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 5), 1u);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_BODY, 5), 1u);
+
+  // With a response under way there is no status left to send.
+  r.Feed(Headers(7, Post(), false));
+  ASSERT_EQ(Respond(r, 7, Response(200), 0), GHSRV_OK);
+  r.Feed(Data(7, "0123456789x"));
+  EXPECT_EQ(Status(r, 7), "200");
+  EXPECT_EQ(r.reset(7), GHTTP_H2_CANCEL);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 7), 1u);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

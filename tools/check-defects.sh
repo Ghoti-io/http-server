@@ -2458,7 +2458,7 @@ plant h2-short-body-complete src/engine/h2.c testH2_engine \
     '    if (end && (uint64_t)len < left) {' '    if (len > left && end) {'
 plant h2-respond-fails-backpressure src/engine/h2.c testH2_engine \
     'H2Response.HeadsWaitForRoomAndKeepTheirOrder @ h2-respond-fails-backpressure' \
-    '  if (s->held_interim != NULL) {
+    '  if (s->held_interim != NULL && head->status != 100) {
     return GHSRV_OK;
   }' '  if (!output_has_room(h)) {
     return GHSRV_ERR_OOM;
@@ -2475,6 +2475,25 @@ plant h2-response-done-unreset src/engine/h2.c testH2_engine \
     'H2Response.AResponseThatEndsFirstResetsTheRequest @ h2-response-done-unreset' \
     '    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_NO_ERROR);' \
     '    (void)h;'
+
+plant h2-connection-credit-held src/engine/h2.c testH2_engine \
+    'H2Content.CreditFollowsTheBufferCapsAndTheReader @ h2-connection-credit-held' \
+    '    if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
+    '    if (h->unread == 0) {'
+plant h2-connection-cap-not-applied src/engine/h2.c testH2_engine \
+    'H2Content.CreditFollowsTheBufferCapsAndTheReader @ h2-connection-cap-not-applied' \
+    '    if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
+    '    if (h->unread > 0) {'
+plant h2-stream-credit-before-reading src/engine/h2.c testH2_engine \
+    'H2Content.CreditFollowsTheBufferCapsAndTheReader @ h2-stream-credit-before-reading' \
+    '      (void)ghttp_h2_conn_consume_connection(h->codec, s->id, len);' \
+    '      (void)ghttp_h2_conn_consume(h->codec, s->id, len);'
+plant h2-100-not-sent src/engine/h2.c testH2_engine \
+    'H2Content.AContinueWhenTheContentIsWanted @ h2-100-not-sent' \
+    '  if (action == GHSRV_EXPECT_CONTINUE) {' '  if (action == GHSRV_EXPECT_CLOSE_AFTER) {'
+plant h2-413-not-sent src/engine/h2.c testH2_engine \
+    'H2Content.ContentOverTheCapIs413 @ h2-413-not-sent' \
+    '      declared > h->e->limits.body_max_bytes) {' '      0) {'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

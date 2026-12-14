@@ -737,6 +737,17 @@ and counted against the peer with the resets. The head the application is
 given has no pseudo-fields, `Host` agreeing with the authority, and the cookie
 crumbs joined (section 8.2.3); a CONNECT reports its authority only.
 
+**Request content** (RFC 9113 sections 5.2 and 6.9). A stream's credit goes
+back as the application consumes, so an unread body holds its own stream and
+no other. The connection's goes back as content is buffered, while what waits
+to be read over every stream is under `h2_max_connection_buffered_bytes`; at
+it or above, it is held until the total falls. The most a connection holds is
+that cap and the connection window. A request whose `content-length` is over
+`body_max_bytes` is answered 413 without reaching the application; one that
+passes it by count is answered 413 and reset `NO_ERROR`, or reset `CANCEL`
+when a response is under way, and its exchange canceled. A 100 (Continue) goes
+when the application first wants the content.
+
 **Responses.** The field, content, length, `Date`, HSTS and trailer rules are
 HTTP/1.1's, by the same code. A head is never refused for want of room in the
 output: one that cannot go yet is copied and held, with the trailer section
