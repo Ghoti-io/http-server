@@ -79,6 +79,8 @@ struct Rig {
   // The driver's allocator (its session and requests too); NULL for the
   // default.
   const GHSRV_Allocator * allocator = nullptr;
+  // The settings of the listener that took the connection; NULL for none.
+  const GHSRV_ListenerRecord * listener = nullptr;
   // The connection's allocator (its buffers); NULL for the default.
   const GNIO_Allocator * conn_allocator = nullptr;
   GNIO_EndReason end_reason = GNIO_END_OPEN;
@@ -118,6 +120,7 @@ struct Rig {
     };
     c.handler_user = this;
     c.scheme = "http";
+    c.listener = listener;
     c.hooks.drain_deadline = [](void * u) {
       return static_cast<Rig *>(u)->drain_at;
     };

@@ -12,6 +12,8 @@
 
 #include "counting_allocator.h"
 #include "script_rig.h"
+#include "h2_rig.h"
+#include "../../src/server/listener.h"
 
 #include <atomic>
 #include <cstdio>
@@ -1107,4 +1109,165 @@ TEST(H1Socket, EveryAllocationRefusedInTurnLeaksNothing) {
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+// ---- Which HTTP, in the clear ------------------------------------------------
+
+namespace {
+
+using h2rig::Get;
+using h2rig::Headers;
+using h2rig::Preface;
+using h2rig::SettingsAck;
+
+// A connection of a listener that takes both, unless told otherwise.
+struct Clear : Rig {
+  GHSRV_ListenerRecord record{};
+  explicit Clear(
+      unsigned protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2) {
+    record.protocols = protocols;
+    listener = &record;
+    on_request = [this](GHSRV_Request * r) {
+      version = ghsrv_request_protocol(r);
+      const GHSRV_RequestHead * h = ghsrv_request_head(r);
+      method = std::string(h->method, h->method_len);
+      Answer(r, "ok");
+      ghsrv_request_release(r);
+    };
+  }
+  std::string version;
+  std::string method;
+
+  // Sends in pieces of @p size, each delivered before the next.
+  void Pieces(const std::string & bytes, size_t size) {
+    for (size_t at = 0; at < bytes.size(); at += size) {
+      Send(bytes.substr(at, size));
+      Run();
+    }
+  }
+
+  // The status of the response on stream 1.
+  std::string H2Status() {
+    h2rig::Reader wire;
+    wire.Add(Received());
+    const std::vector<h2rig::Fields> s = wire.Sections(1);
+    return s.empty() || s[0].empty() ? std::string() : s[0][0].second;
+  }
+};
+
+const std::string kPriorKnowledge =
+    Preface() + SettingsAck() + Headers(1, Get());
+
+}  // namespace
+
+// RFC 9113 section 3.3: a client that knows the server takes HTTP/2 begins
+// with the preface, however it is cut.
+TEST(H2Socket, PriorKnowledgeIsHttp2HoweverItArrives) {
+  for (size_t cut = 1; cut <= 25; cut++) {
+    SCOPED_TRACE(cut);
+    Clear rig;
+    rig.Start();
+    rig.Send(kPriorKnowledge.substr(0, cut));
+    rig.Run();
+    rig.Send(kPriorKnowledge.substr(cut));
+    rig.Run();
+    EXPECT_EQ(rig.version, "HTTP/2");
+    EXPECT_EQ(rig.H2Status(), "200");
+    EXPECT_FALSE(rig.Ended());
+  }
+  Clear octets;
+  octets.Start();
+  octets.Pieces(kPriorKnowledge, 1);
+  EXPECT_EQ(octets.H2Status(), "200");
+  EXPECT_EQ(gcu_atomic_size_load(&octets.internal), 0u);
+}
+
+// A request that begins as the preface does is HTTP/1.1's, every octet of it.
+TEST(H2Socket, ARequestThatBeginsAsThePrefaceDoesKeepsEveryOctet) {
+  const std::string request = "PRIORITY / HTTP/1.1\r\nHost: h\r\n\r\n";
+  for (size_t cut : {size_t{1}, size_t{2}, size_t{3}, request.size()}) {
+    SCOPED_TRACE(cut);
+    Clear rig;
+    rig.Start();
+    rig.Pieces(request, cut);
+    EXPECT_EQ(rig.method, "PRIORITY") << "[check: h2-sniff-replay]";
+    EXPECT_EQ(rig.version, "HTTP/1.1");
+  }
+}
+
+// The decision is at the first octet that differs, not after twenty-four: a
+// request shorter than the preface is answered when it is whole.
+TEST(H2Socket, AShortRequestIsAnsweredWithoutWaiting) {
+  Clear rig;
+  rig.Start();
+  rig.Send("GET / HTTP/1.0\r\n\r\n");
+  rig.Run();
+  EXPECT_EQ(rig.method, "GET") << "[check: h2-sniff-waits]";
+}
+
+// RFC 9113 section 3.2 is obsolete: an upgrade to h2c is ignored.
+TEST(H2Socket, AnUpgradeToH2cIsIgnored) {
+  Clear rig;
+  rig.Start();
+  rig.Send(
+      "GET / HTTP/1.1\r\nHost: h\r\nUpgrade: h2c\r\n"
+      "Connection: Upgrade, HTTP2-Settings\r\n"
+      "HTTP2-Settings: AAMAAABkAAQAoAAAAAIAAAAA\r\n\r\n");
+  rig.Run();
+  EXPECT_EQ(rig.version, "HTTP/1.1");
+  EXPECT_EQ(rig.Received().substr(0, 15), "HTTP/1.1 200 OK");
+}
+
+// Part of the preface is a request head begun, timed as one.
+TEST(H2Socket, AHeadBegunAsThePrefaceIsTimedAsAnyHead) {
+  Clear rig;
+  rig.Start();
+  rig.Send("PRI * ");
+  rig.Run();
+  EXPECT_EQ(gnio_conn_deadline(rig.conn), kStart + rig.timeouts.h1_head_ms)
+      << "[check: h2-sniff-untimed]";
+  rig.Advance(rig.timeouts.h1_head_ms);
+  rig.Run();
+  EXPECT_EQ(rig.Received().substr(0, 12), "HTTP/1.1 408");
+}
+
+// A listener that takes HTTP/2 alone answers a preface and nothing else, and
+// waits no longer for one than an idle or a begun head is waited for.
+TEST(H2Socket, AListenerForHttp2AloneAnswersNothingElse) {
+  Clear h2(GHSRV_PROTOCOL_HTTP2);
+  h2.Start();
+  h2.Pieces(kPriorKnowledge, 7);
+  EXPECT_EQ(h2.H2Status(), "200");
+
+  Clear other(GHSRV_PROTOCOL_HTTP2);
+  other.Start();
+  other.Send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+  other.Run();
+  EXPECT_EQ(other.Received(), "") << "[check: h2-only-answers-http1]";
+  EXPECT_TRUE(gnio_script_peer_saw_fin(other.script));
+
+  Clear silent(GHSRV_PROTOCOL_HTTP2);
+  silent.Start();
+  EXPECT_EQ(
+      gnio_conn_deadline(silent.conn), kStart + silent.timeouts.h1_idle_ms);
+  silent.Send("PRI");
+  silent.Run();
+  EXPECT_EQ(
+      gnio_conn_deadline(silent.conn), kStart + silent.timeouts.h1_head_ms);
+  silent.Advance(silent.timeouts.h1_head_ms);
+  silent.Run();
+  EXPECT_TRUE(silent.Ended());
+  EXPECT_EQ(silent.Received(), "");
+}
+
+// The client's close before the decision is HTTP/1.1's to answer for.
+TEST(H2Socket, ACloseBeforeTheDecisionIsAnHttp1RequestCutShort) {
+  Clear rig;
+  rig.Start();
+  rig.Send("PRI * HTTP");
+  ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+  rig.Run();
+  EXPECT_EQ(rig.method, "");
+  EXPECT_TRUE(rig.Ended());
+  EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 0u);
 }

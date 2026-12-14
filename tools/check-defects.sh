@@ -1093,6 +1093,26 @@ plant h2-session-place-lost src/session/session.c testSession \
   } else if' \
     '  } else if'
 
+# The cleartext preface: a request answered only once 24 octets are in; one
+# that begins as the preface does given to HTTP/1.1 an octet short; the head
+# begun not timed; and a listener for HTTP/2 alone serving HTTP/1.1.
+plant h2-sniff-waits src/driver/driver.c testDriver \
+  'H2Socket.AShortRequestIsAnsweredWithoutWaiting @ h2-sniff-waits' \
+    '  if (same < n) {' \
+    '  if (same < n && len >= GHTTP_H2_PREFACE_SIZE) {'
+plant h2-sniff-replay-drops src/driver/driver.c testDriver \
+  'H2Socket.ARequestThatBeginsAsThePrefaceDoesKeepsEveryOctet @ h2-sniff-replay' \
+    '      feed(d, conn, preface() + 1, d->prefaced - 1);' \
+    '      d->prefaced == 2 || feed(d, conn, preface() + 2, d->prefaced - 2);'
+plant h2-sniff-untimed src/driver/driver.c testDriver \
+  'H2Socket.AHeadBegunAsThePrefaceIsTimedAsAnyHead @ h2-sniff-untimed' \
+    '      (void)feed(d, conn, preface(), 1);' \
+    '      (void)0;'
+plant h2-only-serves-http1 src/driver/driver.c testDriver \
+  'H2Socket.AListenerForHttp2AloneAnswersNothingElse @ h2-only-answers-http1' \
+    '    if ((protocols & GHSRV_PROTOCOL_HTTP1) != 0) {' \
+    '    if (protocols != 0) {'
+
 # The bytes kept to recognize the HTTP/2 preface taken from the first feed
 # of a head only, so a preface cut in two is refused with 505 instead of
 # closed silently.
@@ -1527,11 +1547,11 @@ plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
   'Budget.EveryAllocationOfAConnectionRefusedInTurn @ sweep-arm-silent' \
     '    (void)gone(d, gnio_conn_close(conn,
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
-    return;
+    return 0;
   }
   flush(d);' \
     '    (void)conn;
-    return;
+    return 0;
   }
   flush(d);'
 

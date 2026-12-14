@@ -38,6 +38,13 @@
  *    lingering close's bounds) once its output is written, and one the
  *    session aborted is ended at once, which resets it.
  *
+ * **Which HTTP, in the clear.** A listener that takes HTTP/2 without TLS
+ * takes it from a client that begins with the connection preface (RFC 9113
+ * section 3.3): the first octets are compared with its 24, and the first that
+ * differs makes the connection HTTP/1.1's, given every octet again. Until
+ * then an HTTP/1.1 session stands by with the first octet, so that its idle
+ * and head timers run as they would.
+ *
  * Everything runs on the connection's loop thread. The driver is owned by
  * its connection from the moment the connection takes it until `on_end`,
  * when it ends its session (canceling every request the library holds;
@@ -139,6 +146,8 @@ typedef struct GHSRV_Driver {
   int again;                  ///< Something changed during the flush.
   int staged;                 ///< The staged close was begun.
   int read_eof;               ///< The peer's end of stream was delivered.
+  int sniffing;               ///< Not yet known to be HTTP/2 or HTTP/1.1.
+  size_t prefaced;            ///< Octets so far that are the preface's.
   uint64_t ticks;             ///< Session ticks, for the tests.
 } GHSRV_Driver;
 

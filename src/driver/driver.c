@@ -67,6 +67,7 @@
 #include "../server/listener.h"
 
 #include <ghoti.io/cutil/allocator.h>
+#include <ghoti.io/http/h2frame.h>
 #include <ghoti.io/net/budget.h>
 
 #include <stddef.h>
@@ -398,11 +399,12 @@ static int prepare(void * user, GHSRV_Request * r) {
 
 // ---- The connection's callbacks ---------------------------------------------------
 
-static void start_session(GHSRV_Driver * d, GNIO_Conn * conn) {
+static int start_session(
+    GHSRV_Driver * d, GNIO_Conn * conn, GHSRV_EngineKind kind) {
   const GHSRV_ListenerRecord * l = d->config.listener;
   GHSRV_SessionConfig sc;
   memset(&sc, 0, sizeof sc);
-  sc.kind = GHSRV_ENGINE_HTTP1;
+  sc.kind = kind;
   sc.limits = &d->limits;
   sc.timeouts = &d->timeouts;
   sc.allocator = d->allocator;
@@ -440,9 +442,10 @@ static void start_session(GHSRV_Driver * d, GNIO_Conn * conn) {
     }
     (void)gone(d, gnio_conn_close(conn,
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
-    return;
+    return 0;
   }
   flush(d);
+  return !d->ended;
 }
 
 // Reads a TLS connection's facts for its requests: the record, and the
@@ -488,6 +491,90 @@ static void start_hook(
   }
 }
 
+// Closes a connection that nothing is to be said to.
+static void close_unanswered(GHSRV_Driver * d, GNIO_Conn * conn) {
+  d->staged = 1;
+  if (rule_the_tail(d)) {
+    (void)gone(d, gnio_conn_close_staged(conn, d->timeouts.linger_ms,
+                      d->limits.linger_max_discard_bytes));
+  }
+}
+
+// Gives the session the peer's bytes; 0 when the connection is over.
+static int feed(
+    GHSRV_Driver * d, GNIO_Conn * conn, const uint8_t * data, size_t len) {
+  if (ghsrv_session_input(d->session, data, len) != GHSRV_OK) {
+    // Bytes that cannot be kept are bytes lost: the stream is unusable.
+    (void)gone(d, gnio_conn_close(conn, GNIO_END_OOM));
+    return 0;
+  }
+  flush(d);
+  return !d->ended;
+}
+
+static const uint8_t * preface(void) {
+  return (const uint8_t *)GHTTP_H2_PREFACE;
+}
+
+// Sets the deadline of a connection with no session yet.
+static void await_preface(GHSRV_Driver * d, GNIO_Conn * conn, uint64_t ms) {
+  (void)gnio_conn_set_deadline(conn, clock_ms(d) + ms);
+}
+
+// The octets the session standing by has not had of those that were the
+// preface's: it has the first, once there is one.
+static int catch_up(GHSRV_Driver * d, GNIO_Conn * conn) {
+  d->sniffing = 0;
+  return d->prefaced <= 1 ||
+      feed(d, conn, preface() + 1, d->prefaced - 1);
+}
+
+// Compares what arrives with the preface until it differs or is all there.
+static void sniff(
+    GHSRV_Driver * d, GNIO_Conn * conn, const uint8_t * data, size_t len) {
+  if (d->session != NULL &&
+      ghsrv_session_close_state(d->session) != GHSRV_ENGINE_OPEN) {
+    // The standing session has ended the connection: its bytes are its own.
+    d->sniffing = 0;
+    (void)feed(d, conn, data, len);
+    return;
+  }
+  const size_t left = GHTTP_H2_PREFACE_SIZE - d->prefaced;
+  const size_t n = len < left ? len : left;
+  size_t same = 0;
+  while (same < n && data[same] == preface()[d->prefaced + same]) {
+    same++;
+  }
+  if (same < n) {
+    // HTTP/1.1, which takes all of it; or nothing that is taken.
+    if (d->session == NULL) {
+      d->sniffing = 0;
+      close_unanswered(d, conn);
+    } else if (catch_up(d, conn)) {
+      (void)feed(d, conn, data, len);
+    }
+    return;
+  }
+  const size_t had = d->prefaced;
+  d->prefaced += same;
+  if (d->prefaced < GHTTP_H2_PREFACE_SIZE) {
+    if (had == 0 && d->session != NULL) {
+      (void)feed(d, conn, preface(), 1);
+    } else if (had == 0) {
+      await_preface(d, conn, d->timeouts.h1_head_ms);
+    }
+    return;
+  }
+  d->sniffing = 0;
+  GHSRV_Session * standing = d->session;
+  d->session = NULL;
+  ghsrv_session_destroy(standing);
+  if (start_session(d, conn, GHSRV_ENGINE_HTTP2) &&
+      feed(d, conn, preface(), GHTTP_H2_PREFACE_SIZE) && len > same) {
+    (void)feed(d, conn, data + same, len - same);
+  }
+}
+
 // Serves the connection with what ALPN chose.
 static void on_open(GNIO_Conn * conn, void * ctx) {
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
@@ -500,14 +587,25 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
   if (tls && gnio_conn_tls_alpn(conn, &alpn, &alpn_len) != GTLS_OK) {
     alpn_len = 0;
   }
+  const unsigned protocols =
+      l != NULL ? l->protocols : GHSRV_PROTOCOL_HTTP1;
+  if (!tls && (protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
+    d->sniffing = 1;
+    if ((protocols & GHSRV_PROTOCOL_HTTP1) != 0) {
+      (void)start_session(d, conn, GHSRV_ENGINE_HTTP1);
+    } else {
+      await_preface(d, conn, d->timeouts.h1_idle_ms);
+    }
+    leave(d);
+    return;
+  }
   size_t hook = 0;
-  GHSRV_Dispatch chosen = ghsrv_dispatch_choose(alpn, alpn_len,
-      l != NULL ? l->protocols : GHSRV_PROTOCOL_HTTP1,
+  GHSRV_Dispatch chosen = ghsrv_dispatch_choose(alpn, alpn_len, protocols,
       l != NULL ? l->hooks : NULL, l != NULL ? l->hook_count : 0, &hook);
   switch (chosen) {
   case GHSRV_DISPATCH_H1:
     if (!tls || read_tls(d, conn)) {
-      start_session(d, conn);
+      (void)start_session(d, conn, GHSRV_ENGINE_HTTP1);
     }
     break;
   case GHSRV_DISPATCH_HOOK:
@@ -517,11 +615,7 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
     // The HTTP/2 session is not built: only the internal listen entry
     // offers `h2`.
   case GHSRV_DISPATCH_CLOSE:
-    d->staged = 1;
-    if (rule_the_tail(d)) {
-      (void)gone(d, gnio_conn_close_staged(conn, d->timeouts.linger_ms,
-                        d->limits.linger_max_discard_bytes));
-    }
+    close_unanswered(d, conn);
     break;
   case GHSRV_DISPATCH_UNREACHABLE:
   default:
@@ -541,15 +635,14 @@ static void on_data(
     leave(d);
     return;
   }
-  if (d->session == NULL) {
+  if (d->session == NULL && !d->sniffing) {
     return;
   }
   enter(d);
-  if (ghsrv_session_input(d->session, data, len) != GHSRV_OK) {
-    // Bytes that cannot be kept are bytes lost: the stream is unusable.
-    (void)gone(d, gnio_conn_close(conn, GNIO_END_OOM));
+  if (d->sniffing) {
+    sniff(d, conn, data, len);
   } else {
-    flush(d);
+    (void)feed(d, conn, data, len);
   }
   leave(d);
 }
@@ -564,13 +657,18 @@ static void on_read_eof(GNIO_Conn * conn, void * ctx) {
     }
     return;
   }
-  if (d->session == NULL) {
+  if (d->session == NULL && !d->sniffing) {
     return;
   }
   enter(d);
   d->read_eof = 1;
-  (void)ghsrv_session_input_end(d->session);
-  flush(d);
+  if (d->session == NULL) {
+    d->sniffing = 0;
+    close_unanswered(d, conn);
+  } else if (!d->sniffing || catch_up(d, conn)) {
+    (void)ghsrv_session_input_end(d->session);
+    flush(d);
+  }
   leave(d);
 }
 
@@ -650,6 +748,11 @@ static void on_stop(GNIO_Conn * conn, void * ctx) {
     return;
   }
   if (d->session == NULL) {
+    if (d->sniffing) {
+      enter(d);
+      close_unanswered(d, conn);
+      leave(d);
+    }
     return;
   }
   enter(d);
