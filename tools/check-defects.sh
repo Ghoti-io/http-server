@@ -2747,6 +2747,11 @@ plant h2-empty-host src/engine/h2.c testH2_engine \
     ' head->authority_len == 0 ||' \
     ''
 
+plant h2-scheme-case src/engine/h2.c testH2_engine \
+    'H2Head.ASchemeIsComparedIgnoringCase @ h2-scheme-case' \
+    '    if ((*p | 0x20) != *lower) {' \
+    '    if (*p != *lower) {'
+
 plant h2-length-list src/engine/policy.c testH2_engine \
     'H2Parity.AContentLengthThatIsAListIsRefusedByBothVersions @ h2-length-list' \
     'memchr(fields[i].value, '"'"','"'"', fields[i].value_len)' \

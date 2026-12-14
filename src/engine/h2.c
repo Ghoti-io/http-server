@@ -1088,6 +1088,16 @@ static int is_host(const GHSRV_Field * f) {
   return f->name_len == 4 && memcmp(f->name, "host", 4) == 0;
 }
 
+// Whether `:scheme` is @p lower, case aside (RFC 3986 section 3.1).
+static int scheme_is(const char * p, const char * lower) {
+  for (; *p != '\0' && *lower != '\0'; p++, lower++) {
+    if ((*p | 0x20) != *lower) {
+      return 0;
+    }
+  }
+  return *p == '\0' && *lower == '\0';
+}
+
 // The codec's fields as the engine reports them, with room for one more.
 // Non-zero unless memory ran out.
 static int take_fields(H2 * h, const GHTTP_Headers * list, size_t * out_n) {
@@ -1190,16 +1200,18 @@ static void on_request(
   }
   // CONNECT names only where to connect to (RFC 9113 section 8.5).
   if (!connect) {
-    head->scheme = cev->scheme;
-    head->scheme_len = strlen(cev->scheme);
     head->target = ghttp_request_target(req);
     head->target_len = strlen(head->target);
     // A scheme this server is not asked in (RFC 9110 section 7.4).
-    if (!bytes_are(head->scheme, head->scheme_len, "http") &&
-        !bytes_are(head->scheme, head->scheme_len, "https")) {
+    if (scheme_is(cev->scheme, "http")) {
+      head->scheme = "http";
+    } else if (scheme_is(cev->scheme, "https")) {
+      head->scheme = "https";
+    } else {
       refuse(h, id, GHSRV_REFUSE_MISDIRECTED, ended, h->e->secure);
       return;
     }
+    head->scheme_len = strlen(head->scheme);
   }
   int https = 0;
   int cause = ghsrv_policy_check_head(h->e, head, 0, &https);

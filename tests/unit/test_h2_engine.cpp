@@ -2447,6 +2447,22 @@ TEST(H2Head, ARequestThatNamesNoPlaceIs400InBothVersions) {
       "head");
 }
 
+// RFC 3986 section 3.1: a scheme is compared without regard to case.
+TEST(H2Head, ASchemeIsComparedIgnoringCase) {
+  for (int secure : {0, 1}) {
+    Rig r;
+    r.Start();
+    ASSERT_EQ(ghsrv_engine_set_secure(r.e, secure), GHSRV_OK);
+    r.Feed(Preface() + SettingsAck());
+    Fields f = Get();
+    f[1].second = secure ? "HttpS" : "HTTP";
+    r.Feed(Headers(1, f));
+    ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u)
+        << secure << " [check: h2-scheme-case]";
+    EXPECT_EQ(r.events[0].scheme, secure ? "https" : "http");
+  }
+}
+
 // RFC 9110 section 8.6: a Content-Length that is a list, or given twice, is
 // refused, so that no handler reads one length where the framing used another.
 TEST(H2Parity, AContentLengthThatIsAListIsRefusedByBothVersions) {
