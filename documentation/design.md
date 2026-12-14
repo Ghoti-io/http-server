@@ -101,15 +101,17 @@ the same copy with one byte changed and fails unless that is refused; without
 | RFC 9218 | extensible priorities, read for the scheduler's per-stream weight |
 | RFC 6455 | WebSocket, including the `Origin` check and the close order |
 | RFC 8441 | WebSocket over HTTP/2 (extended CONNECT) |
+| RFC 6066 | `server_name`, by which the identity served is chosen, and the stapled certificate status a status store gives |
 | RFC 7301 | ALPN, which selects HTTP/2 or HTTP/1.1 over TLS |
+| RFC 7627 | the extended master secret, which a TLS 1.2 client must offer |
 | RFC 8470 | early data in HTTP, `Early-Data` and 425 |
 | RFC 8446 | TLS 1.3, whose post-handshake authentication (section 4.6.2) is what `pha_answer_ms` and `pha_max_buffered_bytes` bound, and whose early data (section 4.2.10) can be replayed (section 8), which RFC 8470 answers in HTTP |
 | RFC 8740 | HTTP/2 with TLS 1.3: post-handshake authentication is not used under HTTP/2 |
-| RFC 8737 | the TLS-ALPN-01 challenge, the use the raw-connection hook leaves room for |
+| RFC 8737 | the TLS-ALPN-01 challenge: its answer is a certificate chosen by ALPN, which `tls` cannot yet do, so a protocol hook alone cannot give it |
 | RFC 9325 | recommendations for TLS, among them HSTS support and ticket-key handling |
 | RFC 6585 | 429 and 431 |
 | RFC 7239 | `Forwarded`, believed only from configured proxies |
-| RFC 6797 | HSTS, sent only over TLS |
+| RFC 6797 | HSTS, sent only in answer to an `https` request received securely, over this server's TLS or a trusted gateway's |
 | RFC 3986 | URI syntax: the authority a request names, normalized before it is checked |
 | RFC 9525 | service identity: matching an authority to the names a certificate carries |
 | RFC 9651 | structured fields, the syntax of the `priority` field |
@@ -1087,6 +1089,10 @@ proxies believed, the ports a request may name, and HSTS. The server copies
 what it needs; the TLS settings' own pointers stay borrowed under `net`'s
 rules.
 
+A TLS 1.2 client must offer the extended master secret (RFC 7627 section 5.2):
+`tls` refuses a handshake without it, so a client old enough to lack it cannot
+connect over TLS 1.2.
+
 `ghsrv_listener_config_problem` says in a sentence why a configuration would be
 refused, and listening refuses the same ones:
 
@@ -1225,6 +1231,13 @@ one, else the listener's, including the responses the server writes itself
 on a 1xx or on a 421, an application's own included, and none in a trailer
 section. A request whose absolute-form target says `https` but whose
 connection is not TLS has no secure transport, so its response carries none.
+Behind a trusted gateway the transport is the gateway's: the scheme it forwards
+says whether it was secure, and without one the cleartext connection from the
+gateway decides.
+
+A cleartext request is not redirected to `https`. RFC 6797 section 7.2 says a
+host should answer one with a permanent redirect; that is the application's,
+which knows which of its hosts and paths have an `https` form.
 
 ### Closure over TLS
 
@@ -1420,21 +1433,24 @@ The TLS and proxy cases, over the test hierarchy of `tests/data/tls`:
 | curl | a `GET` and a 200 kB upload over TLS 1.3 and 1.2; HTTP/1.0 and a client offering no protocol served; `Strict-Transport-Security` once; a `Host` the certificate does not cover answered 421, and one that differs only in case and a trailing dot served |
 | `openssl s_client` | ALPN `http/1.1`; `h2` alone refused with `no_application_protocol`; a client certificate reported, and its absence; `close_notify` when an idle connection is closed |
 | `gnutls-cli` | TLS 1.3 and 1.2 with the certificate verified; an unknown server name refused |
-| testssl.sh | TLS 1.3 offered and a simulated client served over 1.2; no SSL 2 or 3 or TLS 1.0 or 1.1; ALPN `http/1.1`; HSTS for a year; no HIGH or CRITICAL finding outside the list below |
+| testssl.sh | TLS 1.2 and 1.3 offered; no SSL 2 or 3 or TLS 1.0 or 1.1; ALPN `http/1.1`; HSTS for a year; no HIGH or CRITICAL finding outside the list below |
 | haproxy | PROXY versions 1 and 2 into a TLS listener, the client taken from the header; `Forwarded` and `X-Forwarded-*` from a proxy that terminates TLS in front of a cleartext listener (a gateway); TLS terminated and opened again with `Forwarded`; a `Forwarded` or `X-Forwarded-For` the client sent itself not believed |
 
-The testssl.sh findings accepted, each for its reason: its own TLS 1.2
-ClientHello offers no extended master secret, which the server requires (RFC
-7627 section 5.3), so the signature algorithms it reads are none and its
-`TLS1_2` line reads "not offered"; the test certificates are signed by a
-private root, have no CRL or OCSP address, and are valid for thirty years.
+testssl.sh runs twice. Its own ClientHellos offer no extended master secret,
+which the server requires, so with them it reaches TLS 1.3 only and reads no
+TLS 1.2 signature algorithms (a finding accepted in that run alone); the
+second run has OpenSSL make the handshakes (`--ssl-native`), which reaches
+TLS 1.2 but cannot ask for SSL 2 or 3. The findings accepted in both, each for
+its reason: the test certificates are valid for thirty years, and are signed by
+a private root with no CRL or OCSP service.
 
 `make interop-plants` copies the tree once for each planted defect, builds the
 example in the copy, and requires the case written for it to fail: the 100
 never sent, the head timer never armed, the head timer at a quarter of its
 time, the body rate floor removed, the write rate floor removed, the example
 stopping with no drain, a certificate not checked against the request's
-authority, no `close_notify` on an idle close, an unknown server name served,
+authority, TLS 1.2 not offered, a proxy's forwarded authority not checked, no
+`close_notify` on an idle close, an unknown server name served,
 `Strict-Transport-Security` never written, and a forwarded element left of the
 listed proxies believed. The early head timer is there for the lower bound:
 every connection still closes inside the upper one.

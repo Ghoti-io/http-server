@@ -448,6 +448,14 @@ PLANTS = [
        "&node, text, out);",
        "return GHSRV_ERR_INVALID;\n      }\n      (void)take_node(trust, "
        "&node, text, out);")]),
+    # TLS 1.2 not offered: testssl.sh must say so.
+    ("interop-testssl-no-tls12", "examples/echo_server.c", "testssl",
+     [("  t->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;",
+       "  t->config.versions = GTLS_VERSION_TLS13;")]),
+    # What a proxy forwarded not held to the certificate, behind haproxy.
+    ("interop-haproxy-authority-unchecked", "src/driver/driver.c",
+     "haproxy-reencrypt",
+     [("  if (!ghsrv_authority_served(\n", "  if (0 && !ghsrv_authority_served(\n")]),
 ]
 
 

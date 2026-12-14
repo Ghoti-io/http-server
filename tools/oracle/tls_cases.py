@@ -293,66 +293,79 @@ def gnutls_unknown_sni(tree, prefix, app_dir):
 
 # Findings at HIGH or CRITICAL that are expected, each with its reason.
 TESTSSL_ALLOWED = {
-    # testssl.sh's own TLS 1.2 ClientHello, which it reads the signature
-    # algorithms from, offers no extended master secret; the server requires
-    # it (RFC 7627 section 5.3) and refuses, so the list it reads is empty.
-    "FS_TLS12_sig_algs": "its probe offers no extended master secret",
     # The test certificates are valid for thirty years, so that the fixtures
     # never expire under a test.
     "cert_extlifeSpan": "a long-lived test certificate",
-    # The test certificates are signed by a private root, which testssl.sh is
-    # given for the chain check; a public trust store does not hold it.
-    "cert_chain_of_trust": "a private root",
     # A certificate of the test hierarchy has no revocation information: there
     # is no CA service behind it to answer.
     "cert_revocation": "a private root with no CRL or OCSP service",
 }
+# testssl.sh's own TLS 1.2 ClientHello offers no extended master secret,
+# which the server requires (RFC 7627 section 5.2) and refuses, so the
+# signature algorithms it reads there are none.
+TESTSSL_ALLOWED_OWN_HELLOS = {
+    "FS_TLS12_sig_algs": "its probe offers no extended master secret",
+}
+
+
+def testssl_report(work, port, name, extra):
+    rc, out, err = peer(
+        "testssl.sh", work,
+        ["testssl", "--quiet", "--color", "0", "--warnings", "off"] + extra +
+        ["--add-ca", "root.pem", "--ip", LOCAL, "--jsonfile", name,
+         "https://toy.test:%d" % port], timeout=600)
+    path = os.path.join(work, name)
+    if not os.path.exists(path):
+        raise Failure("testssl.sh exited %d with no report: %s"
+                      % (rc, (out + err)[-1500:]))
+    with open(path) as f:
+        return json.load(f)
+
+
+def testssl_judge(found, allowed, wanted):
+    """Fails unless each finding of @p wanted starts as it says, and no
+    finding outside @p allowed is HIGH or CRITICAL."""
+    by_id = {}
+    for f in found:
+        by_id.setdefault(f["id"].split(" <")[0], f)
+    for name, start in wanted:
+        if name not in by_id:
+            raise Failure("testssl.sh reported no %s" % name)
+        if not by_id[name]["finding"].startswith(start):
+            raise Failure("testssl.sh: %s %s, not %r"
+                          % (name, by_id[name]["finding"], start))
+    bad = ["%s: %s %s" % (f["id"], f["severity"], f["finding"])
+           for f in found if f["severity"] in ("HIGH", "CRITICAL")
+           and f["id"].split(" <")[0] not in allowed]
+    if bad:
+        raise Failure("testssl.sh: " + "; ".join(bad))
+    return by_id
 
 
 def testssl(tree, prefix, app_dir):
+    """Two runs. With testssl.sh's own ClientHellos, which reach what the
+    local OpenSSL cannot ask (SSL 2 and 3) but no TLS 1.2 here, for want of
+    the extended master secret; and with OpenSSL making the handshakes, which
+    reaches TLS 1.2."""
     def run(server, work):
-        rc, out, err = peer(
-            "testssl.sh", work,
-            ["testssl", "--quiet", "--color", "0", "--warnings", "off",
-             "--add-ca", "root.pem", "--ip", LOCAL, "--jsonfile",
-             "out.json", "https://toy.test:%d" % server.port], timeout=600)
-        path = os.path.join(work, "out.json")
-        if not os.path.exists(path):
-            raise Failure("testssl.sh exited %d with no report: %s"
-                          % (rc, (out + err)[-1500:]))
-        with open(path) as f:
-            found = json.load(f)
-        by_id = {}
-        for f in found:
-            by_id.setdefault(f["id"].split(" <")[0], f)
-
-        def finding(name):
-            if name not in by_id:
-                raise Failure("testssl.sh reported no %s" % name)
-            return by_id[name]["finding"]
-
-        for name in ("SSLv2", "SSLv3", "TLS1", "TLS1_1"):
-            if not finding(name).startswith("not offered"):
-                raise Failure("testssl.sh: %s %s" % (name, finding(name)))
-        if not finding("TLS1_3").startswith("offered"):
-            raise Failure("testssl.sh: TLS1_3 %s" % finding("TLS1_3"))
-        # Its TLS1_2 finding comes from a ClientHello with no extended master
-        # secret, which is refused; the clients it simulates that stop at
-        # TLS 1.2 show what a real one gets.
-        if not any(f["id"].startswith("clientsimulation-")
-                   and f["finding"].startswith("TLSv1.2 ") for f in found):
-            raise Failure("testssl.sh: no simulated client reached TLS 1.2")
-        if "http/1.1" not in finding("ALPN"):
-            raise Failure("testssl.sh: ALPN %s" % finding("ALPN"))
+        by_id = testssl_judge(
+            testssl_report(work, server.port, "own.json", []),
+            dict(TESTSSL_ALLOWED, **TESTSSL_ALLOWED_OWN_HELLOS),
+            [("SSLv2", "not offered"), ("SSLv3", "not offered"),
+             ("TLS1", "not offered"), ("TLS1_1", "not offered"),
+             ("TLS1_3", "offered")])
+        if "http/1.1" not in by_id.get("ALPN", {}).get("finding", ""):
+            raise Failure("testssl.sh: ALPN %r" % by_id.get("ALPN"))
         hsts = by_id.get("HSTS_time", {}).get("finding", "")
         if "31536000" not in hsts:
             raise Failure("testssl.sh: HSTS for a year is not offered (%r)"
                           % hsts)
-        bad = ["%s: %s %s" % (f["id"], f["severity"], f["finding"])
-               for f in found if f["severity"] in ("HIGH", "CRITICAL")
-               and f["id"].split(" <")[0] not in TESTSSL_ALLOWED]
-        if bad:
-            raise Failure("testssl.sh: " + "; ".join(bad))
+        testssl_judge(
+            testssl_report(work, server.port, "native.json",
+                           ["--ssl-native"]),
+            TESTSSL_ALLOWED,
+            [("TLS1", "not offered"), ("TLS1_1", "not offered"),
+             ("TLS1_2", "offered"), ("TLS1_3", "offered")])
     # testssl.sh names no port in Host, which means 443.
     port = str(free_port())
     with_server(tree, prefix, app_dir,
@@ -480,27 +493,43 @@ def haproxy_x_forwarded(tree, prefix, app_dir):
 
 def haproxy_reencrypt(tree, prefix, app_dir):
     """haproxy terminating TLS and opening TLS to the example, forwarding the
-    client with `Forwarded`."""
-    def run(server, work):
-        pem_bundle(tree, work)
+    client with `Forwarded`: with the example trusting it as a gateway, and
+    with the example checking the authority itself."""
+    for gateway in (True, False):
         port = free_port()
-        config = ("frontend f\n  mode http\n  bind %s:%d ssl crt "
-                  "/work/haproxy.pem alpn http/1.1\n  default_backend b\n"
-                  "backend b\n  mode http\n  option forwarded proto host for\n"
-                  "  server s %s:%d ssl ca-file /work/root.pem verify required "
-                  "verifyhost toy.test sni str(toy.test) alpn http/1.1\n"
-                  % (LOCAL, port, LOCAL, server.port))
-        with Haproxy(work, config, [port]):
-            _h, body, _ = curl(work, port, "--interface", CLIENT, "-H",
-                               "Forwarded: for=10.9.9.9")
-            expect("re-encrypt", said(body), scheme="https",
-                   client="forwarded", node=CLIENT, tls="0304",
-                   authority="toy.test:%d" % port)
-    # The authority the client names has haproxy's port, which the listener
-    # is told it may be asked for.
-    with_server(tree, prefix, app_dir,
-                tls_args(tree, "--trusted-proxy", LOCAL + "/32",
-                         "--forwarded", "forwarded", "--gateway"), run)
+
+        def run(server, work, port=port, gateway=gateway):
+            pem_bundle(tree, work)
+            config = (
+                "frontend f\n  mode http\n  bind %s:%d ssl crt "
+                "/work/haproxy.pem alpn http/1.1\n  default_backend b\n"
+                "backend b\n  mode http\n"
+                "  option forwarded proto host for\n"
+                "  server s %s:%d ssl ca-file /work/root.pem verify required "
+                "verifyhost toy.test sni str(toy.test) alpn http/1.1\n"
+                % (LOCAL, port, LOCAL, server.port))
+            with Haproxy(work, config, [port]):
+                _h, body, _ = curl(work, port, "--interface", CLIENT, "-H",
+                                   "Forwarded: for=10.9.9.9")
+                expect("re-encrypt", said(body), scheme="https",
+                       client="forwarded", node=CLIENT, tls="0304",
+                       authority="toy.test:%d" % port)
+                # A host the certificate does not cover: the gateway's to
+                # judge, or the example's.
+                headers, _b, _ = curl(work, port, "-H",
+                                      "Host: evil.example:%d" % port)
+                want = "200" if gateway else "421"
+                if status(headers).split()[1:2] != [want]:
+                    raise Failure("re-encrypt%s: another host: %r, not %s"
+                                  % (" as a gateway" if gateway else "",
+                                     status(headers), want))
+        # The authority the client names has haproxy's port, which the
+        # example, checking for itself, is told it may be asked for.
+        with_server(tree, prefix, app_dir,
+                    tls_args(tree, "--trusted-proxy", LOCAL + "/32",
+                             "--forwarded", "forwarded",
+                             *(["--gateway"] if gateway else
+                               ["--authority-port", str(port)])), run)
 
 
 CASES = [
