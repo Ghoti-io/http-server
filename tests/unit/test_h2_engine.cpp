@@ -1130,6 +1130,157 @@ TEST(H2Clocks, AClientThatCannotSendIsNotBlamed) {
   EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
 }
 
+// ---- The clocks on writing, and on doing nothing ----------------------------
+
+void QuickWrites(Rig & r) {
+  r.timeouts.h2_settings_ack_ms = 90000;
+  r.timeouts.write_stall_ms = 3000;
+  r.timeouts.write_rate_window_ms = 2000;
+  r.timeouts.write_rate_grace_ms = 500;
+  r.timeouts.write_min_bytes_per_second = 100;
+  r.timeouts.h2_idle_ms = 7000;
+}
+
+// A stream whose own window the client leaves shut is reset, and it alone.
+TEST(H2Clocks, AWindowLeftShutResetsItsStream) {
+  Rig r;
+  QuickWrites(r);
+  r.timeouts.write_rate_grace_ms = 60000;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  r.Feed(Headers(1, Get()) + Headers(3, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  ASSERT_EQ(Send(r, 1, "hello", 1), 0);
+  r.Tick(kStart + 2999);
+  EXPECT_EQ(r.reset(1), -1);
+  r.Tick(kStart + 3000);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL) << "[check: h2-write-not-timed]";
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+  EXPECT_EQ(r.reset(3), -1);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// An octet of window now and then is progress, and too little of it: the floor
+// counts the time the window held the stream back, however it was cut.
+TEST(H2Clocks, AWindowOpenedALittleDoesNotRenewTheFloor) {
+  Rig r;
+  QuickWrites(r);
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(5000, 'z');
+  ASSERT_EQ(Send(r, 1, big, 0), 0);
+  uint64_t at = kStart;
+  while (at < kStart + 2000) {
+    at += 500;
+    r.now = at;
+    r.Feed(WindowUpdate(1, 1));
+    ASSERT_EQ(Send(r, 1, big, 0), 1) << at;
+    ASSERT_EQ(r.reset(1), -1) << at;
+  }
+  r.Tick(kStart + 2500);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL) << "[check: h2-write-floor]";
+}
+
+// What is slow because the transport is, or because the application is, is not
+// the stream's doing.
+TEST(H2Clocks, ASlowStreamIsOnlyOneItsOwnWindowHolds) {
+  Rig r;
+  QuickWrites(r);
+  r.limits.output_max_bytes = 4000;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.hold_output = true;
+  const std::string big(20000, 'z');
+  ASSERT_EQ(Send(r, 1, big, 0), 4000);
+  // The transport takes it all, slowly, and no more is offered.
+  for (int i = 1; i <= 20; i++) {
+    r.Tick(kStart + static_cast<uint64_t>(i) * 1000);
+    r.Write(500);
+    ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED), 0u)
+        << i << " [check: h2-stream-blamed-for-socket]";
+  }
+  r.Tick(kStart + 60000);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED), 0u);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// Output the transport does not take ends the connection, and abortively when
+// the GOAWAY is not taken either.
+TEST(H2Clocks, OutputNotTakenEndsTheConnection) {
+  Rig r;
+  QuickWrites(r);
+  r.timeouts.write_rate_grace_ms = 60000;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  r.hold_output = true;
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  EXPECT_EQ(r.deadline(), kStart + 3000) << "[check: h2-connection-write]";
+  r.Tick(kStart + 2999);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN);
+  r.Tick(kStart + 3000);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+  r.Tick(kStart + 6000);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_ABORTED);
+}
+
+// A connection window left shut is the client's doing, whatever else it has
+// the server write.
+TEST(H2Clocks, AnswersToPingAreNotProgressPastAShutConnectionWindow) {
+  Rig r;
+  QuickWrites(r);
+  r.timeouts.write_rate_grace_ms = 60000;
+  r.limits.output_max_bytes = 1 << 20;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(100000, 'z');
+  size_t sent = 0;
+  for (int i = 0; i < 10 && sent < 65535; i++) {
+    sent += static_cast<size_t>(Send(r, 1, big.substr(sent), 0));
+  }
+  ASSERT_EQ(sent, 65535u);
+  for (int i = 1; i < 3; i++) {
+    r.now = kStart + static_cast<uint64_t>(i) * 1000;
+    r.Feed(Ping());
+    ASSERT_EQ(r.goaway(), -1) << i;
+  }
+  r.Tick(kStart + 3000);
+  EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-ping-counts-as-write]";
+}
+
+// RFC 9113 section 9.1: an idle connection is closed, and a PING or a
+// SETTINGS does not make it less idle. A stream the client canceled does not
+// keep it open while the handler has yet to notice.
+TEST(H2Clocks, AnIdleConnectionIsClosed) {
+  Rig r;
+  QuickWrites(r);
+  r.Open();
+  r.now = kStart + 4000;
+  r.Feed(Ping() + SettingsFrame({}));
+  r.Tick(kStart + 6999);
+  EXPECT_EQ(r.goaway(), -1);
+  r.Tick(kStart + 7000);
+  EXPECT_EQ(r.goaway(), GHTTP_H2_NO_ERROR)
+      << "[check: h2-ping-restarts-idle]";
+
+  // Idle is from the last exchange's end, and an open one is not idle.
+  Rig busy;
+  QuickWrites(busy);
+  busy.Open();
+  busy.Feed(Headers(1, Get()) + Headers(3, Get()));
+  busy.Tick(kStart + 50000);
+  EXPECT_EQ(busy.goaway(), -1) << "[check: h2-busy-is-idle]";
+  ASSERT_EQ(Respond(busy, 1, Response(204), 1), GHSRV_OK);
+  busy.Feed(Rst(3, GHTTP_H2_CANCEL));
+  busy.Tick(kStart + 56999);
+  EXPECT_EQ(busy.goaway(), -1);
+  busy.Tick(kStart + 57000);
+  EXPECT_EQ(busy.goaway(), GHTTP_H2_NO_ERROR);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

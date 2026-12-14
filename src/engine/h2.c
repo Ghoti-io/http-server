@@ -85,13 +85,24 @@ typedef struct H2Stream {
   size_t credit_held;    ///< Of them, without connection credit given back.
   /** The clocks on the request content, run while the client can send it. */
   unsigned body_running : 1;
-  unsigned body_failed : 1; ///< A window came in under the floor.
   unsigned body_begun : 1;  ///< The grace has been given.
   uint64_t body_last;       ///< When content last arrived.
   uint64_t body_grace_end;
   uint64_t body_win_start;
   uint64_t body_win_bytes;
   size_t partial; ///< Octets of the DATA frame arriving, already counted.
+  /** The clocks on the response content, run while the stream's own window is
+   *  what holds it back. They stop and go on rather than start again, so that
+   *  a window opened a little at a time does not renew them. */
+  unsigned write_pending : 1; ///< Content was offered and not all taken.
+  unsigned write_running : 1;
+  unsigned write_begun : 1;
+  size_t write_left;    ///< How much of it was left.
+  uint64_t write_since; ///< Up to when the two times below are counted.
+  uint64_t write_stall; ///< Time held back since content was last taken.
+  uint64_t write_spent; ///< Time held back in this rate window.
+  uint64_t write_grace; ///< What the first window has before the floor.
+  uint64_t write_bytes; ///< Content taken in this rate window.
   /** Heads and a trailer section waiting for room in the output: NULL for
    *  none. */
   GHTTP_Response * held_interim;
@@ -131,6 +142,17 @@ typedef struct H2 {
   int block; ///< It is a header block.
   uint64_t begun_at;
   uint64_t begun_time;
+  /** The clocks on the connection's own writing: what waits for the
+   *  transport, or for the connection's window. */
+  int sending;
+  uint64_t send_last;
+  uint64_t send_window_start;
+  uint64_t send_window_bytes;
+  uint64_t out_total; ///< Octets the transport has taken.
+  uint64_t data_end;  ///< Where in them the last content committed ends.
+  /** When the last exchange ended, while there is none. */
+  int idle;
+  uint64_t idle_since;
   /** A name and a value, NUL-terminated, on their way into the codec. */
   char * scratch;
   size_t scratch_cap;
@@ -145,6 +167,10 @@ static uint64_t add_sat(uint64_t a, uint64_t b) {
 }
 
 static uint64_t min_u64(uint64_t a, uint64_t b) {
+  return a < b ? a : b;
+}
+
+static size_t min_size(size_t a, size_t b) {
   return a < b ? a : b;
 }
 
@@ -244,7 +270,10 @@ static void stream_cancel(H2 * h, H2Stream * s) {
     return;
   }
   s->cancelled = 1;
-  s->body_running = 0; // No clock runs on an exchange that has ended.
+  // No clock runs on an exchange that has ended.
+  s->body_running = 0;
+  s->write_pending = 0;
+  s->write_running = 0;
   forget_content(h, s);
   release_held(h, s);
   h->pending -= s->end_pending;
@@ -384,6 +413,15 @@ static H2Timer next_timer(const H2 * h) {
   const GHSRV_Engine * e = h->e;
   const GHSRV_Timeouts * t = &e->timeouts;
   H2Timer best = {GHSRV_TIMEOUT_LINGER, 0, GHSRV_DEADLINE_NONE};
+  if (e->close_state == GHSRV_ENGINE_ABORTED) {
+    return best;
+  }
+  // What waits to be written is bounded in every state that still writes it.
+  if (h->sending) {
+    earliest(&best, GHSRV_TIMEOUT_H2_CONNECTION_WRITE, 0,
+        min_u64(add_sat(h->send_last, t->write_stall_ms),
+            add_sat(h->send_window_start, t->write_rate_window_ms)));
+  }
   if (e->close_state == GHSRV_ENGINE_WRITE_DONE) {
     if (h->linger_running) {
       earliest(&best, GHSRV_TIMEOUT_LINGER, 0,
@@ -413,31 +451,71 @@ static H2Timer next_timer(const H2 * h) {
     if (!s->body_running) {
       continue;
     }
-    uint64_t due = e->now_ms;
-    if (!s->body_failed) {
-      due = min_u64(add_sat(s->body_last, t->body_stall_ms),
-          add_sat(s->body_win_start, t->body_rate_window_ms));
+    earliest(&best, GHSRV_TIMEOUT_BODY_PROGRESS, s->id,
+        min_u64(add_sat(s->body_last, t->body_stall_ms),
+            add_sat(s->body_win_start, t->body_rate_window_ms)));
+  }
+  for (size_t i = 0; i < h->stream_count; i++) {
+    const H2Stream * s = &h->streams[i];
+    if (!s->write_running) {
+      continue;
     }
-    earliest(&best, GHSRV_TIMEOUT_BODY_PROGRESS, s->id, due);
+    uint64_t due = e->now_ms;
+    const uint64_t window = s->write_grace + t->write_rate_window_ms;
+    if (s->write_stall < t->write_stall_ms &&
+        s->write_spent < window) {
+      due = s->write_since +
+          min_u64(t->write_stall_ms - s->write_stall, window - s->write_spent);
+    }
+    earliest(&best, GHSRV_TIMEOUT_WRITE_PROGRESS, s->id, due);
+  }
+  // A connection with no exchange, and nothing left to send of the last.
+  if (h->idle && output_waiting(h) == 0) {
+    earliest(&best, GHSRV_TIMEOUT_H2_IDLE, 0,
+        add_sat(h->idle_since, t->h2_idle_ms));
   }
   return best;
 }
 
-// Closes the rate windows that have passed, noting one under the floor.
+// Counts the time a stream has been held by its window up to @p now.
+static void count_write_time(H2Stream * s, uint64_t now) {
+  if (s->write_running) {
+    s->write_stall += now - s->write_since;
+    s->write_spent += now - s->write_since;
+  }
+  s->write_since = now;
+}
+
+// Closes the rate windows that have passed. One under the floor is left as it
+// is, so that next_timer() finds it over.
 static void roll_windows(H2 * h, uint64_t now) {
   const GHSRV_Timeouts * t = &h->e->timeouts;
+  const uint64_t body_floor =
+      (uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms;
+  const uint64_t write_floor =
+      (uint64_t)t->write_min_bytes_per_second * t->write_rate_window_ms;
   for (size_t i = 0; i < h->stream_count; i++) {
     H2Stream * s = &h->streams[i];
-    while (s->body_running && !s->body_failed &&
-        now >= add_sat(s->body_win_start, t->body_rate_window_ms)) {
-      if (s->body_win_bytes * 1000u <
-          (uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms) {
-        s->body_failed = 1;
-      } else {
-        s->body_win_start += t->body_rate_window_ms;
-        s->body_win_bytes = 0;
-      }
+    while (s->body_running &&
+        now >= add_sat(s->body_win_start, t->body_rate_window_ms) &&
+        s->body_win_bytes * 1000u >= body_floor) {
+      s->body_win_start += t->body_rate_window_ms;
+      s->body_win_bytes = 0;
     }
+    count_write_time(s, now);
+    while (s->write_running &&
+        s->write_spent >= s->write_grace + t->write_rate_window_ms &&
+        s->write_bytes * 1000u >= write_floor) {
+      s->write_spent -= s->write_grace + t->write_rate_window_ms;
+      s->write_grace = 0;
+      s->write_bytes = 0;
+    }
+  }
+  while (h->sending &&
+      now >= add_sat(h->send_window_start, t->write_rate_window_ms) &&
+      h->send_window_bytes * 1000u >= write_floor) {
+    h->send_window_start += t->write_rate_window_ms;
+    h->send_window_bytes = 0;
   }
 }
 
@@ -484,10 +562,103 @@ static void time_bodies(H2 * h) {
       s->body_last = now;
       s->body_win_start = now > s->body_grace_end ? now : s->body_grace_end;
       s->body_win_bytes = 0;
-      s->body_failed = 0;
     }
     s->body_running = due;
   }
+}
+
+// The least a window must leave for content to be worth a frame: see
+// content_take.
+static size_t least_worth(const H2 * h, size_t len) {
+  GHTTP_H2Settings peer;
+  ghttp_h2_conn_peer_settings(h->codec, &peer);
+  size_t least = min_size(H2_MIN_DATA, peer.initial_window_size / 4);
+  least = min_size(least, len);
+  return least > 0 ? least : 1;
+}
+
+// Content that waits, and whether the stream's window holds it back.
+static int stream_shut(const H2 * h, const H2Stream * s) {
+  int64_t send = 0;
+  int64_t recv = 0;
+  return !s->cancelled && s->write_pending &&
+      ghttp_h2_conn_stream_windows(h->codec, s->id, &send, &recv) ==
+      GHTTP_OK &&
+      send < (int64_t)least_worth(h, s->write_left);
+}
+
+// Content that waits for the connection's window and nothing of its own.
+static int connection_shut(const H2 * h, const H2Stream * s) {
+  return !s->cancelled && s->write_pending && !stream_shut(h, s) &&
+      ghttp_h2_conn_connection_send_window(h->codec) <
+      (int64_t)least_worth(h, s->write_left);
+}
+
+static void time_writes(H2 * h) {
+  const uint64_t now = h->e->now_ms;
+  for (size_t i = 0; i < h->stream_count; i++) {
+    H2Stream * s = &h->streams[i];
+    const int shut =
+        h->e->close_state == GHSRV_ENGINE_OPEN && stream_shut(h, s);
+    if (shut && !s->write_begun) {
+      s->write_begun = 1;
+      s->write_grace = h->e->timeouts.write_rate_grace_ms;
+    }
+    count_write_time(s, now);
+    s->write_running = shut;
+  }
+}
+
+// How many of the next @p n octets the transport takes are progress. All of
+// them are, unless content waits for the connection's window: then what was
+// queued after the last content, the answers to PING among it, would let a
+// client that never opens the window hold the connection for good.
+static size_t progress_in(const H2 * h, size_t n) {
+  for (size_t i = 0; i < h->stream_count; i++) {
+    if (connection_shut(h, &h->streams[i])) {
+      const uint64_t content =
+          h->data_end > h->out_total ? h->data_end - h->out_total : 0;
+      return content < n ? (size_t)content : n;
+    }
+  }
+  return n;
+}
+
+// The connection writes while the transport has output to take, or content
+// waits for the connection's window.
+static void time_sending(H2 * h) {
+  const GHSRV_Engine * e = h->e;
+  int waiting = e->close_state != GHSRV_ENGINE_ABORTED && output_waiting(h) > 0;
+  for (size_t i = 0;
+       !waiting && e->close_state == GHSRV_ENGINE_OPEN && i < h->stream_count;
+       i++) {
+    waiting = connection_shut(h, &h->streams[i]);
+  }
+  if (waiting && !h->sending) {
+    h->send_last = e->now_ms;
+    h->send_window_start = add_sat(e->now_ms, e->timeouts.write_rate_grace_ms);
+    h->send_window_bytes = 0;
+  }
+  h->sending = waiting;
+}
+
+static void time_idle(H2 * h) {
+  int busy = 0;
+  for (size_t i = 0; i < h->stream_count && !busy; i++) {
+    busy = !h->streams[i].cancelled;
+  }
+  if (!busy && !h->idle) {
+    h->idle_since = h->e->now_ms;
+  }
+  h->idle = !busy;
+}
+
+// Every clock that what was just done may have started or stopped.
+static void retime_sending(H2 * h) {
+  time_bodies(h);
+  time_writes(h);
+  time_sending(h);
+  time_idle(h);
 }
 
 // What the input so far has begun and not finished. A DATA frame's octets
@@ -520,7 +691,7 @@ static void note_pending(H2 * h) {
 // What every call that reads or answers leaves the clocks to see.
 static void retime(H2 * h) {
   note_pending(h);
-  time_bodies(h);
+  retime_sending(h);
 }
 
 // Ends one stream on a clock: reset, counted against the peer as its own
@@ -534,6 +705,7 @@ static void stream_timeout(H2 * h, H2Stream * s, const GHSRV_Outcome * o) {
   if (codec_failed(h)) {
     staged_close(h);
   }
+  retime_sending(h);
 }
 
 // Acts on one timer that has passed; non-zero if one had.
@@ -558,11 +730,21 @@ static int run_timers(H2 * h, uint64_t now) {
   }
   if (s != NULL) {
     stream_timeout(h, s, &o);
+  } else if (due.kind == GHSRV_TIMEOUT_H2_CONNECTION_WRITE &&
+      h->e->close_state != GHSRV_ENGINE_OPEN) {
+    // The GOAWAY was not taken either.
+    close_now(h, GHSRV_ENGINE_ABORTED);
+  } else if (due.kind == GHSRV_TIMEOUT_H2_CONNECTION_WRITE) {
+    end_connection(h, o.code);
+    // The GOAWAY has the same time again to be taken.
+    h->sending = 0;
+    time_sending(h);
   } else if (o.action == GHSRV_OUTCOME_GOAWAY) {
     end_connection(h, o.code);
   } else {
     close_now(h, GHSRV_ENGINE_CLOSED);
   }
+  retime_sending(h);
   return 1;
 }
 
@@ -1214,6 +1396,7 @@ static GHSRV_Result h2_finish(
   } else if (e->close_state == GHSRV_ENGINE_WRITE_DONE) {
     close_now(h, GHSRV_ENGINE_CLOSED);
   }
+  retime_sending(h);
   (void)pop_event(h, ev);
   return GHSRV_OK;
 }
@@ -1240,12 +1423,20 @@ static GHSRV_Result h2_output_consume(
   H2 * h = state_of(e);
   tell_time(h, now_ms);
   if (n > 0) {
+    roll_windows(h, now_ms);
+    const size_t progress = progress_in(h, n);
+    if (progress > 0) {
+      h->send_last = now_ms;
+      h->send_window_bytes += progress;
+    }
+    h->out_total += n;
     ghttp_h2_conn_output_consume(h->codec, n);
     flush_held(h);
     if (codec_failed(h)) {
       staged_close(h);
     }
     linger_start_if_flushed(h);
+    retime_sending(h);
   }
   return GHSRV_OK;
 }
@@ -1290,7 +1481,7 @@ static GHSRV_Result settled(H2 * h, GHSRV_Result r) {
   if (codec_failed(h)) {
     staged_close(h);
   }
-  time_bodies(h);
+  retime_sending(h);
   return r;
 }
 
@@ -1399,10 +1590,6 @@ static GHSRV_Result responding(H2 * h, uint64_t exchange, H2Stream ** out) {
   return k;
 }
 
-static size_t min_size(size_t a, size_t b) {
-  return a < b ? a : b;
-}
-
 // How much of @p len octets of content to commit now. None while the output is
 // at its bound, so that a control frame waits behind no more than that. None
 // either while a window leaves room for less than a frame worth sending: a
@@ -1416,13 +1603,8 @@ static size_t content_take(const H2 * h, const H2Stream * s, size_t len) {
   if (queued >= bound) {
     return 0;
   }
-  GHTTP_H2Settings peer;
-  ghttp_h2_conn_peer_settings(h->codec, &peer);
-  size_t least = min_size(H2_MIN_DATA, peer.initial_window_size / 4);
-  least = min_size(least, len);
-  least = least > 0 ? least : 1;
   const size_t window = ghttp_h2_conn_send_window(h->codec, s->id);
-  if (window < least) {
+  if (window < least_worth(h, len)) {
     return 0;
   }
   // The room left, or a frame worth sending when the room is less.
@@ -1492,6 +1674,14 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
     }
   }
   *out_accepted = taken;
+  count_write_time(s, e->now_ms);
+  if (taken > 0) {
+    h->data_end = h->out_total + output_waiting(h);
+    s->write_bytes += taken;
+    s->write_stall = 0;
+  }
+  s->write_pending = taken < len;
+  s->write_left = len - taken;
   if (end && taken == len) {
     response_done(h, s);
   }
@@ -1684,7 +1874,10 @@ static GHSRV_Result h2_start(GHSRV_Engine * e) {
     return GHSRV_ERR_OOM;
   }
   ghttp_h2_conn_tick(h->codec, e->now_ms);
+  h->idle = 1;
+  h->idle_since = e->now_ms;
   e->state = h;
+  time_sending(h);
   return GHSRV_OK;
 }
 

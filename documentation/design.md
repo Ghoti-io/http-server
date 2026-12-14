@@ -780,6 +780,18 @@ and past either the stream is reset `CANCEL` and counted against the client.
 They run only while the client can send: not before a 100 it waits for, and
 not while its stream's window or the connection's is shut.
 
+**Time on writing, and on doing nothing.** A stream is timed only while
+content offered for it waits on its own window: the stall gap counts the time
+so held back since content was last taken, and the rate floor is applied over
+the time so held back, so a window opened a little at a time renews neither.
+Past either the stream is reset `CANCEL` and counted against the client. The
+connection is timed while the transport has output to take or content waits on
+the connection window, with the same two bounds; while content so waits, only
+octets up to the last content committed count, so that the answers to `PING`
+keep nothing alive. Past them it is `GOAWAY ENHANCE_YOUR_CALM`, and past them
+again with that untaken, an abortive close. A connection with no exchange and
+nothing left to send has `h2_idle_ms`, which no frame restarts.
+
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
 what arrives is read and discarded, up to `linger_max_discard_bytes` and

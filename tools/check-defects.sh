@@ -2509,7 +2509,7 @@ plant h2-quantum src/engine/h2.c testH2_engine \
     '  size_t take = min_size(len, H2_QUANTUM);' '  size_t take = len;'
 plant h2-tiny-data-frame src/engine/h2.c testH2_engine \
     'H2Send.ATinyWindowDrawsNoTinyFrames @ h2-tiny-data-frame' \
-    '  if (window < least) {' '  if (window == 0) {'
+    '  if (window < least_worth(h, len)) {' '  if (window == 0) {'
 
 plant h2-block-untimed src/engine/h2.c testH2_engine \
     'H2Clocks.AHeaderBlockIsTimedFromItsFirstOctet @ h2-block-untimed' \
@@ -2529,6 +2529,30 @@ plant h2-blocked-stream-blamed src/engine/h2.c testH2_engine \
     '  return recv > 0 && ghttp_h2_conn_connection_recv_window(h->codec) > 0;' \
     '  (void)recv;
   return 1;'
+
+plant h2-write-not-timed src/engine/h2.c testH2_engine \
+    'H2Clocks.AWindowLeftShutResetsItsStream @ h2-write-not-timed' \
+    '    s->write_running = shut;' '    s->write_running = shut && h->peer_eof;'
+plant h2-write-floor src/engine/h2.c testH2_engine \
+    'H2Clocks.AWindowOpenedALittleDoesNotRenewTheFloor @ h2-write-floor' \
+    '        s->write_bytes * 1000u >= write_floor) {' \
+    '        s->write_bytes <= UINT64_MAX - write_floor) {'
+plant h2-stream-blamed-for-socket src/engine/h2.c testH2_engine \
+    'H2Clocks.ASlowStreamIsOnlyOneItsOwnWindowHolds @ h2-stream-blamed-for-socket' \
+    '      send < (int64_t)least_worth(h, s->write_left);' '      send >= 0;'
+plant h2-connection-write src/engine/h2.c testH2_engine \
+    'H2Clocks.OutputNotTakenEndsTheConnection @ h2-connection-write' \
+    '  h->sending = waiting;' '  h->sending = waiting && h->peer_eof;'
+plant h2-ping-counts-as-write src/engine/h2.c testH2_engine \
+    'H2Clocks.AnswersToPingAreNotProgressPastAShutConnectionWindow @ h2-ping-counts-as-write' \
+    '      return content < n ? (size_t)content : n;' '      (void)content;
+      return n;'
+plant h2-ping-restarts-idle src/engine/h2.c testH2_engine \
+    'H2Clocks.AnIdleConnectionIsClosed @ h2-ping-restarts-idle' \
+    '  if (!busy && !h->idle) {' '  if (!busy) {'
+plant h2-busy-is-idle src/engine/h2.c testH2_engine \
+    'H2Clocks.AnIdleConnectionIsClosed @ h2-busy-is-idle' \
+    '    busy = !h->streams[i].cancelled;' '    busy = 0;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
