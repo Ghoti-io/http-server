@@ -2094,6 +2094,194 @@ plant host-not-forwarded src/engine/h1.c testProxy \
   '  if (form != GHTTP_TARGET_AUTHORITY && !agree_host(h)) {' \
   '  if (form == GHTTP_TARGET_ABSOLUTE && !agree_host(h)) {'
 
+# ---- What the first review found no test would see ------------------------
+
+# A proxy's host not held to the certificate: the client's is checked instead.
+plant forwarded-host-unchecked src/driver/driver.c testProxy \
+  'Proxy.WhatIsForwardedOverTlsIsCheckedToo @ forwarded-host-checked' \
+  '          &origin, v->scheme_len == 5, v->authority, v->authority_len)) {' \
+  '          &origin, v->scheme_len == 5, head->authority, head->authority_len)) {'
+
+# The scratch's text grown without keeping the new block.
+plant scratch-not-kept src/forwarded/forwarded.c testForwarded \
+  'Forwarded.TheScratchGrows @ scratch-regrown' \
+  '  s->text = p;
+  s->text_cap = need;' \
+  '  if (s->text == NULL) {
+    s->text = p;
+  }
+  s->text_cap = need;'
+
+# A quoted-pair left as written.
+plant quoted-pair-kept src/forwarded/forwarded.c testForwarded \
+  'Forwarded.AQuotedPairIsUndone @ quoted-pair' \
+  '    if (p->quoted && p->value.p[i] == '"'"'\\'"'"' && i + 1 < p->value.n) {' \
+  '    if (0 && p->value.p[i] == '"'"'\\'"'"' && i + 1 < p->value.n) {'
+
+# A reload that forgets the hooks' protocols.
+plant reload-drops-hooks src/server/listener.c testTls \
+  'TlsHook.AReloadKeepsTheProtocols @ reload-keeps-hooks' \
+  '      record->hooks, record->hook_count, record->allocator);' \
+  '      NULL, 0, record->allocator);'
+
+# A reload that frees the settings the endpoint now reads.
+plant reload-frees-current src/server/listener.c testTls \
+  'TlsReload.ARotationAfterAReload @ rotation-after-reload' \
+  '    record->block = b;
+    b = old;' \
+  '    (void)old;'
+
+# A hook not told what happens to its connection.
+plant hook-timeout-closes src/driver/driver.c testTls \
+  'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-timeout' \
+  '    d->hook.on_timeout(conn, d->hook_ctx, which);' \
+  '    (void)gone(d, gnio_conn_close(conn, timeout_reason(which)));'
+
+plant hook-drain-unsaid src/driver/driver.c testTls \
+  'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-drain' \
+  '      d->hook.on_drain(conn, d->hook_ctx);' \
+  '      (void)conn;'
+
+plant hook-eof-unsaid src/driver/driver.c testTls \
+  'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-read-eof' \
+  '      d->hook.on_read_eof(conn, d->hook_ctx);' \
+  '      (void)conn;'
+
+plant hook-hangup-unsaid src/driver/driver.c testTls \
+  'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-hangup' \
+  '    d->hook.on_hangup(conn, d->hook_ctx, held);' \
+  '    (void)conn;
+    (void)held;'
+
+plant hook-stop-unsaid src/driver/driver.c testTls \
+  'TlsHook.AHookIsToldEverythingOfItsConnection @ hook-stop' \
+  '      d->hook.on_stop(conn, d->hook_ctx);' \
+  '      (void)conn;'
+
+# The caller's arrays kept instead of copied.
+plant ports-aliased src/server/listener.c testTls \
+  'TlsListen.TheListenerCopiesItsPorts @ ports-copied' \
+  '  r->ports = copy(allocator, config->authority_ports,
+      config->authority_port_count, sizeof *r->ports, &failed);' \
+  '  r->ports = (uint16_t *)config->authority_ports;' \
+  '  gcu_allocator_free(a, record->ports);' \
+  ''
+
+plant prefixes-aliased src/server/listener.c testProxy \
+  'Proxy.TheListenerCopiesItsPrefixes @ prefixes-copied' \
+  '  r->trust.proxies = copy(allocator, config->trust.proxies,
+      config->trust.proxy_count, sizeof *r->trust.proxies, &failed);' \
+  '  r->trust.proxies = config->trust.proxies;' \
+  '  gcu_allocator_free(a, (void *)record->trust.proxies);' \
+  ''
+
+# The TLS record pointing into the connection, or saying less.
+plant record-identity-lost src/driver/tls_info.c testTls \
+  'Tls.TheRecordIsItsOwnCopy @ record-identity' \
+  '  info->identity = identity;' \
+  '  info->identity = 0;
+  (void)identity;'
+
+plant record-alpn-aliased src/driver/tls_info.c testTls \
+  'Tls.TheRecordIsItsOwnCopy @ record-alpn-copied' \
+  '  info->alpn = keep(&at, alpn, alpn_len);' \
+  '  info->alpn = alpn;'
+
+plant record-name-aliased src/driver/tls_info.c testTls \
+  'Tls.TheRecordIsItsOwnCopy @ record-name-copied' \
+  '  info->server_name = keep(&at, name, name_len);' \
+  '  info->server_name = name;'
+
+plant record-declined-lost src/driver/tls_info.c testTls \
+  'Tls.TheRecordIsItsOwnCopy @ record-declined' \
+  '  info->client_auth = auth;' \
+  '  info->client_auth = auth == GTLS_CLIENT_AUTH_DECLINED
+      ? GTLS_CLIENT_AUTH_NOT_REQUESTED : auth;'
+
+plant failed-listen-kept src/server/server.c testTls \
+  'TlsListen.AFailedListenLeavesNothingHeld @ failed-listen-freed' \
+  '    ghsrv_listener_free(record);
+    return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);' \
+  '    return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);'
+
+plant endpoint-outside-budget src/server/listener.c testTls \
+  'TlsListen.TlsMemoryIsTheBudgets @ endpoint-in-budget' \
+  '      ec.allocator = budget;' \
+  '      ec.allocator = NULL;
+      (void)budget;'
+
+plant tls-record-outside-budget src/driver/driver.c testTls \
+  'TlsListen.TlsMemoryIsTheBudgets @ tls-record-in-budget' \
+  '  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &d->tls);' \
+  '  GHSRV_Result r = ghsrv_tls_record_create(
+      conn, ghsrv_allocator_default(), &d->tls);'
+
+# A hook's protocol preferred to HTTP's.
+plant hooks-preferred src/server/listener.c testTls \
+  'TlsHook.TheServersPreferenceDecides @ prefers-http-to-hooks' \
+  '    b->alpn[n++] = hooks[i].alpn;' \
+  '    memmove(b->alpn + 1, b->alpn, n * sizeof b->alpn[0]);
+    b->alpn[0] = hooks[i].alpn;
+    n++;'
+
+plant connect-scheme-lost src/session/session.c testTls \
+  'Tls.AConnectOverTlsIsHttps @ connect-scheme' \
+  '  r->scheme = ev->request->scheme_len == 0 ? s->config.scheme' \
+  '  r->scheme = ev->request->scheme_len == 0 ? "http"'
+
+plant target-scheme-replaced src/driver/driver.c testProxy \
+  'Proxy.AProxysProtoLeavesATargetsSchemeAlone @ target-scheme-kept' \
+  '  if (!absolute) {
+    if (d->forwarded.host != NULL) {' \
+  '  if (absolute && d->forwarded.has_scheme) {
+    v->scheme = d->forwarded.https ? "https" : "http";
+    v->scheme_len = d->forwarded.https ? 5 : 4;
+  }
+  if (!absolute) {
+    if (d->forwarded.host != NULL) {'
+
+plant refusal-policy-by-transport src/engine/h1.c testProxy \
+  'Proxy.ARefusalBehindAGatewayCarriesThePolicy @ hsts-on-a-refusal' \
+  '      (status == 421 || !https_exchange(h) || put_sts(h)) &&' \
+  '      (status == 421 || !h->e->secure || put_sts(h)) &&'
+
+plant single-key-not-narrowed src/server/listener.c testTls \
+  'TlsAlpn.ASingleKeyThatIsNotRsaNarrowsH2 @ single-key-no-h2-on-tls12' \
+  '    return gcert_key_kind(config->key) != GCERT_X509_RSA;' \
+  '    return 0;'
+
+plant anti-replay-alone-taken src/server/listener.c testTls \
+  'TlsListen.AntiReplayAloneIsRefused @ anti-replay-refused' \
+  '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
+  '  if (c->max_early_data != 0) {'
+
+plant ipv6-bits-unchecked src/server/listener.c testProxy \
+  'Proxy.AnIpv6PrefixOverItsBitsIsRefused @ ipv6-bits' \
+  '  return p->address.family == GCU_SOCKET_IPV6 && p->bits <= 128;' \
+  '  return p->address.family == GCU_SOCKET_IPV6 && p->bits <= 255;'
+
+plant mapped-peer-unlisted src/driver/driver.c testProxy \
+  'Proxy.AnIpv4MappedPeerIsListed @ mapped-peer-listed' \
+  '    d->from_proxy = l != NULL &&' \
+  '    d->from_proxy = l != NULL &&
+        d->info.socket_peer.family == GCU_SOCKET_IPV4 &&'
+
+# No close_notify on an orderly close.
+plant staged-close-hard src/driver/driver.c testTls \
+  'TlsClose.AnOrderlyCloseSendsCloseNotify @ close-token-close-notify' \
+  '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
+                      d->limits.linger_max_discard_bytes));' \
+  '    (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));'
+
+plant endpoint-closed-twice src/server/listener.c testTls \
+  'TlsDestroy.RefusedTwiceAndAfterALoopIsDetached @ destroy-after-refusals' \
+  '  if (record->endpoint == NULL) {
+    return 1;
+  }' \
+  '  if (record->endpoint == NULL) {
+    return 0;
+  }'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

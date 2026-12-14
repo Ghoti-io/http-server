@@ -11,6 +11,7 @@
 #include "counting_allocator.h"
 
 #include <gtest/gtest.h>
+#include <cstdlib>
 
 #include "../../src/forwarded/forwarded_internal.h"
 
@@ -93,6 +94,40 @@ struct Walk {
     return Read({{"Forwarded", value}});
   }
 };
+
+// Walks a short value, then a long one, then many elements, with one
+// scratch; 0 when each is read right and every block was freed once.
+int GrowTheScratch() {
+  counting_allocator::Counting a;
+  {
+    Walk w(GHSRV_FORWARDED_FORWARDED);
+    w.allocator = &a.allocator;
+    if (w.One("for=192.0.2.9") != "forwarded|192.0.2.9|192.0.2.9:0|-|-") {
+      return 1;
+    }
+    const std::string node = "_" + std::string(5000, 'a');
+    if (w.One("for=" + node) != "forwarded|" + node + "|-|-|-") {
+      return 2;
+    }
+    std::string many = "for=192.0.2.9";
+    for (int i = 0; i < 40; i++) {
+      many += ", for=10.0.0.2";
+    }
+    if (w.One(many) != "forwarded|192.0.2.9|192.0.2.9:0|-|-") {
+      return 3;
+    }
+  }
+  return a.in_use == 0 && a.allocations == a.frees ? 0 : 4;
+}
+
+// The scratch is kept from one request to the next, and grows for a longer
+// value and for more elements; what it held is freed once. Run apart: a
+// block used after it was given up ends the process. It is first, so that no
+// other test reuses a scratch before it.
+TEST(Forwarded, TheScratchGrows) {
+  EXPECT_EXIT(std::_Exit(GrowTheScratch()), ::testing::ExitedWithCode(0), "")
+      << "[check: scratch-regrown]";
+}
 
 TEST(Forwarded, NoSyntaxReadsNothing) {
   Walk w(GHSRV_FORWARDED_NONE);
@@ -223,6 +258,14 @@ TEST(Forwarded, AnEmptyLastXForwardedValueIsMalformed) {
           << "[check: x-empty-last] " << name << " '" << last << "'";
     }
   }
+}
+
+// A quoted-pair is undone before the value is read.
+TEST(Forwarded, AQuotedPairIsUndone) {
+  Walk w(GHSRV_FORWARDED_FORWARDED);
+  EXPECT_EQ(w.One("for=\"192\\.0.2.9\""),
+      "forwarded|192.0.2.9|192.0.2.9:0|-|-")
+      << "[check: quoted-pair]";
 }
 
 // A parameter given twice is found however many the element has, in time

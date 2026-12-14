@@ -142,8 +142,15 @@ Found Walk(const GHSRV_ProxyTrust & trust, const std::vector<Line> & lines) {
   if (gcu_socket_address_parse(&peer, "127.0.0.1", 4000) != GCU_SOCKET_OK) {
     Broken("a peer that does not parse");
   }
-  GHSRV_ForwardedScratch scratch;
-  std::memset(&scratch, 0, sizeof scratch);
+  // Kept from one input to the next, as a connection keeps it from one
+  // request to the next, so that it is reused and grown; freed at the end.
+  static struct Kept {
+    GHSRV_ForwardedScratch scratch{};
+    ~Kept() {
+      ghsrv_forwarded_scratch_free(nullptr, &scratch);
+    }
+  } kept;
+  GHSRV_ForwardedScratch & scratch = kept.scratch;
   GHSRV_Forwarded out;
   GHSRV_Result r = ghsrv_forwarded_read(&trust, fields.data(), fields.size(),
       &peer, nullptr, &scratch, &out);
@@ -172,7 +179,6 @@ Found Walk(const GHSRV_ProxyTrust & trust, const std::vector<Line> & lines) {
   if (f.has_host) {
     f.host.assign(out.host, out.host_len);
   }
-  ghsrv_forwarded_scratch_free(nullptr, &scratch);
   return f;
 }
 

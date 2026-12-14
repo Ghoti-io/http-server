@@ -511,63 +511,7 @@ TEST(Server, DestroyIsRefusedWhileTheApplicationHoldsARequest) {
   EXPECT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_OK);
 }
 
-// A loop of the application's own, run on a thread of the test's: made and
-// attached there (an attach must come from the loop's thread), run until a
-// posted record stops it, then destroyed and detached there.
-struct AppLoop {
-  GCU_Loop * loop = nullptr;
-  GNIO_Loop * handle = nullptr;
-  std::thread thread;
-  std::mutex lock;
-  std::condition_variable cv;
-  bool attached = false;
-  GHSRV_Result attach_result = GHSRV_ERR_INTERNAL;
-  GCU_Loop_Op stop_op;
-  GNIO_Result detach_result = GNIO_ERR_INTERNAL;
-
-  void Start(GHSRV_Server * s) {
-    thread = std::thread([this, s] {
-      GCU_Loop * l = nullptr;
-      GHSRV_Result r = GHSRV_ERR_INTERNAL;
-      if (gcu_loop_create(&l, nullptr) == GCU_LOOP_OK) {
-        r = ghsrv_server_attach_loop(s, l, &handle);
-      }
-      {
-        std::lock_guard<std::mutex> g(lock);
-        loop = l;
-        attach_result = r;
-        attached = true;
-      }
-      cv.notify_all();
-      if (l == nullptr) {
-        return;
-      }
-      (void)gcu_loop_run(l);
-      (void)gcu_loop_destroy(l);
-      detach_result = gnio_server_detach_loop(handle);
-    });
-    std::unique_lock<std::mutex> g(lock);
-    cv.wait(g, [this] { return attached; });
-  }
-
-  // Stops the loop from this thread, and waits for its thread.
-  void StopAndJoin() {
-    if (!thread.joinable()) {
-      return;
-    }
-    if (loop != nullptr) {
-      gcu_loop_op_init(&stop_op, [](GCU_Loop_Op *, void * u) {
-        (void)gcu_loop_stop(static_cast<GCU_Loop *>(u));
-      }, loop);
-      EXPECT_EQ(gcu_loop_post(loop, &stop_op), GCU_LOOP_OK);
-    }
-    thread.join();
-  }
-
-  ~AppLoop() {
-    StopAndJoin();
-  }
-};
+using loopback::AppLoop;
 
 GHSRV_Server * MakeInboxServer(loopback::Inbox * inbox) {
   GHSRV_ServerConfig c;

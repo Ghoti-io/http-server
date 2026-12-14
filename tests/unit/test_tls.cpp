@@ -456,6 +456,178 @@ TEST(TlsHook, AHookThatRefusesOrTakesNoDataIsAborted) {
   }
 }
 
+// The server's order of preference, not the client's.
+TEST(TlsHook, TheServersPreferenceDecides) {
+  Echo echo;
+  TlsServer s;
+  const GHSRV_ProtocolHook hook = {"first", Echo::Accept, &echo};
+  s.config.hooks = &hook;
+  s.config.hook_count = 1;
+  s.Start();
+  {
+    tls_loopback::Client c;
+    Offer o;
+    o.alpn = {"http/1.0", "http/1.1"};
+    ASSERT_TRUE(c.Connect(s.srv.port, o));
+    EXPECT_EQ(c.Alpn(), "http/1.1") << "[check: prefers-1.1]";
+  }
+  tls_loopback::Client c;
+  Offer o;
+  o.alpn = {"first", "http/1.1"};
+  ASSERT_TRUE(c.Connect(s.srv.port, o));
+  EXPECT_EQ(c.Alpn(), "http/1.1") << "[check: prefers-http-to-hooks]";
+}
+
+// A reload builds the ALPN list again, hooks and all.
+TEST(TlsHook, AReloadKeepsTheProtocols) {
+  Echo echo;
+  echo.tag = "e:";
+  static ServerTls next;
+  TlsServer s;
+  const GHSRV_ProtocolHook hook = {"first", Echo::Accept, &echo};
+  s.config.hooks = &hook;
+  s.config.hook_count = 1;
+  s.Start();
+  ASSERT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &next.settings),
+      GHSRV_OK);
+  {
+    tls_loopback::Client c;
+    Offer o;
+    o.alpn = {"first"};
+    ASSERT_TRUE(c.Connect(s.srv.port, o)) << "[check: reload-keeps-hooks]";
+    EXPECT_EQ(c.Alpn(), "first");
+  }
+  tls_loopback::Client c;
+  Offer o;
+  o.alpn = {"http/1.1"};
+  ASSERT_TRUE(c.Connect(s.srv.port, o));
+  EXPECT_EQ(c.Alpn(), "http/1.1");
+}
+
+// A rotation after a reload reads the settings the reload left. Run apart:
+// reading ones already freed ends the process.
+TEST(TlsReload, ARotationAfterAReload) {
+  EXPECT_EXIT(
+      {
+        static counting_allocator::Counting counting;
+        static ServerTls next;
+        TlsServer s;
+        s.srv.config.allocator = &counting.allocator;
+        s.Start();
+        GTLS_TicketKey key{};
+        std::memset(key.name, 1, sizeof key.name);
+        std::memset(key.key, 2, sizeof key.key);
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        key.not_before = now - 10;
+        key.not_after = now + 3600;
+        bool ok = ghsrv_server_reload_tls(
+                      s.srv.server, s.srv.listener, &next.settings)
+                == GHSRV_OK &&
+            ghsrv_server_rotate_ticket_key(
+                s.srv.server, s.srv.listener, &key, now) == GHSRV_OK;
+        {
+          tls_loopback::Client c;
+          ok = ok && c.Connect(s.srv.port) && c.Send(s.Get()) &&
+              c.ReadResponses(1);
+        }
+        _exit(ok ? 0 : 1);
+      },
+      ::testing::ExitedWithCode(0), "")
+      << "[check: rotation-after-reload]";
+}
+
+// What a hook's handler is told: every callback of its connection.
+struct Told {
+  std::atomic<int> eof{0};
+  std::atomic<int> hangup{0};
+  std::atomic<int> drain{0};
+  std::atomic<int> stop{0};
+  std::atomic<int> timeout{0};
+
+  static GNIO_Result Accept(void * ctx, const GNIO_ConnInfo *,
+      GNIO_ConnHandler * h, void ** conn_ctx) {
+    *conn_ctx = ctx;
+    h->on_open = [](GNIO_Conn * c, void *) {
+      (void)gnio_conn_set_deadline(
+          c, gnio_clock_monotonic_ms(gnio_clock_system()) + 50);
+    };
+    h->on_data = [](GNIO_Conn * c, void *, const uint8_t * d, size_t n) {
+      if (n == 1 && d[0] == 'p') {
+        (void)gnio_conn_pause_read(c);
+      }
+      (void)gnio_conn_write(c, d, n);
+    };
+    h->on_timeout = [](GNIO_Conn *, void * u, GNIO_Timeout) {
+      static_cast<Told *>(u)->timeout++;
+    };
+    h->on_drain = [](GNIO_Conn *, void * u) {
+      static_cast<Told *>(u)->drain++;
+    };
+    h->on_read_eof = [](GNIO_Conn * c, void * u) {
+      static_cast<Told *>(u)->eof++;
+      (void)gnio_conn_close(c, GNIO_END_LOCAL);
+    };
+    h->on_hangup = [](GNIO_Conn * c, void * u, size_t) {
+      static_cast<Told *>(u)->hangup++;
+      (void)gnio_conn_close(c, GNIO_END_LOCAL);
+    };
+    h->on_stop = [](GNIO_Conn * c, void * u) {
+      static_cast<Told *>(u)->stop++;
+      (void)gnio_conn_close(c, GNIO_END_LOCAL);
+    };
+    return GNIO_OK;
+  }
+};
+
+bool Reaches(const std::atomic<int> & count) {
+  for (int i = 0; i < 3000 && count == 0; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return count > 0;
+}
+
+TEST(TlsHook, AHookIsToldEverythingOfItsConnection) {
+  Told told;
+  TlsServer s;
+  const GHSRV_ProtocolHook hook = {"first", Told::Accept, &told};
+  s.config.hooks = &hook;
+  s.config.hook_count = 1;
+  s.Start();
+  Offer o;
+  o.alpn = {"first"};
+  tls_loopback::Client first;
+  ASSERT_TRUE(first.Connect(s.srv.port, o));
+  ASSERT_TRUE(first.Send("x"));
+  ASSERT_TRUE(first.Until([&] { return first.got == "x"; }));
+  EXPECT_TRUE(Reaches(told.timeout)) << "[check: hook-timeout]";
+  EXPECT_TRUE(Reaches(told.drain)) << "[check: hook-drain]";
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port, o));
+    ASSERT_TRUE(c.Send("y"));
+    ASSERT_TRUE(c.Until([&] { return c.got == "y"; }));
+    (void)gtls_conn_close(c.conn);
+    c.Flush();
+    c.sock.ShutWrite();
+    EXPECT_TRUE(Reaches(told.eof)) << "[check: hook-read-eof]";
+  }
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port, o));
+    ASSERT_TRUE(c.Send("p"));
+    ASSERT_TRUE(c.Until([&] { return c.got == "p"; }));
+    (void)gtls_conn_close(c.conn);
+    c.Flush();
+    c.sock.ShutWrite();
+    EXPECT_TRUE(Reaches(told.hangup)) << "[check: hook-hangup]";
+  }
+  ASSERT_EQ(ghsrv_server_stop(s.srv.server, 1000), GHSRV_OK);
+  EXPECT_TRUE(Reaches(told.stop)) << "[check: hook-stop]";
+  ASSERT_EQ(ghsrv_server_join(s.srv.server), GHSRV_OK);
+  s.srv.stopped = true;
+}
+
 // ---- 421 ----------------------------------------------------------------------
 
 TEST(Tls421, ARequestForAnotherOriginIsRefusedAndTheConnectionClosed) {
@@ -712,6 +884,442 @@ TEST(TlsClose, ATruncatedUploadIsNotTakenForComplete) {
   h.status = 200;
   EXPECT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_ERR_CANCELLED);
   ghsrv_request_release(r);
+}
+
+// ---- What a configuration is copied from, and what a failure leaves ---------
+
+// The record keeps the ports it was given, not the caller's array.
+TEST(TlsListen, TheListenerCopiesItsPorts) {
+  TlsServer s;
+  uint16_t ports[1] = {443};
+  s.config.authority_ports = ports;
+  s.config.authority_port_count = 1;
+  s.Start();
+  ports[0] = 1;
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send("GET / HTTP/1.1\r\nHost: toy.test\r\n\r\n"));
+  ASSERT_TRUE(c.ReadResponses(1));
+  EXPECT_EQ(Status(c.got), "HTTP/1.1 200 OK") << "[check: ports-copied]";
+}
+
+TEST(TlsListen, AFailedListenLeavesNothingHeld) {
+  counting_allocator::Counting counting;
+  TlsServer s;
+  s.srv.config.allocator = &counting.allocator;
+  s.Start();
+  GCU_Socket_Address a;
+  ASSERT_EQ(
+      gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, s.srv.port),
+      GCU_SOCKET_OK);
+  EXPECT_NE(ghsrv_server_listen(s.srv.server, &a, &s.config, nullptr),
+      GHSRV_OK);
+  s.srv.StopAndJoin();
+  size_t held = 0;
+  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &held), GHSRV_OK)
+      << "[check: failed-listen-freed] " << held;
+  EXPECT_EQ(counting.in_use.load(), 0u);
+  s.srv.server = nullptr;
+}
+
+// A listener's TLS endpoint, and each connection's record of its TLS, are
+// memory of the server's budget.
+TEST(TlsListen, TlsMemoryIsTheBudgets) {
+  TlsServer s;
+  s.Start();
+  GNIO_Budget * budget = gnio_server_budget(ghsrv_server_net(s.srv.server));
+  GCU_Socket_Address a;
+  ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
+      GCU_SOCKET_OK);
+  // What a listener charges without TLS, and with it.
+  const size_t idle = gnio_budget_in_use(budget);
+  ASSERT_EQ(ghsrv_server_listen(s.srv.server, &a, nullptr, nullptr), GHSRV_OK);
+  const size_t clear_listener = gnio_budget_in_use(budget) - idle;
+  const size_t between = gnio_budget_in_use(budget);
+  ASSERT_EQ(ghsrv_server_listen(s.srv.server, &a, &s.config, nullptr),
+      GHSRV_OK);
+  const size_t tls_listener = gnio_budget_in_use(budget) - between;
+  EXPECT_GT(tls_listener, clear_listener + 2048)
+      << "[check: endpoint-in-budget] " << tls_listener << " "
+      << clear_listener;
+
+  // What releasing a request held after its connection gives back, with TLS
+  // and without: the difference is the connection's TLS record.
+  loopback::Server clear;
+  clear.Start();
+  auto given_back = [](loopback::Server & srv, GHSRV_Request * r) {
+    for (int i = 0; i < 5000 && srv.Stats().connections != 0; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    GNIO_Budget * b = gnio_server_budget(ghsrv_server_net(srv.server));
+    const size_t held = gnio_budget_in_use(b);
+    ghsrv_request_release(r);
+    for (int i = 0; i < 5000 && srv.Stats().requests != 0; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return held - gnio_budget_in_use(b);
+  };
+  GHSRV_Request * plain = nullptr;
+  {
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(clear.port));
+    ASSERT_TRUE(c.Send("GET / HTTP/1.1\r\nHost: toy.test\r\n\r\n"));
+    plain = clear.inbox.Take();
+    ASSERT_NE(plain, nullptr);
+    ASSERT_EQ(ghsrv_request_retain(plain), GHSRV_OK);
+    TlsServer::Ok(plain);
+    ghsrv_request_release(plain);
+    ASSERT_TRUE(c.ReadUntil([](const std::string & got) {
+      return loopback::HasResponses(got, 1);
+    }));
+  }
+  std::atomic<GHSRV_Request *> held{nullptr};
+  s.handle = [&](GHSRV_Request * r) {
+    EXPECT_EQ(ghsrv_request_retain(r), GHSRV_OK);
+    held = r;
+    TlsServer::Ok(r);
+    ghsrv_request_release(r);
+  };
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port));
+    ASSERT_TRUE(c.Send(s.Get()));
+    ASSERT_TRUE(c.ReadResponses(1));
+  }
+  const size_t without = given_back(clear, plain);
+  const size_t with = given_back(s.srv, held);
+  EXPECT_GE(with, without + sizeof(GHSRV_TlsInfo))
+      << "[check: tls-record-in-budget] " << with << " " << without;
+}
+
+// What a request says of its connection's TLS is its own copy: it stays
+// whole after the connection's memory is gone and poisoned.
+TEST(Tls, TheRecordIsItsOwnCopy) {
+  counting_allocator::Counting counting;
+  TlsServer s;
+  s.srv.config.allocator = &counting.allocator;
+  GNIO_TlsRef * trust = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(nullptr, tls_files::pki().trust,
+                [](void *, void *) {}, nullptr, &trust),
+      GNIO_OK);
+  s.tls.config.client_auth = GTLS_CLIENT_AUTH_REQUEST;
+  s.tls.settings.trust = trust;
+  std::atomic<GHSRV_Request *> held{nullptr};
+  s.handle = [&](GHSRV_Request * r) {
+    TlsServer::Ok(r);
+    held = r;
+  };
+  s.Start();
+  {
+    tls_loopback::Client c;
+    Offer offer;
+    offer.name = "rsa.test";
+    offer.alpn = {"http/1.1"};
+    ASSERT_TRUE(c.Connect(s.srv.port, offer));
+    ASSERT_TRUE(c.Send(s.Get("rsa.test")));
+    ASSERT_TRUE(c.ReadResponses(1));
+  }
+  ASSERT_TRUE(s.Idle());
+  ASSERT_NE(held.load(), nullptr);
+  const GHSRV_TlsInfo * i = ghsrv_request_tls(held);
+  ASSERT_NE(i, nullptr);
+  EXPECT_EQ(i->identity, 1u) << "[check: record-identity]";
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(i->alpn), i->alpn_len),
+      "http/1.1")
+      << "[check: record-alpn-copied]";
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(i->server_name),
+                i->server_name_len),
+      "rsa.test")
+      << "[check: record-name-copied]";
+  EXPECT_EQ(i->client_auth, GTLS_CLIENT_AUTH_DECLINED)
+      << "[check: record-declined]";
+  EXPECT_EQ(i->client_chain.count, 0u);
+  ghsrv_request_release(held);
+  s.srv.StopAndJoin();
+}
+
+TEST(Tls, ARequiredClientCertificateIsRequired) {
+  TlsServer s;
+  GNIO_TlsRef * trust = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(nullptr, tls_files::pki().trust,
+                [](void *, void *) {}, nullptr, &trust),
+      GNIO_OK);
+  s.tls.config.client_auth = GTLS_CLIENT_AUTH_REQUIRE;
+  s.tls.settings.trust = trust;
+  s.Start();
+  {
+    tls_loopback::Client c;
+    // TLS 1.3 reports the refusal after the client's handshake is done.
+    (void)c.Connect(s.srv.port);
+    (void)c.Send(s.Get());
+    (void)c.ReadToEnd(5000);
+    EXPECT_EQ(c.got, "");
+    EXPECT_NE(c.failure, GTLS_OK);
+  }
+  EXPECT_EQ(s.requests.load(), 0) << "[check: certificate-required]";
+  tls_loopback::Client c;
+  Offer offer;
+  offer.certificate = true;
+  ASSERT_TRUE(c.Connect(s.srv.port, offer));
+  ASSERT_TRUE(c.Send(s.Get()));
+  ASSERT_TRUE(c.ReadResponses(1));
+  EXPECT_EQ(Status(c.got), "HTTP/1.1 200 OK");
+}
+
+// CONNECT has no scheme of its own: the request's is its transport's.
+TEST(Tls, AConnectOverTlsIsHttps) {
+  TlsServer s;
+  std::atomic<int> seen{0};
+  s.handle = [&](GHSRV_Request * r) {
+    EXPECT_STREQ(ghsrv_request_scheme(r), "https")
+        << "[check: connect-scheme]";
+    seen++;
+    GHSRV_ResponseHead h{};
+    h.status = 405;
+    h.declares_length = 1;
+    EXPECT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_OK);
+    ghsrv_request_release(r);
+  };
+  s.Start();
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(
+      "CONNECT toy.test:443 HTTP/1.1\r\nHost: toy.test:443\r\n\r\n"));
+  ASSERT_TRUE(c.ReadResponses(1));
+  EXPECT_EQ(seen.load(), 1);
+}
+
+// A server with one key that is not RSA cannot serve HTTP/2 over TLS 1.2,
+// whether the key is listed as an identity or given alone.
+TEST(TlsAlpn, ASingleKeyThatIsNotRsaNarrowsH2) {
+  TlsServer s;
+  tls_files::Pki & p = tls_files::pki();
+  s.tls.config.identities = nullptr;
+  s.tls.config.identity_count = 0;
+  s.tls.config.chain = p.toy.chain;
+  s.tls.config.chain_lens = p.toy.lens;
+  s.tls.config.chain_count = 1;
+  s.tls.config.key = p.toy.key;
+  s.tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  s.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+  s.StartUnbuilt();
+  tls_loopback::Client c;
+  Offer offer;
+  offer.alpn = {"h2", "http/1.1"};
+  offer.versions = GTLS_VERSION_TLS12;
+  ASSERT_TRUE(c.Connect(s.srv.port, offer));
+  EXPECT_EQ(c.Alpn(), "http/1.1") << "[check: single-key-no-h2-on-tls12]";
+}
+
+TEST(TlsListen, AntiReplayAloneIsRefused) {
+  ServerTls tls;
+  tls.config.anti_replay = [](void *, const unsigned char[32], int64_t,
+                               uint32_t) { return 0; };
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  const char * why = ghsrv_listener_config_problem(&config);
+  ASSERT_NE(why, nullptr);
+  EXPECT_NE(std::string(why).find("early data"), std::string::npos)
+      << "[check: anti-replay-refused] " << why;
+}
+
+// ---- Closure and swaps ------------------------------------------------------
+
+// Closed because the response said so, by a drain and by a stop: each with
+// close_notify.
+TEST(TlsClose, AnOrderlyCloseSendsCloseNotify) {
+  TlsServer s;
+  s.Start();
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port));
+    ASSERT_TRUE(c.Send(s.Get("toy.test", "Connection: close\r\n")));
+    EXPECT_TRUE(c.ReadToEnd(5000));
+    EXPECT_TRUE(c.ClosedCleanly()) << "[check: close-token-close-notify]";
+  }
+  tls_loopback::Client idle;
+  ASSERT_TRUE(idle.Connect(s.srv.port));
+  ASSERT_TRUE(idle.Send(s.Get()));
+  ASSERT_TRUE(idle.ReadResponses(1));
+  GHSRV_Request * pending = nullptr;
+  std::atomic<bool> have{false};
+  s.handle = [&](GHSRV_Request * r) {
+    pending = r;
+    have = true;
+  };
+  tls_loopback::Client busy;
+  ASSERT_TRUE(busy.Connect(s.srv.port));
+  ASSERT_TRUE(busy.Send(s.Get()));
+  for (int i = 0; i < 5000 && !have; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(have.load());
+  // A drain: the idle connection ends at once, the busy one after its
+  // response.
+  ASSERT_EQ(ghsrv_server_stop(s.srv.server, 30000), GHSRV_OK);
+  EXPECT_TRUE(idle.ReadToEnd(5000));
+  EXPECT_TRUE(idle.ClosedCleanly()) << "[check: drain-idle-close-notify]";
+  TlsServer::Ok(pending);
+  ghsrv_request_release(pending);
+  EXPECT_TRUE(busy.ReadToEnd(5000));
+  EXPECT_NE(busy.got.find("Connection: close\r\n"), std::string::npos);
+  EXPECT_TRUE(busy.ClosedCleanly()) << "[check: drain-busy-close-notify]";
+  EXPECT_EQ(ghsrv_server_join(s.srv.server), GHSRV_OK);
+  s.srv.stopped = true;
+}
+
+TEST(TlsClose, AStopDuringAHandshakeEndsTheConnection) {
+  TlsServer s;
+  s.Start();
+  loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  // A record header, and no more of the ClientHello.
+  ASSERT_TRUE(c.Send(std::string("\x16\x03\x01\x02\x00", 5)));
+  for (int i = 0; i < 5000 && s.srv.Stats().net.handshakes == 0; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_EQ(s.srv.Stats().net.handshakes, 1u);
+  ASSERT_EQ(ghsrv_server_stop(s.srv.server, 0), GHSRV_OK);
+  EXPECT_TRUE(c.ReadToEnd(5000));
+  EXPECT_EQ(ghsrv_server_join(s.srv.server), GHSRV_OK);
+  s.srv.stopped = true;
+  EXPECT_EQ(s.srv.Stats().connections, 0u);
+  EXPECT_EQ(s.requests.load(), 0);
+}
+
+// A large response to a client slow to take it: written a piece at a time,
+// each when the last was taken, the server holds a bounded part of it.
+TEST(TlsClose, ALargeResponseToASlowReaderStaysBounded) {
+  static const size_t piece = 64u << 10;
+  static const size_t pieces = 256;
+  struct Sending {
+    std::string data = std::string(piece, 'x');
+    size_t left = pieces;
+    static void Next(GHSRV_Request * r, GHSRV_Result result, void * user) {
+      Sending * self = static_cast<Sending *>(user);
+      if (result != GHSRV_OK || self->left == 0) {
+        ghsrv_request_release(r);
+        return;
+      }
+      self->left--;
+      GHSRV_Completion done{};
+      done.fn = &Sending::Next;
+      done.user_data = self;
+      EXPECT_EQ(ghsrv_request_write(r, self->data.data(), self->data.size(),
+                    self->left == 0, &done),
+          GHSRV_OK);
+    }
+  } sending;
+  TlsServer s;
+  s.handle = [&](GHSRV_Request * r) {
+    GHSRV_ResponseHead h{};
+    h.status = 200;
+    h.declares_length = 1;
+    h.content_length = piece * pieces;
+    EXPECT_EQ(ghsrv_request_respond(r, &h, 0, nullptr), GHSRV_OK);
+    Sending::Next(r, GHSRV_OK, &sending);
+  };
+  s.Start();
+  GNIO_Budget * budget = gnio_server_budget(ghsrv_server_net(s.srv.server));
+  const size_t before = gnio_budget_in_use(budget);
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(s.Get("toy.test", "Connection: close\r\n")));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  // What waits for the client is bounded, though 16 MiB are to be sent.
+  EXPECT_LT(gnio_budget_in_use(budget) - before, 4u << 20)
+      << "[check: slow-reader-bounded]";
+  EXPECT_TRUE(c.ReadToEnd(60000));
+  EXPECT_LT(gnio_budget_peak(budget) - before, 4u << 20)
+      << "[check: slow-reader-peak]";
+  EXPECT_GT(c.got.size(), piece * pieces) << "[check: slow-reader-whole]";
+  EXPECT_TRUE(c.ClosedCleanly());
+  EXPECT_EQ(s.srv.Stats().internal_errors, 0u);
+}
+
+// A resumed connection is answered for the names of the certificate it was
+// resumed under, a swap made while it is open included, and a session is
+// resumed after swaps that keep its identity.
+TEST(TlsReload, AResumedSessionKeepsItsCertificate) {
+  static ServerTls same;
+  static ServerTls other;
+  other.Only(2);
+  TlsServer s;
+  s.Start();
+  GTLS_TicketKey key{};
+  std::memset(key.name, 1, sizeof key.name);
+  std::memset(key.key, 2, sizeof key.key);
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  key.not_before = now - 10;
+  key.not_after = now + 3600;
+  ASSERT_EQ(ghsrv_server_rotate_ticket_key(
+                s.srv.server, s.srv.listener, &key, now),
+      GHSRV_OK);
+  GTLS_Session * session = nullptr;
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port));
+    ASSERT_TRUE(c.Send(s.Get()));
+    ASSERT_TRUE(c.ReadResponses(1));
+    ASSERT_GE(gtls_conn_session_count(c.conn), 1u);
+    ASSERT_EQ(gtls_conn_session(c.conn, 0, &session), GTLS_OK);
+  }
+  Offer offer;
+  offer.session = session;
+  tls_loopback::Client open;
+  ASSERT_TRUE(open.Connect(s.srv.port, offer));
+  ASSERT_TRUE(gtls_conn_resumed(open.conn));
+  ASSERT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &other.settings),
+      GHSRV_OK);
+  ASSERT_TRUE(open.Send(s.Get()));
+  ASSERT_TRUE(open.ReadResponses(1));
+  EXPECT_EQ(Status(open.got), "HTTP/1.1 200 OK")
+      << "[check: resumed-own-certificate]";
+  ASSERT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &same.settings),
+      GHSRV_OK);
+  tls_loopback::Client later;
+  ASSERT_TRUE(later.Connect(s.srv.port, offer));
+  EXPECT_TRUE(gtls_conn_resumed(later.conn));
+  ASSERT_TRUE(later.Send(s.Get()));
+  ASSERT_TRUE(later.ReadResponses(1));
+  EXPECT_EQ(Status(later.got), "HTTP/1.1 200 OK");
+  gtls_session_free(session);
+}
+
+// A destroy refused and asked again, and one with a loop of the
+// application's attached and then detached.
+TEST(TlsDestroy, RefusedTwiceAndAfterALoopIsDetached) {
+  static ServerTls tls;
+  GHSRV_ServerConfig sc;
+  ghsrv_server_config_default(&sc);
+  sc.handler = [](GHSRV_Request * r, void *) { ghsrv_request_release(r); };
+  GHSRV_Server * server = nullptr;
+  ASSERT_EQ(ghsrv_server_create(&sc, &server), GHSRV_OK);
+  loopback::AppLoop app;
+  app.Start(server);
+  ASSERT_EQ(app.attach_result, GHSRV_OK);
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  GCU_Socket_Address a;
+  ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
+      GCU_SOCKET_OK);
+  ASSERT_EQ(ghsrv_server_listen(server, &a, &config, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_server_stop(server, 0), GHSRV_OK);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  size_t outstanding = 0;
+  ASSERT_EQ(
+      ghsrv_server_destroy(server, &outstanding), GHSRV_ERR_REFUSED);
+  ASSERT_EQ(
+      ghsrv_server_destroy(server, &outstanding), GHSRV_ERR_REFUSED);
+  app.StopAndJoin();
+  EXPECT_EQ(app.detach_result, GNIO_OK);
+  EXPECT_EQ(ghsrv_server_destroy(server, &outstanding), GHSRV_OK)
+      << "[check: destroy-after-refusals] " << outstanding;
 }
 
 // ---- Reload, rotation and destroy -------------------------------------------

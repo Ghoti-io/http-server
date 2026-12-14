@@ -61,6 +61,7 @@ struct Offer {
   std::vector<std::string> alpn;
   unsigned versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   bool certificate = false;      ///< Present client.der when asked.
+  const GTLS_Session * session = nullptr; ///< Offered to resume.
 };
 
 // A TLS client over a loopback socket.
@@ -107,6 +108,9 @@ struct Client {
     if (gtls_context_new(nullptr, &config, &context) != GTLS_OK ||
         gtls_conn_new(context, offer.name.data(), offer.name.size(), &conn)
             != GTLS_OK ||
+        (offer.session != nullptr &&
+            gtls_conn_set_session(conn, offer.session,
+                static_cast<int64_t>(std::time(nullptr))) != GTLS_OK) ||
         gtls_conn_start(conn) != GTLS_OK) {
       ADD_FAILURE() << "the TLS client could not start";
       return false;

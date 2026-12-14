@@ -291,6 +291,119 @@ TEST(Proxy, TheHostReadIsTheForwardedOne) {
   EXPECT_EQ(seen.load(), 1);
 }
 
+// ---- TLS and what a proxy forwarded ------------------------------------------
+
+// A host a proxy forwarded is held to the connection's certificate as the
+// client's own would be, and the forwarded scheme is the request's.
+TEST(Proxy, WhatIsForwardedOverTlsIsCheckedToo) {
+  Proxied p;
+  p.config.tls = &p.tls.settings;
+  p.Start();
+  const std::string at = std::to_string(p.srv.port);
+  auto ask = [&](const std::string & fields) {
+    tls_loopback::Client c;
+    EXPECT_TRUE(c.Connect(p.srv.port));
+    EXPECT_TRUE(c.Send("GET / HTTP/1.1\r\nHost: toy.test:" + at + "\r\n" +
+        fields + "\r\n"));
+    GHSRV_Request * r = nullptr;
+    for (int i = 0; i < 2000 && r == nullptr && !c.eof; i++) {
+      r = p.srv.inbox.Take(1);
+      if (r == nullptr) {
+        (void)c.Until([] { return false; }, 1);
+      }
+    }
+    if (r == nullptr) {
+      (void)c.ReadToEnd();
+      return Status(c.got);
+    }
+    std::string said = Said(r);
+    GHSRV_ResponseHead h{};
+    h.status = 200;
+    h.declares_length = 1;
+    EXPECT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_OK);
+    ghsrv_request_release(r);
+    return said;
+  };
+  EXPECT_EQ(ask("Forwarded: for=192.0.2.9;host=\"evil.test:" + at + "\"\r\n"),
+      "HTTP/1.1 421 Misdirected Request")
+      << "[check: forwarded-host-checked]";
+  EXPECT_EQ(ask("Forwarded: for=192.0.2.9;proto=http\r\n"),
+      "HTTP/1.1 421 Misdirected Request");
+  EXPECT_EQ(ask("Forwarded: for=192.0.2.9\r\n"),
+      "forwarded|192.0.2.9|192.0.2.9:0|https|toy.test:" + at);
+}
+
+// ---- What the listener keeps of its configuration -----------------------------
+
+// The prefixes are the record's own copy.
+TEST(Proxy, TheListenerCopiesItsPrefixes) {
+  Proxied p;
+  p.Start();
+  p.proxy.address.bytes[0] = 10;
+  EXPECT_EQ(Ask(p, Get(kForwarded)),
+      "forwarded|192.0.2.9|192.0.2.9:0|http|b.example")
+      << "[check: prefixes-copied]";
+}
+
+TEST(Proxy, AnIpv6PrefixOverItsBitsIsRefused) {
+  Proxied p(GHSRV_FORWARDED_FORWARDED, "::1", 129);
+  const char * why = ghsrv_listener_config_problem(&p.config);
+  ASSERT_NE(why, nullptr) << "[check: ipv6-bits]";
+  p.proxy.bits = 128;
+  EXPECT_EQ(ghsrv_listener_config_problem(&p.config), nullptr);
+}
+
+// An IPv4 client on a listener of both reaches it IPv4-mapped, and an IPv4
+// prefix lists it all the same.
+TEST(Proxy, AnIpv4MappedPeerIsListed) {
+  Proxied p;
+  p.config.net.dual_stack = true;
+  GHSRV_Server * server = nullptr;
+  ASSERT_EQ(ghsrv_server_create(&p.srv.config, &server), GHSRV_OK);
+  p.srv.server = server;
+  ASSERT_EQ(ghsrv_server_run_threads(server, 1), GHSRV_OK);
+  GCU_Socket_Address any;
+  ASSERT_EQ(gcu_socket_address_parse(&any, "::", 0), GCU_SOCKET_OK);
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(ghsrv_server_listen(server, &any, &p.config, &l), GHSRV_OK);
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+  p.srv.port = bound.port;
+  EXPECT_EQ(Ask(p, Get(kForwarded)),
+      "forwarded|192.0.2.9|192.0.2.9:0|http|b.example")
+      << "[check: mapped-peer-listed]";
+}
+
+// A proxy's `proto` says how the client reached it, not what an absolute-form
+// target names.
+TEST(Proxy, AProxysProtoLeavesATargetsSchemeAlone) {
+  Proxied p;
+  p.config.trust.gateway = true;
+  p.Start();
+  EXPECT_EQ(Ask(p, "GET https://a.example/ HTTP/1.1\r\nHost: a\r\n"
+                   "Forwarded: proto=http\r\n\r\n"),
+      "forwarded|-|-|https|a.example")
+      << "[check: target-scheme-kept]";
+}
+
+// The server's own answers behind a gateway carry the policy when the
+// gateway says the request was https.
+TEST(Proxy, ARefusalBehindAGatewayCarriesThePolicy) {
+  Proxied p;
+  p.config.trust.gateway = true;
+  p.config.hsts.enabled = true;
+  p.config.hsts.max_age_s = 5;
+  p.Start();
+  loopback::Client c;
+  ASSERT_TRUE(c.Connect(p.srv.port));
+  ASSERT_TRUE(c.Send(Get("Forwarded: proto=https\r\nExpect: 200-ok\r\n")));
+  ASSERT_TRUE(c.ReadToEnd(5000));
+  EXPECT_EQ(Status(c.got), "HTTP/1.1 417 Expectation Failed");
+  EXPECT_NE(c.got.find("Strict-Transport-Security: max-age=5\r\n"),
+      std::string::npos)
+      << "[check: hsts-on-a-refusal]";
+}
+
 // ---- A PROXY listener ----------------------------------------------------------
 
 TEST(Proxy, BehindAProxyHeaderTheSocketPeerIsWhoIsListed) {
