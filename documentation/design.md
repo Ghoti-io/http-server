@@ -1226,7 +1226,11 @@ reaches that is malformed is 400.
   last value, the one the nearest proxy wrote. In all three, a last field line
   that ends in no value (empty, or ending in a comma) is 400: taking an earlier
   one instead would believe the proxy about something the client may have
-  written. Empty members before the last are passed over.
+  written.
+- In `X-Forwarded-For`, any empty member or line the walk reaches is 400 for the
+  same reason: it is a hop that wrote nothing where its value belongs, and the
+  value before it may be the client's own. Members the walk never reaches are
+  not read, empty or not.
 - `Forwarded` differs: its empty elements are ignored wherever they stand, the
   last included. RFC 7239 section 4 defines it as a list, and a recipient of a
   list ignores empty members (RFC 9110 section 5.6.1). The `X-Forwarded-*`

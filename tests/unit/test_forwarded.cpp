@@ -261,7 +261,7 @@ TEST(Forwarded, AnEmptyLastXForwardedValueIsMalformed) {
 }
 
 // The same for `X-Forwarded-For`, whose last member is what the nearest
-// proxy wrote. Empty members before it are passed over.
+// proxy wrote.
 TEST(Forwarded, AnEmptyLastXForwardedForValueIsMalformed) {
   Walk w(GHSRV_FORWARDED_X_FORWARDED, GHSRV_X_FORWARDED_FOR);
   for (const char * last : {"", "  ", "192.0.2.9,", "192.0.2.9, ", " , "}) {
@@ -270,12 +270,27 @@ TEST(Forwarded, AnEmptyLastXForwardedForValueIsMalformed) {
         "invalid")
         << "[check: xff-empty-last] '" << last << "'";
   }
-  EXPECT_EQ(w.Read({{"X-Forwarded-For", "192.0.2.9, , 10.0.0.2"}}),
-      "x|192.0.2.9|192.0.2.9:0|-|-");
-  EXPECT_EQ(w.Read({{"X-Forwarded-For", "192.0.2.9,"},
-                {"X-Forwarded-For", ""},
-                {"X-Forwarded-For", ",10.0.0.2"}}),
-      "x|192.0.2.9|192.0.2.9:0|-|-");
+}
+
+// An empty member or line the walk reaches, past a listed proxy, is
+// malformed: passed over, it would let a value the client wrote stand for
+// what that proxy saw.
+TEST(Forwarded, AnEmptyXForwardedForMemberTheWalkReachesIsMalformed) {
+  Walk w(GHSRV_FORWARDED_X_FORWARDED, GHSRV_X_FORWARDED_FOR);
+  EXPECT_EQ(w.Read({{"X-Forwarded-For", "6.6.6.6"}, {"X-Forwarded-For", ""},
+                {"X-Forwarded-For", "10.0.0.1"}}),
+      "invalid")
+      << "[check: xff-empty-reached]";
+  for (const char * value : {"6.6.6.6, , 10.0.0.2", "6.6.6.6,,10.0.0.2",
+           ", 10.0.0.2", ",10.0.0.2", "6.6.6.6,  , 10.0.0.1, 10.0.0.2"}) {
+    EXPECT_EQ(w.Read({{"X-Forwarded-For", value}}), "invalid") << value;
+  }
+  // Past the hop the walk stops at, nothing is read.
+  EXPECT_EQ(w.Read({{"X-Forwarded-For", ""},
+                {"X-Forwarded-For", ", ,192.0.2.9"},
+                {"X-Forwarded-For", "10.0.0.2"}}),
+      "x|192.0.2.9|192.0.2.9:0|-|-")
+      << "[check: xff-empty-unreached]";
 }
 
 // `Forwarded` is a list, whose empty members a recipient ignores (RFC 9110

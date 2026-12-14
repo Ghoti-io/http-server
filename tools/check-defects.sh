@@ -2116,8 +2116,25 @@ plant xfield-empty-last-skipped src/forwarded/forwarded.c testForwarded \
 # An X-Forwarded-For ending in nothing walked from an earlier member.
 plant xff-empty-last-skipped src/forwarded/forwarded.c testForwarded \
   'Forwarded.AnEmptyLastXForwardedForValueIsMalformed @ xff-empty-last' \
-  '    if (last_value(fields, field_count, "x-forwarded-for", &last) < 0) {' \
-  '    if (last_value(fields, field_count, "x-forwarded-for", &last) < -1) {'
+  '        if (member.n == 0) {
+          return GHSRV_ERR_INVALID;
+        }' \
+  '        if (member.n == 0) {
+          continue;
+        }'
+
+# An empty member passed over once a listed proxy has been passed.
+plant xff-empty-reached-skipped src/forwarded/forwarded.c testForwarded \
+  'Forwarded.AnEmptyXForwardedForMemberTheWalkReachesIsMalformed @ xff-empty-reached' \
+  '        if (member.n == 0) {
+          return GHSRV_ERR_INVALID;
+        }' \
+  '        if (member.n == 0) {
+          if (out->source != GHSRV_CLIENT_DIRECT) {
+            continue;
+          }
+          return GHSRV_ERR_INVALID;
+        }'
 
 # A parameter given twice compared against every one before it.
 plant forwarded-quadratic src/forwarded/forwarded.c testForwarded \

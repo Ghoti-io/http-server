@@ -256,6 +256,32 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     }
   }
 
+  // No empty X-Forwarded-For member is passed over: walking from the right,
+  // each member up to the first that is no listed proxy was reached, and
+  // whether one is listed is asked of the reader with that member alone.
+  if (trust.syntax == GHSRV_FORWARDED_X_FORWARDED &&
+      (trust.x_fields & GHSRV_X_FORWARDED_FOR) && found.result == GHSRV_OK) {
+    bool going = true;
+    for (size_t i = lines.size(); going && i > 0; i--) {
+      if (std::strcmp(lines[i - 1].name, "X-Forwarded-For") != 0) {
+        continue;
+      }
+      std::string rest = lines[i - 1].value;
+      for (bool more = true; going && more;) {
+        const size_t comma = rest.rfind(',');
+        more = comma != std::string::npos;
+        const std::string member =
+            more ? rest.substr(comma + 1) : rest;
+        rest.resize(more ? comma : 0);
+        if (member.find_first_not_of(" \t") == std::string::npos) {
+          Broken("an empty X-Forwarded-For member passed over");
+        }
+        const Found one = Walk(trust, {{"X-Forwarded-For", member}});
+        going = one.result == GHSRV_OK && one.has_address && one.listed;
+      }
+    }
+  }
+
   // The walk stopped at a hop it does not follow.
   const bool stopped = found.result == GHSRV_OK &&
       found.source != GHSRV_CLIENT_DIRECT &&

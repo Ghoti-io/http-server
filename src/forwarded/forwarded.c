@@ -635,22 +635,21 @@ static GHSRV_Result walk_forwarded(const GHSRV_ProxyTrust * trust,
   return GHSRV_OK;
 }
 
-// The last member of the comma-separated list in @p value before *end, and
-// moves *end to its start; 0 when none is left. Empty members are skipped.
+// The members of the comma-separated list in @p value from the last to the
+// first, the empty ones included: with *end the value's length at first, 1
+// with the next one, 0 when the first has been given. SIZE_MAX in *end says
+// so, so that an empty first member is still one.
 static int previous_member(const char * value, size_t * end, Slice * out) {
-  while (*end > 0) {
-    size_t start = *end;
-    while (start > 0 && value[start - 1] != ',') {
-      start--;
-    }
-    Slice s = trim(value + start, *end - start);
-    *end = start > 0 ? start - 1 : 0;
-    if (s.n > 0) {
-      *out = s;
-      return 1;
-    }
+  if (*end == SIZE_MAX) {
+    return 0;
   }
-  return 0;
+  size_t start = *end;
+  while (start > 0 && value[start - 1] != ',') {
+    start--;
+  }
+  *out = trim(value + start, *end - start);
+  *end = start > 0 ? start - 1 : SIZE_MAX;
+  return 1;
 }
 
 // The last member of the last line of @p name: 1 when there is one, 0 when
@@ -678,13 +677,10 @@ static GHSRV_Result walk_x(const GHSRV_ProxyTrust * trust,
     GHSRV_ForwardedScratch * scratch, GHSRV_Forwarded * out) {
   char * at = scratch->text;
   if (trust->x_fields & GHSRV_X_FORWARDED_FOR) {
-    // Nothing where the nearest proxy appends: the walk does not start, or it
-    // would take what the client may have written for what that proxy saw.
-    // Empty members before the last are passed over.
-    Slice last;
-    if (last_value(fields, field_count, "x-forwarded-for", &last) < 0) {
-      return GHSRV_ERR_INVALID;
-    }
+    // Every member the walk reaches is what a listed hop wrote, the first one
+    // by the socket peer. An empty one is a hop that wrote nothing where its
+    // value belongs: passing over it would take for that hop's peer what an
+    // earlier one, perhaps the client itself, wrote.
     int going = 1;
     for (size_t line = field_count; line > 0 && going; line--) {
       const GHSRV_Field * f = &fields[line - 1];
@@ -694,6 +690,9 @@ static GHSRV_Result walk_x(const GHSRV_ProxyTrust * trust,
       size_t end = f->value_len;
       Slice member;
       while (going && previous_member(f->value, &end, &member)) {
+        if (member.n == 0) {
+          return GHSRV_ERR_INVALID;
+        }
         Node node;
         if (!read_x_node(member, &node)) {
           return GHSRV_ERR_INVALID;
