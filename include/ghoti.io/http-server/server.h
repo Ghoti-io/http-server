@@ -203,8 +203,8 @@ typedef struct GHSRV_Hsts {
  */
 typedef struct GHSRV_ListenerConfig {
   /** The `net` listener: the name, the backlog, dual stack and the PROXY
-   *  protocol. `on_accept`, `ctx`, `tls` and `forwarding_proxies` must be
-   *  unset: the server sets them. */
+   *  protocol. `on_accept`, `on_closed`, `ctx`, `tls` and
+   *  `forwarding_proxies` must be unset: the server sets them. */
   GNIO_ListenerConfig net;
   /** ::GHSRV_PROTOCOL_HTTP1 and ::GHSRV_PROTOCOL_HTTP2, or'ed; not 0. */
   unsigned protocols;
@@ -391,9 +391,10 @@ GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
  * gnio_tls_endpoint_swap(); a refused reload changes nothing. Callable from
  * any thread.
  *
- * A TLS listener `net` has closed (a failed accept) keeps its TLS memory
- * until the first listen after its connections have ended, which releases
- * it; from then on the listener is not one a reload or a rotation knows.
+ * What a listener holds, its TLS memory included, is released as soon as it
+ * has closed (a failed accept, say) and its connections have ended. A reload
+ * or a rotation is refused from then on; one running at that moment finishes,
+ * and the release follows it.
  *
  * @param server The server.
  * @param listener A TLS listener of this server.
@@ -402,11 +403,11 @@ GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
  *        started under them have ended (give them a `user_data` ref to learn
  *        when).
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, settings that would be
- *         refused, a cleartext listener, a released one or one of another
- *         server;
+ *         refused, a cleartext listener or one of another server;
  *         ::GHSRV_ERR_UNSUPPORTED as ::ghsrv_server_listen;
- *         ::GHSRV_ERR_REFUSED once the server is stopping; ::GHSRV_ERR_LIMIT;
- *         ::GHSRV_ERR_OOM.
+ *         ::GHSRV_ERR_REFUSED once the server is stopping, or for a listener
+ *         that has closed and whose connections have ended;
+ *         ::GHSRV_ERR_LIMIT; ::GHSRV_ERR_OOM.
  */
 GHSRV_API GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
     GNIO_Listener * listener, const GNIO_TlsSettings * settings);
@@ -422,8 +423,8 @@ GHSRV_API GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
  * @param now_unix The current Unix second.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, a cleartext listener or
  *         one of another server, or a key `net` refuses;
- *         ::GHSRV_ERR_REFUSED once the server is stopping; ::GHSRV_ERR_LIMIT;
- *         ::GHSRV_ERR_OOM.
+ *         ::GHSRV_ERR_REFUSED as ::ghsrv_server_reload_tls;
+ *         ::GHSRV_ERR_LIMIT; ::GHSRV_ERR_OOM.
  */
 GHSRV_API GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
     GNIO_Listener * listener, const GTLS_TicketKey * key, int64_t now_unix);
@@ -450,9 +451,8 @@ GHSRV_API GHSRV_Result ghsrv_server_stop(GHSRV_Server * server,
 /**
  * @brief Destroy a server that holds nothing.
  *
- * Once the server is stopping and no connection or request remains, the
- * listeners' TLS endpoints are destroyed first; one whose contexts are still
- * held is counted with the rest.
+ * A listener's TLS memory is released when it has closed and its connections
+ * have ended (net's `on_closed`); `net` counts the listener until then.
  *
  * A destroy is refused while a listen, a reload or a rotation runs on
  * another thread, and one that goes ahead refuses any that would begin. No

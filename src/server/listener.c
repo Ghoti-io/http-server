@@ -264,8 +264,9 @@ static const char * config_problem(const GHSRV_ListenerConfig * c) {
   if (c->protocols == 0 || (c->protocols & ~known) != 0) {
     return "the protocols are none, or unknown";
   }
-  if (c->net.on_accept != NULL || c->net.ctx != NULL) {
-    return "net.on_accept and net.ctx are the server's";
+  if (c->net.on_accept != NULL || c->net.on_closed != NULL ||
+      c->net.ctx != NULL) {
+    return "net.on_accept, net.on_closed and net.ctx are the server's";
   }
   if (c->net.tls != NULL) {
     return "net.tls is the server's: give the TLS settings";
@@ -474,7 +475,9 @@ GHSRV_Result ghsrv_listener_rotate(GHSRV_ListenerRecord * record,
   return result;
 }
 
-int ghsrv_listener_close_tls(GHSRV_ListenerRecord * record) {
+// Non-zero when the endpoint is gone (or there was none); zero while
+// something still holds it.
+static int close_tls(GHSRV_ListenerRecord * record) {
   if (record->endpoint == NULL) {
     return 1;
   }
@@ -485,19 +488,33 @@ int ghsrv_listener_close_tls(GHSRV_ListenerRecord * record) {
   return 1;
 }
 
+void ghsrv_listener_release(GHSRV_ListenerRecord * record) {
+  if (!close_tls(record)) {
+    return; // the endpoint still reads the block
+  }
+  const GHSRV_Allocator * a = record->allocator;
+  gcu_allocator_free(a, record->block);
+  record->block = NULL;
+  for (size_t i = 0; i < record->hook_count; i++) {
+    gcu_allocator_free(a, (void *)record->hooks[i].alpn);
+  }
+  gcu_allocator_free(a, record->hooks);
+  record->hooks = NULL;
+  record->hook_count = 0;
+  gcu_allocator_free(a, (void *)record->trust.proxies);
+  record->trust.proxies = NULL;
+  record->trust.proxy_count = 0;
+  gcu_allocator_free(a, record->ports);
+  record->ports = NULL;
+  record->port_count = 0;
+}
+
 void ghsrv_listener_free(GHSRV_ListenerRecord * record) {
   if (record == NULL) {
     return;
   }
   const GHSRV_Allocator * a = record->allocator;
-  (void)ghsrv_listener_close_tls(record);
-  gcu_allocator_free(a, record->block);
-  for (size_t i = 0; i < record->hook_count; i++) {
-    gcu_allocator_free(a, (void *)record->hooks[i].alpn);
-  }
-  gcu_allocator_free(a, record->hooks);
-  gcu_allocator_free(a, (void *)record->trust.proxies);
-  gcu_allocator_free(a, record->ports);
+  ghsrv_listener_release(record);
   (void)GCU_MUTEX_DESTROY(record->lock);
   gcu_allocator_free(a, record);
 }

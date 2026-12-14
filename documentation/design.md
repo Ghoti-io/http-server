@@ -1100,7 +1100,7 @@ refused, and listening refuses the same ones:
 | --- | --- |
 | no protocol, or an unknown one | there would be nothing to serve |
 | `GHSRV_PROTOCOL_HTTP2`, as `GHSRV_ERR_UNSUPPORTED` | the HTTP/2 engine is not built; a listener that negotiated `h2` and then closed would be a trap |
-| `net`'s `on_accept`, `ctx`, `tls` or `forwarding_proxies` set | the server sets them |
+| `net`'s `on_accept`, `on_closed`, `ctx`, `tls` or `forwarding_proxies` set | the server sets them |
 | an ALPN list in the TLS settings or the context config | the list is built from the protocols and hooks, so that it cannot offer what nothing serves |
 | early data or post-handshake authentication, as `GHSRV_ERR_UNSUPPORTED` | nothing here answers for them yet (RFC 8470; RFC 8446 section 4.6.2) |
 | `h2` over TLS 1.2 without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` or without secp256r1 | RFC 9113 section 9.2.2 |
@@ -1117,11 +1117,23 @@ from the server's budget. The server owns it. `ghsrv_server_reload_tls`
 replaces a listener's settings for connections made from then on, checked as at
 listen; connections open keep the settings they were made with, and a refused
 reload changes nothing. `ghsrv_server_rotate_ticket_key` adds a session ticket
-key. A stopping server destroys its endpoints once it holds no connection and no
-request, so `ghsrv_server_destroy` counts them until then.
-A listener `net` has closed on its own, after a failed accept, keeps its TLS
-memory until its connections have ended and another listen is made, which
-releases it: `net` reports no event at that point for the server to act on.
+key.
+
+A listener closes when the server stops, when the loop that accepts for it is
+destroyed, and when an accept fails for good. `net` says so once, through the
+listener's `on_closed`, after its socket is closed and the last connection it
+accepted has ended, and the server releases there what the listener holds: the
+TLS endpoint and its settings, and the copies of the hooks, proxies and ports.
+Nothing has to be listened or destroyed for that memory to come back. A reload
+or a rotation running at that moment finishes first and releases it on its way
+out; one that begins afterwards is refused. `net` counts the listener until
+`on_closed` has returned, so `ghsrv_server_destroy` is refused while the release
+is still to run.
+
+A connection that has nothing in flight and no deadline when its loop is
+destroyed (one paused with its input buffer full, say) is ended by `net` with
+`GNIO_END_IO`. It ends as any other does: its requests report
+`GHSRV_ERR_CANCELLED`, and it is no longer counted.
 
 A session ticket outlives a reload, since the ticket keys are carried over.
 What a client that offers one then gets is `tls`'s answer:

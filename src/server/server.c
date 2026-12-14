@@ -49,7 +49,7 @@ struct GHSRV_Server {
   GCU_Atomic_Size requests;        ///< Requests made and not yet freed.
   GCU_Atomic_Size internal_errors; ///< This library's own errors.
   GCU_MUTEX_T lock;                ///< Guards the fields below.
-  GHSRV_ListenerRecord * listeners; ///< Released closed, else with the server.
+  GHSRV_ListenerRecord * listeners; ///< Freed with the server.
   int stopping;                    ///< A stop has been asked for.
   uint64_t drain_deadline;         ///< The first stop's, on the system clock.
   size_t calls;                    ///< Listens, reloads and rotations running.
@@ -83,23 +83,6 @@ static int stopping(GHSRV_Server * s) {
   int stop = s->stopping;
   (void)GCU_MUTEX_UNLOCK(s->lock);
   return stop;
-}
-
-// Releases the records of TLS listeners that have closed and whose
-// connections have ended: `net` refuses to destroy an endpoint until then,
-// and nothing else reads a record after that. One a reload or a rotation is
-// using is left for the next time. With the lock held.
-static void release_closed(GHSRV_Server * s) {
-  GHSRV_ListenerRecord ** at = &s->listeners;
-  while (*at != NULL) {
-    GHSRV_ListenerRecord * r = *at;
-    if (r->tls && r->users == 0 && ghsrv_listener_close_tls(r)) {
-      *at = r->next;
-      ghsrv_listener_free(r);
-    } else {
-      at = &r->next;
-    }
-  }
 }
 
 // ---- The driver's hooks ----------------------------------------------------------
@@ -168,6 +151,25 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   }
   *out_conn_ctx = d;
   return GNIO_OK;
+}
+
+// ---- A listener's end ------------------------------------------------------------
+
+// `net` is finished with a listener: its socket is closed and its connections
+// have ended. Releases what its record holds, here unless a reload or a
+// rotation is using it, which releases it when done. `net` does not count the
+// listener gone until this returns, so no destroy goes ahead under it.
+static void on_closed(void * ctx, GNIO_Listener * listener) {
+  (void)listener;
+  GHSRV_ListenerRecord * record = (GHSRV_ListenerRecord *)ctx;
+  GHSRV_Server * s = (GHSRV_Server *)record->server;
+  (void)GCU_MUTEX_LOCK(s->lock);
+  record->closed = 1;
+  const int unused = record->users == 0;
+  (void)GCU_MUTEX_UNLOCK(s->lock);
+  if (unused) {
+    ghsrv_listener_release(record);
+  }
 }
 
 // ---- The interface ------------------------------------------------------------------
@@ -300,6 +302,7 @@ static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
   record->server = server;
   GNIO_ListenerConfig lc = config->net;
   lc.on_accept = on_accept;
+  lc.on_closed = on_closed;
   lc.ctx = record;
   lc.tls = record->endpoint;
   // A listed proxy's connections carry many clients, so they are capped as a
@@ -345,8 +348,6 @@ static GHSRV_Result listen_on(GHSRV_Server * server, const ListenOn * on,
     return GHSRV_ERR_REFUSED;
   }
   server->calls++;
-  // Before the new endpoint is made, so that its memory is free for it.
-  release_closed(server);
   (void)GCU_MUTEX_UNLOCK(server->lock);
   result = listen_made(server, on, config, out_listener);
   (void)GCU_MUTEX_LOCK(server->lock);
@@ -385,7 +386,8 @@ GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
 }
 
 // Takes this server's record of a TLS listener for a reload or a rotation:
-// until it is given back, no listen releases it and no destroy goes ahead.
+// until it is given back, what it holds is not released and no destroy goes
+// ahead.
 static GHSRV_Result claim(GHSRV_Server * server,
     const GNIO_Listener * listener, GHSRV_ListenerRecord ** out) {
   (void)GCU_MUTEX_LOCK(server->lock);
@@ -394,8 +396,9 @@ static GHSRV_Result claim(GHSRV_Server * server,
     r = r->next;
   }
   GHSRV_Result result = r == NULL || !r->tls ? GHSRV_ERR_INVALID
-      : server->stopping || server->destroying ? GHSRV_ERR_REFUSED
-                                               : GHSRV_OK;
+      : server->stopping || server->destroying || r->closed
+      ? GHSRV_ERR_REFUSED
+      : GHSRV_OK;
   if (result == GHSRV_OK) {
     r->users++;
     server->calls++;
@@ -407,7 +410,13 @@ static GHSRV_Result claim(GHSRV_Server * server,
 
 static void give_back(GHSRV_Server * server, GHSRV_ListenerRecord * r) {
   (void)GCU_MUTEX_LOCK(server->lock);
-  r->users--;
+  const int last = --r->users == 0 && r->closed;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  if (last) {
+    ghsrv_listener_release(r); // the listener closed while it was in use
+  }
+  // Counted until the release is done, so that no destroy frees under it.
+  (void)GCU_MUTEX_LOCK(server->lock);
   server->calls--;
   (void)GCU_MUTEX_UNLOCK(server->lock);
 }
@@ -477,28 +486,11 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   return from_net(gnio_server_stop(server->net, net_ms));
 }
 
-// The TLS endpoints are budget memory, which `net` reports as held elsewhere:
-// once a stopping server has no connection and no request, they are this
-// library's to destroy first. One still held is counted.
-static size_t endpoints_held(GHSRV_Server * server) {
-  if (gcu_atomic_size_load(&server->connections) != 0 ||
-      gcu_atomic_size_load(&server->requests) != 0 || !stopping(server)) {
-    return 0;
-  }
-  size_t n = 0;
-  for (GHSRV_ListenerRecord * r = server->listeners; r != NULL; r = r->next) {
-    n += ghsrv_listener_close_tls(r) ? 0u : 1u;
-  }
-  return n;
-}
-
 static size_t held(GHSRV_Server * server) {
-  size_t endpoints = endpoints_held(server);
-  if (endpoints > 0) {
-    return endpoints;
-  }
   size_t requests = gcu_atomic_size_load(&server->requests);
   size_t net_held = gnio_server_outstanding(server->net);
+  // A TLS endpoint is the budget's memory too; a closed listener's is released
+  // by on_closed, before `net` stops counting the listener.
   // A request's memory is the budget's, and `net` reports budget memory it
   // does not own as one thing held elsewhere when it holds nothing else. A
   // live request is that memory, already counted as the request, so that one

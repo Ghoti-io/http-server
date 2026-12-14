@@ -176,7 +176,7 @@
 #define ghsrv_forwarded_read GHOTIIO_HTTP_SERVER(ghsrv_forwarded_read)
 #define ghsrv_forwarded_scratch_free GHOTIIO_HTTP_SERVER(ghsrv_forwarded_scratch_free)
 #define ghsrv_listener_check GHOTIIO_HTTP_SERVER(ghsrv_listener_check)
-#define ghsrv_listener_close_tls GHOTIIO_HTTP_SERVER(ghsrv_listener_close_tls)
+#define ghsrv_listener_release GHOTIIO_HTTP_SERVER(ghsrv_listener_release)
 #define ghsrv_listener_create GHOTIIO_HTTP_SERVER(ghsrv_listener_create)
 #define ghsrv_listener_free GHOTIIO_HTTP_SERVER(ghsrv_listener_free)
 #define ghsrv_listener_reload GHOTIIO_HTTP_SERVER(ghsrv_listener_reload)

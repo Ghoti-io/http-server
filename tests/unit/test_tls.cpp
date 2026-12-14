@@ -19,8 +19,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <netinet/in.h>
@@ -1560,51 +1562,81 @@ TEST(TlsReload, ReloadsAndRotationsRunAtOnce) {
   EXPECT_EQ(failed.load(), 0);
 }
 
-// An allocator that holds one thread inside its next allocation.
+// An allocator that holds one thread inside its next allocation, or inside
+// the free of the block of a watched size.
 struct Holding {
   GHSRV_Allocator allocator{};
   std::mutex lock;
   std::condition_variable changed;
   std::thread::id target;
-  bool holding = false;
-  bool released = false;
+  bool armed = false;
+  bool at_free = false;
+  int holds = 0;
+  int releases = 0;
+  size_t watch = 0;             // The size to watch for.
+  void * watched = nullptr;     // The block of that size.
 
   Holding() {
     allocator.malloc_fn = [](void * u, size_t n) -> void * {
-      static_cast<Holding *>(u)->Hold();
-      return std::malloc(n);
+      Holding * h = static_cast<Holding *>(u);
+      h->Hold(false);
+      void * p = std::malloc(n);
+      std::lock_guard<std::mutex> g(h->lock);
+      if (n == h->watch) {
+        h->watched = p;
+      }
+      return p;
     };
     allocator.calloc_fn = [](void * u, size_t n, size_t size) -> void * {
-      static_cast<Holding *>(u)->Hold();
+      static_cast<Holding *>(u)->Hold(false);
       return std::calloc(n, size);
     };
     allocator.realloc_fn = [](void *, void * p, size_t n) -> void * {
       return std::realloc(p, n);
     };
-    allocator.free_fn = [](void *, void * p) { std::free(p); };
+    allocator.free_fn = [](void * u, void * p) {
+      Holding * h = static_cast<Holding *>(u);
+      bool mine;
+      {
+        std::lock_guard<std::mutex> g(h->lock);
+        mine = p != nullptr && p == h->watched;
+      }
+      if (mine) {
+        h->Hold(true);
+      }
+      std::free(p);
+    };
     allocator.ctx = this;
   }
-  void Hold() {
+  void Hold(bool freeing) {
     std::unique_lock<std::mutex> g(lock);
-    if (std::this_thread::get_id() != target) {
+    if (!armed || freeing != at_free || std::this_thread::get_id() != target) {
       return;
     }
-    holding = true;
+    armed = false;
+    const int mine = ++holds;
     changed.notify_all();
-    changed.wait(g, [this] { return released; });
+    changed.wait(g, [this, mine] { return releases >= mine; });
   }
   void Aim() {
     std::lock_guard<std::mutex> g(lock);
     target = std::this_thread::get_id();
+    armed = true;
   }
-  bool WaitUntilHeld() {
+  // Holds the held thread again, at the watched block's free.
+  void ThenAtFree() {
+    std::lock_guard<std::mutex> g(lock);
+    armed = true;
+    at_free = true;
+  }
+  bool WaitUntilHeld(int count = 1) {
     std::unique_lock<std::mutex> g(lock);
     return changed.wait_for(
-        g, std::chrono::seconds(10), [this] { return holding; });
+        g, std::chrono::seconds(10), [this, count] { return holds >= count; });
   }
   void Release() {
     std::lock_guard<std::mutex> g(lock);
-    released = true;
+    releases++;
     changed.notify_all();
   }
 };
@@ -1642,64 +1674,255 @@ TEST(TlsDestroy, NotWhileAReloadRuns) {
 }
 
 #ifndef _WIN32
-// A listener `net` has closed gives its TLS memory back at the next listen,
-// once its connections have ended.
+// A listening socket the test holds a second descriptor of, to break it
+// under the server: an accept on a socket shut down fails for good, and `net`
+// closes the listener.
+struct Breakable {
+  int fd = -1;
+  int keep = -1;
+  uint16_t port = 0;
+
+  bool Make() {
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof at;
+    if (fd < 0 ||
+        bind(fd, reinterpret_cast<struct sockaddr *>(&at), sizeof at) != 0 ||
+        listen(fd, 8) != 0 ||
+        getsockname(fd, reinterpret_cast<struct sockaddr *>(&at), &len) != 0) {
+      return false;
+    }
+    port = ntohs(at.sin_port);
+    keep = dup(fd);
+    return keep >= 0;
+  }
+  GHSRV_Result Adopt(GHSRV_Server * server,
+      const GHSRV_ListenerConfig & config, GNIO_Listener ** out) {
+    return ghsrv_server_adopt_listener(server,
+        static_cast<GCU_Socket_Native>(fd), GCU_SOCKET_IPV4, &config, out);
+  }
+  bool Break() {
+    const bool ok = shutdown(keep, SHUT_RDWR) == 0;
+    close(keep);
+    return ok;
+  }
+};
+
+// Waits for @p done, which a loop thread of the server's makes true.
+bool Soon(const std::function<bool()> & done) {
+  for (int i = 0; i < 2500; i++) {
+    if (done()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return false;
+}
+
+// What a listener leaves in the budget until the server is destroyed is
+// `net`'s own, a couple of KiB; a TLS endpoint is well over this, so the
+// bound tells a released listener from one that is not.
+constexpr size_t kListenerLeft = 4096;
+
+// A listener `net` has closed gives back what it holds once its connections
+// have ended, with nothing else listened or destroyed.
 TEST(TlsDestroy, AClosedListenersTlsIsReleased) {
+  counting_allocator::Counting counting;
+  static ServerTls next;
   TlsServer s;
+  s.srv.config.allocator = &counting.allocator;
   s.Start();
   GNIO_Budget * budget = gnio_server_budget(ghsrv_server_net(s.srv.server));
-  const int fd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(fd, 0);
-  struct sockaddr_in at{};
-  at.sin_family = AF_INET;
-  at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  ASSERT_EQ(bind(fd, reinterpret_cast<struct sockaddr *>(&at), sizeof at), 0);
-  ASSERT_EQ(listen(fd, 8), 0);
-  socklen_t len = sizeof at;
-  ASSERT_EQ(
-      getsockname(fd, reinterpret_cast<struct sockaddr *>(&at), &len), 0);
-  const int keep = dup(fd);
-  ASSERT_GE(keep, 0);
+  Breakable b;
+  ASSERT_TRUE(b.Make());
+  // A list of a size nothing else allocates, so that it can be watched.
+  std::vector<uint16_t> ports(1237, b.port);
+  const size_t list = ports.size() * sizeof ports[0];
+  GHSRV_ListenerConfig config = s.config;
+  config.authority_ports = ports.data();
+  config.authority_port_count = ports.size();
   const size_t before = gnio_budget_in_use(budget);
   GNIO_Listener * doomed = nullptr;
-  ASSERT_EQ(ghsrv_server_adopt_listener(s.srv.server,
-                static_cast<GCU_Socket_Native>(fd), GCU_SOCKET_IPV4, &s.config,
-                &doomed),
-      GHSRV_OK);
-  const size_t with = gnio_budget_in_use(budget);
-  EXPECT_GT(with, before);
+  ASSERT_EQ(b.Adopt(s.srv.server, config, &doomed), GHSRV_OK);
+  EXPECT_GT(gnio_budget_in_use(budget), before + 2 * kListenerLeft);
+  ASSERT_EQ(counting.LiveOfSize(list), 1u);
   tls_loopback::Client held;
-  ASSERT_TRUE(held.Connect(ntohs(at.sin_port)));
-  // An accept on a socket shut down fails, and `net` closes the listener.
-  ASSERT_EQ(shutdown(keep, SHUT_RDWR), 0);
-  close(keep);
+  ASSERT_TRUE(held.Connect(b.port));
+  ASSERT_TRUE(b.Break());
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-  GCU_Socket_Address any;
-  ASSERT_EQ(
-      gcu_socket_address_loopback(&any, GCU_SOCKET_IPV4, 0), GCU_SOCKET_OK);
-  static ServerTls next;
-  // Its connection is open, so the next listen keeps it.
-  ASSERT_EQ(ghsrv_server_listen(s.srv.server, &any, nullptr, nullptr),
-      GHSRV_OK);
+  // Its connection is open, so nothing of it is released.
   EXPECT_EQ(
       ghsrv_server_reload_tls(s.srv.server, doomed, &next.settings), GHSRV_OK)
       << "[check: kept-while-held]";
+  EXPECT_EQ(counting.LiveOfSize(list), 1u) << "[check: copies-kept-while-held]";
   ASSERT_TRUE(held.Send("GET / HTTP/1.1\r\nHost: toy.test:" +
-      std::to_string(ntohs(at.sin_port)) + "\r\n\r\n"));
+      std::to_string(b.port) + "\r\n\r\n"));
   ASSERT_TRUE(held.ReadResponses(1));
   EXPECT_EQ(Status(held.got), "HTTP/1.1 200 OK");
   held.sock.Close();
   ASSERT_TRUE(s.Idle());
-  GHSRV_Result known = GHSRV_OK;
-  for (int i = 0; i < 500 && known == GHSRV_OK; i++) {
-    ASSERT_EQ(ghsrv_server_listen(s.srv.server, &any, nullptr, nullptr),
-        GHSRV_OK);
-    known =
-        ghsrv_server_reload_tls(s.srv.server, doomed, &next.settings);
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  EXPECT_TRUE(Soon([&] { return counting.LiveOfSize(list) == 0; }))
+      << "[check: closed-tls-released]";
+  EXPECT_TRUE(Soon(
+      [&] { return gnio_budget_in_use(budget) <= before + kListenerLeft; }))
+      << "[check: closed-tls-memory] " << gnio_budget_in_use(budget) << " of "
+      << before;
+  EXPECT_EQ(ghsrv_server_reload_tls(s.srv.server, doomed, &next.settings),
+      GHSRV_ERR_REFUSED)
+      << "[check: closed-reload-refused]";
+  const GTLS_TicketKey key{};
+  EXPECT_EQ(ghsrv_server_rotate_ticket_key(s.srv.server, doomed, &key, 1),
+      GHSRV_ERR_REFUSED);
+}
+
+// A cleartext listener gives back its copies the same way.
+TEST(TlsDestroy, AClosedCleartextListenerReleasesItsCopies) {
+  counting_allocator::Counting counting;
+  TlsServer s;
+  s.srv.config.allocator = &counting.allocator;
+  s.Start();
+  Breakable b;
+  ASSERT_TRUE(b.Make());
+  GNIO_AddressPrefix proxy{};
+  proxy.address.family = GCU_SOCKET_IPV4;
+  proxy.bits = 32;
+  std::vector<GNIO_AddressPrefix> proxies(97, proxy);
+  const size_t list = proxies.size() * sizeof proxies[0];
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.trust.syntax = GHSRV_FORWARDED_FORWARDED;
+  config.trust.proxies = proxies.data();
+  config.trust.proxy_count = proxies.size();
+  GNIO_Listener * doomed = nullptr;
+  ASSERT_EQ(b.Adopt(s.srv.server, config, &doomed), GHSRV_OK);
+  // The server's own copy, and `net`'s, which it keeps until destroyed.
+  const size_t held = counting.LiveOfSize(list);
+  ASSERT_GE(held, 1u);
+  ASSERT_TRUE(b.Break());
+  EXPECT_TRUE(Soon([&] { return counting.LiveOfSize(list) == held - 1; }))
+      << "[check: closed-cleartext-released]";
+}
+
+// A listener that closes while a reload is using it is released by the
+// reload, once it is done.
+TEST(TlsDestroy, ClosedDuringAReloadIsReleasedAfterIt) {
+  // Never freed: a thread a failing run leaves inside it stays there.
+  static Holding * gate = new Holding;
+  static ServerTls next;
+  TlsServer s;
+  s.srv.config.allocator = &gate->allocator;
+  s.Start();
+  GNIO_Budget * budget = gnio_server_budget(ghsrv_server_net(s.srv.server));
+  Breakable b;
+  ASSERT_TRUE(b.Make());
+  const size_t before = gnio_budget_in_use(budget);
+  static GNIO_Listener * doomed;
+  ASSERT_EQ(b.Adopt(s.srv.server, s.config, &doomed), GHSRV_OK);
+  static GHSRV_Result reloaded;
+  reloaded = GHSRV_ERR_INVALID;
+  GHSRV_Server * server = s.srv.server;
+  std::thread t([server] {
+    gate->Aim();
+    reloaded = ghsrv_server_reload_tls(server, doomed, &next.settings);
+  });
+  ASSERT_TRUE(gate->WaitUntilHeld());
+  EXPECT_TRUE(b.Break());
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_GT(gnio_budget_in_use(budget), before + 2 * kListenerLeft)
+      << "[check: closed-waits-for-a-reload]";
+  gate->Release();
+  t.join();
+  EXPECT_EQ(reloaded, GHSRV_OK);
+  EXPECT_TRUE(Soon(
+      [&] { return gnio_budget_in_use(budget) <= before + kListenerLeft; }))
+      << "[check: reload-releases-the-closed]";
+  EXPECT_EQ(ghsrv_server_reload_tls(server, doomed, &next.settings),
+      GHSRV_ERR_REFUSED);
+}
+
+// A listen holds the server until it returns, whatever else is left of it.
+TEST(TlsDestroy, NotWhileAListenRuns) {
+  // Never freed: a thread a failing run leaves inside it stays there.
+  static Holding * gate = new Holding;
+  TlsServer s;
+  s.srv.config.allocator = &gate->allocator;
+  s.Start();
+  static GCU_Socket_Address any;
+  ASSERT_EQ(
+      gcu_socket_address_loopback(&any, GCU_SOCKET_IPV4, 0), GCU_SOCKET_OK);
+  static GHSRV_Result listened;
+  listened = GHSRV_OK;
+  GHSRV_Server * server = s.srv.server;
+  std::thread t([server] {
+    gate->Aim();
+    listened = ghsrv_server_listen(server, &any, nullptr, nullptr);
+  });
+  ASSERT_TRUE(gate->WaitUntilHeld());
+  s.srv.StopAndJoin();
+  size_t outstanding = 0;
+  const GHSRV_Result destroyed = ghsrv_server_destroy(server, &outstanding);
+  EXPECT_EQ(destroyed, GHSRV_ERR_REFUSED)
+      << "[check: destroy-waits-for-a-listen]";
+  if (destroyed == GHSRV_OK) {
+    t.detach(); // The server it is using is gone.
+    s.srv.server = nullptr;
+    return;
   }
-  EXPECT_EQ(known, GHSRV_ERR_INVALID) << "[check: closed-tls-released]";
+  gate->Release();
+  t.join();
+  EXPECT_EQ(listened, GHSRV_ERR_REFUSED);
+}
+
+// A reload that releases a closed listener holds the server until the release
+// is done, though nothing of the listener is left for `net` to count.
+TEST(TlsDestroy, NotWhileAReloadReleasesAClosedListener) {
+  // Never freed: a thread a failing run leaves inside it stays there.
+  static Holding * gate = new Holding;
+  static ServerTls next;
+  static GNIO_Listener * doomed;
+  TlsServer s;
+  s.srv.config.allocator = &gate->allocator;
+  s.Start();
+  Breakable b;
+  ASSERT_TRUE(b.Make());
+  // The port list is freed last of what the record holds.
+  static std::vector<uint16_t> ports;
+  ports.assign(1237, b.port);
+  gate->watch = ports.size() * sizeof ports[0];
+  GHSRV_ListenerConfig config = s.config;
+  config.authority_ports = ports.data();
+  config.authority_port_count = ports.size();
+  ASSERT_EQ(b.Adopt(s.srv.server, config, &doomed), GHSRV_OK);
+  GHSRV_Server * server = s.srv.server;
+  std::thread t([server] {
+    gate->Aim();
+    (void)ghsrv_server_reload_tls(server, doomed, &next.settings);
+  });
+  ASSERT_TRUE(gate->WaitUntilHeld());
+  EXPECT_TRUE(b.Break());
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  gate->ThenAtFree();
+  gate->Release();
+  if (!gate->WaitUntilHeld(2)) {
+    ADD_FAILURE() << "the reload did not release the listener";
+    t.join();
+    return;
+  }
+  s.srv.StopAndJoin();
+  size_t outstanding = 0;
+  const GHSRV_Result destroyed = ghsrv_server_destroy(server, &outstanding);
+  EXPECT_EQ(destroyed, GHSRV_ERR_REFUSED)
+      << "[check: destroy-waits-for-a-release]";
+  if (destroyed == GHSRV_OK) {
+    t.detach(); // The server it is using is gone.
+    s.srv.server = nullptr;
+    return;
+  }
+  EXPECT_EQ(outstanding, 1u);
+  gate->Release();
+  t.join();
 }
 #endif
 

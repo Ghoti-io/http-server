@@ -1975,12 +1975,6 @@ plant record-aliases-connection src/driver/tls_info.c testTls \
   '    info->client_chain.der[i] = keep(&at, chain.der[i], chain.der_len[i]);' \
   '    info->client_chain.der[i] = chain.der[i];'
 
-# The endpoints never destroyed, so the server never is.
-plant destroy-refused-forever src/server/server.c testTls \
-  'TlsDestroy.TheServerDestroysItsEndpoints @ destroy-with-tls' \
-  '    n += ghsrv_listener_close_tls(r) ? 0u : 1u;' \
-  '    n += r->endpoint != NULL ? 1u : 0u;'
-
 # An endpoint forgotten and not destroyed.
 plant endpoint-leaked src/server/listener.c testTls \
   'TlsDestroy.TheServerDestroysItsEndpoints @ destroy-with-tls' \
@@ -2036,21 +2030,81 @@ plant proxy-transport-ignored src/driver/driver.c testProxy \
   '    v->secure = d->forwarded.https;' \
   '    (void)v;'
 
-# A destroy going ahead while a reload runs.
+# A destroy going ahead while a reload releases the listener it used.
 plant destroy-during-reload src/server/server.c testTls \
-  'TlsDestroy.NotWhileAReloadRuns @ destroy-waits-for-a-reload' \
+  'TlsDestroy.NotWhileAReloadReleasesAClosedListener @ destroy-waits-for-a-release' \
   '    r->users++;
     server->calls++;' \
   '    r->users++;' \
-  '  r->users--;
-  server->calls--;' \
-  '  r->users--;'
+  '  (void)GCU_MUTEX_LOCK(server->lock);
+  server->calls--;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+}' \
+  '  (void)GCU_MUTEX_LOCK(server->lock);
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+}'
 
-# A closed listener's TLS kept until the server is destroyed.
+# A destroy going ahead while a listen runs.
+plant destroy-during-listen src/server/server.c testTls \
+  'TlsDestroy.NotWhileAListenRuns @ destroy-waits-for-a-listen' \
+  '  server->calls++;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  result = listen_made(server, on, config, out_listener);
+  (void)GCU_MUTEX_LOCK(server->lock);
+  server->calls--;' \
+  '  (void)GCU_MUTEX_UNLOCK(server->lock);
+  result = listen_made(server, on, config, out_listener);
+  (void)GCU_MUTEX_LOCK(server->lock);'
+
+# A closed listener never released.
 plant closed-tls-kept src/server/server.c testTls \
   'TlsDestroy.AClosedListenersTlsIsReleased @ closed-tls-released' \
-  '  release_closed(server);' \
-  '  (void)release_closed;'
+  '  lc.on_closed = on_closed;' \
+  '  (void)on_closed;'
+
+# A closed listener released only as far as its endpoint.
+plant closed-copies-kept src/server/listener.c testTls \
+  'TlsDestroy.AClosedCleartextListenerReleasesItsCopies @ closed-cleartext-released' \
+  '  gcu_allocator_free(a, (void *)record->trust.proxies);
+  record->trust.proxies = NULL;' \
+  '  (void)0;'
+
+# A listener released under the reload that is using it.
+plant closed-released-under-reload src/server/server.c testTls \
+  'TlsDestroy.ClosedDuringAReloadIsReleasedAfterIt @ closed-waits-for-a-reload' \
+  '  const int unused = record->users == 0;' \
+  '  const int unused = 1;'
+
+# A listener that closed during a reload, left to the server's destroy.
+plant closed-during-reload-kept src/server/server.c testTls \
+  'TlsDestroy.ClosedDuringAReloadIsReleasedAfterIt @ reload-releases-the-closed' \
+  '  if (last) {' \
+  '  if (last && !last) {'
+
+# A closed listener reloaded all the same.
+plant closed-reloaded src/server/server.c testTls \
+  'TlsDestroy.AClosedListenersTlsIsReleased @ closed-reload-refused' \
+  '      : server->stopping || server->destroying || r->closed' \
+  '      : server->stopping || server->destroying'
+
+# The application's own `on_closed` taken and then overwritten.
+plant net-on-closed-taken src/server/listener.c testListener \
+  'ListenerConfig.NetsFieldsTheServerSetsMustBeUnset @ net-on-closed-refused' \
+  '  if (c->net.on_accept != NULL || c->net.on_closed != NULL ||' \
+  '  if (c->net.on_accept != NULL ||'
+
+# An ended connection's callback passed over, as if nothing had ended it.
+plant loop-end-ignored src/driver/driver.c testServer \
+  'Server.ADestroyedLoopEndsAConnectionItHadPaused @ loop-destroy-ends-paused' \
+  '  d->ended = 1;
+  d->conn = NULL;
+  enter(d);' \
+  '  if (reason == GNIO_END_IO) {
+    return;
+  }
+  d->ended = 1;
+  d->conn = NULL;
+  enter(d);'
 
 # An empty last line passed over for an earlier one the client wrote.
 plant xfield-empty-last-skipped src/forwarded/forwarded.c testForwarded \
@@ -2279,8 +2333,9 @@ plant staged-close-hard src/driver/driver.c testTls \
                       d->limits.linger_max_discard_bytes));' \
   '    (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));'
 
-plant endpoint-closed-twice src/server/listener.c testTls \
-  'TlsDestroy.RefusedTwiceAndAfterALoopIsDetached @ destroy-after-refusals' \
+# A listener with no endpoint taken for one that cannot be released.
+plant cleartext-copies-kept src/server/listener.c testTls \
+  'TlsDestroy.AClosedCleartextListenerReleasesItsCopies @ closed-cleartext-released' \
   '  if (record->endpoint == NULL) {
     return 1;
   }' \

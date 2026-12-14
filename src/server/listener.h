@@ -24,10 +24,11 @@
  * One listener's record: how it was configured, copied, and the TLS endpoint
  * the library made for it. It is the `ctx` of the listener's `on_accept`,
  * written whole before `net` is told to listen, since an accept may run
- * before the call that listens returns. Only the TLS settings change after
- * that, by a reload. A TLS listener's record is released, with its endpoint,
- * at the first listen after the listener has closed and its connections have
- * ended; a cleartext one lives until the server is destroyed.
+ * before the call that listens returns. Only the TLS settings change
+ * after that, by a reload. When `net` says the listener is finished with
+ * (`on_closed`: closed, and its connections ended), what the record holds is
+ * released, its endpoint with it; the record itself stays until the server is
+ * destroyed, so that the closed listener is still known by its pointer.
  */
 
 #ifndef GHOTI_IO_GHSRV_LISTENER_H
@@ -71,8 +72,11 @@ typedef struct GHSRV_ListenerRecord {
   char hsts[GHSRV_HSTS_MAX];          ///< The field value; "" for none.
   GCU_MUTEX_T lock;                   ///< Over a reload and a rotation.
   int tls;                            ///< Set at creation, never changed.
-  /** Reloads and rotations running on the record; the server's lock guards
-   *  it. A record in use is not released. */
+  /** `net` has said the listener is finished with, and the reloads and
+   *  rotations running on the record; the server's lock guards both. What a
+   *  closed record holds is released once nothing uses it, by whoever saw
+   *  that first, and no use begins after. */
+  int closed;
   size_t users;
   GHSRV_TlsBlock * block;             ///< The settings current; NULL: clear.
   GNIO_TlsEndpoint * endpoint;        ///< NULL in the clear.
@@ -114,14 +118,15 @@ GHSRV_Result ghsrv_listener_rotate(GHSRV_ListenerRecord * record,
     const GTLS_TicketKey * key, int64_t now_unix);
 
 /**
- * @brief Destroy the TLS endpoint.
+ * @brief Release what the record holds: the TLS endpoint and its settings,
+ *        and the copies of the hooks, proxies and ports.
  *
- * @return Non-zero when it is gone (or there was none); zero while something
- *         still holds it.
+ * The record stays. An endpoint that something still holds is kept, with
+ * everything else. Called again, it does nothing.
  */
-int ghsrv_listener_close_tls(GHSRV_ListenerRecord * record);
+void ghsrv_listener_release(GHSRV_ListenerRecord * record);
 
-/** @brief Free a record whose endpoint is gone. NULL does nothing. */
+/** @brief Release a record and free it. NULL does nothing. */
 void ghsrv_listener_free(GHSRV_ListenerRecord * record);
 
 /**

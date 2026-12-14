@@ -616,6 +616,72 @@ TEST(Server, AnAttachedLoopServesAndIsWaitedForByDestroy) {
   EXPECT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_OK);
 }
 
+#ifndef _WIN32
+// An application's loop destroyed under an upload nothing reads: the
+// connection, paused with nothing in flight and no deadline, is ended and its
+// request canceled, and the server can then be destroyed.
+TEST(Server, ADestroyedLoopEndsAConnectionItHadPaused) {
+  // More content than the sockets' buffers hold, so that the server's pause
+  // reaches the client.
+  const size_t length = 256u << 20;
+  loopback::Inbox inbox;
+  GHSRV_ServerConfig c;
+  ghsrv_server_config_default(&c);
+  c.limits.body_max_bytes = length;
+  c.handler = [](GHSRV_Request * r, void * u) {
+    static_cast<loopback::Inbox *>(u)->Put(r);
+  };
+  c.handler_user = &inbox;
+  GHSRV_Server * s = nullptr;
+  ASSERT_EQ(ghsrv_server_create(&c, &s), GHSRV_OK);
+  AppLoop app;
+  app.Start(s);
+  ASSERT_EQ(app.attach_result, GHSRV_OK);
+  GCU_Socket_Address a;
+  ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
+      GCU_SOCKET_OK);
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(ghsrv_server_listen(s, &a, nullptr, &l), GHSRV_OK);
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+  Client client;
+  ASSERT_TRUE(client.Connect(bound.port));
+  ASSERT_TRUE(client.Send("POST / HTTP/1.1\r\nHost: toy.test\r\n"
+                          "Content-Length: " +
+      std::to_string(length) + "\r\n\r\n"));
+  GHSRV_Request * r = inbox.Take();
+  ASSERT_NE(r, nullptr);
+  // Content until no more is taken: the server has stopped reading.
+  const std::string chunk(65536, 'x');
+  size_t sent = 0;
+  for (int quiet = 0; quiet < 100 && sent < length;) {
+    ssize_t n = send(client.fd, chunk.data(), chunk.size(),
+        MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n > 0) {
+      sent += static_cast<size_t>(n);
+      quiet = 0;
+    } else {
+      quiet++;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  ASSERT_LT(sent, length);
+  app.StopAndJoin(); // destroys the loop with the server running
+  GHSRV_ServerStats st;
+  ASSERT_EQ(ghsrv_server_stats(s, &st), GHSRV_OK);
+  EXPECT_EQ(st.connections, 0u) << "[check: loop-destroy-ends-paused]";
+  EXPECT_EQ(app.detach_result, GNIO_OK);
+  GHSRV_ResponseHead h{};
+  h.status = 200;
+  EXPECT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_ERR_CANCELLED)
+      << "[check: loop-destroy-cancels]";
+  ghsrv_request_release(r);
+  ASSERT_EQ(ghsrv_server_stop(s, 0), GHSRV_OK);
+  size_t outstanding = 0;
+  EXPECT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_OK) << outstanding;
+}
+#endif
+
 // A listening socket made outside the server: adopting it is refused for a
 // socket that is not listening and for the wrong family, and once the
 // server is stopping, each time leaving the socket the caller's and open;

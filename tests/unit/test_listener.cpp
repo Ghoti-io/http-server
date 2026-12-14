@@ -133,6 +133,9 @@ TEST(ListenerConfig, NetsFieldsTheServerSetsMustBeUnset) {
   Config d;
   d.c.net.ctx = &x;
   EXPECT_FALSE(d.Accepted());
+  Config closed;
+  closed.c.net.on_closed = [](void *, GNIO_Listener *) {};
+  EXPECT_FALSE(closed.Accepted()) << "[check: net-on-closed-refused]";
   Config e;
   e.c.net.tls = reinterpret_cast<GNIO_TlsEndpoint *>(&x);
   EXPECT_FALSE(e.Accepted()) << "[check: net-tls-refused]";
