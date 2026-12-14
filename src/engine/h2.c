@@ -1177,18 +1177,18 @@ static int scheme_is(const char * p, const char * lower) {
   return *p == '\0' && *lower == '\0';
 }
 
-// The codec's fields as the engine reports them, with room for one more.
-// Non-zero unless memory ran out.
+// The codec's fields as the engine reports them. Non-zero unless memory ran
+// out.
 static int take_fields(H2 * h, const GHTTP_Headers * list, size_t * out_n) {
   size_t n = ghttp_headers_count(list);
-  if (n + 1 > h->fields_cap) {
+  if (n > h->fields_cap) {
     GHSRV_Field * p = gcu_allocator_realloc(
-        h->e->allocator, h->fields, (n + 1) * sizeof *p);
+        h->e->allocator, h->fields, n * sizeof *p);
     if (p == NULL) {
       return 0;
     }
     h->fields = p;
-    h->fields_cap = n + 1;
+    h->fields_cap = n;
   }
   for (size_t i = 0; i < n; i++) {
     GHTTP_Field f;
@@ -1305,13 +1305,10 @@ static void on_request(
     return;
   }
   // The `Host` reported agrees with the authority; a CONNECT's is as received.
-  if (!connect &&
-      !ghsrv_policy_agree_host(
-          h->fields, n, head->authority, head->authority_len)) {
-    GHSRV_Field added = {"host", 4, head->authority, head->authority_len};
-    h->fields[n] = added;
-    head->fields = h->fields;
-    head->field_count = ++n;
+  // A request has one here: its own, or the one the codec made of :authority.
+  if (!connect) {
+    (void)ghsrv_policy_agree_host(
+        h->fields, n, head->authority, head->authority_len);
   }
 
   GHSRV_MessageInfo info;
