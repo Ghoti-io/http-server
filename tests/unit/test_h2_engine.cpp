@@ -1799,6 +1799,351 @@ TEST(H2Abuse, AnHonestLongConnectionIsNotEnded) {
   EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 10000u);
 }
 
+// ---- The two protocols say the same -----------------------------------------
+
+/** A request, put to a server engine of either protocol. */
+struct Asked {
+  std::string method = "GET";
+  std::string authority = "example.org"; ///< Empty for none.
+  Fields extra;
+  bool secure = false;
+  bool check = false; ///< With CheckNames as the connection's check.
+};
+
+/** What the client and the application see of the answer. */
+struct Answered {
+  std::string status;
+  bool reached = false; ///< The application was given the request.
+  std::string authority;
+  bool date = false;
+  bool hsts = false;
+};
+
+void Prepare(GHSRV_Engine * e, const Asked & ask, int * asked) {
+  EXPECT_EQ(ghsrv_engine_set_secure(e, ask.secure), GHSRV_OK);
+  ghsrv_engine_set_hsts(e, "max-age=7");
+  if (ask.check) {
+    ghsrv_engine_set_head_check(e, CheckNames, asked);
+  }
+}
+
+Answered OverH2(const Asked & ask) {
+  Rig r;
+  int asked = 0;
+  r.limits.body_max_bytes = 10;
+  r.Start();
+  Prepare(r.e, ask, &asked);
+  r.Feed(Preface() + SettingsAck());
+  Fields fields = {{":method", ask.method},
+      {":scheme", ask.secure ? "https" : "http"}, {":path", "/"}};
+  if (!ask.authority.empty()) {
+    fields.push_back({":authority", ask.authority});
+  }
+  fields.insert(fields.end(), ask.extra.begin(), ask.extra.end());
+  r.Feed(Headers(1, fields, ask.method != "POST"));
+  Answered out;
+  out.reached = r.Count(GHSRV_ENGINE_EVENT_HEAD) == 1;
+  if (out.reached) {
+    out.authority = r.events[0].authority;
+    EXPECT_EQ(Respond(r, 1, Response(200), 1), GHSRV_OK);
+  }
+  r.Settle();
+  const std::vector<Fields> sections = r.Sections(1);
+  if (!sections.empty()) {
+    out.status = Value(sections.back(), ":status");
+    out.date = !Value(sections.back(), "date").empty();
+    out.hsts = !Value(sections.back(), "strict-transport-security").empty();
+  }
+  return out;
+}
+
+/** The HTTP/1.1 engine's output, all of it, taken. */
+std::string Taken(GHSRV_Engine * e, uint64_t now) {
+  size_t n = 0;
+  const uint8_t * p = ghsrv_engine_output(e, &n);
+  std::string out(reinterpret_cast<const char *>(p), n);
+  EXPECT_EQ(ghsrv_engine_output_consume(e, now, n), GHSRV_OK);
+  return out;
+}
+
+GHSRV_Engine * H1Engine(const GHSRV_Limits & limits) {
+  GHSRV_Engine * e = nullptr;
+  EXPECT_EQ(ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1,
+                &limits, nullptr, kStart, nullptr, &e),
+      GHSRV_OK);
+  return e;
+}
+
+Answered OverH1(const Asked & ask) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.body_max_bytes = 10;
+  GHSRV_Engine * e = H1Engine(limits);
+  int asked = 0;
+  Prepare(e, ask, &asked);
+  std::string text = ask.method + " / HTTP/1.1\r\n";
+  if (!ask.authority.empty()) {
+    text += "Host: " + ask.authority + "\r\n";
+  }
+  for (const auto & f : ask.extra) {
+    text += f.first + ": " + f.second + "\r\n";
+  }
+  text += "\r\n";
+  Answered out;
+  size_t used = 0;
+  GHSRV_EngineEvent ev;
+  EXPECT_EQ(ghsrv_engine_feed(
+                e, kStart, text.data(), text.size(), &used, &ev),
+      GHSRV_OK);
+  if (ev.type == GHSRV_ENGINE_EVENT_HEAD) {
+    out.reached = true;
+    out.authority = Str(ev.request->authority, ev.request->authority_len);
+    const GHSRV_ResponseHead head = Response(200);
+    EXPECT_EQ(ghsrv_engine_respond(e, kStart, ev.exchange, &head, 1),
+        GHSRV_OK);
+  }
+  const std::string wire = Taken(e, kStart);
+  ghsrv_engine_destroy(e);
+  if (wire.size() > 12) {
+    out.status = wire.substr(9, 3);
+  }
+  out.date = wire.find("\r\nDate: ") != std::string::npos;
+  out.hsts = wire.find("\r\nStrict-Transport-Security: ") != std::string::npos;
+  return out;
+}
+
+TEST(H2Parity, AHeadIsAnsweredAsHttp1AnswersIt) {
+  struct Row {
+    const char * name;
+    Asked ask;
+    const char * status;
+  };
+  std::vector<Row> rows;
+  auto row = [&](const char * name, const char * status) -> Asked & {
+    rows.push_back({name, Asked(), status});
+    return rows.back().ask;
+  };
+  row("plain", "200");
+  row("secure", "200").secure = true;
+  row("an authority that is not one", "400").authority = "example.org:port";
+  row("no authority", "400").authority = "";
+  row("two hosts", "400").extra = {
+      {"host", "example.org"}, {"host", "example.org"}};
+  {
+    Asked & a = row("refused by the check", "421");
+    a.authority = "other.example";
+    a.check = a.secure = true;
+  }
+  {
+    Asked & a = row("an https forwarded over cleartext", "200");
+    a.authority = "forwarded.example";
+    a.check = true;
+  }
+  row("an expectation not met", "417").extra = {{"expect", "a-miracle"}};
+  {
+    Asked & a = row("content over the cap", "413");
+    a.method = "POST";
+    a.extra = {{"content-length", "11"}};
+  }
+  for (const Row & each : rows) {
+    const Answered one = OverH1(each.ask);
+    const Answered two = OverH2(each.ask);
+    EXPECT_EQ(one.status, each.status) << each.name;
+    EXPECT_EQ(two.status, one.status) << each.name;
+    EXPECT_EQ(two.reached, one.reached) << each.name;
+    EXPECT_EQ(two.authority, one.authority) << each.name;
+    EXPECT_EQ(two.date, one.date) << each.name;
+    EXPECT_EQ(two.hsts, one.hsts)
+        << each.name << " [check: h2-hsts-from-transport]";
+  }
+}
+
+/** What an application does with one response, and each call's result. */
+struct Plan {
+  const char * name;
+  const char * method;
+  unsigned status;
+  long long declared; ///< -1 for none.
+  int end;            ///< With the head.
+  std::vector<std::pair<std::string, int>> content;
+  const char * trailer; ///< A field name to send after, or NULL.
+};
+
+template <typename RespondFn, typename SendFn, typename TrailFn>
+std::string Play(const Plan & plan, RespondFn && respond, SendFn && send,
+    TrailFn && trail) {
+  std::string log;
+  log += std::to_string(respond(Response(plan.status, {}, plan.declared),
+      plan.end));
+  for (const auto & c : plan.content) {
+    log += "," + std::to_string(send(c.first, c.second));
+  }
+  if (plan.trailer != nullptr) {
+    log += "," + std::to_string(trail(Field(plan.trailer, "1")));
+  }
+  return log;
+}
+
+TEST(H2Parity, AResponseIsHeldToWhatHttp1HoldsItTo) {
+  const Plan plans[] = {
+      {"as declared", "GET", 200, 5, 0, {{"he", 0}, {"llo", 1}}, nullptr},
+      {"short of it", "GET", 200, 5, 0, {{"hey", 1}}, nullptr},
+      {"past it", "GET", 200, 2, 0, {{"hello", 0}}, nullptr},
+      {"to HEAD", "HEAD", 200, 5, 1, {{"hello", 1}}, nullptr},
+      {"204", "GET", 204, -1, 0, {{"x", 1}}, nullptr},
+      {"a trailer that may not be", "GET", 200, -1, 0, {{"a", 0}},
+          "content-length"},
+      {"101", "GET", 101, -1, 0, {}, nullptr},
+  };
+  for (const Plan & plan : plans) {
+    Rig r;
+    r.Open();
+    Fields fields = Get();
+    fields[0].second = plan.method;
+    r.Feed(Headers(1, fields));
+    const std::string two = Play(
+        plan,
+        [&](const GHSRV_ResponseHead & head, int end) {
+          return Respond(r, 1, head, end);
+        },
+        [&](const std::string & data, int end) {
+          size_t taken = 0;
+          const GHSRV_Result out = ghsrv_engine_send_body(
+              r.e, r.now, 1, data.data(), data.size(), end, &taken);
+          r.Drain();
+          return out;
+        },
+        [&](const GHSRV_Field & t) {
+          return ghsrv_engine_send_trailers(r.e, r.now, 1, &t, 1);
+        });
+
+    GHSRV_Limits limits;
+    ghsrv_limits_default(&limits);
+    GHSRV_Engine * e = H1Engine(limits);
+    const std::string text =
+        std::string(plan.method) + " / HTTP/1.1\r\nHost: h\r\n\r\n";
+    size_t used = 0;
+    GHSRV_EngineEvent ev;
+    ASSERT_EQ(ghsrv_engine_feed(
+                  e, kStart, text.data(), text.size(), &used, &ev),
+        GHSRV_OK);
+    const uint64_t id = ev.exchange;
+    const std::string one = Play(
+        plan,
+        [&](const GHSRV_ResponseHead & head, int end) {
+          return ghsrv_engine_respond(e, kStart, id, &head, end);
+        },
+        [&](const std::string & data, int end) {
+          size_t taken = 0;
+          return ghsrv_engine_send_body(
+              e, kStart, id, data.data(), data.size(), end, &taken);
+        },
+        [&](const GHSRV_Field & t) {
+          return ghsrv_engine_send_trailers(e, kStart, id, &t, 1);
+        });
+    ghsrv_engine_destroy(e);
+    EXPECT_EQ(two, one) << plan.name;
+  }
+}
+
+// ---- Memory that runs out ---------------------------------------------------
+
+/** A connection with three streams open at once, every part of each. */
+void Carry(Counting & memory) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.output_max_bytes = 256;
+  GHSRV_Engine * e = nullptr;
+  const GHSRV_Result made = ghsrv_engine_create(GHSRV_ROLE_SERVER,
+      GHSRV_ENGINE_HTTP2, &limits, nullptr, kStart, &memory.allocator, &e);
+  if (made != GHSRV_OK) {
+    EXPECT_EQ(made, GHSRV_ERR_OOM);
+    return;
+  }
+  std::string in = Preface() + SettingsAck() +
+      Headers(1, Post({{"x-a", std::string(200, 'a')}}), false) +
+      Headers(3, Post({{"expect", "100-continue"}}), false) +
+      Headers(5, Get()) + Data(1, "one") + Data(3, "three", true) +
+      Headers(1, {{"x-sum", "1"}}) + Ping();
+  std::map<uint64_t, int> heads;
+  std::map<uint64_t, int> ends;
+  std::map<uint64_t, int> cancels;
+  auto answer = [&](uint64_t id) {
+    const GHSRV_ResponseHead early = Response(103);
+    // Named, so that it outlives the head that points into it.
+    const std::vector<GHSRV_Field> fields = {
+        Field("x-b", "some field of a response")};
+    const GHSRV_ResponseHead head = Response(200, fields);
+    const GHSRV_Field t = {"x-t", 3, "1", 1};
+    size_t taken = 0;
+    (void)ghsrv_engine_consume(e, kStart, id, 0);
+    (void)ghsrv_engine_respond(e, kStart, id, &early, 0);
+    (void)ghsrv_engine_respond(e, kStart, id, &head, 0);
+    (void)ghsrv_engine_send_body(e, kStart, id, "content", 7, 0, &taken);
+    (void)ghsrv_engine_send_trailers(e, kStart, id, &t, 1);
+  };
+  auto note = [&](const GHSRV_EngineEvent & ev) {
+    if (ev.type == GHSRV_ENGINE_EVENT_HEAD) {
+      heads[ev.exchange]++;
+      answer(ev.exchange);
+    } else if (ev.type == GHSRV_ENGINE_EVENT_END) {
+      ends[ev.exchange]++;
+    } else if (ev.type == GHSRV_ENGINE_EVENT_CANCELLED) {
+      cancels[ev.exchange]++;
+    }
+  };
+  for (int step = 0; step < 200; step++) {
+    size_t used = 0;
+    GHSRV_EngineEvent ev;
+    ASSERT_EQ(
+        ghsrv_engine_feed(e, kStart, in.data(), in.size(), &used, &ev),
+        GHSRV_OK);
+    in.erase(0, used);
+    note(ev);
+    // The client reads, a little at a time.
+    size_t n = 0;
+    (void)ghsrv_engine_output(e, &n);
+    ASSERT_EQ(
+        ghsrv_engine_output_consume(e, kStart, std::min<size_t>(n, 100)),
+        GHSRV_OK);
+  }
+  EXPECT_EQ(ghsrv_engine_internal_errors(e), 0u);
+  ghsrv_engine_destroy(e);
+  for (const auto & h : heads) {
+    EXPECT_EQ(h.second, 1);
+    EXPECT_LE(ends[h.first], 1);
+    EXPECT_LE(cancels[h.first], 1);
+  }
+}
+
+// Every allocation a connection makes, refused alone and from there on: it
+// goes on or ends, and leaves nothing behind.
+TEST(H2Memory, EveryAllocationCanFail) {
+  for (int sticky = 0; sticky < 2; sticky++) {
+    for (long n = 0;; n++) {
+      Counting memory;
+      memory.fail_at = n;
+      memory.sticky = sticky != 0;
+      Carry(memory);
+      ASSERT_EQ(memory.in_use.load(), 0u)
+          << n << " " << sticky << " [check: h2-oom-leak]";
+      if (HasFailure() || static_cast<long>(memory.allocations) < n) {
+        break;
+      }
+    }
+  }
+}
+
+TEST(H2Role, TheOwnersEntriesAreForThisEngineAlone) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  GHSRV_Engine * e = H1Engine(limits);
+  EXPECT_EQ(ghsrv_h2_over_budget(e, kStart, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_h2_out_of_memory(e, kStart, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_h2_renegotiation(e, kStart), GHSRV_ERR_INVALID);
+  ghsrv_engine_destroy(e);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

@@ -2685,6 +2685,42 @@ plant h2-honest-client-ended src/engine/h2.c testH2_engine \
   (void)now;
 }'
 
+plant h2-hsts-from-transport src/engine/h2.c testH2_engine \
+    'H2Parity.AHeadIsAnsweredAsHttp1AnswersIt @ h2-hsts-from-transport' \
+    '  GHTTP_Response * r = build_response(h, s->https, status, head->fields,' \
+    '  GHTTP_Response * r = build_response(h, h->e->secure, status, head->fields,'
+plant h2-oom-leak src/engine/h2.c testH2_engine \
+    'H2Memory.EveryAllocationCanFail @ h2-oom-leak' \
+    '    gcu_allocator_free(e->allocator, h);
+    return GHSRV_ERR_OOM;
+  }
+  ghttp_h2_conn_tick' '    return GHSRV_ERR_OOM;
+  }
+  ghttp_h2_conn_tick'
+plant role-h2-client-runs-server src/engine/engine.c testEngine \
+    'EngineUnbuilt.EveryProtocolCallIsUnsupportedAndWritesNothing' \
+    '    return role == GHSRV_ROLE_SERVER ? &ghsrv_h2_server_ops : NULL;' \
+    '    (void)role;
+    return &ghsrv_h2_server_ops;'
+plant fuzz-h2-cancel-twice src/engine/h2.c fuzz-replay \
+    'a cancel delivered twice' \
+    '  if (s->cancelled) {
+    return;
+  }
+  s->cancelled = 1;' '  s->cancelled = 1;'
+plant fuzz-h2-handlers-past-bound src/engine/h2.c fuzz-replay \
+    'more handlers than the bound' \
+    '  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {' \
+    '  if (h->stream_count > SIZE_MAX / 2) {'
+plant fuzz-h2-write-after-close src/engine/h2.c fuzz-replay \
+    'a write after close' \
+    '  // Nothing more is written, so no exchange can be finished.
+  cancel_all(h);' ''
+plant fuzz-h2-unread-bound src/engine/h2.c fuzz-replay \
+    'limit exceeded: unread content past its bound' \
+    '    if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
+    '    if (h->unread < SIZE_MAX) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

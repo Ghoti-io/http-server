@@ -814,6 +814,13 @@ that closes its side between frames is answered for the requests it sent
 whole, and what is incomplete, or waits on a window that can no longer open, is
 canceled. A renegotiation is `GOAWAY PROTOCOL_ERROR` (section 9.2.1).
 
+The engine answers a head as the HTTP/1.1 engine does: the same statuses for
+an authority that is not one, a refusal by the connection's check, an
+expectation it cannot meet and content over the cap, the same `Date` and
+`Strict-Transport-Security`, and the same results for the application's calls
+on a response. `fuzz_h2_engine` checks what the engine promises whatever
+arrives.
+
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
 what arrives is read and discarded, up to `linger_max_discard_bytes` and
