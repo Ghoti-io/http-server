@@ -57,6 +57,12 @@
  *  to be written. Past it the codec ends the connection, so it has to be well
  *  above anything an honest peer provokes. */
 #define H2_OUTPUT_SLACK ((size_t)256 << 10)
+/** The most content one call takes for one stream: a frame of the size every
+ *  client accepts (RFC 9113 section 4.2), so that no stream holds the
+ *  connection for long. */
+#define H2_QUANTUM ((size_t)16384)
+/** The smallest DATA frame cut to fit a window, unless less is to be sent. */
+#define H2_MIN_DATA ((size_t)1024)
 
 /** One exchange the application knows: a stream whose response has not ended,
  *  or one canceled and not yet let go of. */
@@ -1240,6 +1246,39 @@ static GHSRV_Result responding(H2 * h, uint64_t exchange, H2Stream ** out) {
   return k;
 }
 
+static size_t min_size(size_t a, size_t b) {
+  return a < b ? a : b;
+}
+
+// How much of @p len octets of content to commit now. None while the output is
+// at its bound, so that a control frame waits behind no more than that. None
+// either while a window leaves room for less than a frame worth sending: a
+// client opening its windows an octet at a time is not answered in frames of
+// one (CVE-2019-9511). The measure is a quarter of the window the client
+// starts its streams with, at most 1 KiB and never more than what is to be
+// sent, so a client that grants in batches always gets something.
+static size_t content_take(const H2 * h, const H2Stream * s, size_t len) {
+  const size_t bound = h->e->limits.output_max_bytes;
+  const size_t queued = output_waiting(h);
+  if (queued >= bound) {
+    return 0;
+  }
+  GHTTP_H2Settings peer;
+  ghttp_h2_conn_peer_settings(h->codec, &peer);
+  size_t least = min_size(H2_MIN_DATA, peer.initial_window_size / 4);
+  least = min_size(least, len);
+  least = least > 0 ? least : 1;
+  const size_t window = ghttp_h2_conn_send_window(h->codec, s->id);
+  if (window < least) {
+    return 0;
+  }
+  // The room left, or a frame worth sending when the room is less.
+  const size_t room = bound - queued;
+  size_t take = min_size(len, H2_QUANTUM);
+  take = min_size(take, window);
+  return min_size(take, room > H2_MIN_DATA ? room : H2_MIN_DATA);
+}
+
 static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
     uint64_t exchange, const uint8_t * data, size_t len, int end,
     size_t * out_accepted) {
@@ -1285,9 +1324,10 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
     return GHSRV_OK;
   }
   size_t taken = 0;
-  if (len > 0 || end) {
+  const size_t take = len > 0 ? content_take(h, s, len) : 0;
+  if (take > 0 || (len == 0 && end)) {
     GHTTP_Result r = ghttp_h2_conn_send_data(
-        h->codec, s->id, data, len, end, &taken);
+        h->codec, s->id, data, take, end && take == len, &taken);
     if (r != GHTTP_OK) {
       abandon(h, s);
       return settled(h, GHSRV_ERR_CANCELLED);

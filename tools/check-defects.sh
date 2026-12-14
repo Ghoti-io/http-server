@@ -2495,6 +2495,22 @@ plant h2-413-not-sent src/engine/h2.c testH2_engine \
     'H2Content.ContentOverTheCapIs413 @ h2-413-not-sent' \
     '      declared > h->e->limits.body_max_bytes) {' '      0) {'
 
+plant h2-data-past-bound src/engine/h2.c testH2_engine \
+    'H2Send.ContentIsBoundedByTheOutputAndByTheCall @ h2-data-past-bound' \
+    '  if (queued >= bound) {
+    return 0;
+  }' '  if (queued >= SIZE_MAX) {
+    return 0;
+  }' \
+    '  const size_t room = bound - queued;' \
+    '  const size_t room = bound > queued ? bound - queued : 0;'
+plant h2-quantum src/engine/h2.c testH2_engine \
+    'H2Send.ContentIsBoundedByTheOutputAndByTheCall @ h2-quantum' \
+    '  size_t take = min_size(len, H2_QUANTUM);' '  size_t take = len;'
+plant h2-tiny-data-frame src/engine/h2.c testH2_engine \
+    'H2Send.ATinyWindowDrawsNoTinyFrames @ h2-tiny-data-frame' \
+    '  if (window < least) {' '  if (window == 0) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

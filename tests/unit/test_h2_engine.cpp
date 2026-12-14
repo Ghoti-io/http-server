@@ -917,6 +917,66 @@ TEST(H2Content, ContentOverTheCapIs413) {
   EXPECT_EQ(r.goaway(), -1);
 }
 
+// ---- Sending bounds ---------------------------------------------------------
+
+// Content is committed only up to the output's bound, and no more than a
+// frame of one stream at a time.
+TEST(H2Send, ContentIsBoundedByTheOutputAndByTheCall) {
+  Rig r;
+  r.limits.output_max_bytes = 2000;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.hold_output = true;
+  const std::string big(100000, 'z');
+  EXPECT_EQ(Send(r, 1, big, 0), 2000);
+  EXPECT_EQ(Send(r, 1, big, 0), 0) << "[check: h2-data-past-bound]";
+  EXPECT_LE(r.waiting(), 2000u + 1024u);
+
+  Rig wide;
+  wide.limits.output_max_bytes = 1 << 20;
+  wide.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}});
+  wide.Feed(WindowUpdate(0, 1 << 20) + Headers(1, Get()));
+  ASSERT_EQ(Respond(wide, 1, Response(200), 0), GHSRV_OK);
+  EXPECT_EQ(Send(wide, 1, big, 0), 16384) << "[check: h2-quantum]";
+}
+
+// CVE-2019-9511: a window opened an octet at a time draws no frames of one.
+TEST(H2Send, ATinyWindowDrawsNoTinyFrames) {
+  Rig r;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(5000, 'z');
+  // The measure is a quarter of an initial window of nothing: one octet, so
+  // nothing is taken for nothing, and an octet is taken for an octet.
+  EXPECT_EQ(Send(r, 1, big, 0), 0);
+
+  Rig q;
+  q.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 8192}});
+  q.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(q, 1, Response(200), 0), GHSRV_OK);
+  const std::string all(8192, 'a');
+  ASSERT_EQ(Send(q, 1, all, 0), 8192);
+  for (int i = 0; i < 1023; i++) {
+    q.Feed(WindowUpdate(1, 1) + WindowUpdate(0, 1));
+    ASSERT_EQ(Send(q, 1, big, 0), 0) << i << " [check: h2-tiny-data-frame]";
+  }
+  q.Feed(WindowUpdate(1, 1) + WindowUpdate(0, 1));
+  EXPECT_EQ(Send(q, 1, big, 0), 1024);
+  // The last of the content goes however small it is.
+  q.Feed(WindowUpdate(1, 10) + WindowUpdate(0, 10));
+  EXPECT_EQ(Send(q, 1, "0123456789", 1), 10);
+
+  // A client whose window starts at one octet is served an octet (the rule of
+  // RFC 9113 section 6.9 it may test by).
+  Rig one;
+  one.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1}});
+  one.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(one, 1, Response(200), 0), GHSRV_OK);
+  EXPECT_EQ(Send(one, 1, big, 0), 1);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

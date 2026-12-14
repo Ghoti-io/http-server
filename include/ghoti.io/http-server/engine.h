@@ -590,6 +590,10 @@ GHSRV_API GHSRV_Result ghsrv_engine_request(GHSRV_Engine * engine,
  * @param end Non-zero when this is the last of the content; it takes effect
  *        only when all of @p data was accepted.
  * @param[out] out_accepted How many were taken; offer the rest again later.
+ *        An HTTP/2 engine takes at most 16 KiB a call, and none while the
+ *        output is at its bound or the client's flow-control windows leave
+ *        room for less than a frame worth sending; which stream is offered
+ *        next, and so fairness between them, is the caller's.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, an exchange the
  *         engine does not know, or a @p now_ms earlier than the time last
  *         told or above ::GHSRV_TIME_MAX; ::GHSRV_ERR_CANCELLED for a

@@ -174,6 +174,9 @@ typedef struct GHSRV_Limits {
    * application wait rather than the server buffer. It bounds content, not
    * everything written: a response head, a chunk's framing and a trailer
    * section are always taken whole, so the output can pass it by those. An
+   * HTTP/2 engine takes content only while the output is under it, at most
+   * 16 KiB for one stream in one call, and may pass it by 1 KiB of content
+   * rather than cut a smaller frame. An
    * HTTP/1.1 engine also keeps 256 bytes free above whatever it holds, for
    * the responses it writes itself (a refusal, 503 for want of memory above
    * all), so that one never waits on an allocation.

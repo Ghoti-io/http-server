@@ -737,6 +737,15 @@ and counted against the peer with the resets. The head the application is
 given has no pseudo-fields, `Host` agreeing with the authority, and the cookie
 crumbs joined (section 8.2.3); a CONNECT reports its authority only.
 
+**Sending content.** DATA is committed only while the output is under
+`output_max_bytes`, so a control frame waits behind about that much at most,
+and `send_body` takes at most 16 KiB of one stream in one call. Nothing is
+sent while a window leaves room for less than
+`max(1, min(1024, initial_window/4, what is left))` octets, the initial window
+being the client's: a client opening a window an octet at a time gets no
+frames of one (CVE-2019-9511), one that grants in batches is always served,
+and one whose initial window is 1 gets an octet at a time, as it asked.
+
 **Request content** (RFC 9113 sections 5.2 and 6.9). A stream's credit goes
 back as the application consumes, so an unread body holds its own stream and
 no other. The connection's goes back as content is buffered, while what waits
