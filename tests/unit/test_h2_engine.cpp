@@ -2437,6 +2437,68 @@ TEST(H2Clocks, TheStallRunsFromWhenTheContentHasLeft) {
   EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
 }
 
+// RFC 9110 section 10.1.1: a client that waits for a 100 is not late while the
+// 100 is still here, whether it waits for room or is queued behind other
+// content.
+TEST(H2Clocks, AContinueNotYetSentStartsNoContentClock) {
+  for (size_t bound : {size_t{64} << 10, size_t{1}}) {
+    Rig r;
+    Quick(r);
+    r.limits.output_max_bytes = bound;
+    r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1u << 20}});
+    r.Feed(Headers(1, Get()));
+    ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+    r.hold_output = true;
+    (void)Send(r, 1, std::string(16000, 'z'), 0);
+    r.Feed(Ping());
+    r.Feed(Headers(3, Post({{"expect", "100-continue"}}), false));
+    ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 3, 0), GHSRV_OK);
+    // The link is slow: the 100 is behind what is queued for longer than
+    // the content's clock would allow.
+    for (int i = 0; i < 100 && r.Sections(3).empty(); i++) {
+      r.Tick(r.now + 1000);
+      r.Write(bound == 1 ? 200 : 1000);
+      ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 3), 0u)
+          << bound << " [check: h2-held-100-timed]";
+    }
+    ASSERT_FALSE(r.Sections(3).empty()) << bound;
+    const uint64_t left_at = r.now;
+    r.hold_output = false;
+    r.Drain();
+    r.Tick(left_at + 2499);
+    EXPECT_EQ(r.reset(3), -1) << bound;
+    r.Tick(left_at + 2500);
+    EXPECT_EQ(r.reset(3), GHTTP_H2_CANCEL) << bound;
+  }
+}
+
+// RFC 9113 section 5.2: nor is a client late while the WINDOW_UPDATE that
+// lets it send is still here.
+TEST(H2Clocks, AWindowUpdateNotYetSentStartsNoContentClock) {
+  Rig r;
+  Quick(r);
+  r.limits.h2_max_stream_buffered_bytes = 65535;
+  r.Open();
+  r.Feed(Headers(1, Post(), false) + Data(1, std::string(16384, 'a')) +
+      Data(1, std::string(16384, 'b')) + Data(1, std::string(16384, 'c')) +
+      Data(1, std::string(16383, 'd')));
+  r.hold_output = true;
+  r.Feed(Ping());
+  r.Tick(r.now + 5000);
+  ASSERT_EQ(r.reset(1), -1);
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 65535), GHSRV_OK);
+  r.Tick(r.now + 5000);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 0u)
+      << "[check: h2-queued-window-update-timed]";
+  r.hold_output = false;
+  r.Write();
+  const uint64_t left_at = r.now;
+  r.Tick(left_at + 1999);
+  EXPECT_EQ(r.reset(1), -1);
+  r.Tick(left_at + 2000);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
+}
+
 // A DATA frame of padding alone, arriving in two parts, leaves nothing
 // behind: the next frame's octets are progress from the first.
 TEST(H2Clocks, APaddingOnlyFrameLeavesNoFrameHalfCounted) {

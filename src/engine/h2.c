@@ -90,6 +90,12 @@ typedef struct H2Stream {
   uint64_t body_grace_end;
   uint64_t body_win_start;
   uint64_t body_win_bytes;
+  /** What the client waits for before it can send: a 100 still waiting for
+   *  room, a window this end has shut, or either's frame still in the output,
+   *  which ends at body_gate. */
+  unsigned continue_waiting : 1;
+  unsigned window_shut : 1;
+  uint64_t body_gate;
   size_t partial; ///< Octets of the DATA frame arriving, already counted.
   /** The clocks on the response content, run while the stream's own window is
    *  what holds it back. They stop and go on rather than start again, so that
@@ -574,9 +580,32 @@ static void roll_windows(H2 * h, uint64_t now) {
   }
 }
 
+// Whether a window this end has not reopened keeps the client from sending.
+static int window_shut(const H2 * h, const H2Stream * s) {
+  int64_t send = 0;
+  int64_t recv = 0;
+  return ghttp_h2_conn_stream_windows(h->codec, s->id, &send, &recv) !=
+      GHTTP_OK ||
+      recv <= 0 || ghttp_h2_conn_connection_recv_window(h->codec) <= 0;
+}
+
+// What the client waits for is in the output from now to where it now ends.
+static void gate_content(H2 * h, H2Stream * s) {
+  s->body_gate = h->out_total + output_waiting(h);
+}
+
+// The 100 a client may be waiting for has been written.
+static void continue_queued(H2 * h, H2Stream * s) {
+  s->continue_waiting = 0;
+  if (!s->st.content_received) {
+    gate_content(h, s);
+  }
+}
+
 // Whether the client owes content and can send it: not while it waits for a
 // 100 (RFC 9110 section 10.1.1), nor while a window this end has not reopened
-// keeps it from sending (RFC 9113 section 5.2).
+// keeps it from sending (RFC 9113 section 5.2), nor while either's frame is
+// still on its way out.
 static int body_due(const H2 * h, const H2Stream * s) {
   if (h->e->close_state != GHSRV_ENGINE_OPEN || s->cancelled ||
       s->st.content_complete) {
@@ -586,13 +615,10 @@ static int body_due(const H2 * h, const H2Stream * s) {
       !s->responded) {
     return 0;
   }
-  int64_t send = 0;
-  int64_t recv = 0;
-  if (ghttp_h2_conn_stream_windows(h->codec, s->id, &send, &recv) !=
-      GHTTP_OK) {
+  if (s->continue_waiting && !s->st.content_received) {
     return 0;
   }
-  return recv > 0 && ghttp_h2_conn_connection_recv_window(h->codec) > 0;
+  return h->out_total >= s->body_gate && !window_shut(h, s);
 }
 
 static void note_body(H2 * h, H2Stream * s, size_t n) {
@@ -606,6 +632,11 @@ static void time_bodies(H2 * h) {
   const uint64_t now = h->e->now_ms;
   for (size_t i = 0; i < h->stream_count; i++) {
     H2Stream * s = &h->streams[i];
+    const int shut = !s->cancelled && window_shut(h, s);
+    if (s->window_shut && !shut) {
+      gate_content(h, s);
+    }
+    s->window_shut = shut;
     const int due = body_due(h, s);
     if (due && !s->body_running) {
       // The grace is one request's, from when it was first its turn.
@@ -979,10 +1010,14 @@ static void flush_held(H2 * h) {
       h->held = 0;
       return;
     }
-    if (s->held_interim != NULL &&
-        !written(h, s, ghttp_h2_conn_send_response(
-                           h->codec, s->id, s->held_interim, 0))) {
-      continue;
+    if (s->held_interim != NULL) {
+      if (!written(h, s, ghttp_h2_conn_send_response(
+                             h->codec, s->id, s->held_interim, 0))) {
+        continue;
+      }
+      if (s->continue_waiting) {
+        continue_queued(h, s);
+      }
     }
     if (s->held_final == NULL && s->held_trailers == NULL) {
       release_held(h, s);
@@ -1038,8 +1073,12 @@ static GHSRV_Result send_interim(
     int sent =
         written(h, s, ghttp_h2_conn_send_response(h->codec, s->id, r, 0));
     ghttp_response_destroy(r);
+    if (sent && head->status == 100) {
+      continue_queued(h, s);
+    }
     return sent ? GHSRV_OK : GHSRV_ERR_CANCELLED;
   }
+  s->continue_waiting = s->continue_waiting || head->status == 100;
   hold(h, s, r, 1);
   return GHSRV_OK;
 }

@@ -2529,9 +2529,8 @@ plant h2-partial-data-not-progress src/engine/h2.c testH2_engine \
     '  if (p.type == GHTTP_H2_PENDING_NONE && p.frame_type == GHTTP_H2_DATA &&'
 plant h2-blocked-stream-blamed src/engine/h2.c testH2_engine \
     'H2Clocks.AClientThatCannotSendIsNotBlamed @ h2-blocked-stream-blamed' \
-    '  return recv > 0 && ghttp_h2_conn_connection_recv_window(h->codec) > 0;' \
-    '  (void)recv;
-  return 1;'
+    '      recv <= 0 || ghttp_h2_conn_connection_recv_window(h->codec) <= 0;' \
+    '      recv < -recv;'
 
 plant h2-write-not-timed src/engine/h2.c testH2_engine \
     'H2Clocks.AWindowLeftShutResetsItsStream @ h2-write-not-timed' \
@@ -2733,6 +2732,16 @@ plant h2-write-stall-without-slack src/engine/h2.c testH2_engine \
     'H2Clocks.TheStallRunsFromWhenTheContentHasLeft @ h2-write-stall-without-slack' \
     'add_sat(t->write_stall_ms, t->write_rate_grace_ms);' \
     't->write_stall_ms;'
+
+plant h2-held-100-timed src/engine/h2.c testH2_engine \
+    'H2Clocks.AContinueNotYetSentStartsNoContentClock @ h2-held-100-timed' \
+    '  if (s->continue_waiting && !s->st.content_received) {' \
+    '  if (s->continue_waiting && s->st.content_received) {'
+
+plant h2-queued-window-update-timed src/engine/h2.c testH2_engine \
+    'H2Clocks.AWindowUpdateNotYetSentStartsNoContentClock @ h2-queued-window-update-timed' \
+    '  return h->out_total >= s->body_gate && !window_shut(h, s);' \
+    '  return !window_shut(h, s);'
 
 plant h2-padding-partial-kept src/engine/h2.c testH2_engine \
     'H2Clocks.APaddingOnlyFrameLeavesNoFrameHalfCounted @ h2-padding-partial-kept' \
