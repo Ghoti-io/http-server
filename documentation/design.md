@@ -98,7 +98,7 @@ the same copy with one byte changed and fails unless that is refused; without
 | RFC 9113 | HTTP/2, including the cleartext start by prior knowledge, the TLS requirements and the abuse limits |
 | RFC 7540 | the earlier HTTP/2 text, whose section numbers HTTP/2 conformance suites still use |
 | RFC 7541 | HPACK, whose table and header-list sizes the server advertises |
-| RFC 9218 | extensible priorities, read for the scheduler's per-stream weight |
+| RFC 9218 | extensible priorities: the `priority` field and `PRIORITY_UPDATE` are planned as the scheduler's per-stream weight; a `PRIORITY_UPDATE` is checked (section 7.1) and nothing reads either yet |
 | RFC 6455 | WebSocket, including the `Origin` check and the close order |
 | RFC 8441 | WebSocket over HTTP/2 (extended CONNECT) |
 | RFC 6066 | `server_name`, by which the identity served is chosen, and the stapled certificate status a status store gives |
@@ -305,7 +305,7 @@ and a planted defect, added when its protocol is built.
 | `h2_settings_ack_ms` | 10 s | the server's SETTINGS to their acknowledgment | GOAWAY `SETTINGS_TIMEOUT` (RFC 9113, section 6.5.3) | an acknowledgment is one round trip |
 | `body_stall_ms` | 30 s | request content: no byte at all | the handler is canceled; HTTP/1.1: 408 and close if no response has started, else close; HTTP/2: `RST_STREAM CANCEL` | longer than a head's bound, because an upload may pause for a reason of the client's (reading a file, a network handover) |
 | `body_min_bytes_per_second`, `body_rate_window_ms`, `body_rate_grace_ms` | 1 KiB/s over 10 s, after 10 s | request content arriving too slowly to finish | as for the stall | 1 KiB/s (8 kbit/s) is below the throughput of the slowest data links in ordinary use, so a client falls under it by sending slowly on purpose or over a link too poor to finish anyway; the grace period lets a transfer start (TCP slow start, the client opening its source) before the floor applies |
-| `write_stall_ms` | 30 s | response writing: no byte taken by the client (a client that does not read, an HTTP/2 window held shut) | the handler is canceled; HTTP/1.1: close; HTTP/2: `RST_STREAM CANCEL` for a stream its own window holds, and GOAWAY `ENHANCE_YOUR_CALM` and close when the connection takes nothing | the same as request content, in the other direction: a client that will not read holds the server's output buffers |
+| `write_stall_ms` | 30 s | response writing: no byte taken by the client (a client that does not read; an HTTP/2 window held shut, which has `write_rate_grace_ms` over this) | the handler is canceled; HTTP/1.1: close; HTTP/2: `RST_STREAM CANCEL` for a stream its own window holds, and GOAWAY `ENHANCE_YOUR_CALM` and close when the connection takes nothing | the same as request content, in the other direction: a client that will not read holds the server's output buffers |
 | `write_min_bytes_per_second`, `write_rate_window_ms`, `write_rate_grace_ms` | 1 KiB/s over 10 s, after 10 s | a client reading too slowly to finish | as for the write stall | the same as request content |
 | `pha_answer_ms` | 10 s | HTTP/1.1 over TLS 1.3: a CertificateRequest after the handshake to the client's answer | the waiting request is canceled and the connection closed with `close_notify` | the request waits and plaintext behind it is buffered, so the wait is bounded like a head; a deployment that expects a person to choose a certificate in a prompt raises it |
 | `revocation_fetch_ms` | 4 s | all of one suspended handshake's revocation fetches | the want is answered "unavailable" | the fetches run inside the connection layer's 10 s handshake bound, and 4 s leaves the rest of the handshake its round trips |
@@ -721,23 +721,35 @@ section 6.5.3).
 **Request heads.** The codec holds a header section to HTTP/2's rules (field
 syntax, the pseudo-fields, `TE` and the connection-specific fields, `Host`
 against `:authority`, the content length) and resets the stream with
-`PROTOCOL_ERROR` for a breach. Then, per stream, in HTTP/1.1's order and by
-the same code:
+`PROTOCOL_ERROR` for a breach: among them a control character in a field value
+(RFC 9110 section 5.5, which HTTP/1.1's parser refuses with 400) and a `Host`
+that is not the `:authority` after scheme-based normalization (RFC 9113 section
+8.3.1). A header list or field past the codec's limits is the same reset: no
+431 is sent over HTTP/2. Then, per stream, in HTTP/1.1's order and by the same
+code:
 
 1. the authority (`:authority`, else the one `Host`) and `Host` must be
-   authorities: else 400;
-2. `:scheme` must be `http` or `https`: else 421;
+   authorities, none with an empty host and a CONNECT's with a host and a port
+   (RFC 9110 section 9.3.6), and a `content-length` must be one number, given
+   once and not as a list: else 400;
+2. `:scheme` must be `http` or `https`, compared without regard to case (RFC
+   3986 section 3.1): else 421;
 3. the connection's check of the head, which may apply a listed proxy's
    forwarded scheme and host, and answers 421 for one this connection is not
    for; with no check installed, `:scheme` must agree with the transport;
-4. `Expect` other than `100-continue`: 417.
+4. the bound on exchanges, then a declared length over the cap (413), then
+   `Expect` other than `100-continue`: 417.
 
 An answer of the engine's own goes on that stream alone, with `Date` and
 `Strict-Transport-Security` as any response has them, followed by
 `RST_STREAM NO_ERROR` when the request is not complete (RFC 9113 section 8.1),
 and counted against the peer with the resets. The head the application is
 given has no pseudo-fields, `Host` agreeing with the authority, and the cookie
-crumbs joined (section 8.2.3); a CONNECT reports its authority only.
+crumbs joined (section 8.2.3); a CONNECT reports its authority only. A
+CONNECT is complete with its head (section 8.5): its end is reported at once,
+no content clock or cap applies, what arrives after it is discarded, and its
+response resets the stream `NO_ERROR`. No tunnel is carried, so a 2xx to it is
+refused.
 
 **Sending content.** DATA is committed only while the output is under
 `output_max_bytes`, so a control frame waits behind about that much at most,
@@ -745,8 +757,11 @@ and `send_body` takes at most 16 KiB of one stream in one call. Nothing is
 sent while a window leaves room for less than
 `max(1, min(1024, initial_window/4, what is left))` octets, the initial window
 being the client's: a client opening a window an octet at a time gets no
-frames of one (CVE-2019-9511), one that grants in batches is always served,
-and one whose initial window is 1 gets an octet at a time, as it asked.
+frames of one (CVE-2019-9511), and one that grants in batches is always served.
+An initial window under 8 lowers that floor to an octet or two, so the frames
+such a window cuts are counted: each stream's first is free, and further ones
+of under 64 octets that are not the last spend the interval's budget of
+provoked frames, past which the connection ends `ENHANCE_YOUR_CALM`.
 
 **Request content** (RFC 9113 sections 5.2 and 6.9). A stream's credit goes
 back as the application consumes, so an unread body holds its own stream and
@@ -759,10 +774,14 @@ passes it by count is answered 413 and reset `NO_ERROR`, or reset `CANCEL`
 when a response is under way, and its exchange canceled. A 100 (Continue) goes
 when the application first wants the content.
 
+A response given in full before the end of its request was reported ends the
+exchange, and no end is reported for it.
+
 **Responses.** The field, content, length, `Date`, HSTS and trailer rules are
 HTTP/1.1's, by the same code. A head is never refused for want of room in the
 output: one that cannot go yet is copied and held, with the trailer section
-and the end that may follow it, and written when the output is under
+and the end that may follow it, as a trailer section is when there is no room
+for it, and written when the output is under
 `output_max_bytes`, in the order given, since HPACK's state is the order of
 encoding. Content waits for its head: `send_body` accepts none of it until
 then. A response to HEAD, a 204, a 205 and a 304 end with their head. Content
@@ -780,19 +799,26 @@ does (RFC 9113 section 4.3). Each stream's content has the stall gap and the
 rate floor HTTP/1.1's has, the octets of a `DATA` frame counted as they arrive,
 and past either the stream is reset `CANCEL` and counted against the client.
 They run only while the client can send: not before a 100 it waits for, and
-not while its stream's window or the connection's is shut.
+not while its stream's window or the connection's is shut, and in each case
+they start when the frame that lets the client go on has left the engine's
+output, not when it was queued.
 
 **Time on writing, and on doing nothing.** A stream is timed only while
-content offered for it waits on its own window: the stall gap counts the time
-so held back since content was last taken, and the rate floor is applied over
+content offered for it waits on its own window, and only once the stream's last
+committed `DATA` has left the output, so that a slow link with much queued is
+not taken for a shut window. The stall gap counts the time so held back since
+content was last taken, with `write_rate_grace_ms` over it for what is still in
+flight, and the rate floor is applied over
 the time so held back, so a window opened a little at a time renews neither.
 Past either the stream is reset `CANCEL` and counted against the client. The
 connection is timed while the transport has output to take or content waits on
-the connection window, with the same two bounds; while content so waits, only
+the connection window, with the same two bounds, a window reopened and shut
+again not renewing the rate floor's count; while content so waits, only
 octets up to the last content committed count, so that the answers to `PING`
 keep nothing alive. Past them it is `GOAWAY ENHANCE_YOUR_CALM`, and past them
 again with that untaken, an abortive close. A connection with no exchange and
-nothing left to send has `h2_idle_ms`, which no frame restarts.
+nothing left to send has `h2_idle_ms`, which no frame restarts; a request the
+engine answers or refuses itself does, as one handed on does.
 
 **Refusals.** No more than `h2_max_dispatched_streams` exchanges are held at
 once. A place is given up when the response ends or, for an exchange that is
@@ -1052,15 +1078,12 @@ are the application's to manage:
 - *The head it is handed has been validated, but not rewritten.* A
   `Content-Length` a handler reads from the head (as the echo example does,
   to declare the same length) is one the engine has already accepted and
-  frames the content by: digits within the configured bound, or a list of
-  identical such values, which RFC 9110 section 8.6 lets a recipient take as
-  the one value; anything else (a sign, values that disagree, a value past
-  the bound) is refused before any handler runs. The field reaches the
-  handler as the client sent it, so a handler that reads the length takes
-  the first list member, as the echo does
-  (`Echo.AContentLengthListOfOneValueIsThatLength`, with `2, 2`, `2,2`,
-  ` 2 ` and `0002`). The echo once read every byte as a digit, which turned
-  `2, 2` into a wrapped length; that test is what found it.
+  frames the content by: one field whose value is digits within the
+  configured bound. A list, even of identical values (which RFC 9110 section
+  8.6 lets a recipient refuse), a second field, a sign, or a value past the
+  bound is refused before any handler runs, in both versions of HTTP
+  (`Echo.ADeclaredLengthReachesTheHandlerAsOneNumber`,
+  `H2Parity.AContentLengthThatIsAListIsRefusedByBothVersions`).
 
 ## Serving on sockets
 
