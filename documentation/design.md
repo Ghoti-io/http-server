@@ -792,6 +792,17 @@ keep nothing alive. Past them it is `GOAWAY ENHANCE_YOUR_CALM`, and past them
 again with that untaken, an abortive close. A connection with no exchange and
 nothing left to send has `h2_idle_ms`, which no frame restarts.
 
+**Refusals.** No more than `h2_max_dispatched_streams` exchanges are held at
+once. A place is given up when the response ends or, for an exchange that is
+canceled, when the application lets it go: a client that resets a stream does
+not get another handler for it (CVE-2023-44487). A request past the bound, or
+past the server's memory budget, is reset `REFUSED_STREAM` before any handler
+sees it, which tells the client it may send it again (RFC 9113 section 8.7).
+Whatever the client provokes, a `REFUSED_STREAM`, a stream timed out, or the
+engine's own answer to a request it does not hand on, is counted with the
+client's resets against the codec's limit, past which the connection ends
+`ENHANCE_YOUR_CALM` (CVE-2025-8671).
+
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
 what arrives is read and discarded, up to `linger_max_discard_bytes` and

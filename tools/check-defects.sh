@@ -2554,6 +2554,26 @@ plant h2-busy-is-idle src/engine/h2.c testH2_engine \
     'H2Clocks.AnIdleConnectionIsClosed @ h2-busy-is-idle' \
     '    busy = !h->streams[i].cancelled;' '    busy = 0;'
 
+plant h2-rapid-reset src/engine/h2.c testH2_engine \
+    'H2Refusals.AHandlerHoldsItsPlaceUntilTheApplicationLetsGo @ h2-rapid-reset' \
+    '  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {' \
+    '  if (h->stream_count > h->e->limits.h2_max_dispatched_streams) {'
+plant h2-answers-uncounted src/engine/h2.c testH2_engine \
+    'H2Refusals.ARefusalTheClientProvokesIsCounted @ h2-answers-uncounted' \
+    '    (void)ghttp_h2_conn_count_refusal(h->codec);
+  }
+}' '  }
+}'
+plant h2-refusals-uncounted src/engine/h2.c testH2_engine \
+    'H2Refusals.ARefusalTheClientProvokesIsCounted @ h2-refusals-uncounted' \
+    '    (void)ghttp_h2_conn_refuse_stream(h->codec, id, o.code);
+  }' '    (void)ghttp_h2_conn_reset_stream(h->codec, id, o.code);
+  }'
+plant h2-refused-after-response src/engine/h2.c testH2_engine \
+    'H2Refusals.ARequestThatCannotBeCarriedIsRefused @ h2-refused-after-response' \
+    '  if (s == NULL || s->cancelled || s->responded) {' \
+    '  if (s == NULL || s->cancelled) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

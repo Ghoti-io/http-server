@@ -1281,6 +1281,74 @@ TEST(H2Clocks, AnIdleConnectionIsClosed) {
   EXPECT_EQ(busy.goaway(), GHTTP_H2_NO_ERROR);
 }
 
+// ---- Refusals, and what they cost the client --------------------------------
+
+// RFC 9113 sections 5.1.2 and 8.7: no more handlers than the bound, whatever
+// the client has reset since (CVE-2023-44487); one more is REFUSED_STREAM.
+TEST(H2Refusals, AHandlerHoldsItsPlaceUntilTheApplicationLetsGo) {
+  Rig r;
+  r.limits.h2_max_dispatched_streams = 2;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Get()) + Rst(1, GHTTP_H2_CANCEL) +
+      Headers(5, Get()));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD, 5), 0u)
+      << "[check: h2-rapid-reset]";
+  EXPECT_EQ(r.reset(5), GHTTP_H2_REFUSED_STREAM);
+  EXPECT_EQ(ghsrv_engine_abort(r.e, r.now, 1), GHSRV_ERR_CANCELLED);
+  r.Feed(Headers(7, Get()));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD, 7), 1u);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// CVE-2025-8671: what the client can make the server reset or refuse is
+// counted with its own resets, so it cannot be had without end.
+TEST(H2Refusals, ARefusalTheClientProvokesIsCounted) {
+  // Answered with a status, the request complete.
+  Fields bad = Get();
+  bad[2].second = "example.org:port";
+  Rig answered;
+  answered.Open();
+  for (uint32_t id = 1; id < 2001 && answered.goaway() < 0; id += 2) {
+    answered.Feed(Headers(id, bad));
+  }
+  EXPECT_EQ(answered.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-answers-uncounted]";
+  // Refused at the bound on handlers.
+  Rig refused;
+  refused.limits.h2_max_dispatched_streams = 1;
+  refused.Open();
+  refused.Feed(Headers(1, Get()) + Rst(1, GHTTP_H2_CANCEL));
+  for (uint32_t id = 3; id < 2001 && refused.goaway() < 0; id += 2) {
+    refused.Feed(Headers(id, Get()));
+  }
+  EXPECT_EQ(refused.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-refusals-uncounted]";
+}
+
+// The server's owner refuses a request it cannot carry, before any handler
+// sees it.
+TEST(H2Refusals, ARequestThatCannotBeCarriedIsRefused) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Post(), false) + Headers(5, Get()));
+  ASSERT_EQ(ghsrv_h2_over_budget(r.e, r.now, 1), GHSRV_OK);
+  ASSERT_EQ(ghsrv_h2_out_of_memory(r.e, r.now, 3), GHSRV_OK);
+  r.Settle();
+  EXPECT_EQ(r.reset(1), GHTTP_H2_REFUSED_STREAM);
+  EXPECT_EQ(Status(r, 3), "503");
+  EXPECT_EQ(r.reset(3), GHTTP_H2_NO_ERROR);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 3), 1u);
+  EXPECT_EQ(ghsrv_h2_over_budget(r.e, r.now, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_h2_over_budget(r.e, r.now, 7), GHSRV_ERR_INVALID);
+  // Once answered, a request has been processed: REFUSED_STREAM would be a
+  // lie that invites it to be sent again.
+  ASSERT_EQ(Respond(r, 5, Response(200), 0), GHSRV_OK);
+  EXPECT_EQ(ghsrv_h2_over_budget(r.e, r.now, 5), GHSRV_ERR_INVALID)
+      << "[check: h2-refused-after-response]";
+  EXPECT_EQ(r.reset(5), -1);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

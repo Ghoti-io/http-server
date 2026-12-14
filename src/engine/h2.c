@@ -1166,6 +1166,14 @@ static void on_request(
     answer(h, id, 417, ended, https);
     return;
   }
+  // A handler holds its place until the response has ended or, canceled, until
+  // the application lets the exchange go, whatever the client has reset by
+  // then (CVE-2023-44487). RFC 9113 section 8.7: nothing has been done with a
+  // request refused here, so the client may send it again.
+  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
+    refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);
+    return;
+  }
   H2Stream * s = stream_add(h, id);
   if (s == NULL) {
     refuse(h, id, GHSRV_REFUSE_OUT_OF_MEMORY, ended, https);
@@ -1483,6 +1491,42 @@ static GHSRV_Result settled(H2 * h, GHSRV_Result r) {
   }
   retime_sending(h);
   return r;
+}
+
+// ---- What the server's owner refuses ----------------------------------------
+
+// Refuses a request reported and not handed to the application: what the
+// shared table says of it, counted against the peer, and the exchange
+// canceled.
+static GHSRV_Result refuse_reported(GHSRV_Engine * engine, uint64_t now_ms,
+    uint64_t exchange, GHSRV_RefusalCause cause) {
+  if (engine == NULL || engine->ops != &ghsrv_h2_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  H2 * h = state_of(engine);
+  H2Stream * s = stream_find(h, exchange);
+  if (s == NULL || s->cancelled || s->responded) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  tell_time(h, now_ms);
+  if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
+    refuse(h, s->id, cause, s->st.content_complete, s->https);
+  }
+  stream_cancel(h, s);
+  return settled(h, GHSRV_OK);
+}
+
+GHSRV_Result ghsrv_h2_out_of_memory(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  return refuse_reported(
+      engine, now_ms, exchange, GHSRV_REFUSE_OUT_OF_MEMORY);
+}
+
+GHSRV_Result ghsrv_h2_over_budget(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  return refuse_reported(engine, now_ms, exchange, GHSRV_REFUSE_OVER_BUDGET);
 }
 
 static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,

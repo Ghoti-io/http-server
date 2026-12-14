@@ -225,6 +225,32 @@ GHSRV_Result ghsrv_h1_out_of_memory(
 GHSRV_Result ghsrv_h1_over_budget(
     GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
 
+/**
+ * @brief An HTTP/2 server engine's exchange could not be carried for want of
+ *        memory outside the engine: refused before it is handed to the
+ *        application, 503 and `RST_STREAM NO_ERROR` (RFC 9113 section 8.1),
+ *        counted against the peer, and the exchange canceled. The connection
+ *        and its other streams go on.
+ *
+ * @return GHSRV_OK, or GHSRV_ERR_INVALID for an engine that is not an HTTP/2
+ *   server, an earlier time, or an exchange that is not live or has had a
+ *   response.
+ */
+GHSRV_Result ghsrv_h2_out_of_memory(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+
+/**
+ * @brief An HTTP/2 server engine's exchange arrived while the server's memory
+ *        budget is pressed: refused before it is handed to the application,
+ *        `RST_STREAM REFUSED_STREAM`, so that the client may send it again
+ *        (RFC 9113 section 8.7), counted against the peer, and the exchange
+ *        canceled.
+ *
+ * @return As ::ghsrv_h2_out_of_memory.
+ */
+GHSRV_Result ghsrv_h2_over_budget(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+
 /** Faults the tests can plant in an HTTP/1.1 server engine. */
 typedef enum GHSRV_H1Fault {
   GHSRV_H1_FAULT_NONE = 0,
