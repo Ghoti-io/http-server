@@ -1799,8 +1799,10 @@ static GHSRV_Result h2_finish(
   // events wait in turn.
   const int reported = pop_event(h, ev) ||
       (run_timers(h, now_ms) && pop_event(h, ev));
+  // The caller asks again while events wait; the work is done once.
+  const int first = !h->peer_eof;
   h->peer_eof = 1;
-  if (e->close_state == GHSRV_ENGINE_OPEN) {
+  if (first && e->close_state == GHSRV_ENGINE_OPEN) {
     if (ghttp_h2_conn_finish(h->codec) != GHTTP_OK) {
       // Cut off inside a frame or a header block: not a close (RFC 9113
       // section 5.4).

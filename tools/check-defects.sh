@@ -2600,6 +2600,10 @@ plant h2-ended-connect-uncounted src/engine/h2.c testH2_engine \
     '  } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {' \
     '  } else if (!ended) {'
 
+plant h2-finish-repeated src/engine/h2.c testH2_engine \
+    'H2End.TheCloseIsActedOnOnceHoweverManyEventsWait @ h2-finish-repeated' \
+    '  const int first = !h->peer_eof;' '  const int first = 1;'
+
 plant h2-foreign-ping-ack src/engine/h2.c testH2_engine \
     'H2Drain.AShutdownIsTwoGoaways @ h2-foreign-ping-ack' \
     '        memcmp(cev->data, kDrainPing, sizeof kDrainPing) == 0) {' \
@@ -2891,13 +2895,11 @@ plant h2-held-trailers-lost src/engine/h2.c testH2_engine \
 
 plant h2-finish-swallowed src/engine/h2.c testH2_engine \
     'H2End.AClientsCloseWithAnEventWaitingIsStillAClose @ h2-finish-swallowed' \
-    '  h->peer_eof = 1;
-  if (e->close_state == GHSRV_ENGINE_OPEN) {' \
+    '  const int first = !h->peer_eof;' \
     '  if (reported) {
     return GHSRV_OK;
   }
-  h->peer_eof = 1;
-  if (e->close_state == GHSRV_ENGINE_OPEN) {'
+  const int first = !h->peer_eof;'
 
 plant h1-finish-swallowed src/engine/h1.c testH2_engine \
     'H2Parity.AClientsCloseWithAnEventWaitingIsStillAClose @ h1-finish-swallowed' \
@@ -3027,10 +3029,8 @@ plant h2-drain-only-while-open src/engine/h2.c testH2_engine \
 
 plant h2-close-before-timers src/engine/h2.c testH2_engine \
   'H2Clocks.ATimerThatHasPassedActsBeforeTheClose @ h2-late-close' \
-    '      (run_timers(h, now_ms) && pop_event(h, ev));
-  h->peer_eof = 1;' \
-    '      0;
-  h->peer_eof = 1;'
+    '      (run_timers(h, now_ms) && pop_event(h, ev));' \
+    '      0;'
 
 plant h2-bytes-before-timers src/engine/h2.c testH2_engine \
   'H2Clocks.ATimerThatHasPassedActsBeforeTheBytes @ h2-late-preface' \

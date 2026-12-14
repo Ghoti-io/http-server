@@ -230,6 +230,22 @@ TEST(H2End, TheClientsCloseBetweenFramesIsOrderly) {
   EXPECT_EQ(cut.Count(GHSRV_ENGINE_EVENT_CLOSE), 1u);
 }
 
+// A caller asks for the end again while events wait: the GOAWAY is one all the
+// same.
+TEST(H2End, TheCloseIsActedOnOnceHoweverManyEventsWait) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Post(), false) +
+      Headers(5, Post(), false) + Headers(7, Post(), false));
+  for (int i = 0; i < 8; i++) {
+    r.Finish();
+  }
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED), 3u);
+  EXPECT_EQ(r.Of(GHTTP_H2_GOAWAY).size(), 1u)
+      << "[check: h2-finish-repeated]";
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN);
+}
+
 // The codec counts what a peer sends per interval of the caller's clock: an
 // engine that does not tell it the time ends a long, honest connection.
 TEST(H2Clock, TheCodecIsToldTheTime) {
