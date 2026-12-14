@@ -435,8 +435,23 @@ TEST(Budget, PressureAtTheDefaultShareIsExactToTheByte) {
       {0, true, false, "[check: pressure-at-share-refused]"},
       {1, true, false, "[check: pressure-past-share-refused]"},
   };
+  size_t open = 4;
   for (size_t k = 0; k < 4; k++) {
     SCOPED_TRACE(arms[k].off);
+    // The last arm's memory is given back on the loop's thread, after its
+    // client has read the answer: padding before then would leave the usage
+    // short of the bytes wanted when the head is read.
+    size_t settled = 0;
+    for (int i = 0, same = 0; i < 2500 && same < 25; i++) {
+      const size_t in_use = gnio_budget_in_use(b);
+      const bool idle =
+          srv.Stats().connections == open && srv.Stats().requests == 0;
+      same = idle && in_use == settled ? same + 1 : 0;
+      settled = in_use;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(srv.Stats().connections, open);
+    ASSERT_EQ(srv.Stats().requests, 0u);
     const size_t want = threshold + static_cast<size_t>(arms[k].off);
     const size_t now = gnio_budget_in_use(b);
     ASSERT_LT(now + ov, want);
@@ -468,6 +483,8 @@ TEST(Budget, PressureAtTheDefaultShareIsExactToTheByte) {
       EXPECT_TRUE(c[k].ReadToEnd(5000));
       EXPECT_EQ(c[k].got.substr(0, 13), "HTTP/1.1 503 ")
           << arms[k].check << " the head was not refused:\n" << c[k].got;
+      c[k].Close(); // so that the server's side ends now
+      open--;
     }
     gcu_allocator_free(a, pad);
   }
