@@ -28,6 +28,8 @@
 
 #include "policy_internal.h"
 
+#include <ghoti.io/http/request.h>
+
 #include <string.h>
 
 static int name_is(const char * name, size_t len, const char * lower) {
@@ -132,4 +134,30 @@ int ghsrv_policy_agree_host(GHSRV_Field * fields, size_t count,
     }
   }
   return found;
+}
+
+int ghsrv_policy_authority(const char * text, size_t len, int connect) {
+  GHTTP_Authority a;
+  if (ghttp_authority_parse(text, len, &a) != GHTTP_OK) {
+    return 0;
+  }
+  if (len > 0 && a.host_len == 0) {
+    return 0;
+  }
+  return !connect || (a.host_len > 0 && a.has_port && a.port > 0);
+}
+
+int ghsrv_policy_one_length(const GHSRV_Field * fields, size_t count) {
+  size_t seen = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (!name_is(fields[i].name, fields[i].name_len, "content-length")) {
+      continue;
+    }
+    if (seen++ > 0 ||
+        (fields[i].value_len > 0 &&
+            memchr(fields[i].value, ',', fields[i].value_len) != NULL)) {
+      return 0;
+    }
+  }
+  return 1;
 }

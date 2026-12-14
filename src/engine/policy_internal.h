@@ -118,6 +118,30 @@ int ghsrv_policy_check_head(GHSRV_Engine * engine, GHSRV_RequestHead * head,
 int ghsrv_policy_agree_host(GHSRV_Field * fields, size_t count,
     const char * authority, size_t len);
 
+/**
+ * @brief Whether an authority names a place a request may be for.
+ *
+ * A port with no host before it is not one (RFC 9110 section 4.2.1), and a
+ * CONNECT names a host and a port above zero (section 9.3.6). Nothing at all
+ * passes for any other method: whether it may be absent is the caller's.
+ *
+ * @param text The authority.
+ * @param len Its length.
+ * @param connect Whether the method is CONNECT.
+ * @return Non-zero if it does.
+ */
+int ghsrv_policy_authority(const char * text, size_t len, int connect);
+
+/**
+ * @brief Whether a head's declared length is one number: no `Content-Length`
+ *        that is a list, and no second one (RFC 9110 section 8.6).
+ *
+ * @param fields The request's fields, names lowercase or not.
+ * @param count How many.
+ * @return Non-zero if it is, or there is none.
+ */
+int ghsrv_policy_one_length(const GHSRV_Field * fields, size_t count);
+
 #ifdef __cplusplus
 }
 #endif

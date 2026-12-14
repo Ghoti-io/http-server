@@ -30,7 +30,11 @@
 #include "../counting_allocator.h"
 #include "../h2_rig.h"
 
+#include <functional>
+#include <cctype>
+#include <cstdio>
 #include <map>
+#include <set>
 
 namespace {
 
@@ -2046,6 +2050,211 @@ TEST(H2Parity, AResponseIsHeldToWhatHttp1HoldsItTo) {
   }
 }
 
+/** What the application is told of one request, and the client of it. */
+struct Told {
+  std::string method;
+  std::string scheme;
+  std::string authority;
+  std::string target;
+  Fields fields; ///< Sorted, without what only one protocol's framing has.
+  std::string content;
+  Fields trailers;
+  bool ended = false;
+  bool canceled = false;
+  std::vector<std::string> statuses; ///< Each status the client was sent.
+};
+
+/** A request with its content, to either protocol. */
+struct Sent {
+  const char * name;
+  std::string method;
+  std::string authority;
+  std::string path; ///< Empty for CONNECT.
+  Fields extra;
+  std::string content; ///< Sent in two parts.
+  Fields trailers;
+  bool secure = false;
+};
+
+Fields Comparable(const Fields & fields) {
+  Fields out;
+  for (const auto & f : fields) {
+    std::string name = f.first;
+    for (char & c : name) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (name != "transfer-encoding") {
+      out.emplace_back(name, f.second);
+    }
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// Takes what an event tells; non-zero when the application asks for content.
+void Note(Told & told, const GHSRV_EngineEvent & ev) {
+  const Event e = Copy(ev);
+  if (e.type == GHSRV_ENGINE_EVENT_HEAD) {
+    told.method = e.method;
+    told.scheme = e.scheme;
+    told.authority = e.authority;
+    told.target = e.target;
+    told.fields = Comparable(e.fields);
+  } else if (e.type == GHSRV_ENGINE_EVENT_BODY) {
+    told.content += e.data;
+  } else if (e.type == GHSRV_ENGINE_EVENT_TRAILERS) {
+    told.trailers = Comparable(e.fields);
+  } else if (e.type == GHSRV_ENGINE_EVENT_END) {
+    told.ended = true;
+  } else if (e.type == GHSRV_ENGINE_EVENT_CANCELLED) {
+    told.canceled = true;
+  }
+}
+
+Told TellH2(const Sent & ask) {
+  Rig r;
+  r.limits.body_max_bytes = 10;
+  r.Start();
+  EXPECT_EQ(ghsrv_engine_set_secure(r.e, ask.secure), GHSRV_OK);
+  r.Feed(Preface() + SettingsAck());
+  Fields fields = {{":method", ask.method}, {":authority", ask.authority}};
+  if (!ask.path.empty()) {
+    fields.push_back({":scheme", ask.secure ? "https" : "http"});
+    fields.push_back({":path", ask.path});
+  }
+  fields.insert(fields.end(), ask.extra.begin(), ask.extra.end());
+  const bool body = !ask.content.empty();
+  Told told;
+  size_t seen = 0;
+  const auto note = [&] {
+    for (; seen < r.events.size(); seen++) {
+      const Event & e = r.events[seen];
+      if (e.type == GHSRV_ENGINE_EVENT_HEAD) {
+        told.method = e.method;
+        told.scheme = e.scheme;
+        told.authority = e.authority;
+        told.target = e.target;
+        told.fields = Comparable(e.fields);
+      } else if (e.type == GHSRV_ENGINE_EVENT_BODY) {
+        told.content += e.data;
+      } else if (e.type == GHSRV_ENGINE_EVENT_TRAILERS) {
+        told.trailers = Comparable(e.fields);
+      } else if (e.type == GHSRV_ENGINE_EVENT_END) {
+        told.ended = true;
+      } else if (e.type == GHSRV_ENGINE_EVENT_CANCELLED) {
+        told.canceled = true;
+      }
+    }
+  };
+  r.Feed(Headers(1, fields, !body));
+  note();
+  if (r.Count(GHSRV_ENGINE_EVENT_HEAD) == 1 && body) {
+    // The application wants the content.
+    EXPECT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 0), GHSRV_OK);
+    r.Drain();
+    const size_t half = ask.content.size() / 2;
+    r.Feed(Data(1, ask.content.substr(0, half)));
+    r.Feed(Data(1, ask.content.substr(half), ask.trailers.empty()));
+    if (!ask.trailers.empty()) {
+      r.Feed(Headers(1, ask.trailers));
+    }
+    note();
+  }
+  if (told.ended) {
+    EXPECT_EQ(Respond(r, 1, Response(403), 1), GHSRV_OK) << ask.name;
+  }
+  r.Settle();
+  note();
+  for (const Fields & section : r.Sections(1)) {
+    const std::string status = Value(section, ":status");
+    if (!status.empty()) {
+      told.statuses.push_back(status);
+    }
+  }
+  return told;
+}
+
+Told TellH1(const Sent & ask) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.body_max_bytes = 10;
+  GHSRV_Engine * e = H1Engine(limits);
+  EXPECT_EQ(ghsrv_engine_set_secure(e, ask.secure), GHSRV_OK);
+  const bool body = !ask.content.empty();
+  const bool chunked = body && !ask.trailers.empty();
+  bool declared = false;
+  for (const auto & f : ask.extra) {
+    declared = declared || f.first == "content-length";
+  }
+  std::string head = ask.method + " " +
+      (ask.path.empty() ? ask.authority : ask.path) + " HTTP/1.1\r\nHost: " +
+      ask.authority + "\r\n";
+  for (const auto & f : ask.extra) {
+    head += f.first + ": " + f.second + "\r\n";
+  }
+  if (body && !declared) {
+    head += "Transfer-Encoding: chunked\r\n";
+  }
+  head += "\r\n";
+  const auto part = [&](const std::string & data) {
+    if (declared && !chunked) {
+      return data;
+    }
+    char size[24];
+    std::snprintf(size, sizeof size, "%zx", data.size());
+    return std::string(size) + "\r\n" + data + "\r\n";
+  };
+  std::string rest;
+  if (body) {
+    const size_t half = ask.content.size() / 2;
+    rest = part(ask.content.substr(0, half)) + part(ask.content.substr(half));
+    if (!declared) {
+      rest += "0\r\n";
+      for (const auto & f : ask.trailers) {
+        rest += f.first + ": " + f.second + "\r\n";
+      }
+      rest += "\r\n";
+    }
+  }
+  Told told;
+  std::string wire;
+  const auto feed = [&](const std::string & bytes) {
+    size_t at = 0;
+    for (int i = 0; i < 100; i++) {
+      size_t used = 0;
+      GHSRV_EngineEvent ev;
+      EXPECT_EQ(ghsrv_engine_feed(e, kStart, bytes.data() + at,
+                    bytes.size() - at, &used, &ev),
+          GHSRV_OK);
+      at += used;
+      Note(told, ev);
+      wire += Taken(e, kStart);
+      if (ev.type == GHSRV_ENGINE_EVENT_NONE &&
+          (at == bytes.size() || used == 0)) {
+        break;
+      }
+    }
+  };
+  feed(head);
+  if (!told.method.empty() && body) {
+    EXPECT_EQ(ghsrv_engine_consume(e, kStart, 1, 0), GHSRV_OK);
+    wire += Taken(e, kStart);
+    feed(rest);
+  }
+  if (told.ended) {
+    const GHSRV_ResponseHead response = Response(403);
+    EXPECT_EQ(ghsrv_engine_respond(e, kStart, 1, &response, 1), GHSRV_OK)
+        << ask.name;
+    wire += Taken(e, kStart);
+  }
+  ghsrv_engine_destroy(e);
+  for (size_t at = wire.find("HTTP/1.1 "); at != std::string::npos;
+       at = wire.find("HTTP/1.1 ", at + 9)) {
+    told.statuses.push_back(wire.substr(at + 9, 3));
+  }
+  return told;
+}
+
 // ---- Memory that runs out ---------------------------------------------------
 
 /** A connection with three streams open at once, every part of each. */
@@ -2143,6 +2352,148 @@ TEST(H2Role, TheOwnersEntriesAreForThisEngineAlone) {
   EXPECT_EQ(ghsrv_h2_renegotiation(e, kStart), GHSRV_ERR_INVALID);
   ghsrv_engine_destroy(e);
 }
+
+// ---- What is not the client's time --------------------------------------------
+
+// Offers @p total octets until the engine takes no more; how many it took.
+size_t Fill(Rig & r, uint64_t id, size_t total) {
+  const std::string blob(total, 'x');
+  size_t at = 0;
+  while (at < total) {
+    const long long took = Send(r, id, blob.substr(at), 0);
+    if (took <= 0) {
+      break;
+    }
+    at += static_cast<size_t>(took);
+  }
+  return at;
+}
+
+// ---- What a CONNECT and an authority may be ---------------------------------
+
+// The status each version gives a request that names no place.
+std::string H1Status(const std::string & request) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  GHSRV_Engine * e = H1Engine(limits);
+  size_t used = 0;
+  GHSRV_EngineEvent ev;
+  EXPECT_EQ(ghsrv_engine_feed(
+                e, kStart, request.data(), request.size(), &used, &ev),
+      GHSRV_OK);
+  std::string out = "head";
+  if (ev.type != GHSRV_ENGINE_EVENT_HEAD) {
+    size_t n = 0;
+    const uint8_t * o = ghsrv_engine_output(e, &n);
+    out = n >= 12 ? std::string(reinterpret_cast<const char *>(o) + 9, 3) : "";
+  }
+  ghsrv_engine_destroy(e);
+  return out;
+}
+
+// RFC 9110 section 9.3.6 (CONNECT names a host and a port) and section 4.2.1
+// (an http URI with an empty host is rejected).
+TEST(H2Head, ARequestThatNamesNoPlaceIs400InBothVersions) {
+  for (const char * target :
+      {"example.org", "example.org:", "example.org:0", ":443"}) {
+    Rig r;
+    r.Open();
+    r.Feed(Headers(1, {{":method", "CONNECT"}, {":authority", target}}, false));
+    EXPECT_EQ(Status(r, 1), "400")
+        << target << " [check: h2-connect-without-port]";
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u) << target;
+    EXPECT_EQ(H1Status(std::string("CONNECT ") + target +
+                  " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"),
+        "400")
+        << target << " [check: h1-connect-without-port]";
+  }
+  // An empty ":authority" may be refused by the codec, as malformed, before
+  // the engine sees it; no handler gets it either way.
+  {
+    Rig r;
+    r.Open();
+    Fields f = Get();
+    f[2].second = "";
+    r.Feed(Headers(1, f));
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u);
+    // The same from a Host that stands in for it.
+    r.Feed(Headers(
+        3, {{":method", "GET"}, {":scheme", "http"}, {":path", "/"},
+               {"host", ""}}));
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u)
+        << "[check: h2-empty-host]";
+    EXPECT_EQ(Status(r, 3), "400");
+  }
+  for (const char * authority : {":80", ":"}) {
+    Rig r;
+    r.Open();
+    Fields f = Get();
+    f[2].second = authority;
+    r.Feed(Headers(1, f));
+    EXPECT_EQ(Status(r, 1), "400")
+        << "'" << authority << "' [check: h2-port-without-host]";
+    Fields host = {{":method", "GET"}, {":scheme", "http"}, {":path", "/"},
+        {"host", authority}};
+    r.Feed(Headers(3, host));
+    EXPECT_EQ(Status(r, 3), "400") << "'" << authority << "'";
+  }
+  EXPECT_EQ(H1Status("GET / HTTP/1.1\r\nHost: :80\r\n\r\n"), "400")
+      << "[check: h1-empty-host]";
+  // RFC 9112 section 3.2: a request for a target with no authority sends Host
+  // with an empty value.
+  EXPECT_EQ(H1Status("GET / HTTP/1.1\r\nHost: \r\n\r\n"), "head");
+  EXPECT_EQ(H1Status("CONNECT example.org:443 HTTP/1.1\r\n"
+                     "Host: example.org:443\r\n\r\n"),
+      "head");
+}
+
+// RFC 9110 section 8.6: a Content-Length that is a list, or given twice, is
+// refused, so that no handler reads one length where the framing used another.
+TEST(H2Parity, AContentLengthThatIsAListIsRefusedByBothVersions) {
+  const std::vector<std::vector<std::string>> lengths = {
+      {"0, 0"}, {"0,0"}, {"0", "0"}};
+  for (const auto & values : lengths) {
+    Fields extra;
+    std::string lines;
+    for (const std::string & v : values) {
+      extra.push_back({"content-length", v});
+      lines += "Content-Length: " + v + "\r\n";
+    }
+    Rig r;
+    r.Open();
+    r.Feed(Headers(1, Post(extra)));
+    EXPECT_EQ(Status(r, 1), "400") << "[check: h2-length-list]";
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u);
+    EXPECT_EQ(H1Status("POST / HTTP/1.1\r\nHost: a\r\n" + lines + "\r\n"),
+        "400")
+        << "[check: h1-length-list]";
+  }
+}
+
+// ---- What the clocks and counts must still do ---------------------------------
+
+// Short write timers, with a stall long enough that only the rate floor acts
+// when a test sets it so.
+void TightFloor(Rig & r, uint64_t stall) {
+  r.timeouts.h2_settings_ack_ms = 90000;
+  r.timeouts.write_stall_ms = stall;
+  r.timeouts.write_rate_window_ms = 2000;
+  r.timeouts.write_rate_grace_ms = 500;
+  r.timeouts.write_min_bytes_per_second = 100;
+}
+
+// How many octets of content were written on @p stream, and whether it ended.
+size_t Written(const Rig & r, uint32_t stream, bool * ended) {
+  size_t n = 0;
+  *ended = false;
+  for (const Frame & f : r.Of(GHTTP_H2_DATA, stream)) {
+    n += f.payload.size();
+    *ended = *ended || (f.flags & GHTTP_H2_FLAG_END_STREAM) != 0;
+  }
+  return n;
+}
+
+// ---- Each rule at its edge -----------------------------------------------------
 
 } // namespace
 

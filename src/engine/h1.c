@@ -950,6 +950,10 @@ static int head_target(H1 * h, const GHTTP_Request * req) {
   if (host_count > 1) {
     return 0;
   }
+  if ((host != NULL && !ghsrv_policy_authority(host, host_len, 0)) ||
+      !ghsrv_policy_one_length(h->x.head.fields, h->x.head.field_count)) {
+    return 0;
+  }
   switch (form) {
   case GHTTP_TARGET_ORIGIN:
   case GHTTP_TARGET_ASTERISK:
@@ -961,6 +965,9 @@ static int head_target(H1 * h, const GHTTP_Request * req) {
   case GHTTP_TARGET_ABSOLUTE:
     return absolute_target(h, t, tn);
   case GHTTP_TARGET_AUTHORITY:
+    if (!ghsrv_policy_authority(t, tn, 1)) {
+      return 0;
+    }
     h->x.head.authority = t;
     h->x.head.authority_len = tn;
     h->x.head.target = NULL;

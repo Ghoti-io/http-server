@@ -1561,13 +1561,6 @@ plant echo-reads-ahead-of-its-writes examples/echo.h testEcho \
     echo_done(x);
   }'
 
-# The echo reading every byte of Content-Length as a digit, so a list of
-# identical values the engine accepts declares a wrapped length.
-plant echo-length-every-byte-a-digit examples/echo.h testEcho \
-  'Echo.AContentLengthListOfOneValueIsThatLength @ echo-length-from-a-list' \
-  '      for (; k < f->value_len && f->value[k] >= '"'"'0'"'"' && f->value[k] <= '"'"'9'"'"'; k++) {' \
-  '      for (k = 0; k < f->value_len; k++) {'
-
 # ---- TLS, proxies and HTTPS -----------------------------------------------------
 
 # `h2` advertised by a listener of HTTP/1.1 alone.
@@ -2438,7 +2431,8 @@ plant h2-clock-not-told src/engine/h2.c testH2_engine \
 
 plant h2-authority-unparsed src/engine/h2.c testH2_engine \
     'H2Head.AnAuthorityThatIsNotOneIs400 @ h2-authority-unparsed' \
-    '      !authority_parses(head->authority, head->authority_len)) {' '      0) {'
+    '      !ghsrv_policy_authority(
+          head->authority, head->authority_len, connect) ||' '      0 ||'
 plant h2-later-stream-unchecked src/engine/h2.c testH2_engine \
     'H2Head.EveryStreamsHeadIsChecked @ h2-later-stream-unchecked' \
     '  int cause = ghsrv_policy_check_head(h->e, head, 0, &https);' \
@@ -2727,6 +2721,41 @@ plant fuzz-h2-unread-bound src/engine/h2.c fuzz-replay \
     'limit exceeded: unread content past its bound' \
     '    if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
     '    if (h->unread < SIZE_MAX) {'
+
+plant h2-connect-without-port src/engine/h2.c testH2_engine \
+    'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h2-connect-without-port' \
+    '          head->authority, head->authority_len, connect) ||' \
+    '          head->authority, head->authority_len, 0) ||'
+
+plant h1-connect-without-port src/engine/h1.c testH2_engine \
+    'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h1-connect-without-port' \
+    '    if (!ghsrv_policy_authority(t, tn, 1)) {' \
+    '    if (!ghsrv_policy_authority(t, tn, 0)) {'
+
+plant h2-port-without-host src/engine/policy.c testH2_engine \
+    'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h2-port-without-host' \
+    '  if (len > 0 && a.host_len == 0) {' \
+    '  if (len > 0 && a.host_len == 0 && connect) {'
+
+plant h1-empty-host src/engine/h1.c testH2_engine \
+    'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h1-empty-host' \
+    '(host != NULL && !ghsrv_policy_authority(host, host_len, 0)) ||' \
+    '(host == NULL && host_len != 0) ||'
+
+plant h2-empty-host src/engine/h2.c testH2_engine \
+    'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h2-empty-host' \
+    ' head->authority_len == 0 ||' \
+    ''
+
+plant h2-length-list src/engine/policy.c testH2_engine \
+    'H2Parity.AContentLengthThatIsAListIsRefusedByBothVersions @ h2-length-list' \
+    'memchr(fields[i].value, '"'"','"'"', fields[i].value_len)' \
+    'memchr(fields[i].value, '"'"';'"'"', fields[i].value_len)'
+
+plant h1-length-list src/engine/h1.c testH2_engine \
+    'H2Parity.AContentLengthThatIsAListIsRefusedByBothVersions @ h1-length-list' \
+    '      !ghsrv_policy_one_length(h->x.head.fields, h->x.head.field_count)) {' \
+    '      h->x.head.field_count > SIZE_MAX / 2) {'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

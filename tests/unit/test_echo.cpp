@@ -110,12 +110,11 @@ TEST(Echo, ReturnsAChunkedBodyAcrossEveryCut) {
   }
 }
 
-// A Content-Length the engine accepts as a list of identical values (RFC
-// 9110 section 8.6), or with whitespace around it, reaches the handler as
-// the client sent it; the echo declares the one length it names, and the
-// content comes back whole.
-TEST(Echo, AContentLengthListOfOneValueIsThatLength) {
-  for (const char * v : {"2, 2", "2,2", " 2 ", "0002"}) {
+// The length a handler is handed is one number (RFC 9110 section 8.6): the
+// echo declares it and the content comes back whole. A list, of one value
+// even, or a second field, never reaches a handler.
+TEST(Echo, ADeclaredLengthReachesTheHandlerAsOneNumber) {
+  for (const char * v : {" 2 ", "0002"}) {
     SCOPED_TRACE(v);
     Rig rig;
     EchoConfig e{};
@@ -126,12 +125,11 @@ TEST(Echo, AContentLengthListOfOneValueIsThatLength) {
     rig.Run();
     const std::string out = rig.Received();
     EXPECT_EQ(out.substr(0, 13), "HTTP/1.1 200 ") << out;
-    EXPECT_NE(out.find("\r\nContent-Length: 2\r\n"), std::string::npos)
-        << "[check: echo-length-from-a-list] " << out;
+    EXPECT_NE(out.find("\r\nContent-Length: 2\r\n"), std::string::npos) << out;
     EXPECT_EQ(BodyOf(out), "ab");
   }
-  // Values that disagree, in one field or two, never reach a handler.
-  for (const char * v : {"2, 3", "2\r\nContent-Length: 3", "+2"}) {
+  for (const char * v : {"2, 2", "2,2", "2\r\nContent-Length: 2", "2, 3",
+           "2\r\nContent-Length: 3", "+2"}) {
     SCOPED_TRACE(v);
     Rig rig;
     int handled = 0;

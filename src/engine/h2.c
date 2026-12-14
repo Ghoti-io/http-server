@@ -1088,11 +1088,6 @@ static int is_host(const GHSRV_Field * f) {
   return f->name_len == 4 && memcmp(f->name, "host", 4) == 0;
 }
 
-static int authority_parses(const char * text, size_t len) {
-  GHTTP_Authority a;
-  return ghttp_authority_parse(text, len, &a) == GHTTP_OK;
-}
-
 // The codec's fields as the engine reports them, with room for one more.
 // Non-zero unless memory ran out.
 static int take_fields(H2 * h, const GHTTP_Headers * list, size_t * out_n) {
@@ -1119,8 +1114,8 @@ static int take_fields(H2 * h, const GHTTP_Headers * list, size_t * out_n) {
 }
 
 // The `content-length` of a head, 0 when it has none. The codec has refused
-// one that is not a length, or two that differ; zero for one too large to
-// read.
+// one that is not a length, and a list or a second one is refused before this;
+// zero for one too large to read.
 static int declared_length(
     const GHSRV_RequestHead * head, uint64_t * out_length) {
   *out_length = 0;
@@ -1133,7 +1128,7 @@ static int declared_length(
     for (size_t j = 0; j < f->value_len; j++) {
       unsigned d = (unsigned char)f->value[j] - (unsigned)'0';
       if (d > 9) {
-        break; // A list of the same length again, which the codec allows.
+        break;
       }
       if (v > (UINT64_MAX - d) / 10) {
         return 0;
@@ -1184,8 +1179,12 @@ static void on_request(
     head->authority = host->value;
     head->authority_len = host->value_len;
   }
-  if (hosts > 1 || head->authority == NULL ||
-      !authority_parses(head->authority, head->authority_len)) {
+  // Every request here is for an "http" or "https" target, whose host is not
+  // empty (RFC 9110 section 4.2.1); a CONNECT names a port too.
+  if (hosts > 1 || head->authority == NULL || head->authority_len == 0 ||
+      !ghsrv_policy_authority(
+          head->authority, head->authority_len, connect) ||
+      !ghsrv_policy_one_length(head->fields, head->field_count)) {
     refuse(h, id, GHSRV_REFUSE_MALFORMED, ended, h->e->secure);
     return;
   }
