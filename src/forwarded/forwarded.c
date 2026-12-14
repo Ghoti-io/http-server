@@ -66,19 +66,6 @@ static int is(Slice s, const char * lit) {
   return 1;
 }
 
-static int same_name(Slice a, Slice b) {
-  if (a.n != b.n) {
-    return 0;
-  }
-  for (size_t i = 0; i < a.n; i++) {
-    if (lower_ascii((unsigned char)a.p[i]) !=
-        lower_ascii((unsigned char)b.p[i])) {
-      return 0;
-    }
-  }
-  return 1;
-}
-
 static int is_ows(char c) {
   return c == ' ' || c == '\t';
 }
@@ -118,6 +105,7 @@ void ghsrv_forwarded_scratch_free(
   }
   gcu_allocator_free(allocator, scratch->text);
   gcu_allocator_free(allocator, scratch->spans);
+  gcu_allocator_free(allocator, scratch->names);
   memset(scratch, 0, sizeof *scratch);
 }
 
@@ -289,20 +277,68 @@ typedef struct Element {
   int has_host;
 } Element;
 
+// Adds @p name to the tree of @p *used nodes, whose node 0 is its root; 0
+// when it is there already. Siblings differ in one token character, so a
+// name costs time in its length, however many the element gives: a client
+// chooses both.
+static int add_name(GHSRV_ForwardedName * names, size_t * used, Slice name) {
+  size_t at = 0;
+  for (size_t i = 0; i < name.n; i++) {
+    const char c = (char)lower_ascii((unsigned char)name.p[i]);
+    size_t next = names[at].child;
+    while (next != 0 && names[next].c != c) {
+      next = names[next].sibling;
+    }
+    if (next == 0) {
+      next = (*used)++;
+      memset(&names[next], 0, sizeof names[next]);
+      names[next].c = c;
+      names[next].sibling = names[at].child;
+      names[at].child = next;
+    }
+    at = next;
+  }
+  if (names[at].ends) {
+    return 0;
+  }
+  names[at].ends = 1;
+  return 1;
+}
+
+// Room for the tree of an element of @p n bytes: its names are no longer.
+static int names_reserve(
+    const GHSRV_Allocator * a, GHSRV_ForwardedScratch * s, size_t n) {
+  if (n < s->names_cap) {
+    return 1;
+  }
+  if (n >= SIZE_MAX / sizeof *s->names) {
+    return 0;
+  }
+  GHSRV_ForwardedName * p =
+      gcu_allocator_realloc(a, s->names, (n + 1) * sizeof *p);
+  if (p == NULL) {
+    return 0;
+  }
+  s->names = p;
+  s->names_cap = n + 1;
+  return 1;
+}
+
 // Reads an element split_line() found. A parameter given twice makes it
 // malformed, whatever the parameter (RFC 7239 section 4).
-static int read_element(const char * s, size_t n, Element * e) {
+static GHSRV_Result read_element(const GHSRV_Allocator * a,
+    GHSRV_ForwardedScratch * scratch, const char * s, size_t n, Element * e) {
   memset(e, 0, sizeof *e);
+  if (!names_reserve(a, scratch, n)) {
+    return GHSRV_ERR_OOM;
+  }
+  memset(scratch->names, 0, sizeof *scratch->names);
+  size_t used = 1;
   size_t i = 0;
   Pair p;
   while (next_pair(s, n, &i, &p) == 1) {
-    size_t j = 0;
-    Pair q;
-    // The pairs before this one, up to where its name begins.
-    while (next_pair(s, n, &j, &q) == 1 && q.name.p != p.name.p) {
-      if (same_name(q.name, p.name)) {
-        return 0;
-      }
+    if (!add_name(scratch->names, &used, p.name)) {
+      return GHSRV_ERR_INVALID;
     }
     if (is(p.name, "for")) {
       e->for_ = p;
@@ -315,7 +351,7 @@ static int read_element(const char * s, size_t n, Element * e) {
       e->has_host = 1;
     }
   }
-  return 1;
+  return GHSRV_OK;
 }
 
 // The value with its quoted-pairs undone, written at *at.
@@ -564,8 +600,9 @@ static GHSRV_Result walk_forwarded(const GHSRV_ProxyTrust * trust,
     for (size_t k = count; k > 0 && going; k--) {
       size_t start = scratch->spans[2 * (k - 1)];
       size_t stop = scratch->spans[2 * (k - 1) + 1];
-      if (!read_element(f->value + start, stop - start, &end)) {
-        return GHSRV_ERR_INVALID;
+      r = read_element(a, scratch, f->value + start, stop - start, &end);
+      if (r != GHSRV_OK) {
+        return r;
       }
       out->source = GHSRV_CLIENT_FORWARDED;
       if (!end.has_for) {
@@ -616,16 +653,21 @@ static int previous_member(const char * value, size_t * end, Slice * out) {
   return 0;
 }
 
-// The last member of the last line of @p name that has one.
+// The last member of the last line of @p name: 1 when there is one, 0 when
+// no line has the name, -1 when the last is present and ends in nothing. An
+// earlier member is never taken in its place: the client may have written it,
+// and the proxy that added the last would then be believed about it.
 static int last_value(const GHSRV_Field * fields, size_t field_count,
     const char * name, Slice * out) {
   for (size_t line = field_count; line > 0; line--) {
     const GHSRV_Field * f = &fields[line - 1];
     if (field_is(f, name)) {
-      size_t end = f->value_len;
-      if (previous_member(f->value, &end, out)) {
-        return 1;
+      size_t start = f->value_len;
+      while (start > 0 && f->value[start - 1] != ',') {
+        start--;
       }
+      *out = trim(f->value + start, f->value_len - start);
+      return out->n > 0 ? 1 : -1;
     }
   }
   return 0;
@@ -658,13 +700,22 @@ static GHSRV_Result walk_x(const GHSRV_ProxyTrust * trust,
   }
   char * text_at = scratch->text + scratch->text_cap / 2;
   Slice value;
-  if ((trust->x_fields & GHSRV_X_FORWARDED_PROTO) &&
-      last_value(fields, field_count, "x-forwarded-proto", &value) &&
-      !parse_scheme(value, out)) {
-    return GHSRV_ERR_INVALID;
+  if (trust->x_fields & GHSRV_X_FORWARDED_PROTO) {
+    const int found =
+        last_value(fields, field_count, "x-forwarded-proto", &value);
+    if (found < 0 || (found > 0 && !parse_scheme(value, out))) {
+      return GHSRV_ERR_INVALID;
+    }
   }
-  if ((trust->x_fields & GHSRV_X_FORWARDED_HOST) &&
-      last_value(fields, field_count, "x-forwarded-host", &value)) {
+  if (trust->x_fields & GHSRV_X_FORWARDED_HOST) {
+    const int found =
+        last_value(fields, field_count, "x-forwarded-host", &value);
+    if (found == 0) {
+      return GHSRV_OK;
+    }
+    if (found < 0) {
+      return GHSRV_ERR_INVALID;
+    }
     memcpy(text_at, value.p, value.n);
     Slice copy = {text_at, value.n};
     if (!parse_host(copy, out)) {

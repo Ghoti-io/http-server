@@ -68,6 +68,15 @@ typedef struct GHSRV_Forwarded {
   size_t host_len;
 } GHSRV_Forwarded;
 
+/** @brief One character of a parameter name already seen in an element: a
+ *         node of the tree that finds a name given twice. */
+typedef struct GHSRV_ForwardedName {
+  size_t child;   ///< The first node one character longer; 0 for none.
+  size_t sibling; ///< The next with the same prefix; 0 for none.
+  char c;         ///< Lower case.
+  char ends;      ///< A name ends here.
+} GHSRV_ForwardedName;
+
 /**
  * @brief Memory the walk writes into and points @p out at, kept by the caller
  *        and reused from one request to the next. Zeroed to begin with;
@@ -78,6 +87,8 @@ typedef struct GHSRV_ForwardedScratch {
   size_t text_cap;
   size_t * spans;           ///< Where each element of one line starts and ends.
   size_t spans_cap;
+  GHSRV_ForwardedName * names; ///< The names of one element.
+  size_t names_cap;
 } GHSRV_ForwardedScratch;
 
 /**

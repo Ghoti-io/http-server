@@ -1189,7 +1189,11 @@ reaches that is malformed is 400.
   what the outermost listed proxy received.
 - `X-Forwarded-For` is walked the same way; `X-Forwarded-Proto` and
   `X-Forwarded-Host`, which carry no chain that can be matched to it, give their
-  last value, the one the nearest proxy wrote.
+  last value, the one the nearest proxy wrote. A last field line that ends in
+  no value (empty, or ending in a comma) is 400: taking an earlier one instead
+  would believe the proxy about something the client may have written.
+- A request from a listed proxy with none of the fields named is reported as
+  the proxy's own, with its address: a proxy's own requests carry none.
 
 A forwarded host replaces `Host`'s value as the request's authority, never an
 absolute-form target's; a forwarded scheme replaces the transport's. The result

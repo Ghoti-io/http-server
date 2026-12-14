@@ -1952,25 +1952,22 @@ plant both-syntaxes-read src/forwarded/forwarded.c testProxy \
 # The first value of a list taken, which the client can write.
 plant xproto-first-value src/forwarded/forwarded.c testForwarded \
   'Forwarded.XForwardedProtoAndHostTakeTheLastValue @ x-last-value' \
-  '      size_t end = f->value_len;
-      if (previous_member(f->value, &end, out)) {
-        return 1;
-      }' \
-  '      size_t end = f->value_len;
-      int found = 0;
-      while (previous_member(f->value, &end, out)) {
-        found = 1;
+  '      size_t start = f->value_len;
+      while (start > 0 && f->value[start - 1] != '"'"','"'"') {
+        start--;
       }
-      if (found) {
-        return 1;
-      }'
+      *out = trim(f->value + start, f->value_len - start);' \
+  '      size_t stop = 0;
+      while (stop < f->value_len && f->value[stop] != '"'"','"'"') {
+        stop++;
+      }
+      *out = trim(f->value, stop);'
 
 # An undeclared field read.
 plant undeclared-field-read src/forwarded/forwarded.c testForwarded \
   'Forwarded.OnlyWhatIsDeclaredIsRead @ undeclared-not-read' \
-  '  if ((trust->x_fields & GHSRV_X_FORWARDED_HOST) &&
-      last_value' \
-  '  if (last_value'
+  '  if (trust->x_fields & GHSRV_X_FORWARDED_HOST) {' \
+  '  if (1) {'
 
 # The record points into the connection's memory.
 plant record-aliases-connection src/driver/tls_info.c testTls \
@@ -2054,6 +2051,31 @@ plant closed-tls-kept src/server/server.c testTls \
   'TlsDestroy.AClosedListenersTlsIsReleased @ closed-tls-released' \
   '  release_closed(server);' \
   '  (void)release_closed;'
+
+# An empty last line passed over for an earlier one the client wrote.
+plant xfield-empty-last-skipped src/forwarded/forwarded.c testForwarded \
+  'Forwarded.AnEmptyLastXForwardedValueIsMalformed @ x-empty-last' \
+  '      return out->n > 0 ? 1 : -1;' \
+  '      if (out->n > 0) {
+        return 1;
+      }'
+
+# A parameter given twice compared against every one before it.
+plant forwarded-quadratic src/forwarded/forwarded.c testForwarded \
+  'Forwarded.ManyParametersAreCheckedInLinearTime @ parameters-linear' \
+  '    if (!add_name(scratch->names, &used, p.name)) {
+      return GHSRV_ERR_INVALID;
+    }' \
+  '    size_t j = 0;
+    Pair q;
+    while (next_pair(s, n, &j, &q) == 1 && q.name.p != p.name.p) {
+      if (q.name.n == p.name.n && memcmp(q.name.p, p.name.p, p.name.n) == 0) {
+        return GHSRV_ERR_INVALID;
+      }
+    }
+    if (!add_name(scratch->names, &used, p.name)) {
+      return GHSRV_ERR_INVALID;
+    }'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

@@ -14,6 +14,7 @@
 
 #include "../../src/forwarded/forwarded_internal.h"
 
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -207,6 +208,40 @@ TEST(Forwarded, XForwardedProtoAndHostTakeTheLastValue) {
       << "[check: x-last-value]";
   EXPECT_EQ(w.Read({{"X-Forwarded-Proto", "ftp"}}), "invalid");
   EXPECT_EQ(w.Read({{"X-Forwarded-Host", "a b"}}), "invalid");
+}
+
+// A last line that ends in nothing is malformed. An earlier line is never
+// taken instead: the client may have written it.
+TEST(Forwarded, AnEmptyLastXForwardedValueIsMalformed) {
+  Walk w(GHSRV_FORWARDED_X_FORWARDED,
+      GHSRV_X_FORWARDED_PROTO | GHSRV_X_FORWARDED_HOST);
+  for (const char * name : {"X-Forwarded-Proto", "X-Forwarded-Host"}) {
+    const std::string claim =
+        std::string(name) == "X-Forwarded-Proto" ? "https" : "evil";
+    for (const char * last : {"", "  ", "https,", " , "}) {
+      EXPECT_EQ(w.Read({{name, claim}, {name, last}}), "invalid")
+          << "[check: x-empty-last] " << name << " '" << last << "'";
+    }
+  }
+}
+
+// A parameter given twice is found however many the element has, in time
+// that grows with its length.
+TEST(Forwarded, ManyParametersAreCheckedInLinearTime) {
+  Walk w(GHSRV_FORWARDED_FORWARDED);
+  // Names that begin alike are different names.
+  EXPECT_EQ(w.One("fo=1;for=192.0.2.9;forx=2;f=3"),
+      "forwarded|192.0.2.9|192.0.2.9:0|-|-");
+  EXPECT_EQ(w.One("aa=1;ab=2;b=3;AB=4"), "invalid");
+  std::string element = "for=192.0.2.9";
+  for (int i = 0; i < 100000; i++) {
+    element += ";p" + std::to_string(i) + "=1";
+  }
+  const auto before = std::chrono::steady_clock::now();
+  EXPECT_EQ(w.One(element), "forwarded|192.0.2.9|192.0.2.9:0|-|-");
+  EXPECT_EQ(w.One(element + ";P0=2"), "invalid");
+  EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::seconds(5))
+      << "[check: parameters-linear]";
 }
 
 // A field its proxy does not write is the client's to choose: it is not
