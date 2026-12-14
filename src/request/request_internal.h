@@ -184,7 +184,16 @@ struct GHSRV_Request {
   GHSRV_Call * read;         ///< The read waiting for content.
   GHSRV_Call * writes;       ///< Content and the finish waiting to be sent.
   GHSRV_Call ** writes_tail;
-  GHSRV_Request * next_live; ///< The connection's list of held requests.
+  /** Its place among those with content to hand to a waiting read. */
+  GHSRV_Request * deliver_prev;
+  GHSRV_Request * deliver_next;
+  int deliver_queued;
+  /**
+   * Counts releases the connection was not told of, their post having failed,
+   * so that it looks for them; set with the session, NULL for none. Raised
+   * under `lock`, and only while attached.
+   */
+  GCU_Atomic_Size * unseen;
 };
 
 /**

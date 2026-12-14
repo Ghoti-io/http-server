@@ -143,6 +143,14 @@ typedef struct GHSRV_EngineOps {
   /** The connection layer could not carry the exchange for want of memory. */
   GHSRV_Result (*out_of_memory)(
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+  // Whose turn it is to send where exchanges share a connection; both NULL
+  // where one is served at a time.
+  /** The exchange with content waiting that was served longest ago, of those
+   *  that can send some now; 0 when none can. */
+  int (*next_writer)(const GHSRV_Engine * engine, uint64_t * out_exchange);
+  /** Content of @p left bytes waits for the exchange, none of it offered to
+   *  ghsrv_engine_send_body() yet. */
+  void (*want_write)(GHSRV_Engine * engine, uint64_t exchange, size_t left);
 } GHSRV_EngineOps;
 
 /** @brief An engine: what every protocol shares, then the protocol's own. */

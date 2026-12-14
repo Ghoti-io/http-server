@@ -2197,4 +2197,6 @@ const GHSRV_EngineOps ghsrv_h1_server_ops = {
     h1_unread_bound,
     ghsrv_h1_over_budget,
     ghsrv_h1_out_of_memory,
+    NULL,
+    NULL,
 };

@@ -80,6 +80,8 @@ enum {
   H2_BY_CREDIT,    ///< Those with connection credit held back.
   H2_BY_SHUT,      ///< Those whose own window holds content back.
   H2_BY_NEED,      ///< Those waiting to write, the most window needed first.
+  H2_BY_TURN,      ///< Those that can write, the one served longest ago first.
+  H2_BY_LEAST,     ///< Those that can write, the least window needed first.
   H2_ORDERS
 };
 
@@ -92,6 +94,8 @@ typedef struct H2Stream {
   uint64_t key[H2_ORDERS]; ///< What it is ordered by.
   unsigned counted_live : 1;    ///< In H2::live.
   unsigned counted_writing : 1; ///< In H2::writing.
+  uint64_t served;     ///< When content was last offered for it; 0 for never.
+  size_t waits_on_head; ///< Content offered while its head was held.
   unsigned cancelled : 1;
   unsigned end_pending : 1;    ///< An END event waits to be reported.
   unsigned cancel_pending : 1; ///< A CANCELLED event waits.
@@ -167,6 +171,7 @@ typedef struct H2 {
   H2Order order[H2_ORDERS];
   size_t live;    ///< Exchanges not canceled.
   size_t writing; ///< Of them, with content waiting to be written.
+  uint64_t turns; ///< Offers of content, to say which is the oldest.
   int recv_shut;  ///< The connection's window for the client was shut.
   uint64_t visits; ///< Times an exchange was looked at again, for the tests.
   /** Request content reported and not yet taken, over every stream. */
@@ -826,8 +831,14 @@ static void restate(H2 * h, H2Stream * s) {
   const uint64_t now = h->e->now_ms;
   const int open = h->e->close_state == GHSRV_ENGINE_OPEN;
   const int live = !s->cancelled;
-  const int writing = live && s->write_pending;
   h->visits++;
+  // Content that waited for its head is the stream's to send once that is.
+  if (live && s->waits_on_head > 0 && s->held_final == NULL) {
+    s->write_pending = 1;
+    s->write_left = s->waits_on_head;
+    s->waits_on_head = 0;
+  }
+  const int writing = live && s->write_pending;
   h->live += (size_t)live - s->counted_live;
   s->counted_live = live != 0;
   h->writing += (size_t)writing - s->counted_writing;
@@ -874,6 +885,10 @@ static void restate(H2 * h, H2Stream * s) {
   order_set(h, H2_BY_SHUT, s, blocked, s->id);
   order_set(h, H2_BY_NEED, s, writing && !blocked,
       writing ? UINT64_MAX - least_worth(h, s->write_left) : 0);
+  const int turn = writing && !blocked && s->held_final == NULL;
+  order_set(h, H2_BY_TURN, s, turn, s->served);
+  order_set(h, H2_BY_LEAST, s, turn,
+      turn ? least_worth(h, s->write_left) : 0);
 
   order_set(h, H2_BY_EVENT, s, s->end_pending || s->cancel_pending, s->id);
   order_set(h, H2_BY_HELD, s, holds(s), s->held_seq);
@@ -2151,6 +2166,8 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
   *out_accepted = taken;
   roll_write(h, s, e->now_ms);
   if (taken > 0) {
+    // Its turn is had: the others that wait come first.
+    s->served = ++h->turns;
     h->data_end = h->out_total + output_waiting(h);
     s->sent_end = h->data_end;
     s->write_bytes += taken;
@@ -2398,6 +2415,10 @@ size_t ghsrv_h2_test_disagreements(const GHSRV_Engine * engine) {
     const int needs = alive && s->write_pending && !blocked;
     wrong += !order_holds(h, s, H2_BY_NEED, needs,
         needs ? UINT64_MAX - least_worth(h, s->write_left) : 0);
+    const int turn = needs && s->held_final == NULL;
+    wrong += !order_holds(h, s, H2_BY_TURN, turn, s->served);
+    wrong += !order_holds(h, s, H2_BY_LEAST, turn,
+        turn ? least_worth(h, s->write_left) : 0);
   }
   wrong += live != h->live;
   wrong += writing != h->writing;
@@ -2480,6 +2501,46 @@ static void h2_stop(GHSRV_Engine * e) {
   e->state = NULL;
 }
 
+// The exchange served longest ago that can send now. The connection's window
+// holds back those that need more of it than is left, and it is short of what
+// the oldest needs only when little is left: the one needing least goes then,
+// if any can.
+static int h2_next_writer(const GHSRV_Engine * e, uint64_t * out_exchange) {
+  const H2 * h = state_of(e);
+  if (e->close_state != GHSRV_ENGINE_OPEN || !output_has_room(h)) {
+    return 0;
+  }
+  const H2Stream * s = first(h, H2_BY_TURN);
+  if (s == NULL) {
+    return 0;
+  }
+  const int64_t window = ghttp_h2_conn_connection_send_window(h->codec);
+  if (window < (int64_t)least_worth(h, s->write_left)) {
+    s = first(h, H2_BY_LEAST);
+    if (window < (int64_t)least_worth(h, s->write_left)) {
+      return 0;
+    }
+  }
+  *out_exchange = s->id;
+  return 1;
+}
+
+static void h2_want_write(GHSRV_Engine * e, uint64_t exchange, size_t left) {
+  H2 * h = state_of(e);
+  H2Stream * s = stream_find(h, exchange);
+  if (s == NULL || s->cancelled || left == 0) {
+    return;
+  }
+  if (s->held_final != NULL) {
+    s->waits_on_head = left;
+    return;
+  }
+  s->write_pending = 1;
+  s->write_left = left;
+  restate(h, s);
+  retime_sending(h);
+}
+
 static unsigned h2_request_minor(const GHSRV_Engine * e) {
   (void)e;
   return 0;
@@ -2513,4 +2574,6 @@ const GHSRV_EngineOps ghsrv_h2_server_ops = {
     .unread_bound = h2_unread_bound,
     .over_budget = ghsrv_h2_over_budget,
     .out_of_memory = ghsrv_h2_out_of_memory,
+    .next_writer = h2_next_writer,
+    .want_write = h2_want_write,
 };

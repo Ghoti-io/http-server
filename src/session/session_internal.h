@@ -135,7 +135,13 @@ struct GHSRV_Session {
   uint8_t * in;            ///< Peer bytes the engine has not taken.
   size_t in_len;
   size_t in_cap;
-  GHSRV_Request * live;    ///< Requests the library holds.
+  /** Requests the library holds, in the order of their exchanges. */
+  GHSRV_Request ** live;
+  size_t live_count;
+  size_t live_cap;
+  /** Those with content or an end that a waiting read has not been given. */
+  GHSRV_Request * deliver_first;
+  GCU_Atomic_Size unseen;  ///< Releases no notice of which arrived.
   int closed;              ///< The engine reported the connection over.
   int input_ended;         ///< The peer's stream ended.
   int finished;            ///< The engine was told so.

@@ -840,7 +840,7 @@ plant no-content-hundred src/message/message.c testSession \
 # The 100 waits for a read the handler may never make.
 plant hundred-only-at-read src/session/session.c testSession \
   'Session.AHandlerThatReturnsSendsHundred' \
-    '  if (r != NULL && !r->head_sent && !r->content_wanted) {' \
+    '  if (r != NULL && !r->cancelled && !r->head_sent && !r->content_wanted) {' \
     '  if (r != NULL && 0) {'
 
 # ---- Review follow-ups: errors, memory, framing, targets -------------------
@@ -1069,6 +1069,29 @@ plant h2-session-pressed src/session/session.c testSession \
         GHSRV_OK) {' \
     '    if (ghsrv_h1_over_budget(s->engine, now(s), ev->exchange) !=
         GHSRV_OK) {'
+
+# Turns at a shared connection given by stream, so the first response holds
+# back the rest; content behind a held head forgotten; a write that would fit
+# what is left of the connection's window left waiting; and a canceled
+# exchange's place never given back.
+plant h2-session-starved src/engine/h2.c testSession \
+  'H2Session.ResponsesTakeTurns @ h2-session-starved' \
+    '  order_set(h, H2_BY_TURN, s, turn, s->served);' \
+    '  order_set(h, H2_BY_TURN, s, turn, s->id);'
+plant h2-session-behind-head src/engine/h2.c testSession \
+  'H2Session.ContentBehindAHeldHeadIsSent @ h2-session-behind-head' \
+    '    s->waits_on_head = left;
+    return;' \
+    '    return;'
+plant h2-session-least src/engine/h2.c testSession \
+  'H2Session.ASmallWriteFitsWhatIsLeftOfTheConnectionsWindow @ h2-session-least' \
+    '    s = first(h, H2_BY_LEAST);' \
+    '    return 0;'
+plant h2-session-place-lost src/session/session.c testSession \
+  'H2Session.ACanceledRequestKeepsItsPlaceUntilReleased @ h2-session-place-lost' \
+    '    (void)ghsrv_engine_abort(s->engine, now(s), r->exchange);
+  } else if' \
+    '  } else if'
 
 # The bytes kept to recognize the HTTP/2 preface taken from the first feed
 # of a head only, so a preface cut in two is refused with 505 instead of

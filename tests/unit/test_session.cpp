@@ -1242,6 +1242,10 @@ using h2rig::Fields;
 using h2rig::Get;
 using h2rig::Headers;
 using h2rig::Post;
+using h2rig::Preface;
+using h2rig::Rst;
+using h2rig::SettingsAck;
+using h2rig::WindowUpdate;
 
 // The same connection layer over an HTTP/2 engine, and the client's view of
 // what it writes.
@@ -1364,4 +1368,203 @@ TEST(H2Session, APressedServerRefusesTheStreamAlone) {
   srv.Send(Headers(3, Get()));
   ASSERT_EQ(srv.got.size(), 1u);
   EXPECT_EQ(ghsrv_session_close_state(srv.s), GHSRV_ENGINE_OPEN);
+}
+
+namespace {
+
+// A client whose windows do not stand in the way, and a server whose output
+// holds about a frame, so that the responses take turns at it.
+struct Turns : H2Server {
+  // Copied by the session as it is made.
+  static GHSRV_Limits * Narrow() {
+    static GHSRV_Limits limits;
+    ghsrv_limits_default(&limits);
+    limits.output_max_bytes = 16384;
+    return &limits;
+  }
+
+  Turns() : H2Server(Narrow()) {}
+
+  void Request(uint32_t stream) {
+    const size_t had = got.size();
+    Send(Headers(stream, Get()));
+    ASSERT_EQ(got.size(), had + 1);
+    const GHSRV_ResponseHead head = Head(200);
+    ASSERT_EQ(ghsrv_request_respond(got[had], &head, 0, nullptr), GHSRV_OK);
+    Take();
+  }
+
+  void TakeAll() {
+    for (int i = 0; i < 1000; i++) {
+      size_t n = 0;
+      (void)ghsrv_session_output(s, &n);
+      if (n == 0) {
+        return;
+      }
+      Take();
+    }
+  }
+
+  std::vector<uint32_t> DataOrder() const {
+    std::vector<uint32_t> out;
+    for (const h2rig::Frame & f : wire.Of(GHTTP_H2_DATA)) {
+      if (!f.payload.empty()) {
+        out.push_back(f.stream);
+      }
+    }
+    return out;
+  }
+};
+
+}  // namespace
+
+// Two responses written whole share the connection a frame at a time: neither
+// waits for the other to end.
+TEST(H2Session, ResponsesTakeTurns) {
+  Turns srv;
+  srv.Take();
+  srv.Send(Preface({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}}) +
+      SettingsAck() + WindowUpdate(0, 1 << 24));
+  srv.Request(1);
+  srv.Request(3);
+  const std::string a(100000, 'a');
+  const std::string b(100000, 'b');
+  Outcome first;
+  Outcome second;
+  const GHSRV_Completion fc = Report(&first);
+  const GHSRV_Completion sc = Report(&second);
+  ASSERT_EQ(ghsrv_request_write(srv.got[0], a.data(), a.size(), 1, &fc),
+      GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(srv.got[1], b.data(), b.size(), 1, &sc),
+      GHSRV_OK);
+  srv.TakeAll();
+  srv.Spin();
+  EXPECT_EQ(srv.Content(1), a);
+  EXPECT_EQ(srv.Content(3), b);
+  EXPECT_EQ(first.calls, 1);
+  EXPECT_EQ(second.calls, 1);
+  const std::vector<uint32_t> order = srv.DataOrder();
+  ASSERT_GE(order.size(), 12u);
+  for (size_t i = 2; i < 10; i++) {
+    EXPECT_NE(order[i], order[i - 1]) << i << " [check: h2-session-starved]";
+  }
+}
+
+// Content queued behind content, and the trailer section behind that, go in
+// the order written, each response in its turn.
+TEST(H2Session, WhatIsQueuedGoesInOrder) {
+  Turns srv;
+  srv.Take();
+  srv.Send(Preface({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}}) +
+      SettingsAck() + WindowUpdate(0, 1 << 24));
+  srv.Request(1);
+  srv.Request(3);
+  const std::string a(50000, 'a');
+  const std::string b(50000, 'b');
+  const GHSRV_Field sum = {"x-sum", 5, "1", 1};
+  for (GHSRV_Request * r : srv.got) {
+    ASSERT_EQ(ghsrv_request_write(r, a.data(), a.size(), 0, nullptr), GHSRV_OK);
+    ASSERT_EQ(ghsrv_request_write(r, b.data(), b.size(), 0, nullptr), GHSRV_OK);
+    ASSERT_EQ(ghsrv_request_finish(r, &sum, 1, nullptr), GHSRV_OK);
+  }
+  srv.TakeAll();
+  for (uint32_t stream : {1u, 3u}) {
+    EXPECT_EQ(srv.Content(stream), a + b) << stream;
+    const std::vector<Fields> sections = srv.wire.Sections(stream);
+    ASSERT_EQ(sections.size(), 2u) << stream;
+    EXPECT_EQ(sections[1], (Fields{{"x-sum", "1"}})) << stream;
+  }
+}
+
+// Content written while the response's head waits for room goes out after it.
+TEST(H2Session, ContentBehindAHeldHeadIsSent) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.output_max_bytes = 1;
+  H2Server small(&limits);
+  small.Open();
+  small.Send(Headers(1, Get()) + Headers(3, Get()));
+  ASSERT_EQ(small.got.size(), 2u);
+  const GHSRV_ResponseHead head = Head(200);
+  ASSERT_EQ(ghsrv_request_respond(small.got[0], &head, 0, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_respond(small.got[1], &head, 0, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(small.got[1], "late", 4, 1, nullptr), GHSRV_OK);
+  for (int i = 0; i < 20; i++) {
+    small.Take();
+  }
+  EXPECT_EQ(small.Content(3), "late") << "[check: h2-session-behind-head]";
+}
+
+// With little left of the connection's window, what needs no more than that
+// goes, whatever has waited longer.
+TEST(H2Session, ASmallWriteFitsWhatIsLeftOfTheConnectionsWindow) {
+  H2Server srv;
+  srv.Take();
+  srv.Send(Preface({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}}) +
+      SettingsAck());
+  srv.Send(Headers(1, Get()) + Headers(3, Get()) + Headers(5, Get()));
+  ASSERT_EQ(srv.got.size(), 3u);
+  const GHSRV_ResponseHead head = Head(200);
+  for (GHSRV_Request * r : srv.got) {
+    ASSERT_EQ(ghsrv_request_respond(r, &head, 0, nullptr), GHSRV_OK);
+  }
+  // The connection's whole window, so that nothing is left of it for the
+  // two that follow.
+  const std::string all(65535, 'a');
+  const std::string more(5000, 'b');
+  ASSERT_EQ(ghsrv_request_write(srv.got[0], all.data(), all.size(), 1,
+                nullptr),
+      GHSRV_OK);
+  for (int i = 0; i < 20; i++) {
+    srv.Take();
+  }
+  ASSERT_EQ(srv.Content(1).size(), 65535u);
+  ASSERT_EQ(ghsrv_request_write(srv.got[1], more.data(), more.size(), 1,
+                nullptr),
+      GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_write(srv.got[2], "tiny", 4, 1, nullptr), GHSRV_OK);
+  srv.Send(WindowUpdate(0, 500));
+  srv.Take();
+  EXPECT_EQ(srv.Content(5), "tiny") << "[check: h2-session-least]";
+  EXPECT_EQ(srv.Content(3), "");
+}
+
+// A client that resets its streams does not thereby have more handlers
+// running than the bound allows: each keeps its place until its request is
+// let go of (CVE-2023-44487). Every call on one reports it canceled, from
+// any thread.
+TEST(H2Session, ACanceledRequestKeepsItsPlaceUntilReleased) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.h2_max_dispatched_streams = 2;
+  H2Server srv(&limits);
+  srv.Open();
+  srv.Send(Headers(1, Post(), false) + Headers(3, Get()));
+  ASSERT_EQ(srv.got.size(), 2u);
+  Reads reads;
+  ASSERT_EQ(Read(srv.got[0], &reads), GHSRV_OK);
+  srv.Send(Rst(1, GHTTP_H2_CANCEL) + Rst(3, GHTTP_H2_CANCEL));
+  srv.Spin();
+  EXPECT_EQ(reads.last, GHSRV_ERR_CANCELLED);
+  const GHSRV_ResponseHead head = Head(200);
+  EXPECT_EQ(ghsrv_request_respond(srv.got[0], &head, 1, nullptr),
+      GHSRV_ERR_CANCELLED);
+  Outcome late;
+  const GHSRV_Completion c = Report(&late);
+  OffThread([&] {
+    EXPECT_EQ(
+        ghsrv_request_respond(srv.got[1], &head, 1, &c), GHSRV_OK);
+  });
+  srv.Spin();
+  EXPECT_EQ(late.calls, 1);
+  EXPECT_EQ(late.result, GHSRV_ERR_CANCELLED);
+
+  srv.Send(Headers(5, Get()));
+  EXPECT_EQ(srv.got.size(), 2u);
+  EXPECT_EQ(srv.wire.reset(5), GHTTP_H2_REFUSED_STREAM);
+  ghsrv_request_release(srv.got[0]);
+  srv.got[0] = nullptr;
+  srv.Spin();
+  srv.Send(Headers(7, Get()));
+  EXPECT_EQ(srv.got.size(), 3u) << "[check: h2-session-place-lost]";
 }

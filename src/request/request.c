@@ -167,11 +167,18 @@ void ghsrv_request_release(GHSRV_Request * request) {
     GCU_Loop_Result posted = request->attached
         ? post(request->loop, &request->released_op)
         : GCU_LOOP_ERR_INVALID;
-    (void)GCU_MUTEX_UNLOCK(request->lock);
-    if (posted != GCU_LOOP_OK) {
+    if (posted != GCU_LOOP_OK && request->attached) {
       // The connection finds it at its next activity instead: a request
       // only the library holds, its response not ended
-      // (ghsrv_request_released_unseen).
+      // (ghsrv_request_released_unseen). The library's bit keeps it here.
+      clear_bits(request, GHSRV_REF_PENDING);
+      if (request->unseen != NULL) {
+        (void)gcu_atomic_size_fetch_add(request->unseen, 1);
+      }
+      posted = GCU_LOOP_OK;
+    }
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+    if (posted != GCU_LOOP_OK) {
       clear_bits(request, GHSRV_REF_PENDING);
     }
   }
