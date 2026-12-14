@@ -57,6 +57,9 @@
  * | 18 | x, p | refuse as the server's owner would, or renegotiate |
  * | 19 | s | the client's trailers on a stream |
  *
+ * After an operation whose byte is 128 or over, the engine is asked for one
+ * event and no more, so that the application acts while others wait.
+ *
  * After every call into the engine, and every event it reports, these hold or
  * the harness prints `invariant: <what>` and aborts:
  *
@@ -74,6 +77,11 @@
  *   and those ids never rise;
  * - no DATA is written past the stream's flow-control window or the
  *   connection's, as the client's own bytes grant them (RFC 9113 section 5.2);
+ * - nothing that carries a message is written on a stream the engine has
+ *   ended or reset (RFC 9113 section 5.1);
+ * - at the end of the input, the client having closed, every exchange
+ *   reported has had its end or its cancel, unless the application ended it
+ *   itself, and the engine waits on nothing;
  * - once the engine is closing, its output never grows.
  *
  * `make fuzz-replay` feeds the committed corpus through this harness in the
@@ -216,6 +224,7 @@ struct Run {
   size_t wire = 0;     // Octets the client has read.
   size_t examined = 0; // Octets of output given to `written`.
   uint32_t goaway_id = 0x7fffffffu;
+  std::set<uint32_t> finished; // Streams written to their end, or reset.
   size_t closing_at = SIZE_MAX;
 
   // What the engine has reported.
@@ -259,6 +268,18 @@ struct Run {
 
   void Wrote(uint8_t type, uint8_t flags, uint32_t stream,
       const std::string & p) {
+    if (type == GHTTP_H2_DATA || type == GHTTP_H2_HEADERS) {
+      if (finished.count(stream) != 0) {
+        Broken("a message written on a stream already ended or reset");
+      }
+    }
+    if (type == GHTTP_H2_RST_STREAM ||
+        ((type == GHTTP_H2_DATA || type == GHTTP_H2_HEADERS) &&
+            (flags & GHTTP_H2_FLAG_END_STREAM) != 0)) {
+      // A reset may follow the end of a stream: the rest of a request is
+      // refused with it.
+      finished.insert(stream);
+    }
     if (type == GHTTP_H2_SETTINGS && (flags & GHTTP_H2_FLAG_ACK)) {
       if (!unacked_windows.empty()) {
         acked_window = unacked_windows.front();
@@ -393,23 +414,28 @@ struct Run {
     }
   }
 
+  // Asks for one event, offering the held bytes.
+  bool One() {
+    size_t used = 0;
+    GHSRV_EngineEvent ev{};
+    GHSRV_Result r = ghsrv_engine_feed(
+        e, now, pending.data(), pending.size(), &used, &ev);
+    Check(r);
+    if (r != GHSRV_OK) {
+      return false;
+    }
+    if (used > pending.size()) {
+      Broken("more bytes used than given");
+    }
+    Event(ev);
+    pending.erase(0, used);
+    return ev.type != GHSRV_ENGINE_EVENT_NONE;
+  }
+
   // Reports every event until there are none, offering the held bytes.
   void Pump() {
     for (int i = 0; i < 4096; i++) {
-      size_t used = 0;
-      GHSRV_EngineEvent ev{};
-      GHSRV_Result r = ghsrv_engine_feed(
-          e, now, pending.data(), pending.size(), &used, &ev);
-      Check(r);
-      if (r != GHSRV_OK) {
-        return;
-      }
-      if (used > pending.size()) {
-        Broken("more bytes used than given");
-      }
-      Event(ev);
-      pending.erase(0, used);
-      if (ev.type == GHSRV_ENGINE_EVENT_NONE) {
+      if (!One()) {
         return;
       }
     }
@@ -485,6 +511,53 @@ struct Run {
     if (r == GHSRV_OK || r == GHSRV_ERR_CANCELLED) {
       Release(x);
       let_go.insert(x);
+    }
+  }
+
+  // The client closes, and every event and timer is run out.
+  void Close() {
+    if (!eof) {
+      Pump();
+    }
+    eof = true;
+    pending.clear();
+    for (int i = 0; i < 4096; i++) {
+      GHSRV_EngineEvent ev{};
+      Check(ghsrv_engine_finish(e, now, &ev));
+      Event(ev);
+      if (ev.type == GHSRV_ENGINE_EVENT_NONE ||
+          ev.type == GHSRV_ENGINE_EVENT_CLOSE) {
+        break;
+      }
+    }
+  }
+
+  // What must hold of a connection that is over.
+  void Settled() {
+    Close();
+    for (int i = 0; i < 64; i++) {
+      size_t len = 0;
+      (void)ghsrv_engine_output(e, &len);
+      wire += len;
+      Check(ghsrv_engine_output_consume(e, now, len));
+      Tick();
+      const uint64_t deadline = ghsrv_engine_next_deadline(e);
+      if (deadline == GHSRV_DEADLINE_NONE) {
+        break;
+      }
+      now = std::max(now, deadline);
+      Tick();
+    }
+    const GHSRV_EngineCloseState state = ghsrv_engine_close_state(e);
+    if (state != GHSRV_ENGINE_CLOSED && state != GHSRV_ENGINE_ABORTED) {
+      // A response the application never gave keeps it open.
+      return;
+    }
+    for (uint64_t id : ids) {
+      if (ended.count(id) == 0 && cancelled.count(id) == 0 &&
+          released.count(id) == 0) {
+        Broken("an exchange with neither an end nor a cancel");
+      }
     }
   }
 
@@ -615,21 +688,9 @@ struct Run {
       Check(ghsrv_engine_output_consume(e, now, n));
       break;
     }
-    case 16: {
-      Pump();
-      eof = true;
-      pending.clear();
-      for (int i = 0; i < 4096; i++) {
-        GHSRV_EngineEvent ev{};
-        Check(ghsrv_engine_finish(e, now, &ev));
-        Event(ev);
-        if (ev.type == GHSRV_ENGINE_EVENT_NONE ||
-            ev.type == GHSRV_ENGINE_EVENT_CLOSE) {
-          break;
-        }
-      }
+    case 16:
+      Close();
       break;
-    }
     case 17:
       Check(ghsrv_engine_shutdown(e, now, now + kStep[next() % 8]));
       break;
@@ -654,6 +715,12 @@ struct Run {
     }
     default:
       break;
+    }
+    if (op >= 128) {
+      if (!eof) {
+        One();
+      }
+      return;
     }
     if (!eof) {
       Pump();
@@ -716,6 +783,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
         Broken("limit exceeded: memory past its bound");
       }
     }
+    run.Settled();
     ghsrv_engine_destroy(run.e);
   }
   if (memory.in_use != 0) {

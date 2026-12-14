@@ -2861,6 +2861,353 @@ plant h1-finish-swallowed src/engine/h1.c testH2_engine \
     '        e->close_state != GHSRV_ENGINE_ABORTED) {
 '
 
+plant h2-cancel-keeps-end src/engine/h2.c testH2_engine \
+  'H2Refusals.ACancelTakesTheWaitingEndWithIt @ h2-end-after-cancel' \
+  '  h->pending -= s->end_pending;
+  s->end_pending = 0;
+  s->cancel_pending = 1;' \
+  '  s->cancel_pending = 1;'
+
+plant h2-dropped-content-counted src/engine/h2.c testH2_engine \
+  'H2Content.AnUploadLeftUnreadReturnsTheRoomItHeld @ h2-dropped-content-still-counted' \
+  '  forget_content(h, s);
+  release_held(h, s);
+  h->pending -= (size_t)s->end_pending' \
+  '  release_held(h, s);
+  h->pending -= (size_t)s->end_pending'
+
+plant h2-part-ends-content src/engine/h2.c testH2_engine \
+  'H2Send.ContentTakenInPartIsNotEnded @ h2-part-ended' \
+  's->id, data, take, end && take == len, &taken);' \
+  's->id, data, take, end, &taken);'
+
+plant h2-part-ends-exchange src/engine/h2.c testH2_engine \
+  'H2Send.ContentTakenInPartIsNotEnded @ h2-part-done' \
+  '  if (end && taken == len) {
+    response_done(h, s);' \
+  '  if (end) {
+    response_done(h, s);'
+
+plant h2-write-bytes-kept src/engine/h2.c testH2_engine \
+  'H2Clocks.AFastFirstWindowDoesNotPayForATrickle @ h2-write-bytes-kept' \
+  '      s->write_grace = 0;
+      s->write_bytes = 0;' \
+  '      s->write_grace = 0;'
+
+plant h2-write-window-never-rolls src/engine/h2.c testH2_engine \
+  'H2Clocks.ADownloadThroughASmallWindowGoesOn @ h2-honest-download-reset' \
+  's->write_bytes * 1000u >= write_floor) {' \
+  's->write_bytes * 1000u >= write_floor && 0) {'
+
+plant h2-body-bytes-kept src/engine/h2.c testH2_engine \
+  'H2Clocks.AFastUploadThenATrickleIsReset @ h2-body-bytes-kept' \
+  '      s->body_win_start += t->body_rate_window_ms;
+      s->body_win_bytes = 0;' \
+  '      s->body_win_start += t->body_rate_window_ms;'
+
+plant h2-connection-bytes-kept src/engine/h2.c testH2_engine \
+  'H2Clocks.ATransportUnderTheFloorEndsTheConnection @ h2-connection-bytes-kept' \
+  '    h->send_window_start += t->write_rate_window_ms;
+    h->send_window_bytes = 0;' \
+  '    h->send_window_start += t->write_rate_window_ms;'
+
+plant h2-early-content-untimed src/engine/h2.c testH2_engine \
+  'H2Clocks.ContentSentBeforeThe100IsStillTimed @ h2-early-content-untimed' \
+  '!s->st.continue_sent && !s->st.content_received &&
+      !s->responded) {' \
+  '!s->st.continue_sent &&
+      !s->responded) {'
+
+plant h2-sliver-at-the-bound src/engine/h2.c testH2_engine \
+  'H2Send.NoSliverAtTheOutputBound @ h2-sliver' \
+  'return min_size(take, room > H2_MIN_DATA ? room : H2_MIN_DATA);' \
+  'return min_size(take, room);'
+
+plant h2-stream-error-ignored src/engine/h2.c testH2_engine \
+  'H2Content.AStreamErrorAfterDispatchCancelsTheExchange @ h2-stream-error-ignored' \
+  '  case GHTTP_H2_EVENT_STREAM_RESET:
+  case GHTTP_H2_EVENT_STREAM_ERROR:
+' \
+  '  case GHTTP_H2_EVENT_STREAM_RESET:
+'
+
+plant h2-unfinished-refusal-uncounted src/engine/h2.c testH2_engine \
+  'H2Abuse.RefusalsOfEveryShapeAreCounted_CVE_2025_8671 @ h2-unfinished-refusal-uncounted' \
+  '(void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_NO_ERROR);' \
+  '(void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_NO_ERROR);'
+
+plant h2-unsent-refusal-uncounted src/engine/h2.c testH2_engine \
+  'H2Abuse.RefusalsOfEveryShapeAreCounted_CVE_2025_8671 @ h2-unsent-refusal-uncounted' \
+  '    (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
+  } else if (!ended) {' \
+  '    (void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
+  } else if (!ended) {'
+
+plant h2-part-counted-twice src/engine/h2.c testH2_engine \
+  'H2Clocks.AFrameInPartsCountsItsContentOnce @ h2-part-counted-twice' \
+  'note_body(h, s, got - s->partial);' \
+  'note_body(h, s, got);'
+
+plant h2-whole-frame-counted-again src/engine/h2.c testH2_engine \
+  'H2Clocks.AFrameInPartsCountsItsContentOnce @ h2-part-counted-twice' \
+  'note_body(h, s, len > counted ? len - counted : 0);' \
+  'note_body(h, s, len + 0 * counted);'
+
+plant h2-empty-trailers-reported src/engine/h2.c testH2_engine \
+  'H2Content.AnEmptyTrailerSectionIsNotReported @ h2-empty-trailers-reported' \
+  '  if (n > 0) {
+    ev->type = GHSRV_ENGINE_EVENT_TRAILERS;' \
+  '  if (1) {
+    ev->type = GHSRV_ENGINE_EVENT_TRAILERS;'
+
+plant h2-cap-off-by-one src/engine/h2.c testH2_engine \
+  'H2Content.ContentAtTheDeclaredCapIsTaken @ h2-cap-off-by-one' \
+  'declared > h->e->limits.body_max_bytes)) {' \
+  'declared >= h->e->limits.body_max_bytes)) {'
+
+plant h2-hsts-on-421 src/engine/policy.c testH2_engine \
+  'H2Head.A421CarriesNoStrictTransportSecurity @ h2-hsts-on-421' \
+  'return status >= 200 && status != 421 && https;' \
+  'return status >= 200 && https;'
+
+plant h2-hsts-twice src/engine/policy.c testH2_engine \
+  'H2Response.TheApplicationsStrictTransportSecurityIsTheOnlyOne @ h2-hsts-twice' \
+  'if (!sts || sent) {' \
+  'if (!sts) {'
+
+plant h2-drain-only-while-open src/engine/h2.c testH2_engine \
+  'H2Drain.TheDeadlineBoundsTheStagedClose @ h2-drain-only-while-open' \
+  'if (h->draining && e->close_state != GHSRV_ENGINE_CLOSED) {' \
+  'if (h->draining && e->close_state == GHSRV_ENGINE_OPEN) {'
+
+plant h2-close-before-timers src/engine/h2.c testH2_engine \
+  'H2Clocks.ATimerThatHasPassedActsBeforeTheClose @ h2-late-close' \
+  '      (run_timers(h, now_ms) && pop_event(h, ev));
+  h->peer_eof = 1;' \
+  '      0;
+  h->peer_eof = 1;'
+
+plant h2-bytes-before-timers src/engine/h2.c testH2_engine \
+  'H2Clocks.ATimerThatHasPassedActsBeforeTheBytes @ h2-late-preface' \
+  '  // A timer that has passed acts before the bytes are read.
+  if (run_timers(h, now_ms) && pop_event(h, ev)) {
+    return GHSRV_OK;
+  }
+' \
+  ''
+
+plant h2-linger-kept-after-close src/engine/h2.c testH2_engine \
+  'H2End.AClientsCloseEndsTheLinger @ h2-linger-kept' \
+  '  } else if (e->close_state == GHSRV_ENGINE_WRITE_DONE) {
+    close_now(h, GHSRV_ENGINE_CLOSED);
+  }
+  retime_sending(h);
+  if (!reported) {' \
+  '  }
+  retime_sending(h);
+  if (!reported) {'
+
+plant h2-cut-output-kept src/engine/h2.c testH2_engine \
+  'H2End.ACutConnectionDropsItsOutput @ h2-cut-output-kept' \
+  '  if (how == GHSRV_ENGINE_ABORTED) {
+    ghttp_h2_conn_output_consume(h->codec, output_waiting(h));
+  }
+' \
+  ''
+
+plant h2-write-deadline-no-window src/engine/h2.c testH2_engine \
+  'H2Clocks.EachWriteClockIsAnnouncedAtItsOwnEnd @ h2-write-deadline' \
+  'min_u64(stall - s->write_stall, window - s->write_spent);' \
+  'stall - s->write_stall;'
+
+plant h2-write-deadline-no-stall src/engine/h2.c testH2_engine \
+  'H2Clocks.EachWriteClockIsAnnouncedAtItsOwnEnd @ h2-write-deadline' \
+  'min_u64(stall - s->write_stall, window - s->write_spent);' \
+  'window - s->write_spent;'
+
+plant h2-write-grace-every-window src/engine/h2.c testH2_engine \
+  'H2Clocks.TheWriteGraceIsGivenOnce @ h2-write-grace-renewed' \
+  '      s->write_grace = 0;
+      s->write_bytes = 0;' \
+  '      s->write_bytes = 0;'
+
+plant h2-write-grace-every-shut src/engine/h2.c testH2_engine \
+  'H2Clocks.TheWriteGraceIsGivenOnce @ h2-write-grace-on-reshut' \
+  '    if (shut && !s->write_begun) {' \
+  '    if (shut && !s->write_running) {'
+
+plant h2-open-window-timed src/engine/h2.c testH2_engine \
+  'H2Clocks.AWindowWithRoomForAFrameIsNotShut @ h2-open-window-timed' \
+  'send < (int64_t)least_worth(h, s->write_left);' \
+  'send <= (int64_t)least_worth(h, s->write_left);'
+
+plant h2-own-window-blamed src/engine/h2.c testH2_engine \
+  'H2Clocks.AStreamShutByItsOwnWindowDoesNotBlameTheConnection @ h2-own-window-blamed-on-connection' \
+  '!s->cancelled && s->write_pending && !stream_shut(h, s) &&' \
+  '!s->cancelled && s->write_pending &&'
+
+plant h2-idle-with-output src/engine/h2.c testH2_engine \
+  'H2Clocks.AConnectionWithOutputWaitingIsNotIdle @ h2-idle-with-output' \
+  'if (h->idle && output_waiting(h) == 0 && !h->announced && !h->final_sent) {' \
+  'if (h->idle && !h->announced && !h->final_sent) {'
+
+plant h2-third-goaway src/engine/h2.c testH2_engine \
+  'H2Drain.ADrainIsTwoGoawaysAndNoThird @ h2-third-goaway' \
+  '  if (h->final_sent) {
+    staged_close(h);' \
+  '  if (0) {
+    staged_close(h);'
+
+plant h2-closed-client-awaited src/engine/h2.c testH2_engine \
+  'H2End.AClosedClientsConnectionWindowIsNotWaitedFor @ h2-closed-client-awaited' \
+  '(stream_shut(h, s) || connection_shut(h, s))) {' \
+  'stream_shut(h, s)) {'
+
+plant h2-ack-awaited-after-close src/engine/h2.c testH2_engine \
+  'H2End.AClosedClientIsNotWaitedOnForItsAcknowledgement @ h2-ack-awaited-after-close' \
+  'if (!h->peer_eof && !h->settings_acked) {' \
+  'if (!h->settings_acked) {'
+
+plant h2-ping-past-the-deadline src/engine/h2.c testH2_engine \
+  'H2Drain.ASoonerDeadlineStopsTheWaitForThePing @ h2-ping-past-deadline' \
+  '  h->ping_deadline = min_u64(h->ping_deadline, h->drain_deadline);
+' \
+  ''
+
+plant h2-timeouts-uncounted src/engine/h2.c testH2_engine \
+  'H2Abuse.TimedOutStreamsAreCounted_CVE_2025_8671 @ h2-timeouts-uncounted' \
+  '(void)ghttp_h2_conn_refuse_stream(h->codec, s->id, o->code);' \
+  '(void)ghttp_h2_conn_reset_stream(h->codec, s->id, o->code);'
+
+plant h2-codec-stream-bound src/engine/h2.c testH2_engine \
+  'H2Refusals.MoreStreamsThanTheCodecsDefaultAreTaken @ h2-codec-stream-bound' \
+  '  cl->max_streams = (uint32_t)l->h2_max_dispatched_streams;
+' \
+  ''
+
+plant h2-codec-body-cap src/engine/h2.c testH2_engine \
+  'H2Content.ContentPastTheCodecsDefaultCapIsTaken @ h2-codec-body-cap' \
+  '  cl->max_body_bytes = UINT64_MAX;
+' \
+  ''
+
+plant h2-no-control-room src/engine/h2.c testH2_engine \
+  'H2Send.ControlFramesHaveRoomPastAWideOutputBound @ h2-no-slack' \
+  '      : output + H2_OUTPUT_SLACK;' \
+  '      : output;'
+
+plant h2-connect-scheme-checked src/engine/h2.c testH2_engine \
+  'H2Head.AConnectOverTlsIsDispatched @ h2-connect-scheme-checked' \
+  'if (cause == 0 && h->e->head_check == NULL && !connect &&' \
+  'if (cause == 0 && h->e->head_check == NULL &&'
+
+plant h2-held-past-the-bound src/engine/h2.c testH2_engine \
+  'H2Response.HeldHeadsGoOneAtATimeUnderTheBound @ h2-held-past-bound' \
+  'while (h->held > 0 && h->e->close_state == GHSRV_ENGINE_OPEN &&
+      output_has_room(h)) {' \
+  'while (h->held > 0 && h->e->close_state == GHSRV_ENGINE_OPEN) {'
+
+plant h2-interim-replaced src/engine/h2.c testH2_engine \
+  'H2Response.ALaterInterimDoesNotReplaceTheWaitingOne @ h2-interim-replaced' \
+  'if (s->held_interim != NULL && head->status != 100) {
+    return GHSRV_OK;
+  }
+' \
+  ''
+
+plant h2-interim-dated src/engine/h2.c testH2_engine \
+  'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-interim-date' \
+  'if (ok && status >= 200) {' \
+  'if (ok) {'
+
+plant h2-interim-declares-length src/engine/h2.c testH2_engine \
+  'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-interim-length' \
+  'if (status == 100 || head->declares_length) {' \
+  'if (status == 100) {'
+
+plant h2-205-length src/engine/h2.c testH2_engine \
+  'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-205-length' \
+  '(status == 204 || (status == 205 && head->content_length > 0))) {' \
+  '(status == 204)) {'
+
+plant h2-205-content src/engine/h2.c testH2_engine \
+  'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-205-content' \
+  's->no_data = rule == GHSRV_CONTENT_NONE || status == 205;' \
+  's->no_data = rule == GHSRV_CONTENT_NONE;'
+
+plant h2-answered-expectation-untimed src/engine/h2.c testH2_engine \
+  'H2Clocks.ContentIsTimedOnceAResponseStandsInForThe100 @ h2-answered-expectation-untimed' \
+  '!s->st.content_received &&
+      !s->responded) {' \
+  '!s->st.content_received) {'
+
+plant h2-held-head-end-lost src/engine/h2.c testH2_engine \
+  'H2Response.AHeldHeadTakesAnEmptyTrailerSection @ h2-held-head-end-lost' \
+  '  if (s->held_final != NULL ||
+      (trailers != NULL' \
+  '  if ((0 && s->held_final != NULL) ||
+      (trailers != NULL'
+
+plant h2-credit-back-at-the-cap src/engine/h2.c testH2_engine \
+  'H2Content.TheConnectionsCreditStopsAtTheCap @ h2-credit-back-at-the-cap' \
+  'h->unread >= h->e->limits.h2_max_connection_buffered_bytes) {' \
+  'h->unread > h->e->limits.h2_max_connection_buffered_bytes) {'
+
+plant h2-credit-at-the-cap src/engine/h2.c testH2_engine \
+  'H2Content.TheConnectionsCreditStopsAtTheCap @ h2-credit-at-the-cap' \
+  'if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
+  'if (h->unread <= h->e->limits.h2_max_connection_buffered_bytes) {'
+
+plant h2-unknown-flood src/engine/h2.c testH2_engine \
+  'H2Abuse.AFloodOfUnknownFramesEndsTheConnection @ h2-unknown-flood' \
+  '  cl->max_body_bytes = UINT64_MAX;
+' \
+  '  cl->max_body_bytes = UINT64_MAX;
+  cl->max_extension_per_interval = UINT32_MAX;
+'
+
+plant h2-closed-stream-flood src/engine/h2.c testH2_engine \
+  'H2Abuse.AFloodOfFramesForClosedStreamsEndsTheConnection_CVE_2025_8671 @ h2-closed-window-update-flood' \
+  '  cl->max_body_bytes = UINT64_MAX;
+' \
+  '  cl->max_body_bytes = UINT64_MAX;
+  cl->max_ignored_window_updates_per_interval = UINT32_MAX;
+'
+
+plant h2-counts-never-renewed src/engine/h2.c testH2_engine \
+  'H2Abuse.WhatEachIntervalAllowsIsAllowedAgain @ h2-honest-rate-ended' \
+  '  ghttp_h2_conn_tick(h->codec, now);
+' \
+  '  (void)h;
+  (void)now;
+'
+
+plant h2-bomb-time-renewed src/engine/h2.c testH2_engine \
+  'H2Abuse.ManyFieldsAndAHeldWindowTogetherCostABoundedTime_CVE_2026_49975 @ h2-bomb-streams-kept' \
+  '    s->write_stall = 0;
+  }
+  s->write_pending' \
+  '    s->write_stall = 0;
+    s->write_spent = 0;
+  }
+  s->write_pending'
+
+plant h2-trailer-fields-lost src/engine/h2.c testH2_engine \
+  'H2Parity.ARequestIsReportedAsHttp1ReportsIt @ h2-trailers-told' \
+  '    ev->fields = h->fields;
+    ev->field_count = n;
+' \
+  '    ev->fields = h->fields;
+    ev->field_count = 0;
+'
+
+plant fuzz-h2-cancel-untold src/engine/h2.c fuzz-replay \
+  'an exchange with neither an end nor a cancel' \
+  '  s->cancel_pending = 1;
+  h->pending++;
+}' \
+  '}'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

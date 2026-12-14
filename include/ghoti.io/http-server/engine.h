@@ -230,7 +230,10 @@ typedef enum GHSRV_EngineEventType {
    * complete after it; ::GHSRV_ENGINE_EVENT_END follows.
    */
   GHSRV_ENGINE_EVENT_TRAILERS,
-  /** The peer's message is complete. */
+  /**
+   * The peer's message is complete. A server's application that gives its
+   * whole response first has ended the exchange, and is told no end.
+   */
   GHSRV_ENGINE_EVENT_END,
   /**
    * The exchange was canceled: the peer reset it, or a timeout fired on it.

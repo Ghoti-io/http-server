@@ -442,7 +442,9 @@ TEST(H2Head, TheEnginesOwnAnswersFollowThePolicy) {
   r.Feed(Preface() + SettingsAck());
   Fields expecting = Get({{"expect", "a-pony"}});
   expecting[1].second = "https";
-  r.Feed(Headers(1, expecting) + Headers(3, Get()));
+  Fields elsewhere = Get();
+  elsewhere[1].second = "ftp";
+  r.Feed(Headers(1, expecting) + Headers(3, elsewhere));
   ASSERT_EQ(r.Sections(1).size(), 1u);
   EXPECT_EQ(Value(r.Sections(1)[0], "date"), "Sun, 06 Nov 1994 08:49:37 GMT");
   EXPECT_EQ(Value(r.Sections(1)[0], "strict-transport-security"), "max-age=60");
@@ -1804,6 +1806,142 @@ TEST(H2Abuse, AnHonestLongConnectionIsNotEnded) {
   EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 10000u);
 }
 
+// Frames of a type nothing defines are ignored (RFC 9113 section 5.5), and
+// counted.
+TEST(H2Abuse, AFloodOfUnknownFramesEndsTheConnection) {
+  for (size_t cut : kCuts) {
+    Rig r;
+    r.cut = cut;
+    r.Open();
+    r.Feed(Headers(1, Post(), false));
+    EXPECT_EQ(EndsAfter(r, MakeFrame(0xbb, 0, 1, "x"), 2000), 1001)
+        << "[check: h2-unknown-flood]";
+  }
+}
+
+// Frames for a stream that is over: a WINDOW_UPDATE is ignored and counted
+// (RFC 9113 section 6.9), content the client has no right to send is answered
+// with a reset and counted with every other reset it provokes (CVE-2025-8671).
+TEST(H2Abuse, AFloodOfFramesForClosedStreamsEndsTheConnection_CVE_2025_8671) {
+  for (size_t cut : kCuts) {
+    Rig done;
+    done.cut = cut;
+    done.Open();
+    done.Feed(Headers(1, Get()));
+    ASSERT_EQ(Respond(done, 1, Response(204), 1), GHSRV_OK);
+    EXPECT_EQ(EndsAfter(done, WindowUpdate(1, 1), 2000), 1001)
+        << "[check: h2-closed-window-update-flood]";
+
+    // Content on a stream the client itself reset is not provoked but
+    // forbidden (RFC 9113 section 5.1): the first is the last.
+    Rig reset;
+    reset.cut = cut;
+    reset.Open();
+    reset.Feed(Headers(1, Post(), false) + Rst(1, GHTTP_H2_CANCEL));
+    reset.Feed(Data(1, "x"));
+    EXPECT_EQ(reset.goaway(), GHTTP_H2_STREAM_CLOSED);
+  }
+}
+
+// The other side of each count: a client that sends as much of a thing as an
+// interval allows, interval after interval, is not ended (CVE-2019-9512,
+// CVE-2019-9513, CVE-2019-9514, CVE-2019-9515, CVE-2019-9518).
+TEST(H2Abuse, WhatEachIntervalAllowsIsAllowedAgain) {
+  struct Kind {
+    const char * name;
+    int per_interval;
+    std::function<void(Rig &, uint32_t)> one;
+  };
+  const std::vector<Kind> kinds = {
+      {"ping", 32, [](Rig & r, uint32_t) { r.Feed(Ping()); }},
+      {"settings", 30, [](Rig & r, uint32_t) { r.Feed(SettingsFrame()); }},
+      {"priority", 1000,
+          [](Rig & r, uint32_t) {
+            r.Feed(MakeFrame(GHTTP_H2_PRIORITY, 0, 1,
+                U32(0) + std::string(1, 16)));
+          }},
+      {"unknown", 1000,
+          [](Rig & r, uint32_t) { r.Feed(MakeFrame(0xbb, 0, 0, "x")); }},
+      // Counted from the last content, not by the interval.
+      {"empty data", 32,
+          [](Rig & r, uint32_t) { r.Feed(Data(1, "") + Data(1, "x")); }},
+      {"reset", 200,
+          [](Rig & r, uint32_t id) {
+            r.Feed(Headers(id, Get()) + Rst(id, GHTTP_H2_CANCEL));
+            (void)ghsrv_engine_abort(r.e, r.now, id);
+          }},
+      {"refused", 200,
+          [](Rig & r, uint32_t id) {
+            Fields bad = Get();
+            bad[2].second = "example.org:port";
+            r.Feed(Headers(id, bad));
+          }},
+  };
+  for (const Kind & kind : kinds) {
+    Rig r;
+    r.timeouts.body_stall_ms = 1u << 30;
+    r.timeouts.body_rate_window_ms = 1u << 30;
+    r.timeouts.body_rate_grace_ms = 1u << 30;
+    r.Open();
+    r.Feed(Headers(1, Post(), false));
+    uint32_t id = 3;
+    for (int interval = 0; interval < 4 && r.goaway() < 0; interval++) {
+      r.Tick(kStart + static_cast<uint64_t>(interval) * 11000);
+      for (int i = 0; i < kind.per_interval - 2 && r.goaway() < 0;
+           i++, id += 2) {
+        kind.one(r, id);
+        r.Drain();
+      }
+    }
+    EXPECT_EQ(r.goaway(), -1) << kind.name << " [check: h2-honest-rate-ended]";
+  }
+}
+
+// The two halves of the HTTP/2 bomb together (CVE-2026-49975): every stream
+// there may be opens with as large a header list as is taken, takes no
+// content, and offers an octet of window now and then.
+TEST(H2Abuse, ManyFieldsAndAHeldWindowTogetherCostABoundedTime_CVE_2026_49975) {
+  Fields much;
+  for (int i = 0; i < 250; i++) {
+    much.push_back({"cookie", "a=b"});
+  }
+  for (int i = 0; i < 90; i++) {
+    much.push_back({"x-n", "v"});
+  }
+  Counting memory;
+  Rig r;
+  r.allocator = &memory.allocator;
+  QuickWrites(r);
+  r.timeouts.write_min_bytes_per_second = 1000;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  // The connection's own window is wide, so that only the streams' are held.
+  r.Feed(WindowUpdate(0, 1u << 24));
+  const std::string big(100000, 'z');
+  for (uint32_t id = 1; id < 200; id += 2) {
+    r.Feed(Headers(id, Get(much)));
+    ASSERT_EQ(Respond(r, id, Response(200), 0), GHSRV_OK) << id;
+    ASSERT_EQ(Send(r, id, big, 0), 0);
+  }
+  ASSERT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 100u);
+  uint64_t at = kStart;
+  for (int i = 0; i < 20 && r.Count(GHSRV_ENGINE_EVENT_CANCELLED) < 100; i++) {
+    at += 400;
+    r.Tick(at);
+    std::string grants;
+    for (uint32_t id = 1; id < 200; id += 2) {
+      grants += WindowUpdate(id, 100);
+    }
+    r.Feed(grants);
+    for (uint32_t id = 1; id < 200; id += 2) {
+      (void)Send(r, id, big, 0);
+    }
+  }
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED), 100u)
+      << "[check: h2-bomb-streams-kept]";
+  EXPECT_LE(at, kStart + 3200) << "[check: h2-bomb-time-renewed]";
+  EXPECT_LT(memory.peak.load(), size_t{16} << 20) << "[check: h2-bomb-memory]";
+}
+
 // ---- The two protocols say the same -----------------------------------------
 
 /** A request, put to a server engine of either protocol. */
@@ -2256,6 +2394,44 @@ Told TellH1(const Sent & ask) {
   return told;
 }
 
+TEST(H2Parity, ARequestIsReportedAsHttp1ReportsIt) {
+  const std::vector<Sent> rows = {
+      {"a path and a query", "GET", "example.org", "/a/b?c=1&d",
+          {{"x-one", "1"}, {"accept", "*/*"}}, "", {}},
+      {"over TLS", "GET", "example.org", "/", {}, "", {}, true},
+      {"content of a declared length", "POST", "example.org", "/up",
+          {{"content-length", "8"}}, "12345678", {}},
+      {"content and trailers", "POST", "example.org", "/up", {}, "abcdef",
+          {{"x-sum", "21"}}},
+      {"content past the cap by count", "POST", "example.org", "/up", {},
+          "0123456789abcdef", {}},
+      {"content wanted after a 100", "POST", "example.org", "/up",
+          {{"expect", "100-continue"}, {"content-length", "4"}}, "abcd", {}},
+      {"CONNECT", "CONNECT", "example.org:443", "", {}, "", {}},
+  };
+  for (const Sent & ask : rows) {
+    const Told one = TellH1(ask);
+    const Told two = TellH2(ask);
+    EXPECT_EQ(two.method, one.method) << ask.name;
+    EXPECT_EQ(two.scheme, one.scheme) << ask.name << " [check: h2-scheme-told]";
+    EXPECT_EQ(two.authority, one.authority) << ask.name;
+    EXPECT_EQ(two.target, one.target) << ask.name;
+    EXPECT_EQ(two.fields, one.fields) << ask.name << " [check: h2-fields-told]";
+    // Where content is refused by its count, how much was reported first is
+    // the protocol's framing.
+    if (ask.content.size() <= 10) {
+      EXPECT_EQ(two.content, one.content) << ask.name;
+    }
+    EXPECT_EQ(two.trailers, one.trailers)
+        << ask.name << " [check: h2-trailers-told]";
+    EXPECT_EQ(two.ended, one.ended) << ask.name;
+    EXPECT_EQ(two.canceled, one.canceled) << ask.name;
+    EXPECT_EQ(two.statuses, one.statuses)
+        << ask.name << " [check: h2-statuses-told]";
+    EXPECT_FALSE(two.statuses.empty()) << ask.name;
+  }
+}
+
 // ---- Memory that runs out ---------------------------------------------------
 
 /** A connection with three streams open at once, every part of each. */
@@ -2278,6 +2454,14 @@ void Carry(Counting & memory) {
   std::map<uint64_t, int> heads;
   std::map<uint64_t, int> ends;
   std::map<uint64_t, int> cancels;
+  std::set<uint64_t> answered_whole;
+  std::string wire;
+  // Whether a call of the application's was refused for memory, which leaves
+  // it to the application what becomes of the exchange.
+  bool told = false;
+  const auto heard = [&](GHSRV_Result result) {
+    told = told || result == GHSRV_ERR_OOM;
+  };
   auto answer = [&](uint64_t id) {
     const GHSRV_ResponseHead early = Response(103);
     // Named, so that it outlives the head that points into it.
@@ -2286,11 +2470,16 @@ void Carry(Counting & memory) {
     const GHSRV_ResponseHead head = Response(200, fields);
     const GHSRV_Field t = {"x-t", 3, "1", 1};
     size_t taken = 0;
-    (void)ghsrv_engine_consume(e, kStart, id, 0);
-    (void)ghsrv_engine_respond(e, kStart, id, &early, 0);
-    (void)ghsrv_engine_respond(e, kStart, id, &head, 0);
-    (void)ghsrv_engine_send_body(e, kStart, id, "content", 7, 0, &taken);
-    (void)ghsrv_engine_send_trailers(e, kStart, id, &t, 1);
+    heard(ghsrv_engine_consume(e, kStart, id, 0));
+    heard(ghsrv_engine_respond(e, kStart, id, &early, 0));
+    heard(ghsrv_engine_respond(e, kStart, id, &head, 0));
+    heard(ghsrv_engine_send_body(e, kStart, id, "content", 7, 0, &taken));
+    const GHSRV_Result last =
+        ghsrv_engine_send_trailers(e, kStart, id, &t, 1);
+    if (last == GHSRV_OK) {
+      answered_whole.insert(id);
+    }
+    heard(last);
   };
   auto note = [&](const GHSRV_EngineEvent & ev) {
     if (ev.type == GHSRV_ENGINE_EVENT_HEAD) {
@@ -2312,12 +2501,57 @@ void Carry(Counting & memory) {
     note(ev);
     // The client reads, a little at a time.
     size_t n = 0;
-    (void)ghsrv_engine_output(e, &n);
-    ASSERT_EQ(
-        ghsrv_engine_output_consume(e, kStart, std::min<size_t>(n, 100)),
-        GHSRV_OK);
+    const uint8_t * out = ghsrv_engine_output(e, &n);
+    n = std::min<size_t>(n, 100);
+    if (n > 0) {
+      wire.append(reinterpret_cast<const char *>(out), n);
+    }
+    ASSERT_EQ(ghsrv_engine_output_consume(e, kStart, n), GHSRV_OK);
+    // A connection the codec has ended does not go on as if open: its GOAWAY
+    // and its end come together.
+    size_t left = 0;
+    const uint8_t * rest = ghsrv_engine_output(e, &left);
+    const std::string waiting(
+        left > 0 ? reinterpret_cast<const char *>(rest) : "", left);
+    if (ghsrv_engine_close_state(e) == GHSRV_ENGINE_OPEN) {
+      ASSERT_EQ(waiting.find(std::string("\0\0\x08\x07\0\0\0\0\0", 9)),
+          std::string::npos)
+          << "[check: h2-goaway-and-still-open]";
+    }
   }
   EXPECT_EQ(ghsrv_engine_internal_errors(e), 0u);
+  // The connection goes on only if every request has had its answer, whole
+  // or reset, and every handler its end.
+  if (ghsrv_engine_close_state(e) == GHSRV_ENGINE_OPEN && !told) {
+    std::map<uint32_t, bool> answered;
+    for (size_t at = 0; at + 9 <= wire.size();) {
+      const size_t len = (static_cast<size_t>(static_cast<uint8_t>(wire[at]))
+                             << 16) |
+          (static_cast<size_t>(static_cast<uint8_t>(wire[at + 1])) << 8) |
+          static_cast<uint8_t>(wire[at + 2]);
+      const uint8_t type = static_cast<uint8_t>(wire[at + 3]);
+      const uint8_t flags = static_cast<uint8_t>(wire[at + 4]);
+      const uint32_t stream = Read32(wire, at + 5);
+      if (type == GHTTP_H2_RST_STREAM ||
+          ((type == GHTTP_H2_DATA || type == GHTTP_H2_HEADERS) &&
+              (flags & GHTTP_H2_FLAG_END_STREAM) != 0)) {
+        answered[stream] = true;
+      }
+      at += 9 + len;
+    }
+    for (uint32_t stream : {1u, 3u, 5u}) {
+      EXPECT_TRUE(answered[stream])
+          << "stream " << stream << ", allocation " << memory.fail_at
+          << " [check: h2-oom-request-unanswered]";
+    }
+    // A response given whole before the end of its request was reported
+    // ends the exchange itself.
+    for (const auto & h : heads) {
+      EXPECT_TRUE(ends[h.first] + cancels[h.first] > 0 ||
+          answered_whole.count(h.first) > 0)
+          << h.first << " [check: h2-oom-exchange-not-ended]";
+    }
+  }
   ghsrv_engine_destroy(e);
   for (const auto & h : heads) {
     EXPECT_EQ(h.second, 1);
@@ -2456,6 +2690,44 @@ TEST(H2Send, AWindowOpenedAnOctetAtATimeDrawsABoundedNumberOfFrames) {
       << "[check: h2-short-frames-not-counted]";
   // The first is free; the rest are the interval's budget and the one over it.
   EXPECT_EQ(r.Of(GHTTP_H2_DATA, 1).size(), 202u);
+}
+
+// Clients whose windows are small and who grant what they read are not
+// counted, and the count starts again with each interval.
+TEST(H2Send, SmallWindowsHonestlyUsedAreNotCounted) {
+  Rig r;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 100}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  ASSERT_EQ(Fill(r, 1, 5000), 100u);
+  for (int i = 0; i < 1000; i++) {
+    r.Feed(WindowUpdate(1, 100) + WindowUpdate(0, 100));
+    ASSERT_EQ(Send(r, 1, std::string(5000, 'z'), 0), 100) << i;
+  }
+  EXPECT_EQ(r.goaway(), -1);
+
+  Rig q;
+  q.timeouts.write_min_bytes_per_second = 1;
+  q.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  q.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(q, 1, Response(200), 0), GHSRV_OK);
+  for (int round = 0; round < 3; round++) {
+    for (int i = 0; i < 150; i++) {
+      q.Feed(WindowUpdate(1, 1));
+      ASSERT_EQ(Send(q, 1, "abc", 0), 1) << round << " " << i;
+    }
+    q.Tick(q.now + 10000);
+  }
+  EXPECT_EQ(q.goaway(), -1);
+  // Content that is short because that is all there is, is not the window's.
+  Rig w;
+  w.Open();
+  w.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(w, 1, Response(200), 0), GHSRV_OK);
+  for (int i = 0; i < 1000; i++) {
+    ASSERT_EQ(Send(w, 1, "abc", 0), 3) << i;
+  }
+  EXPECT_EQ(w.goaway(), -1);
 }
 
 // A connection window reopened does not start the floor again: it is the
@@ -2867,7 +3139,950 @@ size_t Written(const Rig & r, uint32_t stream, bool * ended) {
   return n;
 }
 
+// Content taken in part is not ended, whatever the call said of its end.
+TEST(H2Send, ContentTakenInPartIsNotEnded) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(100000, 'z');
+  const long long took = Send(r, 1, big, 1);
+  ASSERT_GT(took, 0);
+  ASSERT_LT(static_cast<size_t>(took), big.size());
+  bool ended = true;
+  EXPECT_EQ(Written(r, 1, &ended), static_cast<size_t>(took));
+  EXPECT_FALSE(ended) << "[check: h2-part-ended]";
+  EXPECT_GT(Send(r, 1, big.substr(static_cast<size_t>(took)), 1), 0)
+      << "[check: h2-part-done]";
+}
+
+// An exchange canceled while its END waits is reported canceled, once, and
+// the END never is.
+TEST(H2Refusals, ACancelTakesTheWaitingEndWithIt) {
+  Rig r;
+  r.Open();
+  const std::string get = Headers(1, Get());
+  size_t used = 0;
+  GHSRV_EngineEvent ev;
+  ASSERT_EQ(
+      ghsrv_engine_feed(r.e, r.now, get.data(), get.size(), &used, &ev),
+      GHSRV_OK);
+  ASSERT_EQ(ev.type, GHSRV_ENGINE_EVENT_HEAD);
+  ASSERT_EQ(ghsrv_h2_over_budget(r.e, r.now, 1), GHSRV_OK);
+  r.Drain();
+  int ends = 0;
+  int cancels = 0;
+  for (int i = 0; i < 8; i++) {
+    ASSERT_EQ(ghsrv_engine_tick(r.e, r.now, &ev), GHSRV_OK);
+    ends += ev.type == GHSRV_ENGINE_EVENT_END;
+    cancels += ev.type == GHSRV_ENGINE_EVENT_CANCELLED;
+  }
+  EXPECT_EQ(ends, 0) << "[check: h2-end-after-cancel]";
+  EXPECT_EQ(cancels, 1);
+  EXPECT_GT(r.deadline(), r.now) << "[check: h2-deadline-stuck]";
+}
+
+// A response given without reading an upload gives the upload's room back.
+TEST(H2Content, AnUploadLeftUnreadReturnsTheRoomItHeld) {
+  Rig r;
+  r.limits.h2_max_stream_buffered_bytes = 65535;
+  r.limits.h2_max_connection_buffered_bytes = 65535;
+  r.Open();
+  const std::string chunk(16000, 'a');
+  r.Feed(Headers(1, Post(), false) + Data(1, chunk) + Data(1, chunk) +
+      Data(1, chunk));
+  ASSERT_EQ(Respond(r, 1, Response(200), 1), GHSRV_OK);
+  r.frames.clear();
+  r.Feed(Headers(3, Post(), false) + Data(3, chunk) + Data(3, chunk) +
+      Data(3, chunk));
+  uint64_t credit = 0;
+  for (const Frame & f : r.Of(GHTTP_H2_WINDOW_UPDATE, 0)) {
+    credit += Read32(f.payload, 0);
+  }
+  EXPECT_GE(credit, 48000u) << "[check: h2-dropped-content-still-counted]";
+}
+
+// A client with a small window that grants what it reads is served for as
+// long as it goes on: each grant is progress and the floor's window renews.
+TEST(H2Clocks, ADownloadThroughASmallWindowGoesOn) {
+  Rig r;
+  TightFloor(r, 3000);
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1000}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(100000, 'z');
+  ASSERT_EQ(Send(r, 1, big, 0), 1000);
+  for (int i = 1; i <= 40; i++) {
+    r.Tick(kStart + i * 500);
+    ASSERT_EQ(r.reset(1), -1) << i << " [check: h2-honest-download-reset]";
+    r.Feed(WindowUpdate(1, 1000) + WindowUpdate(0, 1000));
+    ASSERT_EQ(Send(r, 1, big, 0), 1000) << i;
+  }
+}
+
+// One window's worth taken fast does not pay for the trickle after it.
+TEST(H2Clocks, AFastFirstWindowDoesNotPayForATrickle) {
+  Rig r;
+  TightFloor(r, 60000);
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 10000}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(100000, 'z');
+  ASSERT_EQ(Send(r, 1, big, 0), 10000);
+  for (int i = 1; i <= 40 && r.reset(1) < 0; i++) {
+    r.Tick(kStart + i * 500);
+    if (r.reset(1) >= 0) {
+      break;
+    }
+    r.Feed(WindowUpdate(1, 1) + WindowUpdate(0, 1));
+    (void)Send(r, 1, big, 0);
+  }
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL) << "[check: h2-write-bytes-kept]";
+}
+
+// The same of content arriving: a fast start does not pay for a trickle.
+TEST(H2Clocks, AFastUploadThenATrickleIsReset) {
+  Rig r;
+  r.timeouts.body_stall_ms = 60000;
+  r.timeouts.body_rate_window_ms = 2000;
+  r.timeouts.body_rate_grace_ms = 500;
+  r.timeouts.body_min_bytes_per_second = 100;
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  r.now = kStart + 600;
+  r.Feed(Data(1, std::string(16000, 'a')));
+  for (int i = 2; i <= 30 && r.reset(1) < 0; i++) {
+    r.Tick(kStart + i * 500);
+    if (r.reset(1) < 0) {
+      r.Feed(Data(1, "x"));
+    }
+  }
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL) << "[check: h2-body-bytes-kept]";
+}
+
+// A transport that takes an octet now and then is under the connection's
+// floor, at its start and after a fast start.
+TEST(H2Clocks, ATransportUnderTheFloorEndsTheConnection) {
+  for (size_t first : {size_t{1}, size_t{8000}}) {
+    Rig r;
+    TightFloor(r, 60000);
+    r.Open();
+    r.Feed(Headers(1, Get()));
+    r.hold_output = true;
+    ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+    ASSERT_GT(Send(r, 1, std::string(16000, 'z'), 0), 0);
+    r.now = kStart + 600;
+    r.Write(first);
+    for (int i = 2; i <= 30 && r.state() == GHSRV_ENGINE_OPEN; i++) {
+      r.Tick(kStart + i * 500);
+      r.Write(1);
+    }
+    EXPECT_NE(r.state(), GHSRV_ENGINE_OPEN)
+        << first << " [check: h2-connection-bytes-kept]";
+  }
+}
+
+// A request the engine refuses before the client has finished it, or whose
+// refusal cannot be sent, is counted against the client as its own resets are
+// (CVE-2025-8671).
+TEST(H2Abuse, RefusalsOfEveryShapeAreCounted_CVE_2025_8671) {
+  Fields bad = Post();
+  bad[2].second = "example.org:port";
+  Rig r;
+  r.Open();
+  for (uint32_t id = 1; id < 2001 && r.goaway() < 0; id += 2) {
+    r.Feed(Headers(id, bad, false));
+  }
+  EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-unfinished-refusal-uncounted]";
+
+  Fields whole = Get();
+  whole[2].second = "example.org:port";
+  Rig q;
+  // No head fits under this list size, so no status can be sent.
+  q.Open({{GHTTP_H2_SETTINGS_MAX_HEADER_LIST_SIZE, 1}});
+  for (uint32_t id = 1; id < 2001 && q.goaway() < 0; id += 2) {
+    q.Feed(Headers(id, whole));
+  }
+  EXPECT_EQ(q.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-unsent-refusal-uncounted]";
+}
+
+// The codec's own reset of a dispatched stream cancels the exchange.
+TEST(H2Content, AStreamErrorAfterDispatchCancelsTheExchange) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Post({{"content-length", "5"}}), false) +
+      Data(1, "abc", true));
+  EXPECT_EQ(r.reset(1), GHTTP_H2_PROTOCOL_ERROR);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u)
+      << "[check: h2-stream-error-ignored]";
+}
+
+// Octets of one large frame after another, arriving slowly, are progress.
+TEST(H2Clocks, SlowLargeFramesOneAfterAnotherAreProgress) {
+  Rig r;
+  r.timeouts.body_stall_ms = 3000;
+  r.timeouts.body_rate_window_ms = 2000;
+  r.timeouts.body_rate_grace_ms = 500;
+  r.timeouts.body_min_bytes_per_second = 100;
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  const std::string two = Data(1, std::string(16384, 'd')) +
+      Data(1, std::string(16384, 'e'), true);
+  size_t at = 0;
+  for (int i = 1; at < two.size() && i < 200; i++) {
+    r.now = kStart + i * 1000;
+    const size_t n = std::min<size_t>(400, two.size() - at);
+    r.Feed(two.substr(at, n));
+    at += n;
+    ASSERT_EQ(r.reset(1), -1) << i << " [check: h2-partial-not-reset]";
+  }
+}
+
+// A client that grants half its window at a time gets content for it.
+TEST(H2Send, AGrantOfHalfASmallWindowIsUsed) {
+  Rig r;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1000}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(100000, 'z');
+  ASSERT_EQ(Send(r, 1, big, 0), 1000);
+  r.Feed(WindowUpdate(1, 500) + WindowUpdate(0, 500));
+  EXPECT_EQ(Send(r, 1, big, 0), 500) << "[check: h2-half-window-refused]";
+}
+
+// Content held back by the application's own buffering is not the client's
+// lateness.
+TEST(H2Clocks, TheApplicationsBackpressureIsNotBlamedOnTheClient) {
+  Rig r;
+  r.timeouts.body_stall_ms = 3000;
+  r.limits.h2_max_stream_buffered_bytes = 65535;
+  r.limits.h2_max_connection_buffered_bytes = 65535;
+  r.Open();
+  r.Feed(Headers(1, Post(), false) + Headers(3, Post(), false));
+  const std::string c(16000, 'a');
+  r.Feed(Data(1, c) + Data(1, c) + Data(1, c) + Data(1, c) +
+      Data(1, std::string(1535, 'a')));
+  int64_t left = 0;
+  for (const Frame & f : r.Of(GHTTP_H2_WINDOW_UPDATE, 0)) {
+    left += Read32(f.payload, 0);
+  }
+  while (left > 0) {
+    const size_t n = static_cast<size_t>(std::min<int64_t>(left, 16000));
+    r.Feed(Data(3, std::string(n, 'b')));
+    left -= static_cast<int64_t>(n);
+  }
+  ASSERT_EQ(r.goaway(), -1);
+  r.Tick(kStart + 100000);
+  EXPECT_EQ(r.reset(3), -1) << "[check: h2-shut-connection-window-blamed]";
+}
+
+// A client that sends without waiting for its 100 is timed like any other.
+TEST(H2Clocks, ContentSentBeforeThe100IsStillTimed) {
+  Rig r;
+  r.timeouts.body_stall_ms = 3000;
+  r.Open();
+  r.Feed(Headers(1, Post({{"expect", "100-continue"}}), false) + Data(1, "x"));
+  r.Tick(kStart + 100000);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL) << "[check: h2-early-content-untimed]";
+}
+
+// Room freed at the output's bound is not filled with a sliver.
+TEST(H2Send, NoSliverAtTheOutputBound) {
+  Rig r;
+  r.limits.output_max_bytes = 2000;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.hold_output = true;
+  const std::string big(100000, 'z');
+  ASSERT_EQ(Send(r, 1, big, 0), 2000);
+  r.Write(10);
+  const long long took = Send(r, 1, big, 0);
+  EXPECT_TRUE(took == 0 || took >= 1024) << took << " [check: h2-sliver]";
+}
+
+// A held head of a response without content ends its stream when written.
+TEST(H2Response, AHeldHeadWithoutContentEndsItsStream) {
+  for (int head_request : {0, 1}) {
+    Rig r;
+    r.limits.output_max_bytes = 1;
+    r.Open();
+    Fields f = Get();
+    f[0].second = head_request ? "HEAD" : "GET";
+    r.Feed(Headers(1, f));
+    r.hold_output = true;
+    r.Feed(Ping());
+    ASSERT_EQ(Respond(r, 1, Response(head_request ? 200 : 204), 0), GHSRV_OK);
+    if (head_request) {
+      (void)Send(r, 1, "", 1);
+    }
+    r.hold_output = false;
+    r.Write();
+    r.Write();
+    const std::vector<Frame> heads = r.Of(GHTTP_H2_HEADERS, 1);
+    ASSERT_EQ(heads.size(), 1u) << head_request;
+    EXPECT_NE(heads[0].flags & GHTTP_H2_FLAG_END_STREAM, 0)
+        << head_request << " [check: h2-held-head-left-open]";
+  }
+}
+
+// A transport that goes on taking output while the connection window is shut
+// is progress.
+TEST(H2Clocks, ASlowTransportPastAShutConnectionWindowGoesOn) {
+  Rig r;
+  TightFloor(r, 3000);
+  r.timeouts.write_rate_grace_ms = 60000;
+  r.limits.output_max_bytes = 1 << 20;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.hold_output = true;
+  const std::string big(100000, 'z');
+  long long sent = 0;
+  for (int i = 0; i < 10 && sent < 65535; i++) {
+    sent += Send(r, 1, big.substr(static_cast<size_t>(sent)), 0);
+  }
+  ASSERT_EQ(sent, 65535);
+  for (int i = 1; i <= 20; i++) {
+    r.Tick(kStart + i * 1000);
+    ASSERT_EQ(r.state(), GHSRV_ENGINE_OPEN)
+        << i << " [check: h2-taken-output-not-progress]";
+    r.Write(2000);
+  }
+}
+
+// A trailer section after a response to HEAD is accepted and not sent.
+TEST(H2Response, TrailersAfterAResponseToHeadAreAccepted) {
+  Rig r;
+  r.Open();
+  Fields f = Get();
+  f[0].second = "HEAD";
+  r.Feed(Headers(1, f));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const GHSRV_Field t = {"x-t", 3, "1", 1};
+  EXPECT_EQ(ghsrv_engine_send_trailers(r.e, r.now, 1, &t, 1), GHSRV_OK)
+      << "[check: h2-head-trailers-refused]";
+  r.Drain();
+  EXPECT_EQ(r.Sections(1).size(), 1u);
+}
+
+// Content of exactly the cap, declared, is taken.
+TEST(H2Content, ContentAtTheDeclaredCapIsTaken) {
+  Rig r;
+  r.limits.body_max_bytes = 10;
+  r.Open();
+  r.Feed(Headers(1, Post({{"content-length", "10"}}), false));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u)
+      << "[check: h2-cap-off-by-one]";
+}
+
+// An empty trailer section is the end and nothing else, as in HTTP/1.1.
+TEST(H2Content, AnEmptyTrailerSectionIsNotReported) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Post(), false) + Headers(1, {}, true));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_TRAILERS), 0u)
+      << "[check: h2-empty-trailers-reported]";
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_END), 1u);
+}
+
+// The drain's deadline bounds the staged close too.
+TEST(H2Drain, TheDeadlineBoundsTheStagedClose) {
+  Rig r;
+  r.timeouts.linger_ms = 30000;
+  r.Open();
+  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, kStart + 100), GHSRV_OK);
+  r.Drain();
+  const std::vector<Frame> pings = r.Of(GHTTP_H2_PING);
+  ASSERT_FALSE(pings.empty());
+  r.Feed(Ping(pings.back().payload, true));
+  ASSERT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  r.Tick(kStart + 100);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_CLOSED)
+      << "[check: h2-drain-only-while-open]";
+}
+
+// RFC 9110 section 15.5.20: a 421 invites the client elsewhere and says
+// nothing of this server's transport for it to keep.
+TEST(H2Head, A421CarriesNoStrictTransportSecurity) {
+  Rig r;
+  r.Start();
+  ASSERT_EQ(ghsrv_engine_set_secure(r.e, 1), GHSRV_OK);
+  ghsrv_engine_set_hsts(r.e, "max-age=60");
+  r.Feed(Preface() + SettingsAck());
+  Fields f = Get();
+  f[1].second = "https";
+  r.Feed(Headers(1, f) + Headers(3, f));
+  ASSERT_EQ(Respond(r, 1, Response(200), 1), GHSRV_OK);
+  ASSERT_EQ(Respond(r, 3, Response(421), 1), GHSRV_OK);
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  ASSERT_EQ(r.Sections(3).size(), 1u);
+  EXPECT_EQ(Value(r.Sections(1)[0], "strict-transport-security"), "max-age=60");
+  EXPECT_EQ(Value(r.Sections(3)[0], "strict-transport-security"), "")
+      << "[check: h2-hsts-on-421]";
+}
+
+// A connection's worth of streams, one of whose uploads the application does
+// not read and one whose response the client opens no window for: the other
+// ninety-eight are served to their end.
+TEST(H2Abuse, TwoStuckStreamsOfAHundredStallNoOther) {
+  Rig r;
+  r.limits.h2_max_stream_buffered_bytes = 65535;
+  r.Open();
+  r.Feed(WindowUpdate(0, 1u << 30));
+  // Stream 1: an upload nobody reads, sent to the last octet of its window.
+  // Stream 3: a response no window is opened for.
+  r.Feed(Headers(1, Post(), false));
+  for (int i = 0; i < 4; i++) {
+    r.Feed(Data(1, std::string(16000, 'u')));
+  }
+  r.Feed(Data(1, std::string(1535, 'u')));
+  r.Feed(Headers(3, Get()));
+  ASSERT_EQ(Respond(r, 3, Response(200), 0), GHSRV_OK);
+  (void)Fill(r, 3, 200000);
+  for (uint32_t id = 5; id <= 199; id += 2) {
+    const bool post = id % 4 == 1;
+    if (post) {
+      r.Feed(Headers(id, Post(), false) + Data(id, "content", true));
+      ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, id, 7), GHSRV_OK) << id;
+    } else {
+      r.Feed(Headers(id, Get()));
+    }
+    ASSERT_EQ(Respond(r, id, Response(200), 0), GHSRV_OK) << id;
+    const std::string body(20000, 'd');
+    for (size_t at = 0; at < body.size();) {
+      const long long took = Send(r, id, body.substr(at), 1);
+      ASSERT_GT(took, 0) << id << " [check: h2-stuck-stream-refused]";
+      at += static_cast<size_t>(took);
+    }
+  }
+  for (uint32_t id = 5; id <= 199; id += 2) {
+    bool ended = false;
+    ASSERT_EQ(Written(r, id, &ended), 20000u) << id;
+    ASSERT_TRUE(ended) << id << " [check: h2-stuck-streams-stall-others]";
+    EXPECT_EQ(r.reset(id), -1) << id;
+  }
+  EXPECT_EQ(r.reset(1), -1);
+  EXPECT_EQ(r.reset(3), -1);
+  EXPECT_EQ(r.goaway(), -1);
+  // In time the shut window costs its own stream, and the unread upload,
+  // which is not the client's lateness, nothing.
+  r.Tick(kStart + 100000);
+  EXPECT_EQ(r.reset(3), GHTTP_H2_CANCEL);
+  EXPECT_EQ(r.reset(1), -1);
+}
+
+// Nothing more can come from a client that has closed, so nothing is waited
+// for: not the acknowledgement it never sent.
+TEST(H2End, AClosedClientIsNotWaitedOnForItsAcknowledgement) {
+  Rig r;
+  r.timeouts.h2_settings_ack_ms = 2000;
+  r.Start();
+  r.Feed(Preface() + Headers(1, Get()));
+  r.Finish();
+  ASSERT_EQ(r.state(), GHSRV_ENGINE_OPEN);
+  r.Tick(kStart + 2000);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN)
+      << "[check: h2-ack-awaited-after-close]";
+  ASSERT_EQ(Respond(r, 1, Response(200), 1), GHSRV_OK);
+  EXPECT_EQ(Status(r, 1), "200");
+  EXPECT_EQ(r.goaway(), GHTTP_H2_NO_ERROR);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_CLOSED);
+}
+
 // ---- Each rule at its edge -----------------------------------------------------
+
+// The connection's idle time runs from its start, whenever the first call is.
+TEST(H2Clocks, TheIdleTimeRunsFromTheStart) {
+  Rig r;
+  r.timeouts.h2_idle_ms = 7000;
+  r.Start();
+  r.now = kStart + 500;
+  r.Feed(Preface() + SettingsAck());
+  r.Tick(kStart + 6999);
+  EXPECT_EQ(r.goaway(), -1);
+  r.Tick(kStart + 7000);
+  EXPECT_EQ(r.goaway(), GHTTP_H2_NO_ERROR) << "[check: h2-idle-from-first-call]";
+}
+
+// Each clock on a held stream is announced at its own time: the rate window's
+// end when the stall is long, the stall's when the window is.
+TEST(H2Clocks, EachWriteClockIsAnnouncedAtItsOwnEnd) {
+  for (const bool stall_first : {false, true}) {
+    Rig r;
+    QuickWrites(r);
+    r.timeouts.h2_idle_ms = 90000;
+    r.timeouts.write_stall_ms = stall_first ? 3000 : 60000;
+    r.timeouts.write_rate_window_ms = stall_first ? 60000 : 2000;
+    r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+    r.Feed(Headers(1, Get()));
+    ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+    ASSERT_EQ(Send(r, 1, "content", 0), 0);
+    EXPECT_EQ(ghsrv_engine_next_deadline(r.e),
+        kStart + (stall_first ? 3500u : 2500u))
+        << stall_first << " [check: h2-write-deadline]";
+  }
+}
+
+// The grace is the first window's: the next is the window alone, however often
+// the stream is held again.
+TEST(H2Clocks, TheWriteGraceIsGivenOnce) {
+  Rig r;
+  QuickWrites(r);
+  r.timeouts.write_stall_ms = 60000;
+  r.timeouts.h2_idle_ms = 90000;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1000}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string big(100000, 'z');
+  ASSERT_EQ(Send(r, 1, big, 0), 1000);
+  EXPECT_EQ(ghsrv_engine_next_deadline(r.e), kStart + 2500);
+  r.Tick(kStart + 2500);
+  EXPECT_EQ(r.reset(1), -1);
+  EXPECT_EQ(ghsrv_engine_next_deadline(r.e), kStart + 4500)
+      << "[check: h2-write-grace-renewed]";
+  r.Feed(WindowUpdate(1, 1000));
+  ASSERT_EQ(Send(r, 1, big, 0), 1000);
+  EXPECT_EQ(ghsrv_engine_next_deadline(r.e), kStart + 4500)
+      << "[check: h2-write-grace-on-reshut]";
+}
+
+// A window with just room enough for a frame is not shut: what has not been
+// sent into it waits on the application.
+TEST(H2Clocks, AWindowWithRoomForAFrameIsNotShut) {
+  Rig r;
+  QuickWrites(r);
+  r.timeouts.h2_idle_ms = 90000;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 4000}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  ASSERT_EQ(Send(r, 1, std::string(100000, 'z'), 0), 4000);
+  r.Feed(WindowUpdate(1, 1000));
+  r.Tick(kStart + 50000);
+  EXPECT_EQ(r.reset(1), -1) << "[check: h2-open-window-timed]";
+}
+
+// A stream held by its own window is timed as that, not as the connection's.
+TEST(H2Clocks, AStreamShutByItsOwnWindowDoesNotBlameTheConnection) {
+  Rig r;
+  QuickWrites(r);
+  r.timeouts.h2_idle_ms = 90000;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  ASSERT_EQ(Fill(r, 1, 100000), 65535u);
+  r.Tick(kStart + 60000);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
+  EXPECT_EQ(r.goaway(), -1) << "[check: h2-own-window-blamed-on-connection]";
+}
+
+// Octets of a frame that arrives in parts count once, in the parts and when it
+// is whole.
+TEST(H2Clocks, AFrameInPartsCountsItsContentOnce) {
+  Rig r;
+  r.timeouts.body_stall_ms = 60000;
+  r.timeouts.body_rate_window_ms = 2000;
+  r.timeouts.body_rate_grace_ms = 1;
+  r.timeouts.body_min_bytes_per_second = 100;
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  // 150 octets every two seconds, under the floor's 200.
+  const std::string frame = Data(1, std::string(150, 'x'));
+  for (int i = 0; i < 8 && r.reset(1) < 0; i++) {
+    const size_t cuts[] = {0, 49, 89, 129, frame.size()};
+    for (int part = 0; part < 4; part++) {
+      r.Tick(r.now + 500);
+      if (r.reset(1) >= 0) {
+        break;
+      }
+      r.Feed(frame.substr(cuts[part], cuts[part + 1] - cuts[part]));
+    }
+  }
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL) << "[check: h2-part-counted-twice]";
+}
+
+// A client that sends no preface in time is not heard when it does, whether or
+// not a tick came between.
+TEST(H2Clocks, ATimerThatHasPassedActsBeforeTheBytes) {
+  Rig r;
+  r.Start();
+  r.now = kStart + r.timeouts.h2_header_block_ms;
+  r.Feed(Preface() + SettingsAck() + Headers(1, Get()));
+  EXPECT_EQ(r.goaway(), GHTTP_H2_PROTOCOL_ERROR) << "[check: h2-late-preface]";
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u);
+}
+
+// And before a close: a header block out of time is that, not a cut.
+TEST(H2Clocks, ATimerThatHasPassedActsBeforeTheClose) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get(), true, false));
+  r.now = kStart + r.timeouts.h2_header_block_ms;
+  r.Finish();
+  EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-late-close]";
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_CLOSED);
+}
+
+// Streams reset on a clock are counted with the client's own resets.
+TEST(H2Abuse, TimedOutStreamsAreCounted_CVE_2025_8671) {
+  Rig r;
+  r.timeouts.body_stall_ms = 1000;
+  r.timeouts.h2_idle_ms = 90000;
+  r.Open();
+  uint32_t id = 1;
+  for (int batch = 0; batch < 3 && r.goaway() < 0; batch++) {
+    const uint32_t first = id;
+    for (int i = 0; i < 100 && r.goaway() < 0; i++, id += 2) {
+      r.Feed(Headers(id, Post(), false));
+    }
+    r.Tick(r.now + 1000);
+    for (uint32_t done = first; done < id; done += 2) {
+      (void)ghsrv_engine_abort(r.e, r.now, done);
+    }
+  }
+  EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-timeouts-uncounted]";
+}
+
+// Output that waits keeps a connection from being idle.
+TEST(H2Clocks, AConnectionWithOutputWaitingIsNotIdle) {
+  Rig r;
+  r.timeouts.h2_idle_ms = 7000;
+  r.timeouts.write_stall_ms = 1u << 30;
+  r.timeouts.write_rate_window_ms = 1u << 30;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  r.hold_output = true;
+  ASSERT_EQ(Respond(r, 1, Response(204), 1), GHSRV_OK);
+  r.Tick(kStart + 20000);
+  r.hold_output = false;
+  r.Write();
+  EXPECT_EQ(r.goaway(), -1) << "[check: h2-idle-with-output]";
+}
+
+// A drain names its stream once.
+TEST(H2Drain, ADrainIsTwoGoawaysAndNoThird) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, kStart + 60000), GHSRV_OK);
+  r.Drain();
+  const std::vector<Frame> pings = r.Of(GHTTP_H2_PING);
+  ASSERT_FALSE(pings.empty());
+  r.Feed(Ping(pings.back().payload, true));
+  ASSERT_EQ(Respond(r, 1, Response(204), 1), GHSRV_OK);
+  r.Settle();
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_EQ(Goaways(r).size(), 2u) << "[check: h2-third-goaway]";
+}
+
+// A sooner deadline given while the drain's PING is out brings the second
+// GOAWAY sooner too.
+TEST(H2Drain, ASoonerDeadlineStopsTheWaitForThePing) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, kStart + 60000), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, kStart + 100), GHSRV_OK);
+  r.Drain();
+  r.Tick(kStart + 100);
+  EXPECT_EQ(Goaways(r).size(), 2u) << "[check: h2-ping-past-deadline]";
+}
+
+// From a client that has closed, the connection's window is as shut as a
+// stream's: what waits on it is given up.
+TEST(H2End, AClosedClientsConnectionWindowIsNotWaitedFor) {
+  Rig r;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  ASSERT_EQ(Fill(r, 1, 100000), 65535u);
+  r.Finish();
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL)
+      << "[check: h2-closed-client-awaited]";
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_CLOSED);
+}
+
+// A close while the engine is lingering ends it.
+TEST(H2End, AClientsCloseEndsTheLinger) {
+  Rig r;
+  r.Open();
+  EXPECT_EQ(EndsAfter(r, Ping(), 100), 33);
+  ASSERT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  r.Finish();
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_CLOSED) << "[check: h2-linger-kept]";
+}
+
+// An ending connection says so once, whatever is then asked of it.
+TEST(H2End, ARenegotiationWhileClosingAddsNothing) {
+  Rig r;
+  r.Open();
+  EXPECT_EQ(EndsAfter(r, Ping(), 100), 33);
+  const size_t said = Goaways(r).size();
+  ASSERT_EQ(ghsrv_h2_renegotiation(r.e, r.now), GHSRV_OK);
+  r.Drain();
+  EXPECT_EQ(Goaways(r).size(), said) << "[check: h2-goaway-after-close]";
+}
+
+// A connection cut off keeps nothing to write.
+TEST(H2End, ACutConnectionDropsItsOutput) {
+  Rig r;
+  r.Open();
+  r.hold_output = true;
+  r.Feed(Ping() + Ping().substr(0, 12));
+  ASSERT_GT(r.waiting(), 0u);
+  r.Finish();
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_ABORTED);
+  EXPECT_EQ(r.waiting(), 0u) << "[check: h2-cut-output-kept]";
+}
+
+// The frames a client may make the engine owe it have room beyond the
+// content's bound, or a PING at a full output would end the connection.
+TEST(H2Send, ControlFramesHaveRoomPastTheOutputBound) {
+  Rig r;
+  r.limits.output_max_bytes = 1;
+  r.Open();
+  r.hold_output = true;
+  std::string pings;
+  for (int i = 0; i < 20; i++) {
+    pings += Ping();
+  }
+  r.Feed(pings);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN) << "[check: h2-no-control-room]";
+}
+
+// A head held for room takes its end from an empty trailer section.
+TEST(H2Response, AHeldHeadTakesAnEmptyTrailerSection) {
+  Rig r;
+  r.limits.output_max_bytes = 1;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  r.hold_output = true;
+  r.Feed(Ping());
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_send_trailers(r.e, r.now, 1, nullptr, 0), GHSRV_OK)
+      << "[check: h2-held-head-end-lost]";
+  r.hold_output = false;
+  r.Write();
+  r.Write();
+  bool ended = false;
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  for (const Frame & f : r.Of(GHTTP_H2_HEADERS, 1)) {
+    ended = ended || (f.flags & GHTTP_H2_FLAG_END_STREAM) != 0;
+  }
+  ended = ended || !r.Of(GHTTP_H2_DATA, 1).empty();
+  EXPECT_TRUE(ended);
+  EXPECT_EQ(r.reset(1), -1);
+}
+
+// The same when the content's bound is past what the codec holds by itself.
+TEST(H2Send, ControlFramesHaveRoomPastAWideOutputBound) {
+  Rig r;
+  r.limits.output_max_bytes = size_t{2} << 20;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1u << 24}});
+  r.Feed(WindowUpdate(0, 1u << 24));
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.hold_output = true;
+  ASSERT_GE(Fill(r, 1, size_t{3} << 20), size_t{2} << 20 >> 1);
+  std::string pings;
+  for (int i = 0; i < 20; i++) {
+    pings += Ping();
+  }
+  r.Feed(pings);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN) << "[check: h2-no-slack]";
+}
+
+// The bound on streams is the engine's, over the codec's own default.
+TEST(H2Refusals, MoreStreamsThanTheCodecsDefaultAreTaken) {
+  Rig r;
+  r.limits.h2_max_dispatched_streams = 300;
+  r.Open();
+  for (uint32_t id = 1; id < 601; id += 2) {
+    r.Feed(Headers(id, Get()));
+  }
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 300u)
+      << "[check: h2-codec-stream-bound]";
+}
+
+// So is the cap on content.
+TEST(H2Content, ContentPastTheCodecsDefaultCapIsTaken) {
+  Rig r;
+  r.limits.body_max_bytes = 32u << 20;
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  const std::string chunk(16000, 'a');
+  for (int i = 0; i < 1100 && r.reset(1) < 0; i++) {
+    r.Feed(Data(1, chunk));
+    if (ghsrv_engine_consume(r.e, r.now, 1, chunk.size()) != GHSRV_OK) {
+      break;
+    }
+    r.Drain();
+    r.events.clear();
+  }
+  EXPECT_EQ(r.reset(1), -1) << "[check: h2-codec-body-cap]";
+}
+
+// Content reported and not taken keeps the connection's credit once it reaches
+// the cap, and not before. The codec gives credit back half a window at a
+// time, so the amounts are chosen for the one at the cap to make up a half.
+TEST(H2Content, TheConnectionsCreditStopsAtTheCap) {
+  Rig r;
+  r.limits.h2_max_connection_buffered_bytes = 70000;
+  r.limits.h2_max_stream_buffered_bytes = 65535;
+  r.Open();
+  const auto credit = [&r] {
+    uint64_t n = 0;
+    for (const Frame & f : r.Of(GHTTP_H2_WINDOW_UPDATE, 0)) {
+      n += Read32(f.payload, 0);
+    }
+    return n;
+  };
+  r.Feed(Headers(1, Post(), false) + Headers(3, Post(), false) +
+      Headers(5, Post(), false) + Headers(7, Get()));
+  const uint64_t at_start = credit();
+  const std::string chunk(16000, 'a');
+  r.Feed(Data(1, chunk) + Data(1, chunk) + Data(1, chunk));
+  EXPECT_EQ(credit() - at_start, 48000u);
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 16000), GHSRV_OK);
+  r.Feed(Data(3, chunk) + Data(3, chunk));
+  // To the cap exactly.
+  r.Feed(Data(5, std::string(6000, 'b')));
+  EXPECT_EQ(credit() - at_start, 48000u) << "[check: h2-credit-at-the-cap]";
+  // An exchange with nothing unread ends; the total has not moved.
+  ASSERT_EQ(Respond(r, 7, Response(204), 1), GHSRV_OK);
+  EXPECT_EQ(credit() - at_start, 48000u)
+      << "[check: h2-credit-back-at-the-cap]";
+  ASSERT_EQ(ghsrv_engine_consume(r.e, r.now, 1, 1), GHSRV_OK);
+  r.Drain();
+  EXPECT_EQ(credit() - at_start, 86000u);
+}
+
+// RFC 9110 section 10.1.1: once the response is given, no 100 is coming and
+// the client's content is timed.
+TEST(H2Clocks, ContentIsTimedOnceAResponseStandsInForThe100) {
+  Rig r;
+  r.timeouts.body_stall_ms = 3000;
+  r.Open();
+  r.Feed(Headers(1, Post({{"expect", "100-continue"}}), false));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.Tick(kStart + 100000);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL)
+      << "[check: h2-answered-expectation-untimed]";
+}
+
+// A scheme decides nothing of a CONNECT, which has none.
+TEST(H2Head, AConnectOverTlsIsDispatched) {
+  Rig r;
+  r.Start();
+  ASSERT_EQ(ghsrv_engine_set_secure(r.e, 1), GHSRV_OK);
+  r.Feed(Preface() + SettingsAck());
+  r.Feed(Headers(
+      1, {{":method", "CONNECT"}, {":authority", "example.org:443"}}, false));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u)
+      << "[check: h2-connect-scheme-checked]";
+}
+
+// A length too large to be one reaches no handler.
+TEST(H2Head, ALengthPastAnyCountReachesNoHandler) {
+  Rig r;
+  r.limits.body_max_bytes = UINT64_MAX;
+  r.Open();
+  r.Feed(Headers(
+      1, Post({{"content-length", "99999999999999999999"}}), false));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u)
+      << "[check: h2-length-overflow]";
+}
+
+// The head of a response is held to the bound one at a time.
+TEST(H2Response, HeldHeadsGoOneAtATimeUnderTheBound) {
+  Rig r;
+  r.limits.output_max_bytes = 1;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Get()));
+  r.hold_output = true;
+  r.Feed(Ping());
+  ASSERT_EQ(Respond(r, 1, Response(204), 1), GHSRV_OK);
+  ASSERT_EQ(Respond(r, 3, Response(204), 1), GHSRV_OK);
+  r.Write();
+  r.Write();
+  EXPECT_EQ(r.Sections(1).size(), 1u);
+  EXPECT_EQ(r.Sections(3).size(), 0u) << "[check: h2-held-past-bound]";
+}
+
+// RFC 9110 section 15.2: of the interim responses that find no room, the first
+// waits and later ones are dropped.
+TEST(H2Response, ALaterInterimDoesNotReplaceTheWaitingOne) {
+  Rig r;
+  r.limits.output_max_bytes = 1;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  r.hold_output = true;
+  r.Feed(Ping());
+  const std::vector<GHSRV_Field> first = {Field("x-n", "1")};
+  const std::vector<GHSRV_Field> second = {Field("x-n", "2")};
+  ASSERT_EQ(Respond(r, 1, Response(103, first), 0), GHSRV_OK);
+  ASSERT_EQ(Respond(r, 1, Response(103, second), 0), GHSRV_OK);
+  r.hold_output = false;
+  r.Write();
+  r.Write();
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  EXPECT_EQ(Value(r.Sections(1)[0], "x-n"), "1")
+      << "[check: h2-interim-replaced]";
+}
+
+// The response rules at their edges: an interim carries no Date and declares no
+// length (RFC 9110 sections 6.6.1 and 8.6), and a 205 has no content (section
+// 15.3.6).
+TEST(H2Response, AnInterimAndA205AreHeldToTheirRules) {
+  Rig r;
+  r.Start();
+  ASSERT_EQ(ghsrv_engine_set_wall_clock(r.e, 784111777), GHSRV_OK);
+  r.Feed(Preface() + SettingsAck() + Headers(1, Get()) + Headers(3, Get()));
+  GHSRV_ResponseHead hint = Response(103);
+  hint.declares_length = 1;
+  hint.content_length = 1;
+  EXPECT_EQ(Respond(r, 1, hint, 0), GHSRV_ERR_INVALID)
+      << "[check: h2-interim-length]";
+  ASSERT_EQ(Respond(r, 1, Response(103), 0), GHSRV_OK);
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  EXPECT_EQ(Value(r.Sections(1)[0], "date"), "") << "[check: h2-interim-date]";
+
+  GHSRV_ResponseHead reset = Response(205);
+  reset.declares_length = 1;
+  reset.content_length = 3;
+  EXPECT_EQ(Respond(r, 3, reset, 0), GHSRV_ERR_INVALID)
+      << "[check: h2-205-length]";
+  ASSERT_EQ(Respond(r, 3, Response(205), 0), GHSRV_OK);
+  EXPECT_LT(Send(r, 3, "abc", 0), 0) << "[check: h2-205-content]";
+}
+
+// A response's own Strict-Transport-Security is not doubled by the policy
+// (RFC 6797 section 7.1).
+TEST(H2Response, TheApplicationsStrictTransportSecurityIsTheOnlyOne) {
+  Rig r;
+  r.Start();
+  ASSERT_EQ(ghsrv_engine_set_secure(r.e, 1), GHSRV_OK);
+  ghsrv_engine_set_hsts(r.e, "max-age=60");
+  r.Feed(Preface() + SettingsAck());
+  Fields f = Get();
+  f[1].second = "https";
+  r.Feed(Headers(1, f));
+  const std::vector<GHSRV_Field> own = {
+      Field("strict-transport-security", "max-age=5"),
+      Field("Strict-Transport-Security", "max-age=7")};
+  ASSERT_EQ(Respond(r, 1, Response(200, own), 1), GHSRV_OK);
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  size_t n = 0;
+  const Fields sent = r.Sections(1)[0];
+  for (const auto & field : sent) {
+    n += field.first == "strict-transport-security";
+  }
+  EXPECT_EQ(n, 1u) << "[check: h2-hsts-twice]";
+}
 
 } // namespace
 
