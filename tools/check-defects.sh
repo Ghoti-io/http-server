@@ -463,9 +463,9 @@ plant unread-bound-ignored src/engine/h1.c testH1_engine \
 plant date-missing-on-4xx src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
   '  int ok = put_status_line(h, status) && put_date(h) &&
-      (status == 421' \
+      put_sts' \
   '  int ok = put_status_line(h, status) &&
-      (status == 421'
+      put_sts'
 
 # The codec refusals mapped wrong at the engine: a long target as fields,
 # a transfer coding accepted, and the codec running out of memory as 500.
@@ -1722,43 +1722,41 @@ plant hsts-gateway-transport src/engine/h1.c testProxy \
   '  return h->e->secure;'
 
 # The listener's policy never added.
-plant hsts-missing src/engine/h1.c testTls \
+plant hsts-missing src/engine/policy.c testTls \
   'TlsHsts.ItIsOnEveryHttpsResponseOnce @ hsts-sent' \
-  '  return !sts || sent || put_sts(h);' \
-  '  return 1;'
+  '  if (!sent && ghsrv_policy_hsts(engine, https, status, &own)) {' \
+  '  if (!sent && 0 && ghsrv_policy_hsts(engine, https, status, &own)) {'
 
 # A response the engine writes itself has no policy.
 plant hsts-missing-on-refusal src/engine/h1.c testTls \
   'TlsHsts.ItIsOnEveryHttpsResponseOnce @ hsts-on-refusal' \
-  '      (status == 421 || !https_exchange(h) || put_sts(h)) &&
+  '      put_sts(h, status) &&
 ' \
   ''
 
 # An application's second field sent.
-plant hsts-twice src/engine/h1.c testH1_engine \
+plant hsts-twice src/engine/policy.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-second-dropped' \
   '      if (!sts || sent) {' \
   '      if (!sts) {'
 
 # The listener's policy added beside the application's.
-plant hsts-added-twice src/engine/h1.c testH1_engine \
+plant hsts-added-twice src/engine/policy.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-not-added-twice' \
-  '  return !sts || sent || put_sts(h);' \
-  '  return !sts || put_sts(h);'
+  '  if (!sent && ghsrv_policy_hsts(engine, https, status, &own)) {' \
+  '  if (ghsrv_policy_hsts(engine, https, status, &own)) {'
 
 # A policy on an interim response.
-plant hsts-on-1xx src/engine/h1.c testH1_engine \
+plant hsts-on-1xx src/engine/policy.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ no-hsts-on-1xx' \
-  '  int sts = status >= 200 && status != 421' \
-  '  int sts = status != 421'
+  '  return status >= 200 && status != 421 && https;' \
+  '  return status != 421 && https;'
 
 # A policy for an origin the connection does not answer for.
-plant hsts-on-421 src/engine/h1.c testTls \
+plant hsts-on-421 src/engine/policy.c testTls \
   'Tls421.ARequestForAnotherOriginIsRefusedAndTheConnectionClosed @ no-hsts-on-421' \
-  '      (status == 421 || !https_exchange(h) || put_sts(h)) &&
-' \
-  '      (!https_exchange(h) || put_sts(h)) &&
-'
+  '  return status >= 200 && status != 421 && https;' \
+  '  return status >= 200 && https;'
 
 # The policy allowed in a trailer section.
 plant hsts-in-trailers src/message/message.c testH1_engine \
@@ -2007,12 +2005,10 @@ plant cut-drops-written src/session/session.c testTls \
   '  s->engine->keep_cut_output = 0;'
 
 # A client's "https" in its target taken for its transport's.
-plant written-https-sends-policy src/engine/h1.c testH1_engine \
+plant written-https-sends-policy src/engine/policy.c testH1_engine \
   'H1Secure.ATargetsSchemeAloneNeverSendsAPolicyInTheClear @ no-hsts-on-a-written-https' \
-  '  h->x.https =
-      secure && (h->x.head.scheme == NULL || h->x.head.scheme_len == 5);' \
-  '  h->x.https =
-      h->x.head.scheme == NULL ? secure : h->x.head.scheme_len == 5;'
+  '  *out_https = secure && (head->scheme == NULL || head->scheme_len == 5);' \
+  '  *out_https = head->scheme == NULL ? secure : head->scheme_len == 5;'
 
 # A target refused part read, its scheme believed.
 plant bad-target-sends-policy src/engine/h1.c testH1_engine \
@@ -2154,11 +2150,12 @@ plant forwarded-quadratic src/forwarded/forwarded.c testForwarded \
     }'
 
 # The client's `Host` left beside an authority that is not it.
-plant host-not-replaced src/engine/h1.c testH1_engine \
+plant host-not-replaced src/engine/policy.c testH1_engine \
   'H1Secure.TheHostReportedIsTheTargetsAuthority @ host-is-the-targets' \
-  '      h->fields[i].value = authority;
-      h->fields[i].value_len = len;' \
-  '      (void)authority;'
+  '      fields[i].value = authority;
+      fields[i].value_len = len;' \
+  '      (void)authority;
+      (void)len;'
 
 plant host-not-added src/engine/h1.c testH1_engine \
   'H1Secure.TheHostReportedIsTheTargetsAuthority @ host-added' \
@@ -2318,8 +2315,8 @@ plant target-scheme-replaced src/driver/driver.c testProxy \
 
 plant refusal-policy-by-transport src/engine/h1.c testProxy \
   'Proxy.ARefusalBehindAGatewayCarriesThePolicy @ hsts-on-a-refusal' \
-  '      (status == 421 || !https_exchange(h) || put_sts(h)) &&' \
-  '      (status == 421 || !h->e->secure || put_sts(h)) &&'
+  '  return !ghsrv_policy_hsts(h->e, https_exchange(h), status, &f) ||' \
+  '  return !ghsrv_policy_hsts(h->e, h->e->secure, status, &f) ||'
 
 plant single-key-not-narrowed src/server/listener.c testTls \
   'TlsAlpn.ASingleKeyThatIsNotRsaNarrowsH2 @ single-key-no-h2-on-tls12' \

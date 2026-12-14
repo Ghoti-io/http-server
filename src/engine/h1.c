@@ -45,6 +45,7 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include "engine_internal.h"
+#include "policy_internal.h"
 #include "../message/message_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
@@ -458,15 +459,12 @@ static int put_status_line(H1 * h, unsigned status) {
   return n > 0 && (size_t)n < sizeof line && out_put(h, line, (size_t)n);
 }
 
-// `Date` on a final response, once the engine has a clock (RFC 9110 section
-// 6.6.1).
+// `Date` on a final response, once the engine has a clock.
 static int put_date(H1 * h) {
-  if (!h->e->has_wall_clock) {
-    return 1;
-  }
   char date[GHSRV_DATE_LENGTH + 1];
-  if (ghsrv_message_date(h->e->wall_clock_s, date) != GHSRV_OK) {
-    return 0;
+  int r = ghsrv_policy_date(h->e, date);
+  if (r <= 0) {
+    return r == 0;
   }
   return out_str(h, "Date: ") && out_put(h, date, GHSRV_DATE_LENGTH) &&
       out_str(h, "\r\n");
@@ -496,32 +494,22 @@ static int https_exchange(const H1 * h) {
   return h->x.https_known ? h->x.https : h->e->secure;
 }
 
-static int put_sts(H1 * h) {
-  return h->e->hsts == NULL ||
-      (out_str(h, "Strict-Transport-Security: ") && out_str(h, h->e->hsts) &&
-          out_str(h, "\r\n"));
+// The listener's policy on a response the engine writes itself.
+static int put_sts(H1 * h, unsigned status) {
+  GHSRV_Field f;
+  return !ghsrv_policy_hsts(h->e, https_exchange(h), status, &f) ||
+      put_fields(h, &f, 1);
 }
 
-// The application's response fields, with at most one
-// `Strict-Transport-Security` (RFC 6797 section 7.1): its first on an https
-// response but a 1xx or a 421, none otherwise (section 7.2); and the
-// listener's where it gave none.
+static int put_one_field(void * user, const GHSRV_Field * f) {
+  return put_fields((H1 *)user, f, 1);
+}
+
+// The application's response fields, under the policy's rule for them.
 static int put_response_fields(
     H1 * h, const GHSRV_Field * f, size_t n, unsigned status) {
-  int sts = status >= 200 && status != 421 && https_exchange(h);
-  int sent = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (name_is(f[i].name, f[i].name_len, "strict-transport-security")) {
-      if (!sts || sent) {
-        continue;
-      }
-      sent = 1;
-    }
-    if (!put_fields(h, &f[i], 1)) {
-      return 0;
-    }
-  }
-  return !sts || sent || put_sts(h);
+  return ghsrv_policy_response_fields(
+      h->e, https_exchange(h), status, f, n, put_one_field, h);
 }
 
 // A response the engine writes itself, for a refusal or a timeout: no
@@ -530,7 +518,7 @@ static int put_simple_response(H1 * h, unsigned status) {
   size_t before = h->out_len;
   h->own_write = 1;
   int ok = put_status_line(h, status) && put_date(h) &&
-      (status == 421 || !https_exchange(h) || put_sts(h)) &&
+      put_sts(h, status) &&
       out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n");
   h->own_write = 0;
   if (!ok) {
@@ -1026,14 +1014,7 @@ static int agree_host(H1 * h) {
   const char * authority = h->x.head.authority;
   size_t len = h->x.head.authority_len;
   size_t n = h->x.head.field_count;
-  int found = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (name_is(h->fields[i].name, h->fields[i].name_len, "host")) {
-      h->fields[i].value = authority;
-      h->fields[i].value_len = len;
-      found = 1;
-    }
-  }
+  int found = ghsrv_policy_agree_host(h->fields, n, authority, len);
   if (found || len == 0) {
     return 1;
   }
@@ -1096,37 +1077,17 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
     refuse(h, target < 0 ? GHSRV_REFUSE_OUT_OF_MEMORY : GHSRV_REFUSE_MALFORMED);
     return;
   }
-  int secure = h->e->secure;
   GHTTP_TargetForm form = GHTTP_TARGET_ORIGIN;
   (void)ghttp_request_target_form(req, &form);
-  if (h->e->head_check != NULL) {
-    GHSRV_HeadVerdict v;
-    v.refuse = 0;
-    v.scheme = h->x.head.scheme;
-    v.scheme_len = h->x.head.scheme_len;
-    v.authority = h->x.head.authority;
-    v.authority_len = h->x.head.authority_len;
-    v.secure = secure;
-    h->e->head_check(h->e->head_check_user, &h->x.head,
-        form == GHTTP_TARGET_ABSOLUTE, &v);
-    h->x.head.scheme = v.scheme;
-    h->x.head.scheme_len = v.scheme_len;
-    h->x.head.authority = v.authority;
-    h->x.head.authority_len = v.authority_len;
-    secure = v.secure;
-    if (v.refuse != 0) {
-      h->x.https = secure &&
-          (h->x.head.scheme == NULL || h->x.head.scheme_len == 5);
-      h->x.https_known = 1;
-      refuse(h, (GHSRV_RefusalCause)v.refuse);
-      return;
-    }
-  }
-  // An "https" the client wrote in its target is no evidence of its
-  // transport: both are asked.
-  h->x.https =
-      secure && (h->x.head.scheme == NULL || h->x.head.scheme_len == 5);
+  int https = 0;
+  int cause = ghsrv_policy_check_head(
+      h->e, &h->x.head, form == GHTTP_TARGET_ABSOLUTE, &https);
+  h->x.https = https;
   h->x.https_known = 1;
+  if (cause != 0) {
+    refuse(h, (GHSRV_RefusalCause)cause);
+    return;
+  }
   // A CONNECT's authority is where to connect to, not the host asked.
   if (form != GHTTP_TARGET_AUTHORITY && !agree_host(h)) {
     refuse(h, GHSRV_REFUSE_OUT_OF_MEMORY);

@@ -367,6 +367,12 @@ rules have to be tested byte for byte, at every cut of the input and every
 tick of the clock, and repeatably, which real sockets and a real clock cannot
 give.
 
+**One policy for both versions.** What a server engine does to a request's
+head and a response's fields is written once (`src/engine/policy.c`) and called
+by both: the `Date` field, `Strict-Transport-Security` on https responses, the
+connection's check of a head, and the `Host` that agrees with the request's
+authority.
+
 **Events carry what they report.** A head event carries the head
 (`GHSRV_RequestHead` at a server, `GHSRV_ResponseHead` with its status at a
 client, interim when the status is 1xx), a body event its bytes, and a trailers
