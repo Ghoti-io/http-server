@@ -2722,6 +2722,16 @@ plant fuzz-h2-unread-bound src/engine/h2.c fuzz-replay \
     '    if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {' \
     '    if (h->unread < SIZE_MAX) {'
 
+plant h2-padding-partial-kept src/engine/h2.c testH2_engine \
+    'H2Clocks.APaddingOnlyFrameLeavesNoFrameHalfCounted @ h2-padding-partial-kept' \
+    '  // The frame is in, padding alone or not.
+  s->partial = 0;
+' \
+    '  if (cev->data_len > 0) {
+    s->partial = 0;
+  }
+'
+
 plant h2-connect-without-port src/engine/h2.c testH2_engine \
     'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h2-connect-without-port' \
     '          head->authority, head->authority_len, connect) ||' \

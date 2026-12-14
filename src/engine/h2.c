@@ -1338,10 +1338,12 @@ static void on_data(
     return;
   }
   const size_t len = cev->data_len;
+  const size_t counted = s->partial;
+  // The frame is in, padding alone or not.
+  s->partial = 0;
   if (len > 0) {
     s->st.content_received = 1;
-    note_body(h, s, len > s->partial ? len - s->partial : 0);
-    s->partial = 0;
+    note_body(h, s, len > counted ? len - counted : 0);
     s->received += len;
     if (s->received > h->e->limits.body_max_bytes) {
       content_too_large(h, s);

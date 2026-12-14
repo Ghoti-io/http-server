@@ -2369,6 +2369,29 @@ size_t Fill(Rig & r, uint64_t id, size_t total) {
   return at;
 }
 
+// A DATA frame of padding alone, arriving in two parts, leaves nothing
+// behind: the next frame's octets are progress from the first.
+TEST(H2Clocks, APaddingOnlyFrameLeavesNoFrameHalfCounted) {
+  Rig r;
+  r.timeouts.body_stall_ms = 3000;
+  r.timeouts.body_rate_window_ms = 60000;
+  r.timeouts.body_rate_grace_ms = 1;
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  std::string pad(256, '\0');
+  pad[0] = static_cast<char>(255);
+  const std::string padding = MakeFrame(GHTTP_H2_DATA, 0x8, 1, pad);
+  r.Feed(padding.substr(0, padding.size() - 1));
+  r.Feed(padding.substr(padding.size() - 1));
+  const std::string frame = Data(1, std::string(200, 'x'), true);
+  for (size_t at = 0; at < frame.size(); at += 50) {
+    r.Tick(r.now + 1000);
+    r.Feed(frame.substr(at, 50));
+    ASSERT_EQ(r.reset(1), -1) << at << " [check: h2-padding-partial-kept]";
+  }
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_END, 1), 1u);
+}
+
 // ---- What a CONNECT and an authority may be ---------------------------------
 
 // The status each version gives a request that names no place.
