@@ -494,6 +494,267 @@ TEST(H2End, AnErrorCancelsEveryExchangeBeforeTheClose) {
   EXPECT_EQ(r.events[2].type, GHSRV_ENGINE_EVENT_CLOSE);
 }
 
+// ---- Responses --------------------------------------------------------------
+
+GHSRV_ResponseHead Response(unsigned status,
+    const std::vector<GHSRV_Field> & fields = {}, long long length = -1) {
+  GHSRV_ResponseHead head;
+  std::memset(&head, 0, sizeof head);
+  head.status = static_cast<uint16_t>(status);
+  head.fields = fields.empty() ? nullptr : fields.data();
+  head.field_count = fields.size();
+  if (length >= 0) {
+    head.declares_length = 1;
+    head.content_length = static_cast<uint64_t>(length);
+  }
+  return head;
+}
+
+GHSRV_Field Field(const char * name, const char * value) {
+  return GHSRV_Field{name, std::strlen(name), value, std::strlen(value)};
+}
+
+GHSRV_Result Respond(Rig & r, uint64_t id, const GHSRV_ResponseHead & head,
+    int end) {
+  GHSRV_Result out = ghsrv_engine_respond(r.e, r.now, id, &head, end);
+  r.Drain();
+  return out;
+}
+
+/** Offer @p data once; how much was taken, or -1 - the refusal's result. */
+long long Send(Rig & r, uint64_t id, const std::string & data, int end) {
+  size_t taken = 0;
+  GHSRV_Result out = ghsrv_engine_send_body(
+      r.e, r.now, id, data.data(), data.size(), end, &taken);
+  r.Drain();
+  return out == GHSRV_OK ? static_cast<long long>(taken)
+                         : -1 - static_cast<long long>(out);
+}
+
+/** The content written on @p stream, and whether it was ended by a DATA. */
+std::string Content(const Rig & r, uint32_t stream, bool * ended = nullptr) {
+  std::string out;
+  bool end = false;
+  for (const Frame & f : r.Of(GHTTP_H2_DATA, stream)) {
+    out += f.payload;
+    end = end || (f.flags & GHTTP_H2_FLAG_END_STREAM);
+  }
+  if (ended != nullptr) {
+    *ended = end;
+  }
+  return out;
+}
+
+bool HeadersEnd(const Frame * f) {
+  return f != nullptr && (f->flags & GHTTP_H2_FLAG_END_STREAM);
+}
+
+TEST(H2Response, AHeadAndItsContent) {
+  Rig r;
+  r.Start();
+  ASSERT_EQ(ghsrv_engine_set_wall_clock(r.e, 784111777), GHSRV_OK);
+  r.Feed(Preface() + SettingsAck() + Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200, {Field("Content-Type", "text/a")}, 5),
+                0),
+      GHSRV_OK);
+  EXPECT_EQ(Send(r, 1, "he", 0), 2);
+  EXPECT_EQ(Send(r, 1, "llo", 1), 3);
+  const Fields expected = {{":status", "200"},
+      {"date", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"content-type", "text/a"},
+      {"content-length", "5"}};
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  EXPECT_EQ(r.Sections(1)[0], expected);
+  bool ended = false;
+  EXPECT_EQ(Content(r, 1, &ended), "hello");
+  EXPECT_TRUE(ended);
+  EXPECT_EQ(r.reset(1), -1);
+  // The exchange is over: every call naming it is refused.
+  EXPECT_EQ(Send(r, 1, "x", 0), -1 - static_cast<long long>(GHSRV_ERR_INVALID));
+}
+
+// RFC 9113 section 8.1: a response that is complete before its request is
+// follows with RST_STREAM NO_ERROR.
+TEST(H2Response, AResponseThatEndsFirstResetsTheRequest) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  ASSERT_EQ(Respond(r, 1, Response(200), 1), GHSRV_OK);
+  EXPECT_TRUE(HeadersEnd(HeadersOn(r, 1)));
+  EXPECT_EQ(r.reset(1), GHTTP_H2_NO_ERROR)
+      << "[check: h2-response-done-unreset]";
+  EXPECT_EQ(ghsrv_engine_abort(r.e, r.now, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// RFC 9110 sections 9.3.2, 15.3.5 and 15.4.5: HEAD, 204 and 304 carry no
+// content, and a HEAD's handler may give it.
+TEST(H2Response, NoContentIsSentWhereNoneIsAllowed) {
+  Rig r;
+  r.Open();
+  Fields head = Get();
+  head[0].second = "HEAD";
+  r.Feed(Headers(1, head) + Headers(3, Get()) + Headers(5, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200, {}, 5), 0), GHSRV_OK);
+  EXPECT_EQ(Send(r, 1, "hello", 1), 5);
+  EXPECT_TRUE(Content(r, 1).empty()) << "[check: h2-data-after-head]";
+  EXPECT_TRUE(HeadersEnd(HeadersOn(r, 1)));
+  EXPECT_EQ(Value(r.Sections(1).at(0), "content-length"), "5");
+
+  EXPECT_EQ(Respond(r, 3, Response(204, {}, 0), 0), GHSRV_ERR_INVALID);
+  ASSERT_EQ(Respond(r, 3, Response(204), 0), GHSRV_OK);
+  EXPECT_EQ(Send(r, 3, "x", 1), -1 - static_cast<long long>(GHSRV_ERR_INVALID));
+  EXPECT_EQ(Send(r, 3, "", 1), 0);
+  ASSERT_EQ(Respond(r, 5, Response(304), 1), GHSRV_OK);
+  EXPECT_TRUE(r.Of(GHTTP_H2_DATA).empty());
+}
+
+TEST(H2Response, ContentOtherThanDeclaredIsNeverEndedAsComplete) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Get()));
+  EXPECT_EQ(Respond(r, 1, Response(200, {}, 4), 1), GHSRV_ERR_INVALID);
+  ASSERT_EQ(Respond(r, 1, Response(200, {}, 4), 0), GHSRV_OK);
+  EXPECT_EQ(Send(r, 1, "hello", 0),
+      -1 - static_cast<long long>(GHSRV_ERR_INVALID));
+  EXPECT_EQ(Send(r, 1, "hel", 1),
+      -1 - static_cast<long long>(GHSRV_ERR_INVALID));
+  bool ended = false;
+  (void)Content(r, 1, &ended);
+  EXPECT_FALSE(ended) << "[check: h2-short-body-complete]";
+  EXPECT_EQ(r.reset(1), GHTTP_H2_INTERNAL_ERROR);
+  r.Settle();
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+
+  // The same through a trailer section.
+  ASSERT_EQ(Respond(r, 3, Response(200, {}, 4), 0), GHSRV_OK);
+  const GHSRV_Field t = Field("x-sum", "1");
+  EXPECT_EQ(ghsrv_engine_send_trailers(r.e, r.now, 3, &t, 1),
+      GHSRV_ERR_INVALID);
+  r.Drain();
+  EXPECT_EQ(r.reset(3), GHTTP_H2_INTERNAL_ERROR);
+}
+
+// RFC 9110 section 15.2; RFC 9113 sections 8.1 and 8.6.
+TEST(H2Response, InterimResponsesAndTheOnesNotSent) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  EXPECT_EQ(Respond(r, 1, Response(100), 0), GHSRV_ERR_INVALID);
+  EXPECT_EQ(Respond(r, 1, Response(101), 0), GHSRV_ERR_INVALID)
+      << "[check: h2-101-sent]";
+  EXPECT_EQ(Respond(r, 1, Response(200, {Field("TE", "trailers")}), 0),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(Respond(r, 1, Response(200, {Field("connection", "close")}), 0),
+      GHSRV_ERR_INVALID);
+  ASSERT_EQ(Respond(r, 1, Response(103, {Field("link", "</a>")}), 0), GHSRV_OK);
+  ASSERT_EQ(Respond(r, 1, Response(200), 1), GHSRV_OK);
+  ASSERT_EQ(r.Sections(1).size(), 2u);
+  EXPECT_EQ(Value(r.Sections(1)[0], ":status"), "103");
+  EXPECT_EQ(Value(r.Sections(1)[0], "link"), "</a>");
+  EXPECT_EQ(Value(r.Sections(1)[1], ":status"), "200");
+  EXPECT_EQ(r.reset(1), -1);
+}
+
+TEST(H2Response, ATrailerSectionEndsIt) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  EXPECT_EQ(Send(r, 1, "body", 0), 4);
+  const GHSRV_Field bad = Field("content-length", "4");
+  EXPECT_EQ(ghsrv_engine_send_trailers(r.e, r.now, 1, &bad, 1),
+      GHSRV_ERR_INVALID);
+  const GHSRV_Field t = Field("X-Sum", "abc");
+  ASSERT_EQ(ghsrv_engine_send_trailers(r.e, r.now, 1, &t, 1), GHSRV_OK);
+  r.Drain();
+  ASSERT_EQ(r.Sections(1).size(), 2u);
+  EXPECT_EQ(r.Sections(1)[1], (Fields{{"x-sum", "abc"}}));
+  EXPECT_TRUE(r.Of(GHTTP_H2_HEADERS, 1).back().flags &
+      GHTTP_H2_FLAG_END_STREAM);
+  // A section with no field ends the content and nothing else.
+  ASSERT_EQ(Respond(r, 3, Response(200), 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_send_trailers(r.e, r.now, 3, nullptr, 0), GHSRV_OK);
+  r.Drain();
+  EXPECT_EQ(r.Sections(3).size(), 1u);
+  bool ended = false;
+  (void)Content(r, 3, &ended);
+  EXPECT_TRUE(ended);
+}
+
+// A head never fails for want of room: it waits, and heads are written in the
+// order given, which HPACK's state requires.
+TEST(H2Response, HeadsWaitForRoomAndKeepTheirOrder) {
+  Rig r;
+  r.limits.output_max_bytes = 1;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Get()) + Headers(5, Get()));
+  r.hold_output = true;
+  r.Feed(Ping()); // The acknowledgement fills the output.
+  ASSERT_GT(r.waiting(), 0u);
+  const size_t before = r.waiting();
+  const GHSRV_Field t = Field("x-sum", "abc");
+  ASSERT_EQ(Respond(r, 3, Response(103), 0), GHSRV_OK)
+      << "[check: h2-respond-fails-backpressure]";
+  ASSERT_EQ(Respond(r, 3, Response(200, {Field("x-n", "three")}), 0), GHSRV_OK);
+  ASSERT_EQ(Respond(r, 1, Response(200, {Field("x-n", "one")}), 0), GHSRV_OK);
+  ASSERT_EQ(Respond(r, 5, Response(200, {}, 0), 1), GHSRV_OK);
+  EXPECT_EQ(r.waiting(), before);
+  EXPECT_EQ(Send(r, 3, "abc", 0), 0);
+  ASSERT_EQ(ghsrv_engine_send_trailers(r.e, r.now, 3, &t, 1), GHSRV_OK);
+  EXPECT_EQ(Send(r, 1, "", 1), 0);
+  EXPECT_EQ(Send(r, 1, "", 1), -1 - static_cast<long long>(GHSRV_ERR_INVALID));
+  r.frames.clear();
+  r.hold_output = false;
+  for (int i = 0; i < 16 && r.waiting() > 0; i++) {
+    r.Write();
+  }
+  std::vector<uint32_t> order;
+  for (const Frame & f : r.Of(GHTTP_H2_HEADERS)) {
+    order.push_back(f.stream);
+  }
+  EXPECT_EQ(order, (std::vector<uint32_t>{3, 3, 3, 1, 5}))
+      << "[check: h2-held-out-of-order]";
+  ASSERT_EQ(r.Sections(3).size(), 3u);
+  EXPECT_EQ(Value(r.Sections(3)[1], "x-n"), "three");
+  EXPECT_EQ(Value(r.Sections(3)[2], "x-sum"), "abc");
+  EXPECT_EQ(Value(r.Sections(1).at(0), "x-n"), "one");
+  EXPECT_EQ(Value(r.Sections(5).at(0), "content-length"), "0");
+  EXPECT_EQ(ghsrv_engine_abort(r.e, r.now, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_engine_abort(r.e, r.now, 5), GHSRV_ERR_INVALID);
+}
+
+// RFC 9113 section 6.5.2: a head over the list the client takes is this
+// exchange's failure and no other's.
+TEST(H2Response, AHeadTooLargeForTheClientResetsItsStream) {
+  Rig r;
+  r.Open({{GHTTP_H2_SETTINGS_MAX_HEADER_LIST_SIZE, 100}});
+  r.Feed(Headers(1, Get()) + Headers(3, Get()));
+  const std::string big(100, 'x');
+  EXPECT_EQ(Respond(r, 1, Response(200, {Field("x-big", big.c_str())}), 0),
+      GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(r.reset(1), GHTTP_H2_INTERNAL_ERROR);
+  r.Settle();
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+  EXPECT_EQ(Respond(r, 3, Response(200), 1), GHSRV_OK);
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+TEST(H2Response, AnExchangeEndedShortIsResetByWhatTheApplicationSaid) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Get()) +
+      Headers(5, {{":method", "CONNECT"}, {":authority", "example.org:443"}},
+          false));
+  EXPECT_EQ(ghsrv_engine_abort(r.e, r.now, 1), GHSRV_OK);
+  EXPECT_EQ(ghsrv_engine_fail(r.e, r.now, 3), GHSRV_OK);
+  r.Drain();
+  EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
+  EXPECT_EQ(r.reset(3), GHTTP_H2_INTERNAL_ERROR);
+  EXPECT_EQ(Respond(r, 5, Response(200), 1), GHSRV_ERR_UNSUPPORTED);
+  EXPECT_EQ(Respond(r, 5, Response(403), 1), GHSRV_OK);
+  EXPECT_EQ(Value(r.Sections(5).at(0), ":status"), "403");
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

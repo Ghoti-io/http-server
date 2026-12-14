@@ -43,6 +43,7 @@
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/http/h2conn.h>
 #include <ghoti.io/http/request.h>
+#include <ghoti.io/http/response.h>
 
 #include <string.h>
 
@@ -68,7 +69,17 @@ typedef struct H2Stream {
   unsigned is_head : 1;
   unsigned is_connect : 1;
   unsigned expects_continue : 1;
+  unsigned responded : 1; ///< The final response head has been given.
+  unsigned no_data : 1;   ///< The response carries no content.
+  unsigned end_held : 1;  ///< The response ends once its head is written.
   GHSRV_ExchangeState st;
+  GHSRV_SentLength sent; ///< The content given against the declared length.
+  /** Heads and a trailer section waiting for room in the output: NULL for
+   *  none. */
+  GHTTP_Response * held_interim;
+  GHTTP_Response * held_final;
+  GHTTP_Headers * held_trailers;
+  uint64_t held_seq; ///< The order in which the waiting heads were given.
 } H2Stream;
 
 typedef struct H2 {
@@ -87,6 +98,8 @@ typedef struct H2 {
   size_t stream_count;
   size_t stream_cap;
   size_t pending; ///< Exchange events waiting to be reported.
+  size_t held;    ///< Exchanges with a head waiting to be written.
+  uint64_t held_next;
   /** The head of the last request reported. */
   GHSRV_RequestHead head;
   GHSRV_Field * fields;
@@ -147,7 +160,22 @@ static H2Stream * stream_add(H2 * h, uint32_t id) {
   return s;
 }
 
+static int holds(const H2Stream * s) {
+  return s->held_interim != NULL || s->held_final != NULL;
+}
+
+static void release_held(H2 * h, H2Stream * s) {
+  h->held -= (size_t)holds(s);
+  ghttp_response_destroy(s->held_interim);
+  ghttp_response_destroy(s->held_final);
+  ghttp_headers_destroy(s->held_trailers);
+  s->held_interim = NULL;
+  s->held_final = NULL;
+  s->held_trailers = NULL;
+}
+
 static void stream_drop(H2 * h, H2Stream * s) {
+  release_held(h, s);
   h->pending -= (size_t)s->end_pending + s->cancel_pending;
   size_t after = (size_t)(h->streams + h->stream_count - s) - 1;
   memmove(s, s + 1, after * sizeof *s);
@@ -160,6 +188,7 @@ static void stream_cancel(H2 * h, H2Stream * s) {
     return;
   }
   s->cancelled = 1;
+  release_held(h, s);
   h->pending -= s->end_pending;
   s->end_pending = 0;
   s->cancel_pending = 1;
@@ -419,6 +448,121 @@ static GHTTP_Response * build_response(H2 * h, int https, unsigned status,
     return NULL;
   }
   return r;
+}
+
+// ---- Writing responses ------------------------------------------------------
+
+// Whether a head may be written now. Otherwise it is copied and held, so that
+// giving one never fails for want of room.
+static int output_has_room(const H2 * h) {
+  return output_waiting(h) < h->e->limits.output_max_bytes;
+}
+
+// The exchange cannot go on: its stream is reset INTERNAL_ERROR, a fault of
+// this end's, and the application is told.
+static void abandon(H2 * h, H2Stream * s) {
+  (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_INTERNAL_ERROR);
+  stream_cancel(h, s);
+}
+
+// The response is complete. A request still arriving is no longer wanted: its
+// stream is reset with NO_ERROR (RFC 9113 section 8.1), and the exchange
+// forgotten.
+static void response_done(H2 * h, H2Stream * s) {
+  if (!s->st.content_complete &&
+      ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
+    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_NO_ERROR);
+  }
+  stream_drop(h, s);
+}
+
+// A section the codec would not take: over the client's
+// SETTINGS_MAX_HEADER_LIST_SIZE (RFC 9113 section 6.5.2), or a failure that
+// has ended the connection. Non-zero when it was written.
+static int written(H2 * h, H2Stream * s, GHTTP_Result r) {
+  if (r == GHTTP_OK) {
+    return 1;
+  }
+  abandon(h, s);
+  return 0;
+}
+
+// Writes the heads held, oldest first, while there is room.
+static void flush_held(H2 * h) {
+  while (h->held > 0 && h->e->close_state == GHSRV_ENGINE_OPEN &&
+      output_has_room(h)) {
+    H2Stream * s = NULL;
+    for (size_t i = 0; i < h->stream_count; i++) {
+      if (holds(&h->streams[i]) &&
+          (s == NULL || h->streams[i].held_seq < s->held_seq)) {
+        s = &h->streams[i];
+      }
+    }
+    if (s == NULL) {
+      h->e->internal_errors++;
+      h->held = 0;
+      return;
+    }
+    if (s->held_interim != NULL &&
+        !written(h, s, ghttp_h2_conn_send_response(
+                           h->codec, s->id, s->held_interim, 0))) {
+      continue;
+    }
+    if (s->held_final == NULL) {
+      release_held(h, s);
+      continue;
+    }
+    const int ends = s->end_held && s->held_trailers == NULL;
+    if (!written(h, s, ghttp_h2_conn_send_response(h->codec, s->id,
+                           s->held_final, ends || s->no_data))) {
+      continue;
+    }
+    if (s->held_trailers != NULL &&
+        !written(h, s, ghttp_h2_conn_send_trailers(
+                           h->codec, s->id, s->held_trailers))) {
+      continue;
+    }
+    const int done = s->end_held;
+    release_held(h, s);
+    if (done) {
+      response_done(h, s);
+    }
+  }
+}
+
+// Holds @p r until there is room, behind the heads already held.
+static void hold(H2 * h, H2Stream * s, GHTTP_Response * r, int interim) {
+  if (!holds(s)) {
+    h->held++;
+    s->held_seq = h->held_next++;
+  }
+  if (interim) {
+    s->held_interim = r;
+  } else {
+    s->held_final = r;
+  }
+}
+
+// An interim response (RFC 9110 section 15.2). One that waits for room
+// already keeps its place, and a further one is dropped, as any may be.
+static GHSRV_Result send_interim(
+    H2 * h, H2Stream * s, const GHSRV_ResponseHead * head) {
+  if (s->held_interim != NULL) {
+    return GHSRV_OK;
+  }
+  GHTTP_Response * r = build_response(
+      h, s->https, head->status, head->fields, head->field_count, NULL);
+  if (r == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  if (h->held == 0 && output_has_room(h)) {
+    int sent =
+        written(h, s, ghttp_h2_conn_send_response(h->codec, s->id, r, 0));
+    ghttp_response_destroy(r);
+    return sent ? GHSRV_OK : GHSRV_ERR_CANCELLED;
+  }
+  hold(h, s, r, 1);
+  return GHSRV_OK;
 }
 
 // ---- Requests the application does not get ----------------------------------
@@ -769,6 +913,10 @@ static GHSRV_Result h2_output_consume(
   tell_time(h, now_ms);
   if (n > 0) {
     ghttp_h2_conn_output_consume(h->codec, n);
+    flush_held(h);
+    if (codec_failed(h)) {
+      staged_close(h);
+    }
     linger_start_if_flushed(h);
   }
   return GHSRV_OK;
@@ -806,16 +954,105 @@ static uint64_t h2_next_deadline(const GHSRV_Engine * e) {
 
 // ---- Application calls ------------------------------------------------------
 
+static void rules_info(const H2Stream * s, GHSRV_MessageInfo * info) {
+  memset(info, 0, sizeof *info);
+  info->kind = GHSRV_ENGINE_HTTP2;
+  // The rules ask only whether the method is HEAD or CONNECT.
+  info->method = s->is_head ? "HEAD" : s->is_connect ? "CONNECT" : "GET";
+  info->method_len = strlen(info->method);
+}
+
+// What an application call ends with: a failure of the codec's ends the
+// connection, and what it left to report is told at the next call.
+static GHSRV_Result settled(H2 * h, GHSRV_Result r) {
+  if (codec_failed(h)) {
+    staged_close(h);
+  }
+  return r;
+}
+
 static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
     uint64_t exchange, const GHSRV_ResponseHead * head, int end) {
   H2 * h = state_of(e);
   H2Stream * s = NULL;
   tell_time(h, now_ms);
   GHSRV_Result k = known(h, exchange, &s);
-  (void)head;
-  (void)end;
-  // Responses are not written yet.
-  return k == GHSRV_OK ? GHSRV_ERR_UNSUPPORTED : k;
+  if (k != GHSRV_OK) {
+    return k;
+  }
+  if (s->responded) {
+    return GHSRV_ERR_INVALID;
+  }
+  const unsigned status = head->status;
+  GHSRV_MessageInfo info;
+  rules_info(s, &info);
+  info.status = head->status;
+  info.fields = head->fields;
+  info.field_count = head->field_count;
+  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (status < 200) {
+    // 100 is the engine's to send, when the request's content is wanted, and
+    // HTTP/2 has no 101 (RFC 9113 section 8.6), which engine.c refuses.
+    if (status == 100 || head->declares_length) {
+      return GHSRV_ERR_INVALID;
+    }
+    return settled(h, send_interim(h, s, head));
+  }
+
+  GHSRV_ContentRule rule;
+  if (ghsrv_message_content_rule(GHSRV_ROLE_SERVER, &info, &rule) !=
+      GHSRV_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (rule == GHSRV_CONTENT_TUNNEL) {
+    // A 2xx to CONNECT starts a tunnel, which is not built yet.
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  // As in HTTP/1.1: no `Content-Length` in a 204 (RFC 9110 section 8.6), no
+  // content in a 205 (section 15.3.6), and a response that ends now with
+  // content declared is a short one.
+  if (head->declares_length &&
+      (status == 204 || (status == 205 && head->content_length > 0))) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (rule == GHSRV_CONTENT_FRAMED && end && head->declares_length &&
+      head->content_length > 0) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_SentLength sent;
+  if (ghsrv_message_length_start(&sent, rule, head->declares_length,
+          head->content_length) != GHSRV_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHTTP_Response * r = build_response(h, s->https, status, head->fields,
+      head->field_count,
+      head->declares_length ? &head->content_length : NULL);
+  if (r == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  s->responded = 1;
+  s->st.response_started = 1;
+  s->sent = sent;
+  s->no_data = rule == GHSRV_CONTENT_NONE || status == 205;
+  s->end_held = end != 0;
+  if (h->held > 0 || !output_has_room(h)) {
+    hold(h, s, r, 0);
+    return GHSRV_OK;
+  }
+  // A response without content is over on the wire with its head.
+  const int ends = end || s->no_data;
+  const int ok = written(
+      h, s, ghttp_h2_conn_send_response(h->codec, s->id, r, ends));
+  ghttp_response_destroy(r);
+  if (!ok) {
+    return settled(h, GHSRV_ERR_CANCELLED);
+  }
+  if (end) {
+    response_done(h, s);
+  }
+  return settled(h, GHSRV_OK);
 }
 
 static GHSRV_Result h2_request(GHSRV_Engine * e, uint64_t now_ms,
@@ -829,18 +1066,79 @@ static GHSRV_Result h2_request(GHSRV_Engine * e, uint64_t now_ms,
   return GHSRV_ERR_INVALID;
 }
 
+// An exchange whose response is under way.
+static GHSRV_Result responding(H2 * h, uint64_t exchange, H2Stream ** out) {
+  GHSRV_Result k = known(h, exchange, out);
+  if (k == GHSRV_OK &&
+      (!(*out)->responded || ((*out)->held_final != NULL && (*out)->end_held))) {
+    return GHSRV_ERR_INVALID;
+  }
+  return k;
+}
+
 static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
     uint64_t exchange, const uint8_t * data, size_t len, int end,
     size_t * out_accepted) {
   H2 * h = state_of(e);
   H2Stream * s = NULL;
   tell_time(h, now_ms);
-  GHSRV_Result k = known(h, exchange, &s);
-  (void)data;
-  (void)len;
-  (void)end;
-  (void)out_accepted;
-  return k == GHSRV_OK ? GHSRV_ERR_UNSUPPORTED : k;
+  GHSRV_Result k = responding(h, exchange, &s);
+  if (k != GHSRV_OK) {
+    return k;
+  }
+  if (s->no_data) {
+    // A response to HEAD carries no content (RFC 9110 section 9.3.2), which
+    // is dropped; any other given content is a mistake.
+    if (len > 0 && !s->is_head) {
+      return GHSRV_ERR_INVALID;
+    }
+    *out_accepted = len;
+    if (end && s->held_final != NULL) {
+      s->end_held = 1;
+    } else if (end) {
+      response_done(h, s);
+    }
+    return settled(h, GHSRV_OK);
+  }
+  if (s->sent.declared) {
+    const uint64_t left = s->sent.length - s->sent.sent;
+    if ((uint64_t)len > left) {
+      return GHSRV_ERR_INVALID;
+    }
+    // Ended short, the response is cut off so that the client sees it is
+    // incomplete (RFC 9113 section 8.1.1).
+    if (end && (uint64_t)len < left) {
+      abandon(h, s);
+      return settled(h, GHSRV_ERR_INVALID);
+    }
+  }
+  if (s->held_final != NULL) {
+    // Content follows its head.
+    *out_accepted = 0;
+    if (end && len == 0) {
+      s->end_held = 1;
+    }
+    return GHSRV_OK;
+  }
+  size_t taken = 0;
+  if (len > 0 || end) {
+    GHTTP_Result r = ghttp_h2_conn_send_data(
+        h->codec, s->id, data, len, end, &taken);
+    if (r != GHTTP_OK) {
+      abandon(h, s);
+      return settled(h, GHSRV_ERR_CANCELLED);
+    }
+    if (ghsrv_message_length_add(&s->sent, taken) != GHSRV_OK) {
+      e->internal_errors++;
+      abandon(h, s);
+      return settled(h, GHSRV_ERR_INVALID);
+    }
+  }
+  *out_accepted = taken;
+  if (end && taken == len) {
+    response_done(h, s);
+  }
+  return settled(h, GHSRV_OK);
 }
 
 static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
@@ -848,10 +1146,57 @@ static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
   H2 * h = state_of(e);
   H2Stream * s = NULL;
   tell_time(h, now_ms);
-  GHSRV_Result k = known(h, exchange, &s);
-  (void)fields;
-  (void)field_count;
-  return k == GHSRV_OK ? GHSRV_ERR_UNSUPPORTED : k;
+  GHSRV_Result k = responding(h, exchange, &s);
+  if (k != GHSRV_OK) {
+    return k;
+  }
+  GHSRV_MessageInfo info;
+  rules_info(s, &info);
+  info.status = 200;
+  info.fields = fields;
+  info.field_count = field_count;
+  if (ghsrv_message_check_trailers(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (ghsrv_message_length_end(&s->sent) != GHSRV_OK) {
+    abandon(h, s);
+    return settled(h, GHSRV_ERR_INVALID);
+  }
+  // A response without content has ended, and a section with no field is an
+  // end and nothing else.
+  GHTTP_Headers * trailers = NULL;
+  if (!s->no_data && field_count > 0) {
+    if (ghttp_headers_create(e->allocator, &trailers) != GHTTP_OK) {
+      return GHSRV_ERR_OOM;
+    }
+    H2Head to = {h, trailers};
+    for (size_t i = 0; i < field_count; i++) {
+      if (!put_field(&to, &fields[i])) {
+        ghttp_headers_destroy(trailers);
+        return GHSRV_ERR_OOM;
+      }
+    }
+  }
+  if (s->held_final != NULL) {
+    s->held_trailers = trailers;
+    s->end_held = 1;
+    return GHSRV_OK;
+  }
+  int ok = 1;
+  if (trailers != NULL) {
+    ok = written(
+        h, s, ghttp_h2_conn_send_trailers(h->codec, s->id, trailers));
+    ghttp_headers_destroy(trailers);
+  } else if (!s->no_data) {
+    size_t taken = 0;
+    ok = written(h, s,
+        ghttp_h2_conn_send_data(h->codec, s->id, NULL, 0, 1, &taken));
+  }
+  if (!ok) {
+    return settled(h, GHSRV_ERR_CANCELLED);
+  }
+  response_done(h, s);
+  return settled(h, GHSRV_OK);
 }
 
 static GHSRV_Result h2_consume(
@@ -880,10 +1225,7 @@ static GHSRV_Result end_short(
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, code);
   }
   stream_drop(h, s);
-  if (codec_failed(h)) {
-    staged_close(h);
-  }
-  return k;
+  return settled(h, k);
 }
 
 static GHSRV_Result h2_abort(
@@ -961,6 +1303,9 @@ static void h2_stop(GHSRV_Engine * e) {
     return;
   }
   ghttp_h2_conn_destroy(h->codec);
+  for (size_t i = 0; i < h->stream_count; i++) {
+    release_held(h, &h->streams[i]);
+  }
   gcu_allocator_free(e->allocator, h->streams);
   gcu_allocator_free(e->allocator, h->fields);
   gcu_allocator_free(e->allocator, h->scratch);

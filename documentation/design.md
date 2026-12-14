@@ -737,6 +737,20 @@ and counted against the peer with the resets. The head the application is
 given has no pseudo-fields, `Host` agreeing with the authority, and the cookie
 crumbs joined (section 8.2.3); a CONNECT reports its authority only.
 
+**Responses.** The field, content, length, `Date`, HSTS and trailer rules are
+HTTP/1.1's, by the same code. A head is never refused for want of room in the
+output: one that cannot go yet is copied and held, with the trailer section
+and the end that may follow it, and written when the output is under
+`output_max_bytes`, in the order given, since HPACK's state is the order of
+encoding. Content waits for its head: `send_body` accepts none of it until
+then. A response to HEAD, a 204, a 205 and a 304 end with their head. Content
+short of a declared length resets the stream `INTERNAL_ERROR` and is never
+ended as complete; content past it is refused to the caller. A head over the
+client's `SETTINGS_MAX_HEADER_LIST_SIZE` resets that stream `INTERNAL_ERROR`
+and cancels the exchange. A response that ends before its request has is
+followed by `RST_STREAM NO_ERROR` (RFC 9113 section 8.1). `abort` resets with
+`CANCEL` and `fail` with `INTERNAL_ERROR`, neither counted against the client.
+
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
 what arrives is read and discarded, up to `linger_max_discard_bytes` and

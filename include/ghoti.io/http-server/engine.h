@@ -75,8 +75,8 @@
  * **What is built.** HTTP/1.1 in the server role: requests read and
  * responses written as RFC 9112 and RFC 9110 have it, with its timeouts. Of
  * HTTP/2 in the server role (RFC 9113), the connection (its preface and
- * SETTINGS, the time limits on both, and its end with GOAWAY) and request
- * heads; responses and request content are not built yet. The client role
+ * SETTINGS, the time limits on both, and its end with GOAWAY), request heads
+ * and responses; request content is not built yet. The client role
  * is declared and not built yet: creating such an
  * engine succeeds and reports the role and protocol it was given, it has no
  * output and no deadline, and every call that would run the protocol checks

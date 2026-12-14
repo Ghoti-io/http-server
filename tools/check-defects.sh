@@ -2443,6 +2443,39 @@ plant h2-421-ends-connection src/engine/h2.c testH2_engine \
     end_connection(h, GHTTP_H2_NO_ERROR);
     return;'
 
+plant h2-data-after-head src/engine/h2.c testH2_engine \
+    'H2Response.NoContentIsSentWhereNoneIsAllowed @ h2-data-after-head' \
+    '  const int ends = end || s->no_data;' '  const int ends = end;' \
+    '    *out_accepted = len;
+    if (end && s->held_final != NULL) {' '    *out_accepted = len;
+    if (len > 0) {
+      size_t t = 0;
+      (void)ghttp_h2_conn_send_data(h->codec, s->id, data, len, 0, &t);
+    }
+    if (end && s->held_final != NULL) {'
+plant h2-short-body-complete src/engine/h2.c testH2_engine \
+    'H2Response.ContentOtherThanDeclaredIsNeverEndedAsComplete @ h2-short-body-complete' \
+    '    if (end && (uint64_t)len < left) {' '    if (len > left && end) {'
+plant h2-respond-fails-backpressure src/engine/h2.c testH2_engine \
+    'H2Response.HeadsWaitForRoomAndKeepTheirOrder @ h2-respond-fails-backpressure' \
+    '  if (s->held_interim != NULL) {
+    return GHSRV_OK;
+  }' '  if (!output_has_room(h)) {
+    return GHSRV_ERR_OOM;
+  }'
+plant h2-held-out-of-order src/engine/h2.c testH2_engine \
+    'H2Response.HeadsWaitForRoomAndKeepTheirOrder @ h2-held-out-of-order' \
+    '          (s == NULL || h->streams[i].held_seq < s->held_seq)) {' \
+    '          s == NULL) {'
+plant h2-101-sent src/engine/engine.c testH2_engine \
+    'H2Response.InterimResponsesAndTheOnesNotSent @ h2-101-sent' \
+    '  if (head->status == 101 && engine->kind == GHSRV_ENGINE_HTTP2) {' \
+    '  if (head->status == 101 && engine->kind == GHSRV_ENGINE_HTTP1) {'
+plant h2-response-done-unreset src/engine/h2.c testH2_engine \
+    'H2Response.AResponseThatEndsFirstResetsTheRequest @ h2-response-done-unreset' \
+    '    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_NO_ERROR);' \
+    '    (void)h;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
