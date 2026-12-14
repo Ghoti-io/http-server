@@ -2415,6 +2415,20 @@ plant h2-write-timeout-ends-connection src/message/message.c testMessage \
   '  case GHSRV_TIMEOUT_BODY_PROGRESS:
   case GHSRV_TIMEOUT_WS_CLOSE:'
 
+# The engine's HTTP/2 connection: its timers, and the codec's clock.
+plant h2-preface-not-timed src/engine/h2.c testH2_engine \
+    'H2Start.ThePrefaceIsTimed @ h2-preface-not-timed' \
+    '  if (!h->settings_seen) {' '  if (!h->settings_seen && h->peer_eof) {'
+plant h2-settings-ack-not-timed src/engine/h2.c testH2_engine \
+    'H2Start.TheAcknowledgementOfTheServersSettingsIsTimed @ h2-settings-ack-not-timed' \
+    '  if (!h->settings_acked) {' '  if (!h->settings_acked && h->peer_eof) {'
+plant h2-clock-not-told src/engine/h2.c testH2_engine \
+    'H2Clock.TheCodecIsToldTheTime @ h2-clock-not-told' \
+    '  ghttp_h2_conn_tick(h->codec, now);
+}' '  (void)h;
+  (void)now;
+}'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

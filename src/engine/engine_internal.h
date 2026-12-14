@@ -190,6 +190,9 @@ void ghsrv_engine_set_head_check(
 /** The HTTP/1.1 server's table (h1.c). */
 extern const GHSRV_EngineOps ghsrv_h1_server_ops;
 
+/** The HTTP/2 server's table (h2.c). */
+extern const GHSRV_EngineOps ghsrv_h2_server_ops;
+
 /**
  * @brief The minor version of the HTTP/1.x request whose head an HTTP/1.1
  *        engine reported last: 0 or 1.

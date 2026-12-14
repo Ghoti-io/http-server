@@ -198,6 +198,7 @@
 #define ghsrv_request_test_refuse_posts GHOTIIO_HTTP_SERVER(ghsrv_request_test_refuse_posts)
 #define ghsrv_h1_test_fault GHOTIIO_HTTP_SERVER(ghsrv_h1_test_fault)
 #define ghsrv_h1_server_ops GHOTIIO_HTTP_SERVER(ghsrv_h1_server_ops)
+#define ghsrv_h2_server_ops GHOTIIO_HTTP_SERVER(ghsrv_h2_server_ops)
 #define ghsrv_message_check_fields GHOTIIO_HTTP_SERVER(ghsrv_message_check_fields)
 #define ghsrv_message_check_trailers GHOTIIO_HTTP_SERVER(ghsrv_message_check_trailers)
 #define ghsrv_message_content_rule GHOTIIO_HTTP_SERVER(ghsrv_message_content_rule)

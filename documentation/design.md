@@ -690,6 +690,39 @@ with that connection.
 **Output parameters** follow the suite's convention: they come last, are named
 `out_*`, and are written only on success.
 
+### The HTTP/2 server engine
+
+The frames, HPACK, the stream states, the flow-control accounting and the
+counts of what a peer may send in an interval are the codec's connection
+object (`ghttp_h2_conn`). The engine holds what a server decides around it,
+and tells the codec the time on every call that takes it, without which those
+counts would never renew.
+
+**What is offered** (RFC 9113 section 6.5): `MAX_CONCURRENT_STREAMS` is
+`h2_max_dispatched_streams`; `INITIAL_WINDOW_SIZE` is
+`h2_max_stream_buffered_bytes`, no more than 2^31-1, and a value under 65,535
+can be overrun to 65,535 until the client acknowledges it; the connection
+window is `h2_max_connection_buffered_bytes`, at least 65,535 and at most
+1 MiB; frames are 16,384 octets, a header list 65,536; and the priorities of
+RFC 7540 are refused (RFC 9218 section 2.1). A request's content is credited
+by hand, and the codec's own cap on it is left unused, so that
+`body_max_bytes` is the one reached. The codec may queue 256 KiB beyond
+`output_max_bytes`; a peer that provokes more without reading ends the
+connection.
+
+**Starting** (RFC 9113 section 3.4). The server's SETTINGS are queued at
+creation. The client's preface and first SETTINGS are due within
+`h2_header_block_ms` of it (`GOAWAY PROTOCOL_ERROR`), and its acknowledgement
+of the server's within `h2_settings_ack_ms` (`GOAWAY SETTINGS_TIMEOUT`,
+section 6.5.3).
+
+**Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
+the connection in stages: the output is written, the sending side closed, and
+what arrives is read and discarded, up to `linger_max_discard_bytes` and
+`linger_ms`, so the client reads the `GOAWAY` and not a reset (section 5.4.1).
+A client that closes its side between frames is sent `GOAWAY NO_ERROR`; one
+that closes inside a frame or a header block is cut off.
+
 ## The shared message layer
 
 RFC 9110 gives every HTTP version the same rules about messages, and the two

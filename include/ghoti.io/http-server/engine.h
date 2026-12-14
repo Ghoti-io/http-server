@@ -73,8 +73,11 @@
  * ones still runs.
  *
  * **What is built.** HTTP/1.1 in the server role: requests read and
- * responses written as RFC 9112 and RFC 9110 have it, with its timeouts. The
- * other protocol and role are declared and not built yet: creating such an
+ * responses written as RFC 9112 and RFC 9110 have it, with its timeouts. Of
+ * HTTP/2 in the server role (RFC 9113), the connection: its preface and
+ * SETTINGS, the time limits on both, and its end with GOAWAY; it serves no
+ * request yet and refuses each stream with `REFUSED_STREAM`. The client role
+ * is declared and not built yet: creating such an
  * engine succeeds and reports the role and protocol it was given, it has no
  * output and no deadline, and every call that would run the protocol checks
  * its arguments, its role and its time, keeps the time, and then returns

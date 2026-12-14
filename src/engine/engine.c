@@ -46,8 +46,7 @@ const GHSRV_EngineOps * ghsrv_engine_ops_for(
     // fetcher.
     return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops : NULL;
   case GHSRV_ENGINE_HTTP2:
-    // Not built yet.
-    return NULL;
+    return role == GHSRV_ROLE_SERVER ? &ghsrv_h2_server_ops : NULL;
   }
   return NULL;
 }

@@ -29,14 +29,13 @@ namespace {
 const GHSRV_Role kRoles[] = {GHSRV_ROLE_SERVER, GHSRV_ROLE_CLIENT};
 const GHSRV_EngineKind kKinds[] = {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2};
 
-// The role and protocol pairs that are not built: HTTP/2 in both roles, and
-// the HTTP/1.1 client.
+// The role and protocol pairs that are not built: the client, in both
+// protocols.
 struct Pair {
   GHSRV_Role role;
   GHSRV_EngineKind kind;
 };
 const Pair kUnbuilt[] = {
-    {GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2},
     {GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1},
     {GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP2},
 };
