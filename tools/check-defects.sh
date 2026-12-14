@@ -2733,6 +2733,11 @@ plant h2-write-stall-without-slack src/engine/h2.c testH2_engine \
     'add_sat(t->write_stall_ms, t->write_rate_grace_ms);' \
     't->write_stall_ms;'
 
+plant h2-short-frames-not-counted src/engine/h2.c testH2_engine \
+    'H2Send.AWindowOpenedAnOctetAtATimeDrawsABoundedNumberOfFrames @ h2-short-frames-not-counted' \
+    '    if (s->short_sent) {' \
+    '    if (s->short_sent && len == 0) {'
+
 plant h2-connection-floor-renewed src/engine/h2.c testH2_engine \
     'H2Clocks.AConnectionWindowReopenedDoesNotRenewTheFloor @ h2-connection-floor-renewed' \
     '      h->send_paused = 1;' \

@@ -2437,6 +2437,27 @@ TEST(H2Clocks, TheStallRunsFromWhenTheContentHasLeft) {
   EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
 }
 
+// CVE-2019-9511 with a window of nothing, opened an octet at a time: the one
+// small frame a client with a tiny window is owed is followed by no flood of
+// them.
+TEST(H2Send, AWindowOpenedAnOctetAtATimeDrawsABoundedNumberOfFrames) {
+  Rig r;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  const std::string body(20000, 'y');
+  size_t at = 0;
+  for (int i = 0; i < 2000 && r.goaway() < 0; i++) {
+    r.Feed(WindowUpdate(1, 1));
+    const long long took = Send(r, 1, body.substr(at), 0);
+    at += took > 0 ? static_cast<size_t>(took) : 0;
+  }
+  EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-short-frames-not-counted]";
+  // The first is free; the rest are the interval's budget and the one over it.
+  EXPECT_EQ(r.Of(GHTTP_H2_DATA, 1).size(), 202u);
+}
+
 // A connection window reopened does not start the floor again: it is the
 // client's time for all the content that waits.
 TEST(H2Clocks, AConnectionWindowReopenedDoesNotRenewTheFloor) {

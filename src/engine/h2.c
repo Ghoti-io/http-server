@@ -63,6 +63,9 @@
 #define H2_QUANTUM ((size_t)16384)
 /** The smallest DATA frame cut to fit a window, unless less is to be sent. */
 #define H2_MIN_DATA ((size_t)1024)
+/** A DATA frame below this that a window cut short costs more than it carries
+ *  (CVE-2019-9511): a stream has one for nothing and the rest are counted. */
+#define H2_SHORT_DATA ((size_t)64)
 
 /** One exchange the application knows: a stream whose response has not ended,
  *  or one canceled and not yet let go of. */
@@ -110,6 +113,7 @@ typedef struct H2Stream {
   uint64_t write_grace; ///< What the first window has before the floor.
   uint64_t write_bytes; ///< Content taken in this rate window.
   uint64_t sent_end;    ///< Where the content taken ends in the output.
+  unsigned short_sent : 1; ///< A short frame the window forced has gone.
   /** Heads and a trailer section waiting for room in the output: NULL for
    *  none. */
   GHTTP_Response * held_interim;
@@ -1917,6 +1921,8 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
   }
   size_t taken = 0;
   const size_t take = len > 0 ? content_take(h, s, len) : 0;
+  const size_t window =
+      take > 0 ? ghttp_h2_conn_send_window(h->codec, s->id) : 0;
   if (take > 0 || (len == 0 && end)) {
     GHTTP_Result r = ghttp_h2_conn_send_data(
         h->codec, s->id, data, take, end && take == len, &taken);
@@ -1940,6 +1946,17 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
   }
   s->write_pending = taken < len;
   s->write_left = len - taken;
+  if (taken > 0 && taken < len && taken < H2_SHORT_DATA && taken == window) {
+    if (s->short_sent) {
+      // Past the interval's budget the connection ends, ENHANCE_YOUR_CALM.
+      (void)ghttp_h2_conn_count_refusal(h->codec);
+      if (codec_failed(h)) {
+        staged_close(h);
+        return settled(h, GHSRV_OK);
+      }
+    }
+    s->short_sent = 1;
+  }
   if (end && taken == len) {
     response_done(h, s);
   }
