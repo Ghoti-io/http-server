@@ -32,6 +32,7 @@
 #include <ghoti.io/http-server/http-server.h>
 
 #include "../../src/engine/engine_internal.h"
+#include "../../src/message/message_internal.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1824,6 +1825,122 @@ TEST(H1Exchange, AbortWithoutAResponseCloses) {
   ASSERT_EQ(ghsrv_engine_abort(c.e, c.now, 1), GHSRV_OK);
   EXPECT_EQ(c.State(), GHSRV_ENGINE_CLOSED);
   EXPECT_EQ(c.Out(), "");
+}
+
+// ---- What a connection's security changes -----------------------------------
+
+// RFC 9112 section 3.3: over TLS an origin-form target's scheme is https.
+TEST(H1Secure, TheSchemeIsTheTransports) {
+  Conn c;
+  ASSERT_EQ(ghsrv_engine_set_secure(c.e, 1), GHSRV_OK);
+  EXPECT_EQ(ghsrv_engine_set_secure(nullptr, 1), GHSRV_ERR_INVALID);
+  auto evs = c.Feed("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+  ASSERT_FALSE(evs.empty());
+  EXPECT_EQ(evs[0].scheme, "https") << "[check: secure-scheme]";
+}
+
+// RFC 9112 section 3.2.2: an absolute-form target's authority is held to
+// Host's grammar (RFC 3986 section 3.2).
+TEST(H1Secure, AnInvalidAuthorityInTheTargetIsRefused) {
+  for (const char * authority : {"a:99999", "[::1", "a]b", "[zz]", "h:8o"}) {
+    Conn c;
+    auto evs = c.Feed(std::string("GET http://") + authority +
+        "/ HTTP/1.1\r\nHost: h\r\n\r\n");
+    EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_HEAD), nullptr) << authority;
+    EXPECT_EQ(StatusLine(c.Out()), "HTTP/1.1 400 Bad Request")
+        << "[check: target-authority-parsed] " << authority;
+  }
+}
+
+// RFC 6797 sections 7.1 and 7.2: one Strict-Transport-Security on an https
+// response, none over a non-secure transport or on a 1xx.
+TEST(H1Secure, StrictTransportSecurityFollowsTheScheme) {
+  for (int secure = 0; secure < 2; secure++) {
+    Conn c;
+    ASSERT_EQ(ghsrv_engine_set_secure(c.e, secure), GHSRV_OK);
+    ghsrv_engine_set_hsts(c.e, "max-age=7");
+    auto evs = c.Feed("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+    ASSERT_FALSE(evs.empty());
+    const uint64_t x = evs[0].exchange;
+    ASSERT_EQ(c.Respond(x, 103, 0, {{"Strict-Transport-Security", "x=1"}}),
+        GHSRV_OK);
+    EXPECT_FALSE(Has(c.Out(), "Strict-Transport-Security"))
+        << "[check: no-hsts-on-1xx]";
+    ASSERT_EQ(c.Respond(x, 200, 1,
+                  {{"strict-transport-security", "max-age=1"},
+                      {"Strict-Transport-Security", "max-age=2"}}),
+        GHSRV_OK);
+    const std::string out = c.Out();
+    if (secure) {
+      EXPECT_TRUE(Has(out, "strict-transport-security: max-age=1\r\n"))
+          << "[check: hsts-application-first-kept]";
+      EXPECT_FALSE(Has(out, "max-age=2")) << "[check: hsts-second-dropped]";
+      EXPECT_FALSE(Has(out, "max-age=7")) << "[check: hsts-not-added-twice]";
+    } else {
+      EXPECT_FALSE(Has(out, "max-age"))
+          << "[check: hsts-stripped-in-the-clear]";
+    }
+  }
+}
+
+// A policy belongs to the head of a response: a trailer may not carry it.
+TEST(H1Secure, StrictTransportSecurityIsNoTrailer) {
+  Conn c;
+  auto evs = c.Feed("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+  ASSERT_FALSE(evs.empty());
+  const uint64_t x = evs[0].exchange;
+  ASSERT_EQ(c.Respond(x, 200, 0), GHSRV_OK);
+  const std::string name = "Strict-Transport-Security";
+  const GHSRV_Field f = {name.data(), name.size(), "max-age=1", 9};
+  EXPECT_EQ(ghsrv_engine_send_trailers(c.e, c.now, x, &f, 1),
+      GHSRV_ERR_INVALID)
+      << "[check: hsts-not-in-trailers]";
+}
+
+// The connection's check of a head: what it makes of the scheme and
+// authority is what is reported, and what it refuses is never reported.
+struct Checked {
+  int calls = 0;
+  int absolute = -1;
+  int refuse = 0;
+};
+void Check(void * user, const GHSRV_RequestHead * head, int absolute,
+    GHSRV_HeadVerdict * v) {
+  Checked * s = static_cast<Checked *>(user);
+  s->calls++;
+  s->absolute = absolute;
+  EXPECT_EQ(std::string(v->authority, v->authority_len),
+      std::string(head->authority, head->authority_len));
+  v->authority = "other";
+  v->authority_len = 5;
+  v->scheme = "https";
+  v->scheme_len = 5;
+  v->refuse = s->refuse;
+}
+
+TEST(H1Secure, TheHeadCheckDecidesBeforeTheRequestIsReported) {
+  Checked seen;
+  {
+    Conn c;
+    ghsrv_engine_set_head_check(c.e, Check, &seen);
+    auto evs = c.Feed("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+    ASSERT_FALSE(evs.empty());
+    EXPECT_EQ(evs[0].authority, "other");
+    EXPECT_EQ(evs[0].scheme, "https");
+    EXPECT_EQ(seen.absolute, 0);
+  }
+  Conn c;
+  ghsrv_engine_set_head_check(c.e, Check, &seen);
+  seen.refuse = GHSRV_REFUSE_MISDIRECTED;
+  auto evs = c.Feed("POST http://h/ HTTP/1.1\r\nHost: h\r\n"
+                    "Expect: 100-continue\r\nContent-Length: 3\r\n\r\n");
+  EXPECT_EQ(seen.absolute, 1);
+  EXPECT_EQ(seen.calls, 2);
+  EXPECT_EQ(First(evs, GHSRV_ENGINE_EVENT_HEAD), nullptr);
+  const std::string out = c.Out();
+  EXPECT_EQ(StatusLine(out), "HTTP/1.1 421 Misdirected Request")
+      << "[check: refused-before-100]";
+  ExpectClosing(c, out);
 }
 
 }  // namespace

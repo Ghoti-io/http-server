@@ -61,7 +61,11 @@
 #include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/server.h>
 
+#include "../forwarded/forwarded_internal.h"
 #include "../session/session_internal.h"
+#include "tls_info.h"
+
+#include <ghoti.io/certificate/x509.h>
 
 #include <stdint.h>
 
@@ -98,9 +102,12 @@ typedef struct GHSRV_DriverConfig {
   void (*handler)(GHSRV_Request * request, void * user_data); ///< Required.
   void * handler_user;
   const char * scheme;             ///< Static; NULL for none.
-  /** Who the connection is with; the addresses are copied. NULL for a
-   *  connection no listener made. */
+  /** Who the connection is with; copied. NULL for a connection no listener
+   *  made. */
   const GNIO_ConnInfo * info;
+  /** The listener's record (server/listener.h), which outlives the driver;
+   *  NULL for an HTTP/1.1 connection with no such settings. */
+  const struct GHSRV_ListenerRecord * listener;
   GHSRV_DriverHooks hooks;
 } GHSRV_DriverConfig;
 
@@ -111,8 +118,21 @@ typedef struct GHSRV_Driver {
   GHSRV_Timeouts timeouts;
   const GHSRV_Allocator * allocator;
   int has_addresses;
-  GCU_Socket_Address peer;
-  GCU_Socket_Address local;
+  GNIO_ConnInfo info;         ///< As accepted, when `has_addresses`.
+  /** The socket peer is a proxy the listener lists. */
+  int from_proxy;
+  GCERT_X509 cert;            ///< The certificate served; a view.
+  int has_cert;
+  GHSRV_TlsRecord * tls;      ///< The connection's TLS; NULL in the clear.
+  /** What the proxy said of the request in hand, and its memory. */
+  GHSRV_Forwarded forwarded;
+  GHSRV_ForwardedScratch scratch;
+  /** A connection a protocol hook has: its handler and context. */
+  int is_hook;
+  GNIO_ConnHandler hook;
+  void * hook_ctx;
+  /** A cut-off TLS response is draining before the connection ends. */
+  int cutting;
   GNIO_Conn * conn;           ///< Set at `on_open`; NULL after `on_end`.
   GHSRV_Session * session;    ///< NULL until `on_open` and after `on_end`.
   int depth;                  ///< Driver calls on the stack.

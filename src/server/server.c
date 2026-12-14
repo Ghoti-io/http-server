@@ -29,6 +29,7 @@
 #include <ghoti.io/http-server/server.h>
 
 #include "../driver/driver_internal.h"
+#include "listener.h"
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/mutex.h>
@@ -47,7 +48,8 @@ struct GHSRV_Server {
   GCU_Atomic_Size connections;     ///< Drivers made and not yet ended.
   GCU_Atomic_Size requests;        ///< Requests made and not yet freed.
   GCU_Atomic_Size internal_errors; ///< This library's own errors.
-  GCU_MUTEX_T lock;                ///< Guards the two fields below.
+  GCU_MUTEX_T lock;                ///< Guards the three fields below.
+  GHSRV_ListenerRecord * listeners; ///< Freed with the server.
   int stopping;                    ///< A stop has been asked for.
   uint64_t drain_deadline;         ///< The first stop's, on the system clock.
 };
@@ -64,6 +66,8 @@ static GHSRV_Result from_net(GNIO_Result r) {
     return GHSRV_ERR_UNSUPPORTED;
   case GNIO_ERR_REFUSED:
     return GHSRV_ERR_REFUSED;
+  case GNIO_ERR_LIMIT:
+    return GHSRV_ERR_LIMIT;
   case GNIO_ERR_INTERNAL:
     return GHSRV_ERR_INTERNAL;
   case GNIO_ERR_INVALID:
@@ -103,11 +107,12 @@ static int pressed(void * user) {
 
 // ---- Accepting -------------------------------------------------------------------
 
-// A listener's connection, taken as HTTP/1.1. A driver that cannot be made
+// A listener's connection. A driver that cannot be made
 // (the budget is spent) is a refusal, which `net` closes and counts.
 static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
     GNIO_ConnHandler * out_handler, void ** out_conn_ctx) {
-  GHSRV_Server * s = (GHSRV_Server *)ctx;
+  const GHSRV_ListenerRecord * listener = (const GHSRV_ListenerRecord *)ctx;
+  GHSRV_Server * s = (GHSRV_Server *)listener->server;
   GCU_Loop * loop = gnio_loop_cutil(info->loop);
   if (loop == NULL) {
     (void)gcu_atomic_size_fetch_add(&s->internal_errors, 1);
@@ -123,6 +128,7 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.handler = s->handler;
   c.handler_user = s->handler_user;
   c.scheme = "http";
+  c.listener = listener;
   c.info = info;
   c.hooks.drain_deadline = drain_deadline;
   c.hooks.ended = ended;
@@ -239,58 +245,151 @@ GHSRV_Result ghsrv_server_join(GHSRV_Server * server) {
   return from_net(gnio_server_join(server->net));
 }
 
-// The listener configuration as the server will use it: the caller's, with
-// the server's choice of protocol.
-static int listener_config(GHSRV_Server * server,
-    const GNIO_ListenerConfig * config, GNIO_ListenerConfig * out) {
-  if (config != NULL) {
-    if (config->on_accept != NULL || config->ctx != NULL) {
-      return 0;
-    }
-    *out = *config;
-  } else {
-    // Every field's zero is `net`'s default.
-    memset(out, 0, sizeof *out);
+void ghsrv_listener_config_default(GHSRV_ListenerConfig * config) {
+  if (config == NULL) {
+    return;
   }
-  out->on_accept = on_accept;
-  out->ctx = server;
-  return 1;
+  // Every `net` field's zero is `net`'s default.
+  memset(config, 0, sizeof *config);
+  config->protocols = GHSRV_PROTOCOL_HTTP1;
+  config->hsts.max_age_s = 31536000;
 }
 
-GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
-    const GCU_Socket_Address * address, const GNIO_ListenerConfig * config,
+const char * ghsrv_listener_config_problem(
+    const GHSRV_ListenerConfig * config) {
+  const char * why = NULL;
+  (void)ghsrv_listener_check(config, 0, &why);
+  return why;
+}
+
+// Listening on an address, or on a socket already made.
+typedef struct ListenOn {
+  const GCU_Socket_Address * address; ///< NULL for a socket.
+  GCU_Socket_Native native;
+  GCU_Socket_Family family;
+} ListenOn;
+
+static GHSRV_Result listen_on(GHSRV_Server * server, const ListenOn * on,
+    const GHSRV_ListenerConfig * config, int unbuilt,
     GNIO_Listener ** out_listener) {
-  GNIO_ListenerConfig lc;
-  if (server == NULL || address == NULL ||
-      !listener_config(server, config, &lc)) {
-    return GHSRV_ERR_INVALID;
+  GHSRV_ListenerConfig defaults;
+  if (config == NULL) {
+    ghsrv_listener_config_default(&defaults);
+    config = &defaults;
+  }
+  const char * why = NULL;
+  GHSRV_Result result = ghsrv_listener_check(config, unbuilt, &why);
+  if (result != GHSRV_OK) {
+    return result;
   }
   if (stopping(server)) {
     return GHSRV_ERR_REFUSED;
   }
-  GNIO_Result r = gnio_server_listen(server->net, address, &lc, out_listener);
-  if (r != GNIO_OK && stopping(server)) {
-    return GHSRV_ERR_REFUSED;
+  GHSRV_ListenerRecord * record = NULL;
+  result = ghsrv_listener_create(config, server->base,
+      gnio_budget_allocator(gnio_server_budget(server->net)), &record);
+  if (result != GHSRV_OK) {
+    return result;
   }
-  return from_net(r);
+  record->server = server;
+  GNIO_ListenerConfig lc = config->net;
+  lc.on_accept = on_accept;
+  lc.ctx = record;
+  lc.tls = record->endpoint;
+  // A listed proxy's connections carry many clients, so they are capped as a
+  // proxy's rather than as one client's.
+  lc.forwarding_proxies = record->trust.proxies;
+  lc.forwarding_proxy_count = record->trust.proxy_count;
+  GNIO_Listener * listener = NULL;
+  GNIO_Result r = on->address != NULL
+      ? gnio_server_listen(server->net, on->address, &lc, &listener)
+      : gnio_server_adopt_listener(
+            server->net, on->native, on->family, &lc, &listener);
+  if (r != GNIO_OK) {
+    ghsrv_listener_free(record);
+    return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);
+  }
+  (void)GCU_MUTEX_LOCK(server->lock);
+  record->net = listener;
+  record->next = server->listeners;
+  server->listeners = record;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  if (out_listener != NULL) {
+    *out_listener = listener;
+  }
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
+    const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
+    GNIO_Listener ** out_listener) {
+  if (server == NULL || address == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
+  return listen_on(server, &on, config, 0, out_listener);
+}
+
+GHSRV_Result ghsrv_server_listen_unbuilt(GHSRV_Server * server,
+    const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
+    GNIO_Listener ** out_listener) {
+  if (server == NULL || address == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
+  return listen_on(server, &on, config, 1, out_listener);
 }
 
 GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
     GCU_Socket_Native native, GCU_Socket_Family family,
-    const GNIO_ListenerConfig * config, GNIO_Listener ** out_listener) {
-  GNIO_ListenerConfig lc;
-  if (server == NULL || !listener_config(server, config, &lc)) {
+    const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener) {
+  if (server == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const ListenOn on = {NULL, native, family};
+  return listen_on(server, &on, config, 0, out_listener);
+}
+
+// This server's record of a TLS listener; NULL for any other.
+static GHSRV_ListenerRecord * tls_listener(
+    GHSRV_Server * server, const GNIO_Listener * listener) {
+  (void)GCU_MUTEX_LOCK(server->lock);
+  GHSRV_ListenerRecord * r = server->listeners;
+  while (r != NULL && r->net != listener) {
+    r = r->next;
+  }
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return r != NULL && r->block != NULL ? r : NULL;
+}
+
+GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
+    GNIO_Listener * listener, const GNIO_TlsSettings * settings) {
+  if (server == NULL || listener == NULL || settings == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_ListenerRecord * r = tls_listener(server, listener);
+  if (r == NULL) {
     return GHSRV_ERR_INVALID;
   }
   if (stopping(server)) {
     return GHSRV_ERR_REFUSED;
   }
-  GNIO_Result r = gnio_server_adopt_listener(
-      server->net, native, family, &lc, out_listener);
-  if (r != GNIO_OK && stopping(server)) {
+  return ghsrv_listener_reload(r, settings);
+}
+
+GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
+    GNIO_Listener * listener, const GTLS_TicketKey * key, int64_t now_unix) {
+  if (server == NULL || listener == NULL || key == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_ListenerRecord * r = tls_listener(server, listener);
+  if (r == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (stopping(server)) {
     return GHSRV_ERR_REFUSED;
   }
-  return from_net(r);
+  return ghsrv_listener_rotate(r, key, now_unix);
 }
 
 GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
@@ -328,7 +427,26 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   return from_net(gnio_server_stop(server->net, net_ms));
 }
 
+// The TLS endpoints are budget memory, which `net` reports as held elsewhere:
+// once a stopping server has no connection and no request, they are this
+// library's to destroy first. One still held is counted.
+static size_t endpoints_held(GHSRV_Server * server) {
+  if (gcu_atomic_size_load(&server->connections) != 0 ||
+      gcu_atomic_size_load(&server->requests) != 0 || !stopping(server)) {
+    return 0;
+  }
+  size_t n = 0;
+  for (GHSRV_ListenerRecord * r = server->listeners; r != NULL; r = r->next) {
+    n += ghsrv_listener_close_tls(r) ? 0u : 1u;
+  }
+  return n;
+}
+
 static size_t held(GHSRV_Server * server) {
+  size_t endpoints = endpoints_held(server);
+  if (endpoints > 0) {
+    return endpoints;
+  }
   size_t requests = gcu_atomic_size_load(&server->requests);
   size_t net_held = gnio_server_outstanding(server->net);
   // A request's memory is the budget's, and `net` reports budget memory it
@@ -372,6 +490,12 @@ GHSRV_Result ghsrv_server_destroy(
     // the defect reported.
     (void)gcu_atomic_size_fetch_add(&server->internal_errors, 1);
     return GHSRV_ERR_INTERNAL;
+  }
+  GHSRV_ListenerRecord * l = server->listeners;
+  while (l != NULL) {
+    GHSRV_ListenerRecord * next = l->next;
+    ghsrv_listener_free(l);
+    l = next;
   }
   (void)GCU_MUTEX_DESTROY(server->lock);
   gcu_allocator_free(server->base, server);

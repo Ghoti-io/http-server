@@ -11,17 +11,15 @@ PROJECT := http-server
 # error when it is not.  A library is listed only once this one uses a symbol
 # from it, so the list grows with the code: the commit that first calls into a
 # library adds it here, to EDGES_ALLOWED and to the suite manifest together.
-# Planned:
-#   certificate - matching a client certificate's names and finding its OCSP responder.
-#   tls - TLS configuration, client certificates and early data.
-# http - the HTTP/1.1, HTTP/2 and WebSocket codecs - is used from the HTTP/1.1
-# engine on; net - listening, connections, deadlines and the memory budget -
-# from the connection driver on.
-DEPS := cutil http net
+# certificate - matching a request's authority against the certificate served;
+# tls - TLS configuration and what a connection negotiated; http - the
+# HTTP/1.1, HTTP/2 and WebSocket codecs; net - listening, connections,
+# deadlines, TLS endpoints and the memory budget.
+DEPS := cutil certificate tls http net
 
 # The Ghoti libraries this one may include or link (check-edges): exactly DEPS,
 # so an edge is allowed only once the suite manifest declares it.
-EDGES_ALLOWED := cutil|http|net
+EDGES_ALLOWED := cutil|certificate|tls|http|net
 
 BUILD ?= release
 # The build as given (release or debug), before the platform is prefixed to it
@@ -355,7 +353,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
 .PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core fuzz-h1_engine \
-	fuzz-run-h1_engine fuzz-replay
+	fuzz-run-h1_engine fuzz-forwarded fuzz-run-forwarded fuzz-replay
 
 watch: ## Watch sources and rebuild
 	@while true; do \
@@ -768,8 +766,9 @@ endef
 
 $(eval $(call fuzz-rule,fuzz_core,core))
 $(eval $(call fuzz-rule,fuzz_h1_engine,h1_engine))
+$(eval $(call fuzz-rule,fuzz_forwarded,forwarded))
 
-fuzz: fuzz-run-core fuzz-run-h1_engine ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+fuzz: fuzz-run-core fuzz-run-h1_engine fuzz-run-forwarded ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
 
 fuzz-clean: ## Remove the fuzz build (keeps the corpus)
 	-@rm -rf $(FUZZ_DIR)

@@ -222,6 +222,24 @@ GHSRV_EngineCloseState ghsrv_engine_close_state(
   return engine == NULL ? GHSRV_ENGINE_ABORTED : engine->close_state;
 }
 
+GHSRV_Result ghsrv_engine_set_secure(GHSRV_Engine * engine, int secure) {
+  if (engine == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->secure = secure != 0;
+  return GHSRV_OK;
+}
+
+void ghsrv_engine_set_hsts(GHSRV_Engine * engine, const char * value) {
+  engine->hsts = value != NULL && value[0] != '\0' ? value : NULL;
+}
+
+void ghsrv_engine_set_head_check(
+    GHSRV_Engine * engine, GHSRV_HeadCheckFn check, void * user) {
+  engine->head_check = check;
+  engine->head_check_user = user;
+}
+
 GHSRV_Result ghsrv_engine_set_wall_clock(
     GHSRV_Engine * engine, int64_t unix_seconds) {
   if (engine == NULL || unix_seconds < GHSRV_DATE_MIN ||

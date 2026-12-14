@@ -19,6 +19,7 @@
 #include "loopback.h"
 
 #include "../../examples/echo.h"
+#include "tls_loopback.h"
 
 #include <chrono>
 #include <cstdio>
@@ -185,6 +186,7 @@ struct Shape {
   std::string first;
   std::string rest;
   bool stop_between = false;
+  bool proxied = false; ///< Over a listener that lists the client as a proxy.
 };
 
 std::vector<Shape> Shapes() {
@@ -213,8 +215,28 @@ std::vector<Shape> Shapes() {
       {"a stop with a drain in the middle of an upload",
           "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nab", "cd",
           true},
+      {"a request a listed proxy forwarded",
+          "GET / HTTP/1.1\r\nHost: x\r\n"
+          "Forwarded: for=1.1.1.1, for=\"192.0.2.9:44\";proto=http;host=b\r\n"
+          "\r\n",
+          "", false, true},
   };
 }
+
+// The listener a proxied shape is sent to.
+struct ProxiedListener {
+  GNIO_AddressPrefix proxy{};
+  GHSRV_ListenerConfig config;
+  ProxiedListener() {
+    EXPECT_EQ(gcu_socket_address_parse(&proxy.address, "127.0.0.0", 0),
+        GCU_SOCKET_OK);
+    proxy.bits = 8;
+    ghsrv_listener_config_default(&config);
+    config.trust.proxies = &proxy;
+    config.trust.proxy_count = 1;
+    config.trust.syntax = GHSRV_FORWARDED_FORWARDED;
+  }
+};
 
 // How one arm of a sweep ended.
 struct Tally {
@@ -319,7 +341,8 @@ TEST_F(Budget, EveryAllocationOfAConnectionRefusedInTurn) {
         one.config.allocator = &counting.allocator;
         one.config.handler = echo_handler;
         one.config.handler_user = &e;
-        one.Start();
+        ProxiedListener proxied;
+        one.Start(shape.proxied ? &proxied.config : nullptr);
         counting.fail_at = static_cast<long>(counting.allocations.load()) + n;
         bool silent = false;
         Arm(one, shape, n, tally, &silent);
@@ -413,6 +436,63 @@ TEST_F(Budget, EveryAllocationRefusedFromOneOnward) {
       "sweep refused from one onward: %ld arms; %d answered (%d with a 503), "
       "%d closed, %d connects reset\n",
       n, tally.answered, tally.answered_503, tally.closed, tally.refused_connect);
+}
+
+// Every allocation of a TLS connection's life refused in turn: the context's
+// handshake, the TLS record, the certificate's session and request. Each arm
+// ends in a whole response or a closed connection, never in silence, and
+// leaves nothing allocated once the server is destroyed.
+TEST_F(Budget, EveryAllocationOfATlsConnectionRefusedInTurn) {
+  bool complete = false;
+  int answered = 0;
+  int ended = 0;
+  long n = 0;
+  for (; n < 1000 && !complete; n++) {
+    counting_allocator::Counting counting;
+    {
+      tls_loopback::ServerTls tls;
+      GHSRV_ListenerConfig config;
+      ghsrv_listener_config_default(&config);
+      config.tls = &tls.settings;
+      config.hsts.enabled = true;
+      loopback::Server one;
+      EchoConfig e{};
+      one.config.allocator = &counting.allocator;
+      one.config.handler = echo_handler;
+      one.config.handler_user = &e;
+      one.Start(&config);
+      counting.fail_at = static_cast<long>(counting.allocations.load()) + n;
+      tls_loopback::Client c;
+      const std::string get = "POST / HTTP/1.1\r\nHost: toy.test:" +
+          std::to_string(one.port) + "\r\nContent-Length: 2\r\n\r\nhi";
+      bool done = false;
+      if (c.Connect(one.port) && c.Send(get)) {
+        done = c.Until(
+            [&] { return ResponseDone(c.got); }, 5000);
+      }
+      if (done) {
+        answered++;
+        EXPECT_EQ(c.got.find(" 500 "), std::string::npos) << n;
+      } else {
+        const bool closed = c.eof || c.failure != GTLS_OK || c.ReadToEnd(3000);
+        EXPECT_TRUE(closed)
+            << "[check: tls-sweep-arm-silent] refusing allocation " << n;
+        if (!closed) {
+          n = 1000;
+        }
+        ended++;
+      }
+      complete = counting.fail_at.load() >= 0;
+      counting.fail_at = -1;
+      c.sock.Close();
+    }
+    EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+        << "refusing allocation " << n;
+  }
+  EXPECT_TRUE(complete) << "stopped at " << n;
+  EXPECT_GE(answered, 1);
+  fprintf(stderr, "sweep TLS: %ld arms; %d answered, %d closed\n", n, answered,
+      ended);
 }
 
 } // namespace

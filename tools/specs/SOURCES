@@ -7,6 +7,7 @@
 # API whose answer changes whenever a record is amended.
 rfc/rfc3986.txt	https://www.rfc-editor.org/rfc/rfc3986.txt
 rfc/rfc5019.txt	https://www.rfc-editor.org/rfc/rfc5019.txt
+rfc/rfc6066.txt	https://www.rfc-editor.org/rfc/rfc6066.txt
 rfc/rfc6455.txt	https://www.rfc-editor.org/rfc/rfc6455.txt
 rfc/rfc6585.txt	https://www.rfc-editor.org/rfc/rfc6585.txt
 rfc/rfc6797.txt	https://www.rfc-editor.org/rfc/rfc6797.txt

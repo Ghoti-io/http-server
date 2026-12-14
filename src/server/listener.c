@@ -1,0 +1,502 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * A listener's configuration: what is refused, what is copied, and its TLS
+ * endpoint (listener.h). documentation/design.md, "Listeners", gives each
+ * refusal and the reason for it.
+ */
+
+#include <ghoti.io/http-server/macros.h>
+
+#include "listener.h"
+
+#include <ghoti.io/certificate/key.h>
+#include <ghoti.io/certificate/x509.h>
+#include <ghoti.io/cutil/allocator.h>
+#include <ghoti.io/tls/context.h>
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+/** TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, which RFC 9113 section 9.2.2 makes
+ *  a TLS 1.2 deployment of HTTP/2 support, with P-256. */
+#define H2_TLS12_SUITE 0xC02Fu
+
+/** The longest ALPN protocol name (RFC 7301 section 3.1). */
+#define ALPN_NAME_MAX 255
+
+struct GHSRV_TlsBlock {
+  GTLS_ContextConfig config;
+  GNIO_TlsSettings settings;
+  const char * tls13_only[1];
+  const char * alpn[]; ///< The list `settings` points at.
+};
+
+// ---- What is refused -----------------------------------------------------------
+
+static int h2_needs_narrowing(const GTLS_ContextConfig * config) {
+  if ((config->versions & GTLS_VERSION_TLS12) == 0) {
+    return 0;
+  }
+  // The suite RFC 9113 requires signs with RSA: with no RSA key, a TLS 1.2
+  // connection cannot negotiate it whatever the lists say.
+  if (config->identity_count == 0) {
+    return gcert_key_kind(config->key) != GCERT_X509_RSA;
+  }
+  if (config->identities == NULL) {
+    return 0; // Refused for itself.
+  }
+  for (size_t i = 0; i < config->identity_count; i++) {
+    if (gcert_key_kind(config->identities[i].key) == GCERT_X509_RSA) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int has_h2_suite(const GTLS_ContextConfig * c) {
+  if (c->tls12_suites == NULL) {
+    return 1; // The default list holds it.
+  }
+  for (size_t i = 0; i < c->tls12_suite_count; i++) {
+    if ((unsigned)c->tls12_suites[i] == H2_TLS12_SUITE) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int has_h2_group(const GTLS_ContextConfig * c) {
+  if (c->groups == NULL) {
+    return 1; // The default list holds it.
+  }
+  for (size_t i = 0; i < c->group_count; i++) {
+    if (c->groups[i] == GTLS_GROUP_SECP256R1) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// The settings' own problems, before `net` and `tls` are asked.
+static GHSRV_Result check_tls(const GNIO_TlsSettings * s, unsigned protocols,
+    size_t hook_count, const char ** why) {
+  const GTLS_ContextConfig * c = s->config;
+  if (s->alpn != NULL || s->alpn_count != 0 ||
+      (c != NULL &&
+          (c->alpn != NULL || c->alpn_count != 0 ||
+              c->alpn_tls13_only != NULL || c->alpn_tls13_only_count != 0))) {
+    *why = "the ALPN list is the server's to build";
+    return GHSRV_ERR_INVALID;
+  }
+  if (c == NULL) {
+    return GHSRV_OK; // `net` refuses it, with its own sentence.
+  }
+  if (c->max_early_data != 0 || c->anti_replay != NULL) {
+    *why = "early data is not built yet";
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  if (c->post_handshake_auth != 0) {
+    *why = "post-handshake authentication is not built yet";
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 &&
+      (c->versions & GTLS_VERSION_TLS12) != 0) {
+    if (!has_h2_suite(c)) {
+      *why = "HTTP/2 over TLS 1.2 needs ECDHE-RSA-AES128-GCM-SHA256";
+      return GHSRV_ERR_INVALID;
+    }
+    if (!has_h2_group(c)) {
+      *why = "HTTP/2 over TLS 1.2 needs the group secp256r1";
+      return GHSRV_ERR_INVALID;
+    }
+    if (protocols == GHSRV_PROTOCOL_HTTP2 && hook_count == 0 &&
+        (c->versions & GTLS_VERSION_TLS13) == 0 && h2_needs_narrowing(c)) {
+      *why = "HTTP/2 over TLS 1.2 needs an RSA key, and nothing else is "
+             "served";
+      return GHSRV_ERR_INVALID;
+    }
+  }
+  return GHSRV_OK;
+}
+
+// The settings as `net` is given them: the caller's, with the ALPN list of
+// the protocols and hooks, in the server's order of preference.
+static GHSRV_TlsBlock * block_create(const GNIO_TlsSettings * s,
+    unsigned protocols, const GHSRV_ProtocolHook * hooks, size_t hook_count,
+    const GHSRV_Allocator * a) {
+  if (hook_count > (SIZE_MAX - sizeof(GHSRV_TlsBlock)) / sizeof(char *) - 3) {
+    return NULL;
+  }
+  GHSRV_TlsBlock * b = gcu_allocator_calloc(
+      a, 1, sizeof *b + (hook_count + 3) * sizeof b->alpn[0]);
+  if (b == NULL) {
+    return NULL;
+  }
+  b->settings = *s;
+  size_t n = 0;
+  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
+    b->alpn[n++] = "h2";
+  }
+  if ((protocols & GHSRV_PROTOCOL_HTTP1) != 0) {
+    b->alpn[n++] = "http/1.1";
+    b->alpn[n++] = "http/1.0";
+  }
+  for (size_t i = 0; i < hook_count; i++) {
+    b->alpn[n++] = hooks[i].alpn;
+  }
+  b->settings.alpn = b->alpn;
+  b->settings.alpn_count = n;
+  if (s->config != NULL) {
+    b->config = *s->config;
+    if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 &&
+        h2_needs_narrowing(s->config)) {
+      b->tls13_only[0] = "h2";
+      b->config.alpn_tls13_only = b->tls13_only;
+      b->config.alpn_tls13_only_count = 1;
+    }
+    b->settings.config = &b->config;
+  }
+  return b;
+}
+
+static GHSRV_Result check_hooks(
+    const GHSRV_ListenerConfig * c, const char ** why) {
+  static const char * const taken[] = {"h2", "h2c", "http/1.1", "http/1.0"};
+  if (c->hook_count == 0) {
+    return GHSRV_OK;
+  }
+  if (c->hooks == NULL) {
+    *why = "hooks are counted and not given";
+    return GHSRV_ERR_INVALID;
+  }
+  if (c->tls == NULL) {
+    *why = "a protocol hook is chosen by ALPN, and needs TLS";
+    return GHSRV_ERR_INVALID;
+  }
+  for (size_t i = 0; i < c->hook_count; i++) {
+    const char * name = c->hooks[i].alpn;
+    if (c->hooks[i].accept == NULL) {
+      *why = "a protocol hook has no accept callback";
+      return GHSRV_ERR_INVALID;
+    }
+    if (name == NULL || name[0] == '\0' || strlen(name) > ALPN_NAME_MAX) {
+      *why = "a protocol hook's name is 1 to 255 bytes";
+      return GHSRV_ERR_INVALID;
+    }
+    for (size_t j = 0; j < sizeof taken / sizeof taken[0]; j++) {
+      if (strcmp(name, taken[j]) == 0) {
+        *why = "a protocol hook takes a name that is HTTP's";
+        return GHSRV_ERR_INVALID;
+      }
+    }
+    for (size_t j = 0; j < i; j++) {
+      if (strcmp(name, c->hooks[j].alpn) == 0) {
+        *why = "two protocol hooks have one name";
+        return GHSRV_ERR_INVALID;
+      }
+    }
+  }
+  return GHSRV_OK;
+}
+
+static int prefix_valid(const GNIO_AddressPrefix * p) {
+  if (p->address.family == GCU_SOCKET_IPV4) {
+    return p->bits <= 32;
+  }
+  return p->address.family == GCU_SOCKET_IPV6 && p->bits <= 128;
+}
+
+static const char * trust_problem(const GHSRV_ProxyTrust * t) {
+  const unsigned known = GHSRV_X_FORWARDED_FOR | GHSRV_X_FORWARDED_PROTO |
+      GHSRV_X_FORWARDED_HOST;
+  if (t->proxy_count > 0 && t->proxies == NULL) {
+    return "proxies are counted and not given";
+  }
+  if ((unsigned)t->syntax > GHSRV_FORWARDED_X_FORWARDED ||
+      (t->x_fields & ~known) != 0) {
+    return "unknown forwarding syntax or fields";
+  }
+  if (t->syntax == GHSRV_FORWARDED_X_FORWARDED && t->x_fields == 0) {
+    return "no X-Forwarded field is named";
+  }
+  if (t->syntax != GHSRV_FORWARDED_X_FORWARDED && t->x_fields != 0) {
+    return "X-Forwarded fields are named for another syntax";
+  }
+  const int used = t->syntax != GHSRV_FORWARDED_NONE || t->gateway;
+  if (t->proxy_count == 0 && used) {
+    return "forwarding is configured and no proxy is listed";
+  }
+  if (t->proxy_count > 0 && !used) {
+    return "proxies are listed and believed about nothing";
+  }
+  for (size_t i = 0; i < t->proxy_count; i++) {
+    if (!prefix_valid(&t->proxies[i])) {
+      return "a proxy prefix is not an IPv4 or IPv6 prefix";
+    }
+  }
+  return NULL;
+}
+
+static const char * config_problem(const GHSRV_ListenerConfig * c) {
+  const unsigned known = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+  if (c->protocols == 0 || (c->protocols & ~known) != 0) {
+    return "the protocols are none, or unknown";
+  }
+  if (c->net.on_accept != NULL || c->net.ctx != NULL) {
+    return "net.on_accept and net.ctx are the server's";
+  }
+  if (c->net.tls != NULL) {
+    return "net.tls is the server's: give the TLS settings";
+  }
+  if (c->net.forwarding_proxies != NULL || c->net.forwarding_proxy_count != 0) {
+    return "net.forwarding_proxies is the server's: give trust.proxies";
+  }
+  if (c->tls == NULL &&
+      (c->status_store != NULL || c->revocation_store != NULL)) {
+    return "a status or revocation store needs TLS";
+  }
+  const char * p = trust_problem(&c->trust);
+  if (p != NULL) {
+    return p;
+  }
+  if (c->authority_port_count > 0) {
+    if (c->authority_ports == NULL) {
+      return "authority ports are counted and not given";
+    }
+    if (c->tls == NULL) {
+      return "authority ports are checked over TLS only";
+    }
+    for (size_t i = 0; i < c->authority_port_count; i++) {
+      if (c->authority_ports[i] == 0) {
+        return "0 is not a port";
+      }
+    }
+  }
+  if (c->hsts.enabled && c->tls == NULL && !c->trust.gateway) {
+    return "HSTS in the clear needs a trusted gateway that serves https";
+  }
+  return NULL;
+}
+
+GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
+    int unbuilt, const char ** out_why) {
+  *out_why = NULL;
+  if (config == NULL) {
+    *out_why = "no configuration";
+    return GHSRV_ERR_INVALID;
+  }
+  *out_why = config_problem(config);
+  if (*out_why != NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (!unbuilt && (config->protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
+    *out_why = "HTTP/2 is not built yet";
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  GHSRV_Result r = check_hooks(config, out_why);
+  if (r != GHSRV_OK || config->tls == NULL) {
+    return r;
+  }
+  r = check_tls(config->tls, config->protocols, config->hook_count, out_why);
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  const GHSRV_Allocator * a = ghsrv_allocator_default();
+  GHSRV_TlsBlock * b = block_create(config->tls, config->protocols,
+      config->hooks, config->hook_count, a);
+  if (b == NULL) {
+    *out_why = "out of memory while checking the TLS settings";
+    return GHSRV_ERR_OOM;
+  }
+  *out_why = gnio_tls_settings_problem(&b->settings, GTLS_ROLE_SERVER);
+  gcu_allocator_free(a, b);
+  return *out_why != NULL ? GHSRV_ERR_INVALID : GHSRV_OK;
+}
+
+// ---- The record ------------------------------------------------------------------
+
+// A copy of @p n elements of @p size bytes; NULL for none. Sets *failed.
+static void * copy(const GHSRV_Allocator * a, const void * from, size_t n,
+    size_t size, int * failed) {
+  if (n == 0) {
+    return NULL;
+  }
+  void * to = n <= SIZE_MAX / size ? gcu_allocator_malloc(a, n * size) : NULL;
+  if (to == NULL) {
+    *failed = 1;
+    return NULL;
+  }
+  memcpy(to, from, n * size);
+  return to;
+}
+
+static int copy_hooks(GHSRV_ListenerRecord * r, const GHSRV_ListenerConfig * c) {
+  int failed = 0;
+  r->hooks = copy(r->allocator, c->hooks, c->hook_count, sizeof *r->hooks,
+      &failed);
+  if (failed) {
+    return 0;
+  }
+  for (size_t i = 0; i < c->hook_count; i++) {
+    char * name = copy(r->allocator, c->hooks[i].alpn,
+        strlen(c->hooks[i].alpn) + 1, 1, &failed);
+    if (failed) {
+      return 0;
+    }
+    r->hooks[i].alpn = name;
+    r->hook_count = i + 1;
+  }
+  return 1;
+}
+
+static GHSRV_Result from_net(GNIO_Result r) {
+  switch (r) {
+  case GNIO_OK:
+    return GHSRV_OK;
+  case GNIO_ERR_OOM:
+    return GHSRV_ERR_OOM;
+  case GNIO_ERR_LIMIT:
+    return GHSRV_ERR_LIMIT;
+  case GNIO_ERR_INTERNAL:
+    return GHSRV_ERR_INTERNAL;
+  default:
+    return GHSRV_ERR_INVALID;
+  }
+}
+
+GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
+    const GHSRV_Allocator * allocator, const GNIO_Allocator * budget,
+    GHSRV_ListenerRecord ** out_record) {
+  GHSRV_ListenerRecord * r =
+      gcu_allocator_calloc(allocator, 1, sizeof *r);
+  if (r == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  r->allocator = allocator;
+  r->protocols = config->protocols;
+  if (GCU_MUTEX_CREATE(r->lock) != 0) {
+    gcu_allocator_free(allocator, r);
+    return GHSRV_ERR_OOM;
+  }
+  int failed = !copy_hooks(r, config);
+  r->trust = config->trust;
+  r->trust.proxies = copy(allocator, config->trust.proxies,
+      config->trust.proxy_count, sizeof *r->trust.proxies, &failed);
+  r->ports = copy(allocator, config->authority_ports,
+      config->authority_port_count, sizeof *r->ports, &failed);
+  r->port_count = r->ports != NULL ? config->authority_port_count : 0;
+  if (config->hsts.enabled) {
+    (void)snprintf(r->hsts, sizeof r->hsts, "max-age=%" PRIu64 "%s",
+        config->hsts.max_age_s,
+        config->hsts.include_subdomains ? "; includeSubDomains" : "");
+  }
+  GHSRV_Result result = failed ? GHSRV_ERR_OOM : GHSRV_OK;
+  if (result == GHSRV_OK && config->tls != NULL) {
+    r->block = block_create(config->tls, r->protocols, r->hooks,
+        r->hook_count, allocator);
+    if (r->block == NULL) {
+      result = GHSRV_ERR_OOM;
+    } else {
+      GNIO_TlsEndpointConfig ec;
+      memset(&ec, 0, sizeof ec);
+      ec.role = GTLS_ROLE_SERVER;
+      ec.settings = &r->block->settings;
+      ec.status_store = config->status_store;
+      ec.revocation_store = config->revocation_store;
+      ec.allocator = budget;
+      result = from_net(gnio_tls_endpoint_create(&ec, &r->endpoint));
+    }
+  }
+  if (result != GHSRV_OK) {
+    ghsrv_listener_free(r);
+    return result;
+  }
+  *out_record = r;
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_listener_reload(
+    GHSRV_ListenerRecord * record, const GNIO_TlsSettings * settings) {
+  const char * why = NULL;
+  GHSRV_Result result =
+      check_tls(settings, record->protocols, record->hook_count, &why);
+  if (result != GHSRV_OK) {
+    return result;
+  }
+  GHSRV_TlsBlock * b = block_create(settings, record->protocols,
+      record->hooks, record->hook_count, record->allocator);
+  if (b == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  (void)GCU_MUTEX_LOCK(record->lock);
+  result = from_net(gnio_tls_endpoint_swap(record->endpoint, &b->settings));
+  // The endpoint reads the current block again at a rotation, so the one
+  // swapped out is the one no longer needed.
+  if (result == GHSRV_OK) {
+    GHSRV_TlsBlock * old = record->block;
+    record->block = b;
+    b = old;
+  }
+  (void)GCU_MUTEX_UNLOCK(record->lock);
+  gcu_allocator_free(record->allocator, b);
+  return result;
+}
+
+GHSRV_Result ghsrv_listener_rotate(GHSRV_ListenerRecord * record,
+    const GTLS_TicketKey * key, int64_t now_unix) {
+  (void)GCU_MUTEX_LOCK(record->lock);
+  GHSRV_Result result = from_net(gnio_tls_endpoint_rotate_ticket_key(
+      record->endpoint, key, now_unix));
+  (void)GCU_MUTEX_UNLOCK(record->lock);
+  return result;
+}
+
+int ghsrv_listener_close_tls(GHSRV_ListenerRecord * record) {
+  if (record->endpoint == NULL) {
+    return 1;
+  }
+  if (gnio_tls_endpoint_destroy(record->endpoint, NULL) != GNIO_OK) {
+    return 0;
+  }
+  record->endpoint = NULL;
+  return 1;
+}
+
+void ghsrv_listener_free(GHSRV_ListenerRecord * record) {
+  if (record == NULL) {
+    return;
+  }
+  const GHSRV_Allocator * a = record->allocator;
+  (void)ghsrv_listener_close_tls(record);
+  gcu_allocator_free(a, record->block);
+  for (size_t i = 0; i < record->hook_count; i++) {
+    gcu_allocator_free(a, (void *)record->hooks[i].alpn);
+  }
+  gcu_allocator_free(a, record->hooks);
+  gcu_allocator_free(a, (void *)record->trust.proxies);
+  gcu_allocator_free(a, record->ports);
+  (void)GCU_MUTEX_DESTROY(record->lock);
+  gcu_allocator_free(a, record);
+}

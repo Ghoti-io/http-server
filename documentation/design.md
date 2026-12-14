@@ -120,14 +120,14 @@ the same copy with one byte changed and fails unless that is refused; without
 ## Dependencies
 
 It depends on `cutil` (the allocator, atomics, the event loop that carries
-calls between threads), on `http`, whose HTTP/1.1 parser reads requests, and
-on `net`, for connections, their deadlines and, with the server, listening
-and the memory budget. A library is declared as a dependency only once code
-here calls into it, so each of these is added by the commit that first does:
-
-- [certificate](https://github.com/Ghoti-io/certificate), for matching a client
-  certificate's names and finding its OCSP responder.
-- `tls`, for TLS configuration, client certificates and early data.
+calls between threads), on
+[certificate](https://github.com/Ghoti-io/certificate) (reading the served
+certificate and matching a request's authority against it), on `tls` (the
+context's configuration and what a handshake settled), on `http`, whose
+HTTP/1.1 parser reads requests and whose authority parser reads `Host`, and on
+`net`, for connections, their deadlines, TLS wrapping, listening and the memory
+budget. A library is declared as a dependency only once code here calls into
+it.
 
 The tests of the connection driver use `net`'s scripted transport, a peer
 that sends, reads and closes on command under a virtual clock, which is part
@@ -172,11 +172,15 @@ build.
   internal to the library, the connection layer that makes requests from an
   engine's events and carries the calls into it.
 - The request's connection facts: `ghsrv_request_protocol`,
-  `ghsrv_request_scheme`, `ghsrv_request_peer_address` and
-  `ghsrv_request_local_address`.
+  `ghsrv_request_scheme`, `ghsrv_request_peer_address`,
+  `ghsrv_request_local_address`, `ghsrv_request_client` and
+  `ghsrv_request_tls`.
+- TLS listeners, ALPN dispatch and protocol hooks, the authority check, the
+  forwarding fields and HSTS (*Serving on sockets*).
 - The server, `server.h`: `GHSRV_Server` with `ghsrv_server_config_default`,
   `_create`, `_attach_loop`, `_run_threads`, `_join`, `_listen`,
-  `_adopt_listener`, `_stop`, `_destroy`, `_stats` and `_net`; and, internal
+  `_adopt_listener`, `_reload_tls`, `_rotate_ticket_key`, `_stop`, `_destroy`,
+  `_stats` and `_net`, with `GHSRV_ListenerConfig`; and, internal
   to the library, the connection driver that serves the connection layer
   over each `net` connection (*Serving on sockets* below).
 - The echo example, `examples/echo.h` and `examples/echo_server.c` (*The
@@ -184,10 +188,11 @@ build.
 - `make check-interop` and `make interop-plants`, curl and slowhttptest
   against the echo example (*Interoperability* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
-- Unit tests of all of the above; two fuzz harnesses, `fuzz_core.cpp`, which
+- Unit tests of all of the above; three fuzz harnesses: `fuzz_forwarded.cpp`,
+  which drives the forwarding fields' walk; `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, NULL settings, and
   engine creation in every role and protocol and at every creation time, the
-  edges of the time range included, and `fuzz_h1_engine.cpp`, which drives the
+  edges of the time range included; and `fuzz_h1_engine.cpp`, which drives the
   HTTP/1.1 engine (*The HTTP/1.1 server engine*); and the gates `make test`
   runs. The harness decodes every multi-byte field from fixed-width
   little-endian bytes, so a seed means the same input on a 32-bit or
@@ -287,7 +292,7 @@ them from there and gets no fields for them here.
 ### Timeouts
 
 When one fires, the outcome is the one in the last column; every row is a test
-and a planted defect in the stage that builds its protocol.
+and a planted defect, added when its protocol is built.
 
 | Field | Default | Bounds | When it fires | Why this number |
 | --- | --- | --- | --- | --- |
@@ -498,9 +503,8 @@ the reasons:
   scheme names an origin this server can be). The scheme reported is the
   target's for an absolute-form target, and the connection's (`http`)
   otherwise. An `https` request on a connection not secured for its origin
-  must be refused (RFC 9110 section 7.4); the engine does not know the
-  transport, so the connection layer that does refuses it, with 421, when
-  TLS is added. CONNECT reports its authority only. More than one `Host` is 400 in every version
+  is refused (RFC 9110 section 7.4) by the connection layer, which knows the
+  transport: 421 (*The request's authority*). CONNECT reports its authority only. More than one `Host` is 400 in every version
   (section 3.2).
 - **Persistence.** HTTP/1.0 connections close after the response; HTTP/1.0
   keep-alive is not honored (a MAY). `Connection: close` from the peer closes
@@ -731,8 +735,8 @@ How each rule reads its RFC, where the text leaves a choice:
 ## The request object
 
 A request reaches the application as a `GHSRV_Request` (`request.h`), and its
-lifetime is fixed before the code that creates one exists, because every
-stage after this one depends on it:
+lifetime is fixed before the code that creates one exists, because
+everything that serves one depends on it:
 
 - **Reference counted.** The handler is given the request holding one
   reference and is done with it when it calls `ghsrv_request_release`;
@@ -920,6 +924,7 @@ callbacks is mapped to the session in one place:
 | room to write | flushes |
 | the connection's deadline | ticks the session, then flushes |
 | the write rule, on a staged close's tail | closes |
+| open, on a connection given to a protocol hook | the hook's handler has every callback from then on |
 | the server stopping | tells the session to shut down by the drain deadline, then flushes |
 | end | ends the session (a read the application has waiting is told the request was canceled, and every later call on it is refused as canceled), and frees the driver once no driver call is on the stack |
 
@@ -999,22 +1004,23 @@ read after free faults without a memory checker.
 
 `GHSRV_Server` owns a `net` server. Its listeners are `net`'s, given the
 server's own `on_accept`, which makes a driver for each connection, so a
-listener configuration is `net`'s `GNIO_ListenerConfig` with `on_accept` and
-`ctx` left NULL (set, they are refused): one struct, with no copy of `net`'s
-to drift from it. Each driver, its session and every request are allocated
+listener configuration holds `net`'s `GNIO_ListenerConfig` with the fields the
+server sets left unset (set, they are refused), with no copy of `net`'s to
+drift from it. Each driver, its session and every request are allocated
 from the `net` server's budget, so one limit bounds what the whole server
 holds; a driver that cannot be allocated is a refusal, which `net` closes
 and counts. A connection's handler runs on the loop the connection was
 handed to (`gnio_loop_cutil` of its `GNIO_ConnInfo.loop`), with the clock
 `net` gives every listener's connection.
 
+The server's listeners speak TLS and name their proxies (*Listeners* below).
 A request's addresses are the connection's: `ghsrv_request_peer_address` is
 the client, which on a PROXY listener is the client the PROXY header names,
 not the proxy that connected, and `ghsrv_request_local_address` is where the
-client connected to, likewise. `ghsrv_request_scheme` is the listener's
-(`http`; `https` comes with TLS listeners), and `ghsrv_request_protocol` is
-`HTTP/1.1` or `HTTP/1.0` from the head. Fields a trusted forwarding proxy
-sends (`Forwarded`) are a separate value, added with that stage.
+client connected to, likewise. `ghsrv_request_scheme` is the request's
+(*The request's authority*), and `ghsrv_request_protocol` is `HTTP/1.1` or
+`HTTP/1.0` from the head. What a listed forwarding proxy says of the client is
+a separate value (*Forwarded and X-Forwarded-**).
 
 **Destroying.** `net` destroys its budget with its server, and refuses to if
 a block of the budget is live. So this library counts what it holds itself
@@ -1068,13 +1074,164 @@ to different deadlines. Listening, attaching a loop and starting threads are
 refused with `GHSRV_ERR_REFUSED` once a stop has been asked for, as `net`
 declines new work while draining.
 
+### Listeners
+
+`ghsrv_server_listen` and `_adopt_listener` take a `GHSRV_ListenerConfig`
+(`ghsrv_listener_config_default`; NULL means its defaults, cleartext HTTP/1.1).
+It holds `net`'s `GNIO_ListenerConfig` for the address, the backlog and the
+PROXY protocol, the set of protocols, the TLS settings, protocol hooks, the
+proxies believed, the ports a request may name, and HSTS. The server copies
+what it needs; the TLS settings' own pointers stay borrowed under `net`'s
+rules.
+
+`ghsrv_listener_config_problem` says in a sentence why a configuration would be
+refused, and listening refuses the same ones:
+
+| Refused | Why |
+| --- | --- |
+| no protocol, or an unknown one | there would be nothing to serve |
+| `GHSRV_PROTOCOL_HTTP2`, as `GHSRV_ERR_UNSUPPORTED` | the HTTP/2 engine is not built; a listener that negotiated `h2` and then closed would be a trap |
+| `net`'s `on_accept`, `ctx`, `tls` or `forwarding_proxies` set | the server sets them |
+| an ALPN list in the TLS settings or the context config | the list is built from the protocols and hooks, so that it cannot offer what nothing serves |
+| early data or post-handshake authentication, as `GHSRV_ERR_UNSUPPORTED` | nothing here answers for them yet (RFC 8470; RFC 8446 section 4.6.2) |
+| `h2` over TLS 1.2 without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` or without secp256r1 | RFC 9113 section 9.2.2 |
+| `h2` alone, over TLS 1.2 alone, with no RSA key | the listener could serve nothing |
+| a hook without TLS, or named `h2`, `h2c`, `http/1.1`, `http/1.0`, empty, over 255 bytes or twice | a hook is chosen by ALPN alone |
+| proxies listed and believed about nothing, forwarding or a gateway with no proxy listed, a prefix that is none | each says something the listener would not do |
+| `authority_ports` without TLS, or naming 0 | ports are checked over TLS only |
+| HSTS on a cleartext listener with no trusted gateway | a policy may only travel over a secure transport (RFC 6797 section 7.2) |
+| a status or revocation store without TLS | there is no handshake to use it |
+| whatever `net` and `tls` refuse of the TLS settings | their own sentence |
+
+The application's TLS settings go to `net` as one endpoint per listener, made
+from the server's budget. The server owns it. `ghsrv_server_reload_tls`
+replaces a listener's settings for connections made from then on, checked as at
+listen; connections open keep the settings they were made with, and a refused
+reload changes nothing. `ghsrv_server_rotate_ticket_key` adds a session ticket
+key. A stopping server destroys its endpoints once it holds no connection and no
+request, so `ghsrv_server_destroy` counts them until then.
+
+A server with no RSA key is not refused `h2`: RFC 9113 section 9.2.2 binds
+TLS 1.2 deployments of HTTP/2, so such a listener does not select `h2` on a
+TLS 1.2 connection (the client gets `http/1.1`) and does on TLS 1.3.
+
+### Choosing the protocol
+
+The ALPN list is `h2`, `http/1.1`, `http/1.0`, then the hooks' names, those of
+the protocols the listener has, in the server's order of preference. A
+handshake that offers ALPN and shares nothing with the list fails with
+`no_application_protocol` (RFC 7301 section 3.2), in `tls`.
+
+| Selected | What serves the connection |
+| --- | --- |
+| `http/1.1`, `http/1.0` | the HTTP/1.1 session |
+| none (the client offered no ALPN, or cleartext) | the HTTP/1.1 session; a listener of HTTP/2 alone closes the connection, with `close_notify` and no response |
+| `h2` | the HTTP/2 session, once it exists |
+| a hook's name | the hook: its `accept` gives a `net` connection handler, and every callback of the connection goes to it. A NULL `on_timeout` ends the connection as `net` would |
+
+The HTTP/2 connection preface on an HTTP/1.1 session, over TLS or not, is
+closed with no response, never answered 505: the peer could not read one.
+
+### The request's authority
+
+A request reports its scheme and authority. The scheme is the transport's
+(`https` over TLS, `http` otherwise), or the one an absolute-form target names.
+Over TLS the request must be for this server (RFC 9110 sections 7.4 and 15.5.20),
+and otherwise it is answered 421 Misdirected Request, the connection closed and
+the handler never called:
+
+- the scheme is `https`;
+- the port, 443 when the authority names none, is one of `authority_ports`, or,
+  with none listed, the port the client connected to (on a PROXY listener, the
+  one the header names);
+- the host, with one trailing dot dropped, is a name or IP address of the
+  certificate this connection was shown (RFC 9525; case folded, a wildcard for
+  one label). The certificate is the connection's own, so after a reload an old
+  connection goes on answering for the names it was shown and no other.
+
+An `https` request on a connection without TLS is 421 too. A trusted gateway's
+connections are exempt from all of this: the gateway terminated the TLS and did
+the checking. CONNECT names where to connect to, not an origin asked, and is not
+checked.
+
+### Forwarded and X-Forwarded-*
+
+These fields are ordinary fields unless the connection's socket peer (the
+address that connected, not one a PROXY header names) is in the listener's
+`trust.proxies`. Then the syntax the listener names, and only that one, is read:
+a proxy that writes `Forwarded` leaves a client's own `X-Forwarded-For`
+untouched, so believing both would believe the client. **Declare only the
+fields your proxies set or remove.** A field a proxy passes through unchanged is
+the client's to write.
+
+The walk goes from the nearest proxy outwards: the last element of the last
+field line is what the socket peer wrote about its own peer. While that address
+is a listed proxy the walk goes on; the first one that is not is the client.
+Nothing further left is read, not even to check it: it came from a peer nobody
+vouches for, and refusing a request for it would let a client deny service
+through a proxy. A line the walk does reach must read as a list of elements
+(RFC 7239 section 4), which is what finding the last one takes; a value the walk
+reaches that is malformed is 400.
+
+- `Forwarded`'s `for` may be an address with or without a port, `unknown` or an
+  obfuscated identifier; an element with no `for` leaves the client unknown,
+  not the proxy.
+- `proto` (`http` or `https`) and `host` come from the element the walk ends on:
+  what the outermost listed proxy received.
+- `X-Forwarded-For` is walked the same way; `X-Forwarded-Proto` and
+  `X-Forwarded-Host`, which carry no chain that can be matched to it, give their
+  last value, the one the nearest proxy wrote.
+
+A forwarded host replaces `Host`'s value as the request's authority, never an
+absolute-form target's; a forwarded scheme replaces the transport's. The result
+is checked as above, so an `https` `proto` on a cleartext listener needs
+`trust.gateway`. The socket's addresses are unchanged: what the walk found is
+`ghsrv_request_client`.
+
+A listed proxy's connections carry many clients, so `net` caps them as a
+proxy's (`max_connections_per_proxy`), not as one client's.
+
+### What a request says of its connection
+
+`ghsrv_request_client` gives where the client was named from, its identifier and
+its address and port when it has them. `ghsrv_request_tls` gives, on a TLS
+connection, the version, suite, ALPN protocol, server name, the identity
+served, the client-certificate state, the verified client chain and its
+revocation report. It is a copy, held with the request, and stays readable after
+the connection is gone.
+
+### Strict-Transport-Security
+
+With `hsts.enabled`, every `https` response carries one
+`Strict-Transport-Security` field (RFC 6797): the application's first if it set
+one, else the listener's, including the responses the server writes itself
+(400, 503 and the rest). None is sent over a non-secure transport (section 7.2),
+on a 1xx or on a 421, an application's own included, and none in a trailer
+section.
+
+### Closure over TLS
+
+A connection the server ends in order sends `close_notify` before its FIN (RFC
+9112 section 9.8). A response that is cut off ends without one, so that a
+response delimited by the close is not taken for complete. A client's
+connection ending without `close_notify` cancels what is unfinished: content is
+never reported ended unless its framing said so.
+
 ### The echo example
 
 `examples/echo.h` is a handler that answers every request with its own
-content, and `examples/echo_server.c` a program that serves it (`--address`,
-`--port`, `--threads`, `--size`, `--max-per-address`; it prints `listening
-on <address>:<port>`, and stops, drains for five seconds and destroys its
-server on SIGINT or SIGTERM, or a console event on Windows). The tests link
+content, and a `GET` of `/whoami` with what the server knows of the request
+(scheme, authority, client, peer, TLS version, suite, ALPN protocol, server
+name, client certificate), and `examples/echo_server.c` a program that serves
+it (`--address`, `--port`, `--threads`, `--size`, `--max-per-address`,
+`--write-stall-ms`, `--idle-ms`; it prints `listening on <address>:<port>`,
+and stops, drains for five seconds and destroys its server on SIGINT or
+SIGTERM, or a console event on Windows). With `--cert` and `--key` it serves
+TLS 1.2 and 1.3 (further pairs are further identities, `--name` gives a
+name to the last, and a name no identity has is then refused); `--client-ca`
+asks for a client certificate; `--hsts`, `--proxy` (the PROXY header),
+`--trusted-proxy`, `--forwarded`, `--gateway` and `--authority-port` set the
+matching fields of the listener. The tests link
 the same handler. The example and the loopback tests have been built and
 run on Linux only: the console handler and the stop event on Windows'
 branch of `echo_server.c`, and the Winsock branch of the tests (`WSAPoll`,
@@ -1152,14 +1309,16 @@ the same 503 (*The request object*). The tests refuse each allocation of a
 connection's life in turn, twice: over a scripted connection, the driver's,
 the session's and the requests', for an upload with a pipelined request
 behind it; and over loopback, through the allocator the server's budget
-forwards to, so that `net`'s own buffers and the accept are among them. Each
+forwards to, so that `net`'s own buffers and the accept are among them, with a
+request a listed proxy forwarded among its shapes and a sweep of its own for a
+TLS connection. Each
 requires that nothing leaks, that no refusal is answered 500, and that every
 503 says close; the second also that the server is then destroyed with
 nothing held. Each runs over seven shapes of exchange (an upload, with a
 pipelined request behind it over the scripted connection; chunked content
 with trailers; content large enough to grow the buffers; a long target with
 sixty fields; `Expect: 100-continue`; a HEAD; and a stop that drains in the
-middle of an upload), and every arm must end in one of three outcomes: a
+middle of an upload; over loopback an eighth, the forwarded one), and every arm must end in one of three outcomes: a
 whole response, a close or reset, or (over loopback) a connect reset before
 it returned, by a server that saw the connection (`net` refused it, or
 accepted it and ended it at once) and holds it no longer. An arm left open
@@ -1326,6 +1485,31 @@ plant breaks:
   replaced by the moment of the stop; the stop never reaching the sessions,
   so a head completed during the drain is served; and a second stop moving
   the deadline.
+- **Listeners**: `h2` advertised by an HTTP/1.1 listener and `http/1.0` not at
+  all; a caller's ALPN list or `net.tls` taken; no protocol accepted; HTTP/2
+  accepted by the public call; each RFC 9113 section 9.2.2 check dropped; early
+  data or post-handshake authentication accepted; a reload that skips the
+  checks; the endpoint never destroyed, or forgotten.
+- **Choosing and closing**: a client with no ALPN served HTTP/1.1 by an
+  HTTP/2-only listener; the preface answered 505, or closed quietly only in the
+  clear; the wrong hook; a hook's timer swallowed; no `close_notify` on an
+  orderly close, and one after a cut-off response; a truncated upload reported
+  complete.
+- **HSTS**: sent in the clear, on a 1xx or a 421, twice, beside the
+  application's, in a trailer section, or not at all; the transport's scheme
+  used behind a gateway.
+- **Authority**: the certificate's names not asked, any port served, no port
+  taken for the listener's, a trailing dot or an IPv6 literal's brackets making
+  another name, `https` served without TLS, CONNECT checked, the 421 ignored, a
+  certificate other than the connection's used, an invalid authority in the
+  target served, a request over TLS called `http`.
+- **Proxies**: the fields believed from any peer, the gateway's exemption given
+  to it, a line or `X-Forwarded-For` walked past a hop that is no proxy or from
+  the client's end, a malformed value falling back to the proxy, an undeclared
+  field or the other syntax read, the first value of `X-Forwarded-Proto` taken,
+  the scheme of the ending element dropped, a forwarded host put over an
+  absolute target, a proxy's connections capped as a client's.
+- **The TLS record**: pointing into the connection's memory.
 - **The echo example**: answering before reading, so a client that sent
   `Expect: 100-continue` is never asked for its content.
 - **Memory pressure**: the pressure refusal answering 503 but keeping the

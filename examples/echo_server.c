@@ -22,10 +22,16 @@
  * @file
  *
  * An HTTP/1.1 echo server: every request is answered with its own content
- * (echo.h says how).
+ * (echo.h says how), and a `GET` of `/whoami` with what the server knows of
+ * the request.
  *
  *     echo_server [--address A] [--port P] [--threads N] [--size N]
- *                 [--max-per-address N] [--write-stall-ms N]
+ *                 [--max-per-address N] [--write-stall-ms N] [--idle-ms N]
+ *                 [--cert FILE --key FILE [--name NAME]...]...
+ *                 [--client-ca FILE] [--hsts] [--proxy]
+ *                 [--trusted-proxy ADDRESS/BITS]...
+ *                 [--forwarded forwarded|x-forwarded] [--gateway]
+ *                 [--authority-port N]...
  *
  * It listens on A (127.0.0.1 unless given) at port P (0, the default, lets
  * the system choose), prints `listening on <address>:<port>` once it is
@@ -36,6 +42,22 @@
  * client address may hold open at once. `--write-stall-ms N` sets how long
  * output may wait with no progress at all (`write_stall_ms`), so that a test
  * can leave the write rate floor as the only rule that ends a slow reader.
+ * `--idle-ms N` sets how long a connection may wait between requests.
+ *
+ * With `--cert` and `--key` (PEM: the chain, leaf first, and the leaf's
+ * private key) it serves TLS 1.2 and 1.3. Each further pair is another
+ * identity; `--name` gives the server names the last one is chosen for, and a
+ * client that names another is refused. Without any `--name` the first
+ * identity answers every name. `--client-ca FILE` asks clients for a
+ * certificate that chains to one in FILE, and serves those that send none.
+ * `--hsts` adds `Strict-Transport-Security`. `--trusted-proxy` lists a proxy
+ * (repeatable); `--forwarded` says which fields its requests are believed
+ * through (`x-forwarded` reads X-Forwarded-For, -Proto and -Host), and
+ * `--gateway` that it terminates TLS for this server. `--proxy` requires the
+ * PROXY protocol header on every connection, from a listed proxy, or from
+ * the loopback address when none is listed. `--authority-port N`
+ * (repeatable) lists the ports a request over TLS may name, instead of the
+ * one it connected to.
  */
 
 // sigwait and the signal sets are POSIX, outside ISO C.
@@ -44,6 +66,10 @@
 #endif
 
 #include <ghoti.io/http-server/http-server.h>
+
+#include <ghoti.io/certificate/key.h>
+#include <ghoti.io/certificate/pem.h>
+#include <ghoti.io/certificate/trust.h>
 
 #include "echo.h"
 
@@ -76,19 +102,257 @@ static int number(const char * text, uint64_t * out) {
   return 1;
 }
 
+#define MAX_IDENTITIES 4
+#define MAX_CHAIN 8
+#define MAX_NAMES 8
+#define MAX_PROXIES 8
+#define MAX_PORTS 4
+#define FILE_MAX_BYTES (1u << 20)
+
+// One certificate chain, its key and the names it answers to.
+typedef struct Identity {
+  const char * cert_file;
+  const char * key_file;
+  const char * names[MAX_NAMES];
+  size_t name_count;
+  const void * chain[MAX_CHAIN];
+  size_t lens[MAX_CHAIN];
+  size_t chain_count;
+  GCERT_Key * key;
+} Identity;
+
+typedef struct Tls {
+  Identity id[MAX_IDENTITIES];
+  size_t count;
+  const char * client_ca;
+  GTLS_Identity identities[MAX_IDENTITIES];
+  GTLS_ContextConfig config;
+  GNIO_TlsSettings settings;
+  GCERT_TrustStore * trust;
+  GNIO_TlsRef * trust_ref;
+} Tls;
+
+// The whole of a file; NULL when it cannot be read or is too large.
+static char * read_file(const char * path, size_t * out_len) {
+  FILE * f = fopen(path, "rb");
+  if (f == NULL) {
+    return NULL;
+  }
+  char * data = (char *)malloc(FILE_MAX_BYTES);
+  size_t n = data == NULL ? 0 : fread(data, 1, FILE_MAX_BYTES, f);
+  int bad = data == NULL || ferror(f) != 0 || !feof(f);
+  (void)fclose(f);
+  if (bad) {
+    free(data);
+    return NULL;
+  }
+  *out_len = n;
+  return data;
+}
+
+static int load_identity(Identity * id) {
+  size_t len = 0;
+  char * pem = read_file(id->cert_file, &len);
+  if (pem == NULL) {
+    return 0;
+  }
+  size_t pos = 0;
+  int ok = 1;
+  while (ok) {
+    char label[GCERT_PEM_LABEL_MAX + 1];
+    size_t got = 0;
+    unsigned char * der = (unsigned char *)malloc(len + 1);
+    GCERT_Result r = der == NULL
+        ? GCERT_ERR_OOM
+        : gcert_pem_next(
+              pem, len, &pos, der, len, &got, label, sizeof label);
+    if (r != GCERT_OK || strcmp(label, "CERTIFICATE") != 0) {
+      free(der);
+      ok = r == GCERT_OK;
+      if (r == GCERT_ERR_FORMAT) {
+        break;
+      }
+      continue;
+    }
+    if (id->chain_count == MAX_CHAIN) {
+      free(der);
+      ok = 0;
+      break;
+    }
+    id->chain[id->chain_count] = der;
+    id->lens[id->chain_count] = got;
+    id->chain_count++;
+    ok = 1;
+  }
+  free(pem);
+  if (id->chain_count == 0) {
+    return 0;
+  }
+  pem = read_file(id->key_file, &len);
+  if (pem == NULL) {
+    return 0;
+  }
+  GCERT_Result r = gcert_key_from_pem(NULL, pem, len, NULL, 0, NULL, &id->key);
+  free(pem);
+  return r == GCERT_OK;
+}
+
+// The trust store is borrowed by the server until it is destroyed; there is
+// nothing to release when the last context lets go of it.
+static void trust_released(void * user, void * object) {
+  (void)user;
+  (void)object;
+}
+
+// The settings of the identities given; 0 with a message when a file cannot
+// be used.
+static int load_tls(Tls * t) {
+  gtls_context_config_default(&t->config);
+  gnio_tls_settings_default(&t->settings);
+  for (size_t i = 0; i < t->count; i++) {
+    Identity * id = &t->id[i];
+    if (id->cert_file == NULL || id->key_file == NULL || !load_identity(id)) {
+      fprintf(stderr, "echo_server: cannot load identity %zu\n", i + 1);
+      return 0;
+    }
+    GTLS_Identity * out = &t->identities[i];
+    out->chain = id->chain;
+    out->chain_lens = id->lens;
+    out->chain_count = id->chain_count;
+    out->key = id->key;
+    out->names = id->name_count > 0 ? id->names : NULL;
+    out->name_count = id->name_count;
+  }
+  t->config.identities = t->identities;
+  t->config.identity_count = t->count;
+  t->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
+  // A name no identity has is refused once any identity has names.
+  t->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;
+  t->settings.config = &t->config;
+  if (t->client_ca != NULL) {
+    size_t len = 0;
+    char * pem = read_file(t->client_ca, &len);
+    size_t added = 0;
+    size_t skipped = 0;
+    int ok = pem != NULL && gcert_trust_new(NULL, NULL, &t->trust) == GCERT_OK &&
+        gcert_trust_add_pem(t->trust, pem, len, &added, &skipped) == GCERT_OK &&
+        added > 0 &&
+        gnio_tls_ref_create(NULL, t->trust, trust_released, NULL,
+            &t->trust_ref) == GNIO_OK;
+    free(pem);
+    if (!ok) {
+      fprintf(stderr, "echo_server: cannot load %s\n", t->client_ca);
+      return 0;
+    }
+    t->config.client_auth = GTLS_CLIENT_AUTH_REQUEST;
+    t->settings.trust = t->trust_ref;
+  }
+  return 1;
+}
+
+static void free_tls(Tls * t) {
+  if (t->trust_ref != NULL) {
+    (void)gnio_tls_ref_release(t->trust_ref);
+  }
+  gcert_trust_free(t->trust);
+  for (size_t i = 0; i < t->count; i++) {
+    for (size_t k = 0; k < t->id[i].chain_count; k++) {
+      free((void *)t->id[i].chain[k]);
+    }
+    gcert_key_free(t->id[i].key);
+  }
+}
+
+// "ADDRESS/BITS".
+static int parse_prefix(const char * text, GNIO_AddressPrefix * out) {
+  char address[64];
+  const char * slash = strchr(text, '/');
+  uint64_t bits = 0;
+  if (slash == NULL || (size_t)(slash - text) >= sizeof address ||
+      !number(slash + 1, &bits) || bits > 128) {
+    return 0;
+  }
+  memcpy(address, text, (size_t)(slash - text));
+  address[slash - text] = '\0';
+  memset(out, 0, sizeof *out);
+  out->bits = (unsigned)bits;
+  return gcu_socket_address_parse(&out->address, address, 0) == GCU_SOCKET_OK;
+}
+
 int main(int argc, char ** argv) {
+  static Tls tls;
+  GNIO_AddressPrefix proxies[MAX_PROXIES];
+  GNIO_AddressPrefix loopback_source;
+  size_t proxy_count = 0;
+  uint16_t ports[MAX_PORTS];
+  size_t port_count = 0;
+  GHSRV_ListenerConfig listen;
+  ghsrv_listener_config_default(&listen);
   const char * address = "127.0.0.1";
   uint64_t port = 0;
   uint64_t threads = 1;
   uint64_t per_address = 0;
   uint64_t write_stall_ms = 0;
+  uint64_t idle_ms = 0;
   EchoConfig echo;
   echo.generate = 0;
   for (int i = 1; i < argc; i++) {
     const char * a = argv[i];
     const char * v = i + 1 < argc ? argv[i + 1] : NULL;
     int ok = v != NULL;
-    if (strcmp(a, "--address") == 0 && ok) {
+    // The flags that take no value.
+    if (strcmp(a, "--hsts") == 0) {
+      listen.hsts.enabled = true;
+      continue;
+    }
+    if (strcmp(a, "--proxy") == 0) {
+      listen.net.proxy_protocol = true;
+      continue;
+    }
+    if (strcmp(a, "--gateway") == 0) {
+      listen.trust.gateway = true;
+      continue;
+    }
+    if (strcmp(a, "--cert") == 0 && ok) {
+      ok = tls.count < MAX_IDENTITIES;
+      if (ok) {
+        tls.id[tls.count++].cert_file = v;
+      }
+    } else if (strcmp(a, "--key") == 0 && ok) {
+      ok = tls.count > 0 && tls.id[tls.count - 1].key_file == NULL;
+      if (ok) {
+        tls.id[tls.count - 1].key_file = v;
+      }
+    } else if (strcmp(a, "--name") == 0 && ok) {
+      ok = tls.count > 0 && tls.id[tls.count - 1].name_count < MAX_NAMES;
+      if (ok) {
+        Identity * id = &tls.id[tls.count - 1];
+        id->names[id->name_count++] = v;
+      }
+    } else if (strcmp(a, "--idle-ms") == 0 && ok) {
+      ok = number(v, &idle_ms) && idle_ms > 0 && idle_ms <= UINT32_MAX;
+    } else if (strcmp(a, "--client-ca") == 0 && ok) {
+      tls.client_ca = v;
+    } else if (strcmp(a, "--trusted-proxy") == 0 && ok) {
+      ok = proxy_count < MAX_PROXIES && parse_prefix(v, &proxies[proxy_count]);
+      proxy_count += ok ? 1 : 0;
+    } else if (strcmp(a, "--authority-port") == 0 && ok) {
+      uint64_t n = 0;
+      ok = port_count < MAX_PORTS && number(v, &n) && n > 0 && n <= 65535;
+      if (ok) {
+        ports[port_count++] = (uint16_t)n;
+      }
+    } else if (strcmp(a, "--forwarded") == 0 && ok) {
+      if (strcmp(v, "forwarded") == 0) {
+        listen.trust.syntax = GHSRV_FORWARDED_FORWARDED;
+      } else if (strcmp(v, "x-forwarded") == 0) {
+        listen.trust.syntax = GHSRV_FORWARDED_X_FORWARDED;
+        listen.trust.x_fields = GHSRV_X_FORWARDED_FOR |
+            GHSRV_X_FORWARDED_PROTO | GHSRV_X_FORWARDED_HOST;
+      } else {
+        ok = 0;
+      }
+    } else if (strcmp(a, "--address") == 0 && ok) {
       address = v;
     } else if (strcmp(a, "--port") == 0 && ok) {
       ok = number(v, &port) && port <= 65535;
@@ -107,7 +371,11 @@ int main(int argc, char ** argv) {
     if (!ok) {
       fprintf(stderr,
           "usage: %s [--address A] [--port P] [--threads N] [--size N] "
-          "[--max-per-address N] [--write-stall-ms N]\n",
+          "[--max-per-address N] [--write-stall-ms N] [--idle-ms N] "
+          "[--cert FILE --key FILE [--name NAME]...]... [--client-ca FILE] "
+          "[--hsts] [--proxy] [--trusted-proxy ADDRESS/BITS]... "
+          "[--forwarded forwarded|x-forwarded] [--gateway] "
+          "[--authority-port N]...\n",
           argv[0]);
       return 2;
     }
@@ -136,10 +404,40 @@ int main(int argc, char ** argv) {
   if (write_stall_ms > 0) {
     config.timeouts.write_stall_ms = (uint32_t)write_stall_ms;
   }
+  if (idle_ms > 0) {
+    config.timeouts.h1_idle_ms = (uint32_t)idle_ms;
+  }
   GCU_Socket_Address where;
   if (gcu_socket_address_parse(&where, address, (uint16_t)port) !=
       GCU_SOCKET_OK) {
     fprintf(stderr, "echo_server: not an address: %s\n", address);
+    return 2;
+  }
+  listen.authority_ports = port_count > 0 ? ports : NULL;
+  listen.authority_port_count = port_count;
+  listen.trust.proxies = proxy_count > 0 ? proxies : NULL;
+  listen.trust.proxy_count = proxy_count;
+  if (listen.net.proxy_protocol) {
+    if (proxy_count > 0) {
+      listen.net.proxy_sources = proxies;
+      listen.net.proxy_source_count = proxy_count;
+    } else {
+      (void)parse_prefix("127.0.0.0/8", &loopback_source);
+      listen.net.proxy_sources = &loopback_source;
+      listen.net.proxy_source_count = 1;
+    }
+  }
+  if (tls.count > 0) {
+    if (!load_tls(&tls)) {
+      free_tls(&tls);
+      return 2;
+    }
+    listen.tls = &tls.settings;
+  }
+  const char * problem = ghsrv_listener_config_problem(&listen);
+  if (problem != NULL) {
+    fprintf(stderr, "echo_server: %s\n", problem);
+    free_tls(&tls);
     return 2;
   }
   GHSRV_Server * server = NULL;
@@ -149,7 +447,7 @@ int main(int argc, char ** argv) {
     r = ghsrv_server_run_threads(server, (size_t)threads);
   }
   if (r == GHSRV_OK) {
-    r = ghsrv_server_listen(server, &where, NULL, &listener);
+    r = ghsrv_server_listen(server, &where, &listen, &listener);
   }
   GCU_Socket_Address bound;
   if (r == GHSRV_OK && gnio_listener_address(listener, &bound) != GNIO_OK) {
@@ -162,6 +460,7 @@ int main(int argc, char ** argv) {
       (void)ghsrv_server_join(server);
       (void)ghsrv_server_destroy(server, NULL);
     }
+    free_tls(&tls);
     return 1;
   }
   char text[GCU_SOCKET_ADDRESS_STRING_MAX];
@@ -185,5 +484,6 @@ int main(int argc, char ** argv) {
         held);
     return 1;
   }
+  free_tls(&tls);
   return 0;
 }

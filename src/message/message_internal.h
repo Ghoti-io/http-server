@@ -170,7 +170,13 @@ typedef enum GHSRV_RefusalCause {
    * the GOAWAY admitted. Arises only before dispatch; a client engine's
    * request returns ::GHSRV_ERR_REFUSED.
    */
-  GHSRV_REFUSE_DRAINING
+  GHSRV_REFUSE_DRAINING,
+  /**
+   * The request is for a scheme, port or host this connection does not
+   * answer for (RFC 9110 sections 7.4 and 15.5.20). HTTP/1.1: 421 and close;
+   * HTTP/2: 421 on the stream. Arises only before dispatch.
+   */
+  GHSRV_REFUSE_MISDIRECTED
 } GHSRV_RefusalCause;
 
 /** @brief Each timeout of ::GHSRV_Timeouts, as the thing that fired. */

@@ -74,6 +74,7 @@ extern "C" {
 #define GHSRV_REF_MAX (SIZE_MAX / GHSRV_REF_ONE)
 
 typedef struct GHSRV_Session GHSRV_Session;
+typedef struct GHSRV_TlsRecord GHSRV_TlsRecord;
 
 /** @brief What a call does. */
 typedef enum GHSRV_CallKind {
@@ -146,6 +147,14 @@ struct GHSRV_Request {
   int has_addresses;         ///< peer and local hold the connection's.
   GCU_Socket_Address peer;   ///< The client.
   GCU_Socket_Address local;  ///< The address the client reached.
+  /** Where the client came from; a direct client is `peer`. */
+  GHSRV_ClientSource client_source;
+  int client_has_address;    ///< A proxy named an address: `client`.
+  int client_has_port;       ///< And a port with it.
+  GCU_Socket_Address client;
+  char * client_node;        ///< The identifier as written; NULL for none.
+  /** The connection's TLS, referenced; NULL in the clear. */
+  GHSRV_TlsRecord * tls;
   /** Lowered when the request is freed; NULL for none. */
   GCU_Atomic_Size * live_count;
   /**

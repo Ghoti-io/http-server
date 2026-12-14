@@ -326,7 +326,7 @@ struct Server {
   }
 
   // Makes it, runs it and listens; @p listener_config may be NULL.
-  void Start(const GNIO_ListenerConfig * listener_config = nullptr) {
+  void Start(const GHSRV_ListenerConfig * listener_config = nullptr) {
     ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
     ASSERT_EQ(ghsrv_server_run_threads(server, threads), GHSRV_OK);
     GCU_Socket_Address a;

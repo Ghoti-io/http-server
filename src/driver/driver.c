@@ -37,6 +37,14 @@
  * rule for that tail, so that a peer that stops reading cannot hold a
  * closing connection open.
  *
+ * **A cut-off response over TLS** must not end as a complete stream does,
+ * since a response delimited by the close would then look whole: the
+ * connection is ended without a close_notify, once what was written has been
+ * taken.
+ *
+ * **Protocol hooks.** A connection whose ALPN selected a hook's protocol has
+ * no session: every callback goes to the hook's handler.
+ *
  * **Re-entry.** The session's `wake` runs a flush outside any connection
  * callback, and a connection call made from it may end the connection
  * there and then (`on_end`). So every flush step checks whether the
@@ -51,7 +59,13 @@
 
 #include "driver_internal.h"
 
+#include "../authority/authority_internal.h"
+#include "../message/message_internal.h"
+#include "../server/dispatch.h"
+#include "../server/listener.h"
+
 #include <ghoti.io/cutil/allocator.h>
+#include <ghoti.io/net/budget.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -78,6 +92,8 @@ static void internal_error(GHSRV_Driver * d) {
 static void driver_free(GHSRV_Driver * d) {
   void (*ended)(void *) = d->config.hooks.ended;
   void * user = d->config.hooks.user;
+  ghsrv_tls_record_release(d->tls);
+  ghsrv_forwarded_scratch_free(d->allocator, &d->scratch);
   gcu_allocator_free(d->allocator, d);
   if (ended != NULL) {
     ended(user);
@@ -112,13 +128,10 @@ static int gone(GHSRV_Driver * d, GNIO_Result r) {
 // ---- The flush ----------------------------------------------------------------
 
 // Hands the session's write rule to the connection for the output still on
-// its way out, and closes in stages: half-close once that output is sent,
-// then read and discard within the lingering close's bounds (RFC 9112
-// section 9.6, RFC 9293 section 3.6).
-static void close_in_stages(GHSRV_Driver * d) {
+// its way out. 0 when the connection was closed or is gone.
+static int rule_the_tail(GHSRV_Driver * d) {
   GNIO_Conn * c = d->conn;
   const GHSRV_Timeouts * t = &d->timeouts;
-  d->staged = 1;
   GNIO_Progress rule;
   rule.grace_ms = t->write_rate_grace_ms;
   rule.window_ms = t->write_rate_window_ms;
@@ -134,22 +147,45 @@ static void close_in_stages(GHSRV_Driver * d) {
   // tail would be unbounded, so the connection is closed instead.
   GNIO_Result ruled = gnio_conn_set_write_progress(c, &rule);
   if (gone(d, ruled)) {
-    return;
+    return 0;
   }
   if (ruled != GNIO_OK) {
     internal_error(d);
     (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));
-    return;
+    return 0;
   }
   (void)gnio_conn_set_deadline(c, GNIO_NEVER);
-  (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
-                    d->limits.linger_max_discard_bytes));
+  return 1;
+}
+
+// Closes in stages: half-close once the output is sent, then read and
+// discard within the lingering close's bounds (RFC 9112 section 9.6, RFC
+// 9293 section 3.6). Over TLS the half-close sends close_notify first.
+static void close_in_stages(GHSRV_Driver * d) {
+  GNIO_Conn * c = d->conn;
+  d->staged = 1;
+  if (rule_the_tail(d)) {
+    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
+                      d->limits.linger_max_discard_bytes));
+  }
+}
+
+// Ends a cut-off TLS response's connection once everything written has been
+// taken, with no close_notify.
+static void cut_when_drained(GHSRV_Driver * d) {
+  if (gnio_conn_output_buffered(d->conn) == 0) {
+    (void)gone(d, gnio_conn_close(d->conn, GNIO_END_LOCAL));
+  }
 }
 
 static void flush_once(GHSRV_Driver * d) {
   GHSRV_Session * s = d->session;
   GNIO_Conn * c = d->conn;
   if (d->ended || s == NULL || d->staged) {
+    return;
+  }
+  if (d->cutting) {
+    cut_when_drained(d);
     return;
   }
   // 1. The output, as far as the connection has room for it.
@@ -226,7 +262,14 @@ static void flush_once(GHSRV_Driver * d) {
     // the response before the peer reads it. A peer that has closed its
     // side is let go as soon as the FIN is out.
     if (pending == 0) {
-      close_in_stages(d);
+      if (d->tls != NULL && ghsrv_session_response_cut(s)) {
+        d->cutting = 1;
+        if (rule_the_tail(d)) {
+          cut_when_drained(d);
+        }
+      } else {
+        close_in_stages(d);
+      }
     }
     break;
   case GHSRV_ENGINE_ABORTED:
@@ -268,12 +311,86 @@ static void wake(void * user) {
   leave(d);
 }
 
+// ---- What the connection says of a request ----------------------------------
+
+// The `head_check` of the engine (engine_internal.h): what a listed proxy
+// said, and whether this connection answers for the request at all.
+static void head_check(void * user, const GHSRV_RequestHead * head,
+    int absolute, GHSRV_HeadVerdict * v) {
+  GHSRV_Driver * d = (GHSRV_Driver *)user;
+  const GHSRV_ListenerRecord * l = d->config.listener;
+  memset(&d->forwarded, 0, sizeof d->forwarded);
+  d->forwarded.source = GHSRV_CLIENT_DIRECT;
+  if (d->from_proxy) {
+    GHSRV_Result r = ghsrv_forwarded_read(&l->trust, head->fields,
+        head->field_count, &d->info.socket_peer, d->allocator, &d->scratch,
+        &d->forwarded);
+    if (r != GHSRV_OK) {
+      v->refuse = r == GHSRV_ERR_OOM ? GHSRV_REFUSE_OUT_OF_MEMORY
+                                     : GHSRV_REFUSE_MALFORMED;
+      return;
+    }
+  }
+  // A CONNECT has no scheme, and its authority is where to connect to, not
+  // the origin asked (RFC 9110 section 9.3.6): only the client is taken.
+  if (v->scheme_len == 0) {
+    return;
+  }
+  if (!absolute) {
+    if (d->forwarded.host != NULL) {
+      v->authority = d->forwarded.host;
+      v->authority_len = d->forwarded.host_len;
+    }
+    if (d->forwarded.has_scheme) {
+      v->scheme = d->forwarded.https ? "https" : "http";
+      v->scheme_len = d->forwarded.https ? 5 : 4;
+    }
+  }
+  GHSRV_Origin origin;
+  memset(&origin, 0, sizeof origin);
+  origin.tls = d->tls != NULL;
+  origin.gateway = d->from_proxy && l->trust.gateway;
+  origin.local_port = d->info.local.port;
+  if (l != NULL) {
+    origin.ports = l->ports;
+    origin.port_count = l->port_count;
+  }
+  origin.cert = d->has_cert ? &d->cert : NULL;
+  if (!ghsrv_authority_served(
+          &origin, v->scheme_len == 5, v->authority, v->authority_len)) {
+    v->refuse = GHSRV_REFUSE_MISDIRECTED;
+  }
+}
+
+// Gives a request what the connection knows of it, before the handler runs.
+static int prepare(void * user, GHSRV_Request * r) {
+  GHSRV_Driver * d = (GHSRV_Driver *)user;
+  r->tls = ghsrv_tls_record_retain(d->tls);
+  const GHSRV_Forwarded * f = &d->forwarded;
+  r->client_source = f->source;
+  if (f->source == GHSRV_CLIENT_DIRECT) {
+    return 1;
+  }
+  r->client_has_address = f->has_address;
+  r->client_has_port = f->has_port;
+  if (f->has_address) {
+    r->client = f->address;
+  }
+  if (f->node != NULL) {
+    r->client_node = gcu_allocator_malloc(r->allocator, f->node_len + 1);
+    if (r->client_node == NULL) {
+      return 0;
+    }
+    memcpy(r->client_node, f->node, f->node_len);
+    r->client_node[f->node_len] = '\0';
+  }
+  return 1;
+}
+
 // ---- The connection's callbacks ---------------------------------------------------
 
-static void on_open(GNIO_Conn * conn, void * ctx) {
-  GHSRV_Driver * d = (GHSRV_Driver *)ctx;
-  enter(d);
-  d->conn = conn;
+static void start_session(GHSRV_Driver * d, GNIO_Conn * conn) {
+  const GHSRV_ListenerRecord * l = d->config.listener;
   GHSRV_SessionConfig sc;
   memset(&sc, 0, sizeof sc);
   sc.kind = GHSRV_ENGINE_HTTP1;
@@ -291,10 +408,20 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
   sc.requests_live = d->config.hooks.requests_live;
   sc.pressed = d->config.hooks.pressed;
   sc.pressed_user = d->config.hooks.user;
-  sc.scheme = d->config.scheme;
+  sc.scheme = d->tls != NULL ? "https" : d->config.scheme;
+  sc.secure = d->tls != NULL;
+  if (l != NULL) {
+    sc.hsts = l->hsts;
+  }
+  if (l != NULL || d->tls != NULL) {
+    sc.head_check = head_check;
+    sc.head_check_user = d;
+    sc.prepare = prepare;
+    sc.prepare_user = d;
+  }
   if (d->has_addresses) {
-    sc.peer = &d->peer;
-    sc.local = &d->local;
+    sc.peer = &d->info.peer;
+    sc.local = &d->info.local;
   }
   GHSRV_Result r = ghsrv_session_create(&sc, &d->session);
   if (r != GHSRV_OK) {
@@ -304,8 +431,94 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
     }
     (void)gone(d, gnio_conn_close(conn,
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
-  } else {
-    flush(d);
+    return;
+  }
+  flush(d);
+}
+
+// Reads a TLS connection's facts for its requests: the record, and the
+// certificate the authority of each is checked against.
+static int read_tls(GHSRV_Driver * d, GNIO_Conn * conn) {
+  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &d->tls);
+  if (r != GHSRV_OK) {
+    if (r != GHSRV_ERR_OOM) {
+      internal_error(d);
+    }
+    (void)gone(d, gnio_conn_close(conn,
+                      r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
+    return 0;
+  }
+  const unsigned char * der = NULL;
+  size_t len = 0;
+  if (gnio_conn_tls_local_certificate(conn, &der, &len) != GTLS_OK ||
+      gcert_x509_parse(der, len, &d->cert) != GCERT_OK) {
+    internal_error(d);
+    (void)gone(d, gnio_conn_close(conn, GNIO_END_LOCAL));
+    return 0;
+  }
+  d->has_cert = 1;
+  return 1;
+}
+
+// Hands the connection to a protocol hook.
+static void start_hook(
+    GHSRV_Driver * d, GNIO_Conn * conn, const GHSRV_ProtocolHook * hook) {
+  GNIO_ConnHandler h;
+  memset(&h, 0, sizeof h);
+  void * ctx = NULL;
+  if (hook->accept(hook->ctx, &d->info, &h, &ctx) != GNIO_OK ||
+      h.on_data == NULL) {
+    (void)gone(d, gnio_conn_close(conn, GNIO_END_LOCAL));
+    return;
+  }
+  d->is_hook = 1;
+  d->hook = h;
+  d->hook_ctx = ctx;
+  if (h.on_open != NULL) {
+    h.on_open(conn, ctx);
+  }
+}
+
+// Serves the connection with what ALPN chose.
+static void on_open(GNIO_Conn * conn, void * ctx) {
+  GHSRV_Driver * d = (GHSRV_Driver *)ctx;
+  enter(d);
+  d->conn = conn;
+  const GHSRV_ListenerRecord * l = d->config.listener;
+  const unsigned char * alpn = NULL;
+  size_t alpn_len = 0;
+  const int tls = gnio_conn_is_tls(conn);
+  if (tls && gnio_conn_tls_alpn(conn, &alpn, &alpn_len) != GTLS_OK) {
+    alpn_len = 0;
+  }
+  size_t hook = 0;
+  GHSRV_Dispatch chosen = ghsrv_dispatch_choose(alpn, alpn_len,
+      l != NULL ? l->protocols : GHSRV_PROTOCOL_HTTP1,
+      l != NULL ? l->hooks : NULL, l != NULL ? l->hook_count : 0, &hook);
+  switch (chosen) {
+  case GHSRV_DISPATCH_H1:
+    if (!tls || read_tls(d, conn)) {
+      start_session(d, conn);
+    }
+    break;
+  case GHSRV_DISPATCH_HOOK:
+    start_hook(d, conn, &l->hooks[hook]);
+    break;
+  case GHSRV_DISPATCH_H2:
+    // The HTTP/2 session is not built: only the internal listen entry
+    // offers `h2`.
+  case GHSRV_DISPATCH_CLOSE:
+    d->staged = 1;
+    if (rule_the_tail(d)) {
+      (void)gone(d, gnio_conn_close_staged(conn, d->timeouts.linger_ms,
+                        d->limits.linger_max_discard_bytes));
+    }
+    break;
+  case GHSRV_DISPATCH_UNREACHABLE:
+  default:
+    internal_error(d);
+    (void)gone(d, gnio_conn_close(conn, GNIO_END_LOCAL));
+    break;
   }
   leave(d);
 }
@@ -313,6 +526,12 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
 static void on_data(
     GNIO_Conn * conn, void * ctx, const uint8_t * data, size_t len) {
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
+  if (d->is_hook) {
+    enter(d);
+    d->hook.on_data(conn, d->hook_ctx, data, len);
+    leave(d);
+    return;
+  }
   if (d->session == NULL) {
     return;
   }
@@ -327,8 +546,15 @@ static void on_data(
 }
 
 static void on_read_eof(GNIO_Conn * conn, void * ctx) {
-  (void)conn;
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
+  if (d->is_hook) {
+    if (d->hook.on_read_eof != NULL) {
+      enter(d);
+      d->hook.on_read_eof(conn, d->hook_ctx);
+      leave(d);
+    }
+    return;
+  }
   if (d->session == NULL) {
     return;
   }
@@ -345,44 +571,58 @@ static void on_read_eof(GNIO_Conn * conn, void * ctx) {
 // held bytes, then the end of the stream, are delivered when reading
 // resumes.
 static void on_hangup(GNIO_Conn * conn, void * ctx, size_t held) {
-  (void)conn;
-  (void)ctx;
-  (void)held;
+  GHSRV_Driver * d = (GHSRV_Driver *)ctx;
+  if (d->is_hook && d->hook.on_hangup != NULL) {
+    enter(d);
+    d->hook.on_hangup(conn, d->hook_ctx, held);
+    leave(d);
+  }
 }
 
 static void on_drain(GNIO_Conn * conn, void * ctx) {
-  (void)conn;
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
   enter(d);
-  flush(d);
+  if (d->is_hook) {
+    if (d->hook.on_drain != NULL) {
+      d->hook.on_drain(conn, d->hook_ctx);
+    }
+  } else {
+    flush(d);
+  }
   leave(d);
+}
+
+// What a hook's NULL `on_timeout` means, as `net` means it.
+static GNIO_EndReason timeout_reason(GNIO_Timeout which) {
+  switch (which) {
+  case GNIO_TIMEOUT_DEADLINE:
+    return GNIO_END_DEADLINE;
+  case GNIO_TIMEOUT_WRITE_STALL:
+    return GNIO_END_WRITE_STALL;
+  case GNIO_TIMEOUT_WRITE_RATE:
+    return GNIO_END_WRITE_RATE;
+  case GNIO_TIMEOUT_READ_STALL:
+    return GNIO_END_READ_STALL;
+  case GNIO_TIMEOUT_READ_RATE:
+  default:
+    return GNIO_END_READ_RATE;
+  }
 }
 
 static void on_timeout(GNIO_Conn * conn, void * ctx, GNIO_Timeout which) {
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
   enter(d);
-  switch (which) {
-  case GNIO_TIMEOUT_DEADLINE:
-    if (d->session != NULL) {
-      d->ticks++;
-      (void)ghsrv_session_tick(d->session);
-      flush(d);
-    }
-    break;
-  case GNIO_TIMEOUT_WRITE_STALL:
-    // The tail of a staged close that the peer does not take.
-    (void)gone(d, gnio_conn_close(conn, GNIO_END_WRITE_STALL));
-    break;
-  case GNIO_TIMEOUT_WRITE_RATE:
-    (void)gone(d, gnio_conn_close(conn, GNIO_END_WRITE_RATE));
-    break;
-  case GNIO_TIMEOUT_READ_STALL:
-    (void)gone(d, gnio_conn_close(conn, GNIO_END_READ_STALL));
-    break;
-  case GNIO_TIMEOUT_READ_RATE:
-  default:
-    (void)gone(d, gnio_conn_close(conn, GNIO_END_READ_RATE));
-    break;
+  if (d->is_hook && d->hook.on_timeout != NULL) {
+    d->hook.on_timeout(conn, d->hook_ctx, which);
+  } else if (!d->is_hook && which == GNIO_TIMEOUT_DEADLINE &&
+      d->session != NULL) {
+    d->ticks++;
+    (void)ghsrv_session_tick(d->session);
+    flush(d);
+  } else {
+    // A hook's timer it does not handle, or the tail of a staged close or a
+    // cut-off response that the peer does not take.
+    (void)gone(d, gnio_conn_close(conn, timeout_reason(which)));
   }
   leave(d);
 }
@@ -391,8 +631,15 @@ static void on_timeout(GNIO_Conn * conn, void * ctx, GNIO_Timeout which) {
 // busy one with `Connection: close`, and by the drain deadline cancels
 // what is left and closes hard.
 static void on_stop(GNIO_Conn * conn, void * ctx) {
-  (void)conn;
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
+  if (d->is_hook) {
+    if (d->hook.on_stop != NULL) {
+      enter(d);
+      d->hook.on_stop(conn, d->hook_ctx);
+      leave(d);
+    }
+    return;
+  }
   if (d->session == NULL) {
     return;
   }
@@ -408,12 +655,13 @@ static void on_stop(GNIO_Conn * conn, void * ctx) {
 }
 
 static void on_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
-  (void)conn;
-  (void)reason;
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
   d->ended = 1;
   d->conn = NULL;
   enter(d);
+  if (d->is_hook && d->hook.on_end != NULL) {
+    d->hook.on_end(conn, d->hook_ctx, reason);
+  }
   leave(d);
 }
 
@@ -458,8 +706,11 @@ GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
   d->allocator = a;
   if (config->info != NULL) {
     d->has_addresses = 1;
-    d->peer = config->info->peer;
-    d->local = config->info->local;
+    d->info = *config->info;
+    const GHSRV_ListenerRecord * l = config->listener;
+    d->from_proxy = l != NULL &&
+        gnio_prefix_match(
+            l->trust.proxies, l->trust.proxy_count, &d->info.socket_peer);
   }
   GNIO_ConnHandler h;
   memset(&h, 0, sizeof h);

@@ -38,6 +38,10 @@
  * - `HEAD`, and a request with no content, get an empty 200; a `GET` gets
  *   `generate` bytes of a fixed pattern instead when `generate` is set
  *   (::echo_pattern says which byte is where).
+ * - A `GET` of `/whoami` is answered with what the server knows of the
+ *   request instead, one `name=value` line each: scheme, authority, where the
+ *   client is named from and, over TLS, what the handshake settled
+ *   (::echo_whoami).
  *
  * The handler checks nothing: a client that wants to know it got its bytes
  * back compares them, or a digest of them, itself.
@@ -51,7 +55,10 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include <ghoti.io/cutil/socket.h>
+
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -170,6 +177,88 @@ static void echo_generate(
   }
 }
 
+// Appends one line to @p out, of @p cap bytes, with @p at of them used; a
+// line that does not fit is left out whole.
+static inline void echo_line(char * out, size_t cap, size_t * at,
+    const char * name, const char * value, size_t len) {
+  size_t n = strlen(name);
+  if (len > cap || n + len + 2 > cap - *at) {
+    return;
+  }
+  memcpy(out + *at, name, n);
+  out[*at + n] = '=';
+  memcpy(out + *at + n + 1, value, len);
+  out[*at + n + 1 + len] = '\n';
+  *at += n + len + 2;
+}
+
+static inline void echo_text(char * out, size_t cap, size_t * at,
+    const char * name, const char * value) {
+  echo_line(out, cap, at, name, value, strlen(value));
+}
+
+/**
+ * @brief Answer @p request with what the server knows of it, and let go of
+ *        it.
+ */
+static inline void echo_whoami(GHSRV_Request * request) {
+  char body[1024];
+  char text[GCU_SOCKET_ADDRESS_STRING_MAX + 32];
+  size_t n = 0;
+  const GHSRV_RequestHead * head = ghsrv_request_head(request);
+  echo_text(body, sizeof body, &n, "scheme", ghsrv_request_scheme(request));
+  if (head != NULL && head->authority != NULL) {
+    echo_line(body, sizeof body, &n, "authority", head->authority,
+        head->authority_len);
+  }
+  GHSRV_ClientInfo client;
+  if (ghsrv_request_client(request, &client) == GHSRV_OK) {
+    echo_text(body, sizeof body, &n, "client",
+        client.source == GHSRV_CLIENT_DIRECT      ? "direct"
+            : client.source == GHSRV_CLIENT_FORWARDED ? "forwarded"
+                                                      : "x-forwarded-for");
+    if (client.node != NULL) {
+      echo_text(body, sizeof body, &n, "node", client.node);
+    }
+    if (client.has_address &&
+        gcu_socket_address_format(&client.address, text, sizeof text) ==
+            GCU_SOCKET_OK) {
+      echo_text(body, sizeof body, &n, "address", text);
+    }
+  }
+  GCU_Socket_Address peer;
+  if (ghsrv_request_peer_address(request, &peer) == GHSRV_OK &&
+      gcu_socket_address_format(&peer, text, sizeof text) == GCU_SOCKET_OK) {
+    echo_text(body, sizeof body, &n, "peer", text);
+  }
+  const GHSRV_TlsInfo * tls = ghsrv_request_tls(request);
+  if (tls == NULL) {
+    echo_text(body, sizeof body, &n, "tls", "none");
+  } else {
+    (void)snprintf(text, sizeof text, "%04x", (unsigned)tls->version);
+    echo_text(body, sizeof body, &n, "tls", text);
+    (void)snprintf(text, sizeof text, "%04x", (unsigned)tls->suite);
+    echo_text(body, sizeof body, &n, "suite", text);
+    echo_line(body, sizeof body, &n, "alpn",
+        tls->alpn == NULL ? "" : (const char *)tls->alpn, tls->alpn_len);
+    echo_line(body, sizeof body, &n, "sni",
+        tls->server_name == NULL ? "" : (const char *)tls->server_name,
+        tls->server_name_len);
+    echo_text(body, sizeof body, &n, "client-certificate",
+        tls->client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED ? "authenticated"
+                                                           : "none");
+  }
+  GHSRV_ResponseHead h;
+  memset(&h, 0, sizeof h);
+  h.status = 200;
+  h.declares_length = 1;
+  h.content_length = n;
+  if (ghsrv_request_respond(request, &h, 0, NULL) == GHSRV_OK) {
+    (void)ghsrv_request_write(request, body, n, 1, NULL);
+  }
+  ghsrv_request_release(request);
+}
+
 /**
  * @brief The handler: pass it to the server with an ::EchoConfig as its
  *        user data.
@@ -177,6 +266,12 @@ static void echo_generate(
 static inline void echo_handler(GHSRV_Request * request, void * user_data) {
   const EchoConfig * config = (const EchoConfig *)user_data;
   const GHSRV_RequestHead * head = ghsrv_request_head(request);
+  if (head != NULL && head->method_len == 3 &&
+      memcmp(head->method, "GET", 3) == 0 && head->target_len == 7 &&
+      memcmp(head->target, "/whoami", 7) == 0) {
+    echo_whoami(request);
+    return;
+  }
   EchoExchange * x = (EchoExchange *)malloc(sizeof *x);
   if (head == NULL || x == NULL) {
     free(x);

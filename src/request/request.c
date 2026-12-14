@@ -29,6 +29,7 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include "request_internal.h"
+#include "../driver/tls_info.h"
 #include "../session/session_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
@@ -49,6 +50,8 @@ static void request_free(GHSRV_Request * r) {
   gcu_allocator_free(a, r->body);
   gcu_allocator_free(a, r->slice);
   gcu_allocator_free(a, r->trailers);
+  gcu_allocator_free(a, r->client_node);
+  ghsrv_tls_record_release(r->tls);
   gcu_allocator_free(a, r);
   // Last, once nothing of the request is left: the count is what lets a
   // server be destroyed, and the allocator with it.
@@ -339,6 +342,34 @@ const char * ghsrv_request_protocol(const GHSRV_Request * request) {
     return NULL;
   }
   return request->version_minor == 0 ? "HTTP/1.0" : "HTTP/1.1";
+}
+
+GHSRV_Result ghsrv_request_client(
+    const GHSRV_Request * request, GHSRV_ClientInfo * out) {
+  if (request == NULL || out == NULL || request->loop == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  memset(out, 0, sizeof *out);
+  out->source = request->client_source;
+  if (request->client_source == GHSRV_CLIENT_DIRECT) {
+    out->has_address = request->has_addresses != 0;
+    out->has_port = out->has_address;
+    if (out->has_address) {
+      out->address = request->peer;
+    }
+    return GHSRV_OK;
+  }
+  out->has_address = request->client_has_address != 0;
+  out->has_port = request->client_has_port != 0;
+  if (out->has_address) {
+    out->address = request->client;
+  }
+  out->node = request->client_node;
+  return GHSRV_OK;
+}
+
+const GHSRV_TlsInfo * ghsrv_request_tls(const GHSRV_Request * request) {
+  return request == NULL ? NULL : ghsrv_tls_record_info(request->tls);
 }
 
 const char * ghsrv_request_scheme(const GHSRV_Request * request) {

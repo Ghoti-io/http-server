@@ -462,9 +462,9 @@ plant unread-bound-ignored src/engine/h1.c testH1_engine \
 plant date-missing-on-4xx src/engine/h1.c testH1_engine \
   'H1Refusal.EachRefusalHasItsStatusDateAndClose' \
   '  int ok = put_status_line(h, status) && put_date(h) &&
-      out_str(h, "Content-Length: 0' \
+      (status == 421' \
   '  int ok = put_status_line(h, status) &&
-      out_str(h, "Content-Length: 0'
+      (status == 421'
 
 # The codec refusals mapped wrong at the engine: a long target as fields,
 # a transfer coding accepted, and the codec running out of memory as 500.
@@ -966,11 +966,11 @@ plant codec-method-not-501 src/engine/h1.c testH1_engine \
 # Transfer-Encoding written in a 1xx response, which has no content.
 plant te-in-1xx src/engine/h1.c testH1_engine \
   'H1Framing.NoContentOn304OrInA1xx' \
-  '        !put_fields(h, head->fields, head->field_count) ||
+  '        !put_response_fields(h, head->fields, head->field_count, status) ||
         !out_str(h, "\r\n")) {
       h->out_len = before;
       return GHSRV_ERR_OOM;' \
-  '        !put_fields(h, head->fields, head->field_count) ||
+  '        !put_response_fields(h, head->fields, head->field_count, status) ||
         !out_str(h, "Transfer-Encoding: chunked\r\n") ||
         !out_str(h, "\r\n")) {
       h->out_len = before;
@@ -1160,12 +1160,13 @@ plant deadline-fires-in-flush src/driver/driver.c testDriver \
 # requests sent before a half-close go unanswered.
 plant hangup-cancels src/driver/driver.c testDriver \
   'H1Socket.PipelinedRequestsThenHalfCloseGetEveryResponse' \
-  '  (void)conn;
-  (void)ctx;
-  (void)held;' \
-  '  (void)ctx;
-  (void)held;
-  (void)gnio_conn_close(conn, GNIO_END_LOCAL);'
+  '  if (d->is_hook && d->hook.on_hangup != NULL) {' \
+  '  (void)held;
+  if (!d->is_hook) {
+    (void)gnio_conn_close(conn, GNIO_END_LOCAL);
+    return;
+  }
+  if (d->is_hook && d->hook.on_hangup != NULL) {'
 
 # More handed to the connection than it has room for.
 plant output-past-room src/driver/driver.c testDriver \
@@ -1183,15 +1184,15 @@ plant consume-more-than-written src/driver/driver.c testDriver \
 # The lingering close's two bounds passed in each other's places.
 plant linger-bounds-swapped src/driver/driver.c testDriver \
   'H1Socket.LingeringCloseIsBoundedAtTwoSecondsAndSixtyFourKiB' \
-  '  (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
-                    d->limits.linger_max_discard_bytes));' \
-  '  (void)gone(d, gnio_conn_close_staged(c, d->limits.linger_max_discard_bytes,
-                    d->timeouts.linger_ms));'
+  '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
+                      d->limits.linger_max_discard_bytes));' \
+  '    (void)gone(d, gnio_conn_close_staged(c, d->limits.linger_max_discard_bytes,
+                      d->timeouts.linger_ms));'
 
 # The session kept past the connection's end, so a read the application
 # has waiting is never told and later calls are taken as if it were live.
 plant session-after-end src/driver/driver.c testDriver \
-  'H1Socket.NothingRunsAfterTheConnectionEnds' \
+  'H1Socket.NothingRunsAfterTheConnectionEnds @ session-ended-with-connection' \
   '  d->session = NULL;
   ghsrv_session_destroy(s);' \
   '  d->session = NULL;
@@ -1228,10 +1229,10 @@ plant wake-ignored src/driver/driver.c testServer \
 # proxy as the client.
 plant peer-address-from-socket src/driver/driver.c testServer \
   'Server.RequestPeerIsTheProxyClientOnAProxyListener' \
-  '    d->peer = config->info->peer;
-    d->local = config->info->local;' \
-  '    d->peer = config->info->socket_peer;
-    d->local = config->info->socket_local;'
+  '    d->info = *config->info;' \
+  '    d->info = *config->info;
+    d->info.peer = config->info->socket_peer;
+    d->info.local = config->info->socket_local;'
 
 # Connections and requests allocated outside the server's budget.
 plant budget-not-charged src/server/server.c testServer \
@@ -1258,13 +1259,9 @@ plant attach-loop-stubbed src/server/server.c testServer \
 # Adopting a listener that does nothing, so nothing accepts on it.
 plant adopt-listener-stubbed src/server/server.c testServer \
   'Server.AnAdoptedListenerServes @ adopted-listener-serves' \
-  '  GNIO_Result r = gnio_server_adopt_listener(
-      server->net, native, family, &lc, out_listener);' \
-  '  GNIO_Result r = GNIO_OK;
-  (void)native;
-  (void)family;
-  (void)lc;
-  (void)out_listener;'
+  '      : gnio_server_adopt_listener(
+            server->net, on->native, on->family, &lc, &listener);' \
+  '      : GNIO_OK;'
 
 # One server thread whatever the count asked for.
 plant run-threads-one src/server/server.c testLoopback \
@@ -1315,11 +1312,12 @@ plant listen-after-stop src/server/server.c testServer \
   '  if (stopping(server)) {
     return GHSRV_ERR_REFUSED;
   }
-  GNIO_Result r = gnio_server_listen(server->net, address, &lc, out_listener);
-  if (r != GNIO_OK && stopping(server)) {
-    return GHSRV_ERR_REFUSED;
-  }' \
-  '  GNIO_Result r = gnio_server_listen(server->net, address, &lc, out_listener);'
+  GHSRV_ListenerRecord * record = NULL;' \
+  '  GHSRV_ListenerRecord * record = NULL;' \
+  '    ghsrv_listener_free(record);
+    return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);' \
+  '    ghsrv_listener_free(record);
+    return from_net(r);'
 
 # This library's limits and timeouts not checked when the server is made.
 plant config-unchecked src/server/server.c testServer \
@@ -1489,8 +1487,14 @@ plant completion-lost-at-loop-destroy src/request/request.c testDriver \
 plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
   'Budget.EveryAllocationOfAConnectionRefusedInTurn @ sweep-arm-silent' \
   '    (void)gone(d, gnio_conn_close(conn,
-                      r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));' \
-  '    (void)conn;'
+                      r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
+    return;
+  }
+  flush(d);' \
+  '    (void)conn;
+    return;
+  }
+  flush(d);'
 
 # ---- Budget pressure ----------------------------------------------------------
 
@@ -1564,6 +1568,443 @@ plant echo-length-every-byte-a-digit examples/echo.h testEcho \
   'Echo.AContentLengthListOfOneValueIsThatLength @ echo-length-from-a-list' \
   '      for (; k < f->value_len && f->value[k] >= '"'"'0'"'"' && f->value[k] <= '"'"'9'"'"'; k++) {' \
   '      for (k = 0; k < f->value_len; k++) {'
+
+# ---- TLS, proxies and HTTPS -----------------------------------------------------
+
+# `h2` advertised by a listener of HTTP/1.1 alone.
+plant alpn-h2-offered src/server/listener.c testTls \
+  'TlsAlpn.AnH1ListenerDoesNotOfferH2 @ h2-not-offered-by-h1' \
+  '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
+    b->alpn[n++] = "h2";' \
+  '  {
+    b->alpn[n++] = "h2";'
+
+# `http/1.0` left off the list, so a client offering it alone is
+# refused.
+plant alpn-http10-dropped src/server/listener.c testTls \
+  'TlsAlpn.NoProtocolAndHttp10AreServedInHttp1 @ http10-advertised' \
+  '    b->alpn[n++] = "http/1.0";
+' \
+  ''
+
+# A caller's ALPN list silently replaced instead of refused.
+plant alpn-by-hand src/server/listener.c testListener \
+  'ListenerConfig.TheAlpnListIsTheServers @ alpn-in-settings-refused' \
+  '    *why = "the ALPN list is the server'"'"'s to build";
+    return GHSRV_ERR_INVALID;
+' \
+  ''
+
+# A caller's `net.tls` accepted.
+plant tls-field-passed src/server/listener.c testListener \
+  'ListenerConfig.NetsFieldsTheServerSetsMustBeUnset @ net-tls-refused' \
+  '  if (c->net.tls != NULL) {' \
+  '  if (0) {'
+
+# A listener of no protocol accepted.
+plant empty-set-accepted src/server/listener.c testListener \
+  'ListenerConfig.TheProtocolsAreKnownAndSome @ empty-set-refused' \
+  '  if (c->protocols == 0 || (c->protocols & ~known) != 0) {' \
+  '  if ((c->protocols & ~known) != 0) {'
+
+# The public entry takes HTTP/2, which nothing serves.
+plant h2-accepted-early src/server/listener.c testListener \
+  'ListenerConfig.Http2IsUnsupportedUntilItIsBuilt @ h2-refused-publicly' \
+  '  if (!unbuilt && (config->protocols & GHSRV_PROTOCOL_HTTP2) != 0) {' \
+  '  if (!unbuilt && 0) {'
+
+# RFC 9113 section 9.2.2's suite not asked for.
+plant h2-suite-unchecked src/server/listener.c testListener \
+  'ListenerConfig.Http2OverTls12NeedsItsSuiteAndGroup @ h2-suite-required' \
+  '    if (!has_h2_suite(c)) {' \
+  '    if (!has_h2_suite(c) && 0) {'
+
+# RFC 9113 section 9.2.2's group not asked for.
+plant h2-group-unchecked src/server/listener.c testListener \
+  'ListenerConfig.Http2OverTls12NeedsItsSuiteAndGroup @ h2-group-required' \
+  '    if (!has_h2_group(c)) {' \
+  '    if (!has_h2_group(c) && 0) {'
+
+# A listener that can serve nothing accepted.
+plant h2-rsa-unchecked src/server/listener.c testListener \
+  'ListenerConfig.AnH2ListenerThatCouldServeNothingIsRefused @ h2-rsa-required' \
+  '(c->versions & GTLS_VERSION_TLS13) == 0 && h2_needs_narrowing(c)) {' \
+  '(c->versions & GTLS_VERSION_TLS13) == 0 && 0 && h2_needs_narrowing(c)) {'
+
+# `h2` selected on TLS 1.2 by a server with no RSA key.
+plant h2-narrowing-dropped src/server/listener.c testTls \
+  'TlsAlpn.WithoutAnRsaKeyH2IsSelectedUnderTls13Only @ no-rsa-no-h2-on-tls12' \
+  'b->config.alpn_tls13_only_count = 1;' \
+  'b->config.alpn_tls13_only_count = 0;'
+
+# Early data accepted with nothing built to take it.
+plant early-data-accepted src/server/listener.c testListener \
+  'ListenerConfig.EarlyDataAndPostHandshakeAuthAreNotBuilt @ early-data-refused' \
+  '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
+  '  if (c->anti_replay != NULL) {'
+
+# Post-handshake authentication accepted with nothing built to ask for
+# it.
+plant pha-accepted src/server/listener.c testListener \
+  'ListenerConfig.EarlyDataAndPostHandshakeAuthAreNotBuilt @ pha-refused' \
+  '  if (c->post_handshake_auth != 0) {' \
+  '  if (0) {'
+
+# A reload that skips the listener's own checks.
+plant reload-unchecked src/server/listener.c testTls \
+  'TlsReload.ARefusedReloadChangesNothing @ reload-checked' \
+  '  if (result != GHSRV_OK) {
+    return result;
+  }
+  GHSRV_TlsBlock * b' \
+  '  (void)result;
+  GHSRV_TlsBlock * b'
+
+# A client with no ALPN served HTTP/1.1 by an HTTP/2-only listener.
+plant h2only-serves-h1 src/server/dispatch.c testTls \
+  'TlsAlpn.AnH2OnlyListenerNeverServesHttp1 @ h2only-serves-nothing-in-h1' \
+  'return h1 ? GHSRV_DISPATCH_H1 : GHSRV_DISPATCH_CLOSE;' \
+  'return h1 ? GHSRV_DISPATCH_H1 : GHSRV_DISPATCH_H1;'
+
+# The HTTP/2 preface answered with a response the client cannot read.
+plant preface-505 src/engine/h1.c testTls \
+  'TlsAlpn.TheH2PrefaceOnAnH1SessionIsClosedWithNoResponse @ preface-unanswered-over-tls' \
+  '    if (h->prefix_len >= sizeof kH2Preface - 1 &&' \
+  '    if (0 && h->prefix_len >= sizeof kH2Preface - 1 &&'
+
+# The preface closed quietly in the clear alone.
+plant preface-answered-tls src/engine/h1.c testTls \
+  'TlsAlpn.TheH2PrefaceOnAnH1SessionIsClosedWithNoResponse @ preface-unanswered-over-tls' \
+  '    if (h->prefix_len >= sizeof kH2Preface - 1 &&' \
+  '    if (!h->e->secure && h->prefix_len >= sizeof kH2Preface - 1 &&'
+
+# A connection handed to another protocol's hook.
+plant hook-misrouted src/server/dispatch.c testTls \
+  'TlsHook.AHookHasTheConnectionItsProtocolSelects @ hook-own-handler' \
+  '        *out_hook = i;' \
+  '        *out_hook = 0;'
+
+# A hook's timer with no handler swallowed.
+plant hook-timeout-ignored src/driver/driver.c testTls \
+  'TlsHook.ANullOnTimeoutEndsTheConnectionAsNetWould @ hook-timeout-ends' \
+  '  if (d->is_hook && d->hook.on_timeout != NULL) {
+    d->hook.on_timeout(conn, d->hook_ctx, which);' \
+  '  if (d->is_hook) {
+    if (d->hook.on_timeout != NULL) {
+      d->hook.on_timeout(conn, d->hook_ctx, which);
+    }'
+
+# Every TLS connection ended without `close_notify`.
+plant idle-no-close-notify src/driver/driver.c testTls \
+  'TlsClose.AnIdleTimeoutSendsCloseNotify @ idle-close-notify' \
+  '    (void)gone(d, gnio_conn_close_staged(c, d->timeouts.linger_ms,
+                      d->limits.linger_max_discard_bytes));' \
+  '    (void)gone(d, d->tls != NULL ? gnio_conn_close(c, GNIO_END_LOCAL)
+        : gnio_conn_close_staged(c, d->timeouts.linger_ms,
+              d->limits.linger_max_discard_bytes));'
+
+# A response cut off ended as if it were whole.
+plant abort-sends-close-notify src/driver/driver.c testTls \
+  'TlsClose.ACutOffResponseEndsWithoutCloseNotify @ abort-no-close-notify' \
+  '      if (d->tls != NULL && ghsrv_session_response_cut(s)) {' \
+  '      if (d->tls != NULL && ghsrv_session_response_cut(s) && 0) {'
+
+# A policy sent over a non-secure transport (RFC 6797 section 7.2).
+plant hsts-cleartext src/engine/h1.c testH1_engine \
+  'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-stripped-in-the-clear' \
+  '    return h->x.head.scheme_len == 5;
+  }
+  return h->e->secure;' \
+  '    return 1;
+  }
+  return 1;'
+
+# Behind a gateway, the transport's scheme decides instead of the
+# request's.
+plant hsts-gateway-transport src/engine/h1.c testProxy \
+  'Proxy.HstsBehindAGatewayFollowsTheEffectiveScheme @ hsts-behind-gateway' \
+  '    return h->x.head.scheme_len == 5;
+' \
+  '    return h->e->secure;
+'
+
+# The listener's policy never added.
+plant hsts-missing src/engine/h1.c testTls \
+  'TlsHsts.ItIsOnEveryHttpsResponseOnce @ hsts-sent' \
+  '  return !sts || sent || put_sts(h);' \
+  '  return 1;'
+
+# A response the engine writes itself has no policy.
+plant hsts-missing-on-refusal src/engine/h1.c testTls \
+  'TlsHsts.ItIsOnEveryHttpsResponseOnce @ hsts-on-refusal' \
+  '      (status == 421 || !https_exchange(h) || put_sts(h)) &&
+' \
+  ''
+
+# An application's second field sent.
+plant hsts-twice src/engine/h1.c testH1_engine \
+  'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-second-dropped' \
+  '      if (!sts || sent) {' \
+  '      if (!sts) {'
+
+# The listener's policy added beside the application's.
+plant hsts-added-twice src/engine/h1.c testH1_engine \
+  'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-not-added-twice' \
+  '  return !sts || sent || put_sts(h);' \
+  '  return !sts || put_sts(h);'
+
+# A policy on an interim response.
+plant hsts-on-1xx src/engine/h1.c testH1_engine \
+  'H1Secure.StrictTransportSecurityFollowsTheScheme @ no-hsts-on-1xx' \
+  '  int sts = status >= 200 && status != 421' \
+  '  int sts = status != 421'
+
+# A policy for an origin the connection does not answer for.
+plant hsts-on-421 src/engine/h1.c testTls \
+  'Tls421.ARequestForAnotherOriginIsRefusedAndTheConnectionClosed @ no-hsts-on-421' \
+  '      (status == 421 || !https_exchange(h) || put_sts(h)) &&
+' \
+  '      (!https_exchange(h) || put_sts(h)) &&
+'
+
+# The policy allowed in a trailer section.
+plant hsts-in-trailers src/message/message.c testH1_engine \
+  'H1Secure.StrictTransportSecurityIsNoTrailer @ hsts-not-in-trailers' \
+  '      "strict-transport-security"};' \
+  '      "x-never-sent"};'
+
+# A request over TLS called `http`.
+plant scheme-from-config src/engine/h1.c testH1_engine \
+  'H1Secure.TheSchemeIsTheTransports @ secure-scheme' \
+  '  h->x.head.scheme = h->e->secure ? "https" : "http";
+  h->x.head.scheme_len = h->e->secure ? 5 : 4;' \
+  '  h->x.head.scheme = "http";
+  h->x.head.scheme_len = 4;'
+
+# An invalid authority in the target served.
+plant host-syntax-accepted src/engine/h1.c testH1_engine \
+  'H1Secure.AnInvalidAuthorityInTheTargetIsRefused @ target-authority-parsed' \
+  '  if (ghttp_authority_parse(t + a, b - a, &parsed) != GHTTP_OK) {' \
+  '  if (ghttp_authority_parse(t + a, b - a, &parsed) != GHTTP_OK && 0) {'
+
+# The certificate's names not asked.
+plant uncovered-served src/authority/authority.c testAuthority \
+  'Authority.ANameOutsideTheCertificateIsNotServed @ uncovered-refused' \
+  '  return origin->cert != NULL &&
+      gcert_x509_verify_host(origin->cert, a.host, n, NULL) == GCERT_OK;' \
+  '  return 1;'
+
+# Any port served.
+plant port-unchecked src/authority/authority.c testAuthority \
+  'Authority.ListedPortsReplaceTheLocalPort @ listed-ports-only' \
+  '  if (!port_accepted(origin, a.has_port ? a.port : HTTPS_PORT)) {' \
+  '  if (!port_accepted(origin, a.has_port ? a.port : HTTPS_PORT) && 0) {'
+
+# No port taken for the listener's instead of 443.
+plant port-default-local src/authority/authority.c testAuthority \
+  'Authority.TheDefaultPortIsTheSchemes @ default-port-443' \
+  'a.has_port ? a.port : HTTPS_PORT' \
+  'a.has_port ? a.port : origin->local_port'
+
+# One trailing dot makes it another name.
+plant dot-defeats src/authority/authority.c testAuthority \
+  'Authority.CaseAndOneTrailingDotAreTheSameName @ trailing-dot' \
+  '  if (n > 0 && a.host[n - 1] == '"'"'.'"'"') {
+    n--;
+  }
+' \
+  ''
+
+# An IPv6 literal looked up with its brackets.
+plant brackets-defeat src/authority/authority.c testAuthority \
+  'Authority.ANameAndAddressOfTheCertificateAreServed @ brackets-removed' \
+  'gcert_x509_verify_host(origin->cert, a.host, n, NULL)' \
+  'gcert_x509_verify_host(origin->cert,
+          a.host_kind == GHTTP_HOST_IPV6 ? a.host - 1 : a.host,
+          a.host_kind == GHTTP_HOST_IPV6 ? n + 2 : n, NULL)'
+
+# `https` served over a connection that has no TLS.
+plant scheme-unchecked src/authority/authority.c testAuthority \
+  'Authority.TheSchemeMustBeTheTransports @ https-in-clear' \
+  '  if (!https != !origin->tls) {' \
+  '  if (!https != !origin->tls && 0) {'
+
+# A CONNECT's authority replaced as an origin's.
+plant connect-checked src/driver/driver.c testProxy \
+  'Proxy.AConnectTakesTheClientAlone @ connect-not-checked' \
+  '  if (v->scheme_len == 0) {
+    return;
+  }
+' \
+  ''
+
+# The origin check's answer ignored.
+plant misdirected-served src/driver/driver.c testTls \
+  'Tls421.ARequestForAnotherOriginIsRefusedAndTheConnectionClosed @ misdirected-421' \
+  '    v->refuse = GHSRV_REFUSE_MISDIRECTED;
+' \
+  ''
+
+# The origin checked against a certificate that is not the connection's.
+plant stale-identity src/driver/driver.c testTls \
+  'TlsReload.NewConnectionsUseTheNewSettingsAndOldOnesKeepTheirs @ origin-of-own-certificate' \
+  '  d->has_cert = 1;
+  return 1;' \
+  '  static unsigned char kept[4096];
+  static size_t kept_len;
+  if (kept_len == 0 && len <= sizeof kept) {
+    memcpy(kept, der, len);
+    kept_len = len;
+  }
+  if (gcert_x509_parse(kept, kept_len, &d->cert) != GCERT_OK) {
+    return 0;
+  }
+  d->has_cert = 1;
+  return 1;'
+
+# The fields believed from any peer.
+plant forwarded-untrusted src/driver/driver.c testProxy \
+  'Proxy.AnUnlistedPeerIsBelievedAboutNothing @ unlisted-not-believed' \
+  '    d->from_proxy = l != NULL &&
+        gnio_prefix_match(
+            l->trust.proxies, l->trust.proxy_count, &d->info.socket_peer);' \
+  '    d->from_proxy = l != NULL;'
+
+# The gateway's exemption given to unlisted peers.
+plant gateway-unconditional src/driver/driver.c testProxy \
+  'Proxy.AnUnlistedPeerIsBelievedAboutNothing @ gateway-only-for-listed' \
+  '  origin.gateway = d->from_proxy && l->trust.gateway;' \
+  '  origin.gateway = l != NULL && l->trust.gateway;'
+
+# A forwarded host put over an absolute-form target's authority.
+plant forwarded-host-over-target src/driver/driver.c testProxy \
+  'Proxy.AListedProxyIsBelievedAboutTheClientAndHost @ absolute-form-over-forwarded-host' \
+  '  if (!absolute) {
+    if (d->forwarded.host' \
+  '  if (!absolute || 1) {
+    if (d->forwarded.host'
+
+# A proxy's connections capped as one client's.
+plant caps-not-passed src/server/server.c testProxy \
+  'Proxy.AProxysConnectionsAreCappedAsAProxys @ proxy-cap-not-client-cap' \
+  '  lc.forwarding_proxies = record->trust.proxies;
+  lc.forwarding_proxy_count = record->trust.proxy_count;
+' \
+  ''
+
+# A line's elements walked from the client's end.
+plant forwarded-leftmost src/forwarded/forwarded.c testForwarded \
+  'Forwarded.TheClientIsTheFirstHopThatIsNoListedProxy @ walk-from-the-right' \
+  '      size_t start = scratch->spans[2 * (k - 1)];
+      size_t stop = scratch->spans[2 * (k - 1) + 1];' \
+  '      size_t start = scratch->spans[2 * (count - k)];
+      size_t stop = scratch->spans[2 * (count - k) + 1];'
+
+# The walk goes on past a hop that is no listed proxy.
+plant forwarded-past-stop src/forwarded/forwarded.c testForwarded \
+  'Forwarded.LinesAreWalkedFromTheLast @ unreached-not-read' \
+  'return GHSRV_ERR_INVALID;
+      }
+      going = take_node(trust, &node, text, out);' \
+  'return GHSRV_ERR_INVALID;
+      }
+      (void)take_node(trust, &node, text, out);'
+
+# The same, caught by the fuzz harness's invariant.
+plant forwarded-past-stop-fuzz src/forwarded/forwarded.c fuzz-replay \
+  'a line left of the stop was read' \
+  'return GHSRV_ERR_INVALID;
+      }
+      going = take_node(trust, &node, text, out);' \
+  'return GHSRV_ERR_INVALID;
+      }
+      (void)take_node(trust, &node, text, out);'
+
+# `X-Forwarded-For` walked past a hop that is no listed proxy.
+plant xff-leftmost src/forwarded/forwarded.c testForwarded \
+  'Forwarded.XForwardedForIsWalkedFromTheRight @ xff-from-the-right' \
+  '        going = take_node(trust, &node, text, out);' \
+  '        (void)take_node(trust, &node, text, out);'
+
+# A malformed value falls back to the proxy's address.
+plant forwarded-malformed-ignored src/forwarded/forwarded.c testForwarded \
+  'Forwarded.AReachedValueThatIsMalformedIsRefused @ forwarded-malformed' \
+  '      if (!read_node(text, &node)) {
+        return GHSRV_ERR_INVALID;
+      }' \
+  '      if (!read_node(text, &node)) {
+        out->source = GHSRV_CLIENT_DIRECT;
+        break;
+      }'
+
+# The scheme of the ending element dropped.
+plant proto-of-the-first-element src/forwarded/forwarded.c testForwarded \
+  'Forwarded.SchemeAndHostComeFromTheElementTheWalkEndsOn @ proto-of-the-ending-element' \
+  '  if (end.has_proto && !parse_scheme(' \
+  '  if (end.has_proto && 0 && !parse_scheme('
+
+# The syntax the listener did not choose honored.
+plant both-syntaxes-read src/forwarded/forwarded.c testProxy \
+  'Proxy.XForwardedReadsWhatIsDeclared @ one-syntax-read' \
+  '      : walk_x(trust, fields, field_count, scratch, out);
+' \
+  '      : walk_x(trust, fields, field_count, scratch, out);
+  if (r == GHSRV_OK && trust->syntax == GHSRV_FORWARDED_X_FORWARDED) {
+    r = walk_forwarded(trust, fields, field_count, allocator, scratch,
+        scratch->text, out);
+  }
+'
+
+# The first value of a list taken, which the client can write.
+plant xproto-first-value src/forwarded/forwarded.c testForwarded \
+  'Forwarded.XForwardedProtoAndHostTakeTheLastValue @ x-last-value' \
+  '      size_t end = f->value_len;
+      if (previous_member(f->value, &end, out)) {
+        return 1;
+      }' \
+  '      size_t end = f->value_len;
+      int found = 0;
+      while (previous_member(f->value, &end, out)) {
+        found = 1;
+      }
+      if (found) {
+        return 1;
+      }'
+
+# An undeclared field read.
+plant undeclared-field-read src/forwarded/forwarded.c testForwarded \
+  'Forwarded.OnlyWhatIsDeclaredIsRead @ undeclared-not-read' \
+  '  if ((trust->x_fields & GHSRV_X_FORWARDED_HOST) &&
+      last_value' \
+  '  if (last_value'
+
+# The record points into the connection's memory.
+plant record-aliases-connection src/driver/tls_info.c testTls \
+  'Tls.AClientCertificateIsReportedAfterTheConnectionIsGone @ client-leaf-copied' \
+  '    info->client_chain.der[i] = keep(&at, chain.der[i], chain.der_len[i]);' \
+  '    info->client_chain.der[i] = chain.der[i];'
+
+# The endpoints never destroyed, so the server never is.
+plant destroy-refused-forever src/server/server.c testTls \
+  'TlsDestroy.TheServerDestroysItsEndpoints @ destroy-with-tls' \
+  '    n += ghsrv_listener_close_tls(r) ? 0u : 1u;' \
+  '    n += r->endpoint != NULL ? 1u : 0u;'
+
+# An endpoint forgotten and not destroyed.
+plant endpoint-leaked src/server/listener.c testTls \
+  'TlsDestroy.TheServerDestroysItsEndpoints @ destroy-with-tls' \
+  '  if (gnio_tls_endpoint_destroy(record->endpoint, NULL) != GNIO_OK) {
+    return 0;
+  }
+' \
+  ''
+
+# A canceled request's read reported as the end of its content.
+plant truncated-as-complete src/session/session.c testTls \
+  'TlsClose.ATruncatedUploadIsNeverReportedComplete @ truncated-not-complete' \
+  '    ghsrv_call_deliver_read(c, result, NULL, 0, 0);' \
+  '    (void)result;
+    ghsrv_call_deliver_read(c, GHSRV_OK, NULL, 0, 1);'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

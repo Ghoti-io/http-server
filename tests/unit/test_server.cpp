@@ -83,17 +83,18 @@ TEST(Server, ConfigIsValidatedByBothLayers) {
 TEST(Server, ListenRefusesAProtocolOfTheCallersOwn) {
   loopback::Server srv;
   srv.Start();
-  GNIO_ListenerConfig lc{};
-  lc.on_accept = [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler *,
-                     void **) { return GNIO_OK; };
+  GHSRV_ListenerConfig lc;
+  ghsrv_listener_config_default(&lc);
+  lc.net.on_accept = [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler *,
+                         void **) { return GNIO_OK; };
   GCU_Socket_Address a;
   ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
       GCU_SOCKET_OK);
   EXPECT_EQ(ghsrv_server_listen(srv.server, &a, &lc, nullptr),
       GHSRV_ERR_INVALID);
-  lc.on_accept = nullptr;
+  lc.net.on_accept = nullptr;
   int ctx = 0;
-  lc.ctx = &ctx;
+  lc.net.ctx = &ctx;
   EXPECT_EQ(ghsrv_server_listen(srv.server, &a, &lc, nullptr),
       GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_server_listen(srv.server, nullptr, nullptr, nullptr),
@@ -218,10 +219,11 @@ TEST(Server, RequestPeerIsTheProxyClientOnAProxyListener) {
   ASSERT_EQ(gcu_socket_address_parse(&loop.address, "127.0.0.0", 0),
       GCU_SOCKET_OK);
   loop.bits = 8;
-  GNIO_ListenerConfig lc{};
-  lc.proxy_protocol = true;
-  lc.proxy_sources = &loop;
-  lc.proxy_source_count = 1;
+  GHSRV_ListenerConfig lc;
+  ghsrv_listener_config_default(&lc);
+  lc.net.proxy_protocol = true;
+  lc.net.proxy_sources = &loop;
+  lc.net.proxy_source_count = 1;
   srv.Start(&lc);
   Client c;
   ASSERT_TRUE(c.Connect(srv.port));
@@ -353,7 +355,13 @@ TEST(Budget, AConnectionsDriverSessionAndHeadAreChargedThenGivenBack) {
     GHSRV_Request * r = srv.inbox.Take();
     ASSERT_NE(r, nullptr);
     for (const Part & p : parts) {
-      EXPECT_EQ(base.LiveOfSize(p.size), p.idle + 1)
+      // Two of the parts may be of one size: each size holds one block more
+      // for every part of it.
+      size_t alike = 0;
+      for (const Part & q : parts) {
+        alike += q.size == p.size ? 1 : 0;
+      }
+      EXPECT_EQ(base.LiveOfSize(p.size), p.idle + alike)
           << p.check << " no block of this size (" << p.size
           << " bytes, the budget's overhead included) is held through the "
              "budget";

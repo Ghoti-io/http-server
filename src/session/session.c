@@ -219,11 +219,23 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     out_of_memory(s, NULL, ev->exchange);
     return;
   }
-  r->scheme = s->config.scheme;
+  // The head's scheme is the effective one; CONNECT's has none, and takes
+  // the connection's.
+  r->scheme = ev->request->scheme_len == 0 ? s->config.scheme
+      : ev->request->scheme_len == 5      ? "https"
+                                          : "http";
   if (s->has_addresses) {
     r->has_addresses = 1;
     r->peer = s->peer;
     r->local = s->local;
+  }
+  if (s->config.prepare != NULL &&
+      !s->config.prepare(s->config.prepare_user, r)) {
+    const uint64_t refused = ev->exchange;
+    ghsrv_request_library_release(r);
+    ghsrv_request_release(r);
+    out_of_memory(s, NULL, refused);
+    return;
   }
   if (s->config.requests_live != NULL) {
     r->live_count = s->config.requests_live;
@@ -619,6 +631,10 @@ GHSRV_Result ghsrv_session_create(
     gcu_allocator_free(a, s);
     return r;
   }
+  (void)ghsrv_engine_set_secure(s->engine, config->secure);
+  ghsrv_engine_set_hsts(s->engine, config->hsts);
+  ghsrv_engine_set_head_check(
+      s->engine, config->head_check, config->head_check_user);
   s->unread_max = s->engine->limits.h1_max_unread_body_bytes;
   if (config->peer != NULL && config->local != NULL) {
     s->has_addresses = 1;
@@ -731,6 +747,10 @@ int ghsrv_session_wants_read(const GHSRV_Session * s) {
 uint64_t ghsrv_session_next_deadline(const GHSRV_Session * s) {
   return s == NULL ? GHSRV_DEADLINE_NONE
                    : ghsrv_engine_next_deadline(s->engine);
+}
+
+int ghsrv_session_response_cut(const GHSRV_Session * s) {
+  return s != NULL && s->engine->response_cut;
 }
 
 GHSRV_EngineCloseState ghsrv_session_close_state(const GHSRV_Session * s) {

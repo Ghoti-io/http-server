@@ -21,14 +21,22 @@
 /**
  * @file server.h
  *
- * The server: HTTP/1.1 over the listeners, connections and memory budget of
- * a `net` server.
+ * The server: HTTP/1.1, in the clear or over TLS, on the listeners,
+ * connections and memory budget of a `net` server.
  *
  * **What it is.** A ::GHSRV_Server owns a `net` server. Its listeners take
  * each connection they accept as HTTP/1.1, and every request on it is handed
  * to the server's handler on the connection's loop thread. Everything a
  * connection or a request holds is allocated from the `net` server's budget,
  * so one limit bounds the memory of the whole server.
+ *
+ * **Listeners.** A ::GHSRV_ListenerConfig says how one listener is served:
+ * the `net` listener settings, the protocols, TLS, other protocols chosen by
+ * ALPN, the proxies it believes, and HSTS. ::ghsrv_listener_config_default
+ * fills it, and ::ghsrv_listener_config_problem says why a filled one would
+ * be refused. The library creates and owns each listener's TLS endpoint;
+ * ::ghsrv_server_reload_tls and ::ghsrv_server_rotate_ticket_key change
+ * what it serves while connections run.
  *
  * **Threads.** The server runs on cutil event loops: ones the application
  * attaches (::ghsrv_server_attach_loop, each on its own loop's thread), or
@@ -65,7 +73,9 @@
 #include <ghoti.io/cutil/socket.h>
 #include <ghoti.io/net/core.h>
 #include <ghoti.io/net/server.h>
+#include <ghoti.io/net/tls.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -108,6 +118,128 @@ typedef struct GHSRV_ServerConfig {
    */
   const GHSRV_Allocator * allocator;
 } GHSRV_ServerConfig;
+
+/** @brief Serve HTTP/1.0 and HTTP/1.1 (::GHSRV_ListenerConfig). */
+#define GHSRV_PROTOCOL_HTTP1 1u
+/** @brief Serve HTTP/2. The HTTP/2 engine is not built yet: a listener that
+ *         asks for it is ::GHSRV_ERR_UNSUPPORTED. */
+#define GHSRV_PROTOCOL_HTTP2 2u
+
+/**
+ * @brief A protocol of the application's own, chosen by ALPN on a TLS
+ *        listener.
+ *
+ * A connection whose handshake selected `alpn` is handed to it. When the
+ * handshake completes, `accept` is called as a `net` listener's `on_accept`
+ * is; anything but ::GNIO_OK, or a handler with no `on_data`, ends the
+ * connection abortively. The server then calls the handler's callbacks for
+ * the life of the connection, with `net`'s meaning for one left NULL (a NULL
+ * `on_timeout` ends the connection with the matching reason); `on_open` is
+ * called, and `on_tls_ready` is not, as TLS is there from the start. The
+ * server arms no timer and no progress rule on such a connection: that is
+ * the protocol's to do.
+ */
+typedef struct GHSRV_ProtocolHook {
+  /** The ALPN protocol name, NUL-terminated, 1 to 255 bytes; not `h2`,
+   *  `h2c`, `http/1.1` or `http/1.0`. Copied. */
+  const char * alpn;
+  /** Required. */
+  GNIO_AcceptCallback accept;
+  /** Passed to `accept`. */
+  void * ctx;
+} GHSRV_ProtocolHook;
+
+/** @brief Which forwarding fields a listener's proxies write. */
+typedef enum GHSRV_ForwardedSyntax {
+  GHSRV_FORWARDED_NONE = 0,       ///< None is read.
+  GHSRV_FORWARDED_FORWARDED = 1,  ///< `Forwarded` (RFC 7239).
+  GHSRV_FORWARDED_X_FORWARDED = 2 ///< The `X-Forwarded-*` fields named.
+} GHSRV_ForwardedSyntax;
+
+/** @brief `X-Forwarded-For`: the client's address. */
+#define GHSRV_X_FORWARDED_FOR 1u
+/** @brief `X-Forwarded-Proto`: the scheme the proxy received. */
+#define GHSRV_X_FORWARDED_PROTO 2u
+/** @brief `X-Forwarded-Host`: the host the proxy received. */
+#define GHSRV_X_FORWARDED_HOST 4u
+
+/**
+ * @brief The proxies a listener believes, and what it believes them about.
+ *
+ * Forwarding fields are read only on a connection whose socket peer (the
+ * sender of the HTTP bytes, on a PROXY listener too) is in `proxies`; from
+ * anyone else they are ordinary fields. Declare exactly the fields the proxy
+ * writes: a proxy that writes only one family passes the client's own copy
+ * of another through, so a field it does not write is the client's to
+ * choose. The prefixes are also given to `net` as `forwarding_proxies`, so
+ * that a proxy's connections are counted against
+ * `max_connections_per_proxy` rather than the per-client cap.
+ */
+typedef struct GHSRV_ProxyTrust {
+  const GNIO_AddressPrefix * proxies; ///< Copied.
+  size_t proxy_count;
+  GHSRV_ForwardedSyntax syntax;
+  /** With ::GHSRV_FORWARDED_X_FORWARDED, which fields; at least one. */
+  unsigned x_fields;
+  /**
+   * Connections from the proxies are from a trusted gateway (RFC 9110
+   * section 7.4): their requests' scheme, port and host are not checked
+   * against the connection. A TLS-terminating proxy in front of a cleartext
+   * listener needs this for https requests.
+   */
+  bool gateway;
+} GHSRV_ProxyTrust;
+
+/** @brief HTTP Strict Transport Security (RFC 6797). */
+typedef struct GHSRV_Hsts {
+  bool enabled;
+  uint64_t max_age_s;       ///< `max-age`, in seconds.
+  bool include_subdomains;  ///< Send `includeSubDomains`.
+} GHSRV_Hsts;
+
+/**
+ * @brief How a listener is served. Fill it with
+ *        ::ghsrv_listener_config_default.
+ */
+typedef struct GHSRV_ListenerConfig {
+  /** The `net` listener: the name, the backlog, dual stack and the PROXY
+   *  protocol. `on_accept`, `ctx`, `tls` and `forwarding_proxies` must be
+   *  unset: the server sets them. */
+  GNIO_ListenerConfig net;
+  /** ::GHSRV_PROTOCOL_HTTP1 and ::GHSRV_PROTOCOL_HTTP2, or'ed; not 0. */
+  unsigned protocols;
+  /**
+   * TLS from the start of every connection; NULL for cleartext. `alpn` and
+   * `alpn_count`, here and in `config`, must be unset: the server builds the
+   * list from `protocols` and `hooks`. The struct is copied; what it borrows
+   * stays borrowed under `net`'s rules (`net`'s `tls.h`), so `config` and the
+   * arrays it points at must stay valid until the settings are replaced or
+   * the server destroyed. Early data and post-handshake authentication are
+   * ::GHSRV_ERR_UNSUPPORTED.
+   */
+  const GNIO_TlsSettings * tls;
+  /** The status store a server staples from; NULL for none. */
+  GNIO_TlsRef * status_store;
+  /** The revocation store client certificates are checked with; NULL for
+   *  none. */
+  GNIO_TlsRef * revocation_store;
+  /** Protocols of the application's own, in order of preference after the
+   *  HTTP ones; TLS listeners only. Copied. */
+  const GHSRV_ProtocolHook * hooks;
+  size_t hook_count;
+  GHSRV_ProxyTrust trust;
+  /**
+   * The ports a request's authority may name on a TLS listener, instead of
+   * the port the client connected to: a listener reached through a port
+   * mapping lists the port clients use. Copied; NULL with 0 for the port
+   * connected to.
+   */
+  const uint16_t * authority_ports;
+  size_t authority_port_count;
+  /** Off by default. Allowed on a TLS listener, or a cleartext one behind a
+   *  trusted gateway. */
+  GHSRV_Hsts hsts;
+} GHSRV_ListenerConfig;
 
 /** @brief The server's counts. */
 typedef struct GHSRV_ServerStats {
@@ -190,29 +322,49 @@ GHSRV_API GHSRV_Result ghsrv_server_run_threads(GHSRV_Server * server,
 GHSRV_API GHSRV_Result ghsrv_server_join(GHSRV_Server * server);
 
 /**
- * @brief Listen on @p address for HTTP/1.1. Callable from any thread, once a
- *        loop is attached.
+ * @brief Set every field of @p config to its default: `net`'s listener
+ *        fields zero, HTTP/1 only, cleartext, no hooks, proxies or authority
+ *        ports, and HSTS off with a `max-age` of one year.
+ *
+ * @param config The struct to fill; NULL does nothing.
+ */
+GHSRV_API void ghsrv_listener_config_default(GHSRV_ListenerConfig * config);
+
+/**
+ * @brief Why @p config would be refused, or NULL when it would not be.
+ *
+ * Checks what ::ghsrv_server_listen checks, the TLS settings included
+ * (`gnio_tls_settings_problem()` on the settings with the ALPN list filled).
+ *
+ * @param config The configuration.
+ * @return A static sentence naming the first problem, never containing
+ *         configuration data; NULL when the configuration is accepted.
+ */
+GHSRV_API const char * ghsrv_listener_config_problem(
+    const GHSRV_ListenerConfig * config);
+
+/**
+ * @brief Listen on @p address. Callable from any thread, once a loop is
+ *        attached.
  *
  * @param server The server.
  * @param address Where; port 0 lets the system choose
  *        (gnio_listener_address() reports it).
- * @param config How to accept (the name, the backlog, dual stack, the PROXY
- *        protocol and its sources, the trusted forwarding proxies); NULL for
- *        `net`'s defaults, which are every field's zero. Its `on_accept` and `ctx` must be NULL: the
- *        server sets them.
+ * @param config How the listener is served, copied; NULL for the defaults.
  * @param out_listener Receives the listener; may be NULL.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, an `on_accept`, no loop
- *         attached, or a listener configuration `net` refuses;
- *         ::GHSRV_ERR_REFUSED once the server is stopping; ::GHSRV_ERR_IO
- *         when the system refused (an address in use, say);
- *         ::GHSRV_ERR_OOM.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, a configuration
+ *         ::ghsrv_listener_config_problem describes, no loop attached, or a
+ *         listener `net` refuses; ::GHSRV_ERR_UNSUPPORTED for HTTP/2, early
+ *         data or post-handshake authentication; ::GHSRV_ERR_REFUSED once
+ *         the server is stopping; ::GHSRV_ERR_IO when the system refused (an
+ *         address in use, say); ::GHSRV_ERR_OOM.
  */
 GHSRV_API GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
-    const GCU_Socket_Address * address, const GNIO_ListenerConfig * config,
+    const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
     GNIO_Listener ** out_listener);
 
 /**
- * @brief Accept HTTP/1.1 on a listening socket this process did not create
+ * @brief Accept on a listening socket this process did not create
  *        (one inherited from a parent or a service manager), as
  *        gnio_server_adopt_listener() takes it.
  *
@@ -229,7 +381,47 @@ GHSRV_API GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
  */
 GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
     GCU_Socket_Native native, GCU_Socket_Family family,
-    const GNIO_ListenerConfig * config, GNIO_Listener ** out_listener);
+    const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener);
+
+/**
+ * @brief Serve a TLS listener with new settings: connections that start from
+ *        now on use them, and those open keep the ones they started under.
+ *
+ * Runs every check ::ghsrv_server_listen runs, then
+ * gnio_tls_endpoint_swap(); a refused reload changes nothing. Callable from
+ * any thread.
+ *
+ * @param server The server.
+ * @param listener A TLS listener of this server.
+ * @param settings The new settings, as ::GHSRV_ListenerConfig.tls. What the
+ *        earlier settings borrowed may be freed once the connections that
+ *        started under them have ended (give them a `user_data` ref to learn
+ *        when).
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, settings that would be
+ *         refused, a cleartext listener or one of another server;
+ *         ::GHSRV_ERR_UNSUPPORTED as ::ghsrv_server_listen;
+ *         ::GHSRV_ERR_REFUSED once the server is stopping; ::GHSRV_ERR_LIMIT;
+ *         ::GHSRV_ERR_OOM.
+ */
+GHSRV_API GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
+    GNIO_Listener * listener, const GNIO_TlsSettings * settings);
+
+/**
+ * @brief Add a ticket key to a TLS listener's keyring, sealing new tickets
+ *        with it (gnio_tls_endpoint_rotate_ticket_key()). Callable from any
+ *        thread.
+ *
+ * @param server The server.
+ * @param listener A TLS listener of this server.
+ * @param key The key; copied.
+ * @param now_unix The current Unix second.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, a cleartext listener or
+ *         one of another server, or a key `net` refuses;
+ *         ::GHSRV_ERR_REFUSED once the server is stopping; ::GHSRV_ERR_LIMIT;
+ *         ::GHSRV_ERR_OOM.
+ */
+GHSRV_API GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
+    GNIO_Listener * listener, const GTLS_TicketKey * key, int64_t now_unix);
 
 /**
  * @brief Stop: close the listeners and drain the connections.
@@ -252,6 +444,10 @@ GHSRV_API GHSRV_Result ghsrv_server_stop(GHSRV_Server * server,
 
 /**
  * @brief Destroy a server that holds nothing.
+ *
+ * Once the server is stopping and no connection or request remains, the
+ * listeners' TLS endpoints are destroyed first; one whose contexts are still
+ * held is counted with the rest.
  *
  * @param server The server; NULL does nothing.
  * @param out_outstanding Receives, when refused, how many things it still

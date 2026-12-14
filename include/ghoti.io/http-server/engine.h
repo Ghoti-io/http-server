@@ -350,6 +350,24 @@ GHSRV_API GHSRV_EngineCloseState ghsrv_engine_close_state(
     const GHSRV_Engine * engine);
 
 /**
+ * @brief Say whether the bytes the engine is given came over TLS.
+ *
+ * A server engine reports the scheme "https" for a request whose target does
+ * not name its own when they did, and "http" otherwise (RFC 9112 section
+ * 3.3); on an https request it sends no 1xx or 421 response a
+ * `Strict-Transport-Security` field, and on an http one no response at all
+ * (RFC 6797 section 7.2). A new engine is told they did not. Say so before
+ * the first byte: a request already reported keeps the scheme it was given.
+ * A caller running the engine over TLS of its own needs this.
+ *
+ * @param engine The engine.
+ * @param secure Non-zero for TLS.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL.
+ */
+GHSRV_API GHSRV_Result ghsrv_engine_set_secure(
+    GHSRV_Engine * engine, int secure);
+
+/**
  * @brief Tell the engine the calendar time, for the `Date` field.
  *
  * A server engine writes `Date` on every final response once it has been told

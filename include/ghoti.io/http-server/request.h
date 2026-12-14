@@ -111,8 +111,11 @@
 
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/tls/conn.h>
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -217,13 +220,12 @@ GHSRV_API GHSRV_Result ghsrv_request_version(const GHSRV_Request * request,
 GHSRV_API const char * ghsrv_request_protocol(const GHSRV_Request * request);
 
 /**
- * @brief The scheme of the connection the request arrived on: its
- *        listener's, "http" for a plaintext HTTP/1.1 listener.
+ * @brief The request's effective scheme: "https" over TLS and "http" in the
+ *        clear, unless a trusted gateway's `proto`, or its absolute-form
+ *        target, says otherwise (`server.h`, ::GHSRV_ProxyTrust).
  *
- * This is the connection's, which is not always the scheme of the target:
- * an absolute-form target names its own (::ghsrv_request_head gives it).
- * Listeners that wrap their connections in TLS report "https"; they are
- * built with TLS support.
+ * A request whose scheme is not the transport's is refused (421) before it is
+ * handed to the application, except on a connection from a trusted gateway.
  *
  * @param request The request.
  * @return The scheme, static; NULL for NULL and for a request no listener
@@ -258,6 +260,76 @@ GHSRV_API GHSRV_Result ghsrv_request_peer_address(
  */
 GHSRV_API GHSRV_Result ghsrv_request_local_address(
     const GHSRV_Request * request, GCU_Socket_Address * out);
+
+/** @brief Where a request's client came from. */
+typedef enum GHSRV_ClientSource {
+  GHSRV_CLIENT_DIRECT = 0,          ///< The connection's own peer.
+  GHSRV_CLIENT_FORWARDED = 1,       ///< A listed proxy's `Forwarded`.
+  GHSRV_CLIENT_X_FORWARDED_FOR = 2  ///< A listed proxy's `X-Forwarded-For`.
+} GHSRV_ClientSource;
+
+/** @brief Who sent a request, as ::ghsrv_request_client reports it. */
+typedef struct GHSRV_ClientInfo {
+  GHSRV_ClientSource source;
+  /** `address` holds the client's address. False when a proxy named the
+   *  client by `unknown` or an obfuscated identifier, or not at all: there
+   *  is then no address, and the proxy's is not given in its place. */
+  bool has_address;
+  GCU_Socket_Address address;
+  /** The identifier carried a port, which is `address.port`. Always true
+   *  for a direct client. */
+  bool has_port;
+  /** The identifier as the proxy wrote it (without quoting), NUL-terminated;
+   *  NULL for a direct client and for one not named. Valid until the last
+   *  reference to the request is released. */
+  const char * node;
+} GHSRV_ClientInfo;
+
+/**
+ * @brief Who sent the request: the connection's peer, or what a listed proxy
+ *        said (`server.h`, ::GHSRV_ProxyTrust).
+ *
+ * @param request The request.
+ * @param out Receives it.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, and for a request no
+ *         connection made.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_client(
+    const GHSRV_Request * request, GHSRV_ClientInfo * out);
+
+/**
+ * @brief The TLS connection a request arrived on, as it stood when the
+ *        connection opened.
+ *
+ * Every pointer in it points into the record, which the request holds, so it
+ * stays readable after the connection has ended.
+ */
+typedef struct GHSRV_TlsInfo {
+  uint16_t version;                   ///< The protocol version (`0x0304`).
+  uint16_t suite;                     ///< The cipher suite.
+  const unsigned char * alpn;         ///< The protocol selected; NULL for none.
+  size_t alpn_len;
+  const unsigned char * server_name;  ///< The name the client sent; NULL for none.
+  size_t server_name_len;
+  size_t identity;                    ///< The identity served.
+  GTLS_ClientAuthStatus client_auth;  ///< Client authentication's outcome.
+  /** The client's chain, as gtls_conn_peer_chain() gives it; a count of 0
+   *  for none. On a resumed connection (`resumed` set) it holds the leaf the
+   *  ticket carried, when it carried one. Its `revocation` points at
+   *  `revocation` below. */
+  GTLS_PeerChain client_chain;
+  GTLS_RevocationReport revocation;   ///< The client path's revocation check.
+} GHSRV_TlsInfo;
+
+/**
+ * @brief The request's TLS connection.
+ *
+ * @param request The request.
+ * @return The record, valid until the last reference to the request is
+ *         released; NULL for a request that did not arrive over TLS.
+ */
+GHSRV_API const GHSRV_TlsInfo * ghsrv_request_tls(
+    const GHSRV_Request * request);
 
 /**
  * @brief The request's trailer fields.

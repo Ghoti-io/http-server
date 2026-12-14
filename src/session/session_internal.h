@@ -51,6 +51,7 @@
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/socket.h>
 
+#include "../engine/engine_internal.h"
 #include "../request/request_internal.h"
 
 #include <stddef.h>
@@ -108,6 +109,20 @@ typedef struct GHSRV_SessionConfig {
    */
   int (*pressed)(void * pressed_user);
   void * pressed_user;
+  /** The transport is TLS. */
+  int secure;
+  /** The `Strict-Transport-Security` value; NULL for none. */
+  const char * hsts;
+  /** Checks each request head (engine_internal.h); NULL for none. */
+  GHSRV_HeadCheckFn head_check;
+  void * head_check_user;
+  /**
+   * Runs for each request before the handler does, to give it what the
+   * connection knows of it; 0 when memory ran out, and the request is then
+   * refused as for any other want of memory. NULL for none.
+   */
+  int (*prepare)(void * prepare_user, GHSRV_Request * request);
+  void * prepare_user;
 } GHSRV_SessionConfig;
 
 /** @brief A session; see the file's description. */
@@ -175,6 +190,9 @@ uint64_t ghsrv_session_next_deadline(const GHSRV_Session * session);
 /** @brief How far the connection is through ending. */
 GHSRV_EngineCloseState ghsrv_session_close_state(
     const GHSRV_Session * session);
+
+/** @brief A response was abandoned part way. */
+int ghsrv_session_response_cut(const GHSRV_Session * session);
 
 /** @brief Begin a graceful end, by @p deadline_ms. */
 GHSRV_Result ghsrv_session_shutdown(

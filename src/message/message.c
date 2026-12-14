@@ -303,7 +303,10 @@ GHSRV_Result ghsrv_message_check_trailers(
       "content-type", "content-encoding", "content-language",
       "content-location", "content-range",
       // State (RFC 6265 section 4.1).
-      "set-cookie"};
+      "set-cookie",
+      // A policy for the whole response, sent once in its header section
+      // (RFC 6797 section 7.1).
+      "strict-transport-security"};
   for (size_t i = 0; i < message->field_count; i++) {
     const GHSRV_Field * f = &message->fields[i];
     for (size_t j = 0; j < sizeof forbidden / sizeof forbidden[0]; j++) {
@@ -486,6 +489,8 @@ static uint16_t refusal_status(GHSRV_RefusalCause cause) {
     return 503;
   case GHSRV_REFUSE_DRAINING:
     return 503;
+  case GHSRV_REFUSE_MISDIRECTED:
+    return 421;
   }
   return 0;
 }
@@ -495,7 +500,7 @@ GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
     const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome) {
   if (!role_is_valid(role) || !kind_is_valid(kind) || state == NULL ||
       out_outcome == NULL || cause < GHSRV_REFUSE_MALFORMED ||
-      cause > GHSRV_REFUSE_DRAINING) {
+      cause > GHSRV_REFUSE_MISDIRECTED) {
     return GHSRV_ERR_INVALID;
   }
   if (kind != GHSRV_ENGINE_HTTP1 || role != GHSRV_ROLE_SERVER) {

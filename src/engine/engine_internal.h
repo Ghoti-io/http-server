@@ -38,9 +38,43 @@
 
 #include <ghoti.io/http-server/engine.h>
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/** Room for a `Strict-Transport-Security` value, its NUL included. */
+#define GHSRV_HSTS_MAX 64
+
+/**
+ * @brief What the connection says about a request head: whether it is
+ *        refused, and its effective scheme and authority.
+ *
+ * Preset to the head's own before the check is asked.
+ */
+typedef struct GHSRV_HeadVerdict {
+  /** 0 to accept; else a ::GHSRV_RefusalCause. */
+  int refuse;
+  const char * scheme;    ///< Static; NULL for CONNECT.
+  size_t scheme_len;
+  /** Valid until the next head is checked. */
+  const char * authority;
+  size_t authority_len;
+} GHSRV_HeadVerdict;
+
+/**
+ * @brief A server connection's check of a request head, run before the
+ *        request is reported or `100 (Continue)` sent (RFC 9110 section 7.4).
+ *
+ * @param user As set with ::ghsrv_engine_set_head_check.
+ * @param head The request: its scheme the absolute-form target's, or the
+ *        transport's; its authority the target's, or `Host`.
+ * @param absolute The target is in absolute-form.
+ * @param verdict What to make of it.
+ */
+typedef void (*GHSRV_HeadCheckFn)(void * user, const GHSRV_RequestHead * head,
+    int absolute, GHSRV_HeadVerdict * verdict);
 
 /** The largest HTTP/2 stream identifier (RFC 9113, section 5.1.1). */
 #define GHSRV_H2_STREAM_MAX UINT64_C(0x7FFFFFFF)
@@ -110,6 +144,16 @@ struct GHSRV_Engine {
   int64_t wall_clock_s;              ///< The calendar time last told.
   /** Invariants of this library found broken; see engine.h. */
   uint64_t internal_errors;
+  /** The bytes came over TLS (::ghsrv_engine_set_secure). */
+  int secure;
+  /** The `Strict-Transport-Security` value to send; NULL for none.
+   *  Borrowed. */
+  const char * hsts;
+  /** A response was abandoned part way: its connection must not end as a
+   *  complete stream would (a TLS connection sends no close_notify). */
+  int response_cut;
+  GHSRV_HeadCheckFn head_check; ///< NULL for none.
+  void * head_check_user;
 };
 
 /**
@@ -121,6 +165,18 @@ struct GHSRV_Engine {
  */
 const GHSRV_EngineOps * ghsrv_engine_ops_for(
     GHSRV_Role role, GHSRV_EngineKind kind);
+
+/**
+ * @brief Send @p value as `Strict-Transport-Security` on every final https
+ *        response but a 421 (RFC 6797 section 7.1); NULL or "" for none.
+ *        Borrowed: it must outlive the engine, and be shorter than
+ *        ::GHSRV_HSTS_MAX.
+ */
+void ghsrv_engine_set_hsts(GHSRV_Engine * engine, const char * value);
+
+/** @brief Check every request head with @p check; NULL for none. */
+void ghsrv_engine_set_head_check(
+    GHSRV_Engine * engine, GHSRV_HeadCheckFn check, void * user);
 
 /** The HTTP/1.1 server's table (h1.c). */
 extern const GHSRV_EngineOps ghsrv_h1_server_ops;

@@ -69,8 +69,8 @@ static const char kH2Preface[] = "PRI * HTTP/2.0\r\n";
 
 /**
  * Output kept free for the engine's own responses: the longest it writes
- * itself (a status line, `Date`, `Content-Length: 0` and
- * `Connection: close`) is about 120 bytes. It is allocated at the start, and
+ * itself (a status line, `Date`, `Strict-Transport-Security`,
+ * `Content-Length: 0` and `Connection: close`) is about 200 bytes. It is allocated at the start, and
  * every other write leaves it free after itself, so a refusal (503 for want
  * of memory above all) never needs an allocation to be written, however full
  * the output is.
@@ -487,12 +487,50 @@ static int put_u64_field(H1 * h, const char * name, uint64_t v) {
   return n > 0 && (size_t)n < sizeof line && out_put(h, line, (size_t)n);
 }
 
+// Whether the request in hand is https: the scheme of its head once it has
+// one, else the transport's.
+static int https_exchange(const H1 * h) {
+  if (h->x.head.scheme != NULL) {
+    return h->x.head.scheme_len == 5;
+  }
+  return h->e->secure;
+}
+
+static int put_sts(H1 * h) {
+  return h->e->hsts == NULL ||
+      (out_str(h, "Strict-Transport-Security: ") && out_str(h, h->e->hsts) &&
+          out_str(h, "\r\n"));
+}
+
+// The application's response fields, with at most one
+// `Strict-Transport-Security` (RFC 6797 section 7.1): its first on an https
+// response but a 1xx or a 421, none otherwise (section 7.2); and the
+// listener's where it gave none.
+static int put_response_fields(
+    H1 * h, const GHSRV_Field * f, size_t n, unsigned status) {
+  int sts = status >= 200 && status != 421 && https_exchange(h);
+  int sent = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (name_is(f[i].name, f[i].name_len, "strict-transport-security")) {
+      if (!sts || sent) {
+        continue;
+      }
+      sent = 1;
+    }
+    if (!put_fields(h, &f[i], 1)) {
+      return 0;
+    }
+  }
+  return !sts || sent || put_sts(h);
+}
+
 // A response the engine writes itself, for a refusal or a timeout: no
 // content, and the connection closed after it (RFC 9112 section 9.6).
 static int put_simple_response(H1 * h, unsigned status) {
   size_t before = h->out_len;
   h->own_write = 1;
   int ok = put_status_line(h, status) && put_date(h) &&
+      (status == 421 || !https_exchange(h) || put_sts(h)) &&
       out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n");
   h->own_write = 0;
   if (!ok) {
@@ -534,6 +572,9 @@ static void close_now(H1 * h, GHSRV_EngineCloseState how) {
   h->e->close_state = how;
   h->rd = H1_READ_STOPPED;
   h->linger_running = 0;
+  if (h->x.id != 0 && h->x.wr == H1_WRITE_BODY) {
+    h->e->response_cut = 1;
+  }
   if (how == GHSRV_ENGINE_ABORTED) {
     output_discard(h);
   }
@@ -561,6 +602,7 @@ static void staged_close(H1 * h) {
 // if the connection ended in order, so that one is reset instead.
 static void cut_off_response(H1 * h) {
   int abortive = h->x.wr == H1_WRITE_BODY && h->x.close_delimited;
+  h->e->response_cut = 1;
   exchange_forget(h);
   close_now(h, abortive ? GHSRV_ENGINE_ABORTED : GHSRV_ENGINE_CLOSED);
 }
@@ -835,6 +877,12 @@ static int absolute_target(H1 * h, const char * t, size_t n) {
   if (b == a || t[a] == ':') {
     return 0;
   }
+  // The authority's grammar, which `Host` is held to by the codec (RFC 9112
+  // section 3.2.2).
+  GHTTP_Authority parsed;
+  if (ghttp_authority_parse(t + a, b - a, &parsed) != GHTTP_OK) {
+    return 0;
+  }
   h->x.head.authority = t + a;
   h->x.head.authority_len = b - a;
   if (b == n) {
@@ -918,8 +966,8 @@ static int head_target(H1 * h, const GHTTP_Request * req) {
     return 1;
   }
   // The scheme is the connection's (RFC 9112 section 3.3).
-  h->x.head.scheme = "http";
-  h->x.head.scheme_len = 4;
+  h->x.head.scheme = h->e->secure ? "https" : "http";
+  h->x.head.scheme_len = h->e->secure ? 5 : 4;
   return 1;
 }
 
@@ -1003,6 +1051,26 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
   if (target <= 0) {
     refuse(h, target < 0 ? GHSRV_REFUSE_OUT_OF_MEMORY : GHSRV_REFUSE_MALFORMED);
     return;
+  }
+  if (h->e->head_check != NULL) {
+    GHSRV_HeadVerdict v;
+    v.refuse = 0;
+    v.scheme = h->x.head.scheme;
+    v.scheme_len = h->x.head.scheme_len;
+    v.authority = h->x.head.authority;
+    v.authority_len = h->x.head.authority_len;
+    GHTTP_TargetForm form = GHTTP_TARGET_ORIGIN;
+    (void)ghttp_request_target_form(req, &form);
+    h->e->head_check(h->e->head_check_user, &h->x.head,
+        form == GHTTP_TARGET_ABSOLUTE, &v);
+    h->x.head.scheme = v.scheme;
+    h->x.head.scheme_len = v.scheme_len;
+    h->x.head.authority = v.authority;
+    h->x.head.authority_len = v.authority_len;
+    if (v.refuse != 0) {
+      refuse(h, (GHSRV_RefusalCause)v.refuse);
+      return;
+    }
   }
   // HTTP/1.0 is answered with the connection closed (RFC 9112 appendix
   // C.2.2), and so is a request that says close (section 9.6).
@@ -1703,7 +1771,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
       return GHSRV_OK;
     }
     if (!put_status_line(h, status) ||
-        !put_fields(h, head->fields, head->field_count) ||
+        !put_response_fields(h, head->fields, head->field_count, status) ||
         !out_str(h, "\r\n")) {
       h->out_len = before;
       return GHSRV_ERR_OOM;
@@ -1750,7 +1818,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
   int chunked = 0;
   int close_delimited = 0;
   int ok = put_status_line(h, status) && put_date(h) &&
-      put_fields(h, head->fields, head->field_count);
+      put_response_fields(h, head->fields, head->field_count, status);
   if (ok && head->declares_length) {
     ok = put_u64_field(h, "Content-Length", head->content_length);
   } else if (ok && rule == GHSRV_CONTENT_FRAMED) {

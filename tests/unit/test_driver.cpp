@@ -693,7 +693,8 @@ TEST(H1Socket, NothingRunsAfterTheConnectionEnds) {
   rig.Run();
   EXPECT_EQ(rig.end_reason, GNIO_END_RESET);
   EXPECT_EQ(rig.ended, 1);
-  EXPECT_EQ(reads, 2);
+  // The session ends with the connection, which answers the waiting read.
+  EXPECT_EQ(reads, 2) << "[check: session-ended-with-connection]";
   EXPECT_EQ(read_result, GHSRV_ERR_CANCELLED);
   GHSRV_ResponseHead h = Sized(200, 0);
   EXPECT_EQ(ghsrv_request_respond(rig.got[0], &h, 1, nullptr),

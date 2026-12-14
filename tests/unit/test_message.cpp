@@ -482,9 +482,10 @@ TEST(MessageRefusal, EachCauseHasItsStatusAndClosesHttp1) {
       {GHSRV_REFUSE_INTERNAL, 500},
       {GHSRV_REFUSE_OVER_BUDGET, 503},
       {GHSRV_REFUSE_DRAINING, 503},
+      {GHSRV_REFUSE_MISDIRECTED, 421},
   };
   static_assert(sizeof rows / sizeof rows[0] ==
-          GHSRV_REFUSE_DRAINING - GHSRV_REFUSE_MALFORMED + 1,
+          GHSRV_REFUSE_MISDIRECTED - GHSRV_REFUSE_MALFORMED + 1,
       "every cause has a row");
   for (const auto & r : rows) {
     GHSRV_ExchangeState s = NoState();
@@ -511,7 +512,7 @@ TEST(MessageRefusal, EachCauseHasItsStatusAndClosesHttp1) {
 
 TEST(MessageRefusal, Http2AndTheClientAreBuiltWithTheirEngines) {
   GHSRV_ExchangeState s = NoState();
-  for (int cause = GHSRV_REFUSE_MALFORMED; cause <= GHSRV_REFUSE_DRAINING;
+  for (int cause = GHSRV_REFUSE_MALFORMED; cause <= GHSRV_REFUSE_MISDIRECTED;
        cause++) {
     for (auto [role, kind] : {std::pair{GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2},
              std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1},
@@ -525,7 +526,7 @@ TEST(MessageRefusal, Http2AndTheClientAreBuiltWithTheirEngines) {
     }
   }
   GHSRV_Outcome o;
-  for (int cause : {0, GHSRV_REFUSE_DRAINING + 1}) {
+  for (int cause : {0, GHSRV_REFUSE_MISDIRECTED + 1}) {
     EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
                   GHSRV_ENGINE_HTTP1, static_cast<GHSRV_RefusalCause>(cause),
                   &s, &o),

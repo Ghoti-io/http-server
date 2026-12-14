@@ -28,7 +28,10 @@
  * The input: one byte of settings, then operations. The settings byte picks
  * the unread-content bound (bits 0-1), the output bound (bits 2-3) and the
  * drain bound (bits 4-5) from small tables, and bit 6 leaves the engine with
- * no wall clock. Each operation is one byte, its value modulo 12 selecting:
+ * no wall clock. Bit 7 gives the connection a Strict-Transport-Security
+ * policy and a check of each head, which refuses one whose authority has an
+ * odd length, calls one whose authority's length is twice an odd number
+ * https, and leaves the rest. Each operation is one byte, its value modulo 12 selecting:
  *
  * | op | operands | does |
  * | --- | --- | --- |
@@ -70,7 +73,9 @@
  * - no request head is reported after the engine answered a request itself
  *   (a refusal, which ends the connection): no handler runs for a refused
  *   request;
- * - content reported and not taken stays within the unread bound.
+ * - content reported and not taken stays within the unread bound;
+ * - a request the head check refused is never reported, and
+ *   Strict-Transport-Security is written only once a request was https.
  *
  * `make fuzz-replay` feeds the committed corpus through this harness in the
  * ordinary build as part of `make test`.
@@ -81,6 +86,9 @@
 #include <ghoti.io/http/headers.h>
 #include <ghoti.io/http/parser.h>
 #include <ghoti.io/http/response.h>
+
+#include "../../src/engine/engine_internal.h"
+#include "../../src/message/message_internal.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -105,7 +113,30 @@ constexpr uint16_t kStatus[] = {100, 103, 200, 204, 304, 400, 404, 500};
 constexpr int64_t kWall = 784111777;
 constexpr uint64_t kStart = 1000;
 
+// What the head check decided, of the latest head it saw.
+struct Checked {
+  bool refused = false;
+  bool https = false;  // It has called some request https.
+};
+
+void CheckHead(void * user, const GHSRV_RequestHead * head, int absolute,
+    GHSRV_HeadVerdict * verdict) {
+  Checked * c = static_cast<Checked *>(user);
+  (void)absolute;
+  c->refused = (head->authority_len % 2) != 0;
+  if (c->refused) {
+    verdict->refuse = GHSRV_REFUSE_MISDIRECTED;
+  } else if (head->authority_len % 4 == 2) {
+    verdict->scheme = "https";
+    verdict->scheme_len = 5;
+    c->https = true;
+  } else if (verdict->scheme_len == 5) {
+    c->https = true;
+  }
+}
+
 struct Run {
+  Checked checked;
   GHSRV_Engine * e = nullptr;
   uint64_t now = kStart;
   size_t unread_bound = 0;
@@ -297,6 +328,9 @@ struct Run {
       if (FinalsSeen() > finals_made) {
         Broken("a handler run for a refused request");
       }
+      if (checked.refused) {
+        Broken("a request the head check refused was reported");
+      }
       last = ev.exchange;
       unread = 0;
       if (closing) {
@@ -402,6 +436,11 @@ struct Run {
       x = last + 1;
     } else if (q % 4 == 1 && last > 0) {
       x = last - 1;
+    }
+    const GHSRV_Field sts = {"Strict-Transport-Security", 25, "max-age=1", 9};
+    if (p >> 7) {
+      head.fields = &sts;
+      head.field_count = 1;
     }
     GHSRV_Result r = ghsrv_engine_respond(e, now, x, &head, end);
     // The status is recorded before the output is read, which may hold it.
@@ -554,6 +593,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   if (((settings >> 6) & 1) == 0) {
     (void)ghsrv_engine_set_wall_clock(run.e, kWall);
   }
+  if (settings >> 7) {
+    ghsrv_engine_set_hsts(run.e, "max-age=7");
+    ghsrv_engine_set_head_check(run.e, CheckHead, &run.checked);
+  }
   const uint8_t * at = data + (size > 0 ? 1 : 0);
   const uint8_t * stop = data + size;
   while (at < stop) {
@@ -561,6 +604,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     run.Op(op, at, stop);
   }
   run.Finally(run.ended_by_app);
+  {
+    size_t len = 0;
+    const uint8_t * p = ghsrv_engine_output(run.e, &len);
+    std::string all = run.wire;
+    if (len > 0) {
+      all.append(reinterpret_cast<const char *>(p), len);
+    }
+    if (!run.checked.https &&
+        all.find("Strict-Transport-Security") != std::string::npos) {
+      Broken("Strict-Transport-Security sent in the clear");
+    }
+  }
   ghsrv_engine_destroy(run.e);
   ghttp_parser_destroy(run.client);
   return 0;
