@@ -589,8 +589,10 @@ the reasons:
   remaining bytes. Chunked content and a declared length show the truncation
   themselves, so the connection closes in order after what was written. A
   close-delimited response would be ended as if whole by an orderly close: in
-  the clear it is cut off with an abortive one, and over TLS without a
-  `close_notify`.
+  the clear it is cut off with an abortive one, and over TLS everything
+  written is sent and then the FIN, without a `close_notify`
+  (`gnio_conn_close_truncated()`), so that a reset does not lose what the
+  client has not yet taken.
 - **Timers.** The head timeout runs from the request's first byte, so a head
   dripped a byte at a time is bounded however it is paced. The idle timeout
   runs from the connection's start and from the end of each response, and
@@ -1112,6 +1114,7 @@ driver carries it out:
 | open | nothing |
 | write-done (the response said close; the peer may still be sending) | once the session's output is all handed on, a staged close: the FIN once the connection's own buffer is written, then reading and discarding until the peer closes, within 2 s and 64 KiB (`linger_ms`, `linger_max_discard_bytes`; RFC 9112 section 9.6) |
 | closed (the peer closed its side, or the engine is done reading) | the same: the output first, then the staged close. Closing with the peer's bytes unread resets the connection (RFC 9293 section 3.6), and the reset can destroy the response before the peer reads it |
+| closed, a close-delimited response cut off over TLS | the output first, then `gnio_conn_close_truncated()`: the FIN with no `close_notify`. The write rule bounds the sending, as for the tail of a staged close, and the lingering close's bounds follow the FIN |
 | aborted (a close-delimited response is cut off in the clear, or the peer is not taking output and its time is up) | closed at once and abortively, so the peer cannot take part of a response for all of it |
 
 The lingering close's end is the connection's: `GNIO_END_LINGER_TIMEOUT` at

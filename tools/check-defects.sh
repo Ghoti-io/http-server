@@ -1708,6 +1708,13 @@ plant abort-sends-close-notify src/driver/driver.c testTls \
   '      if (d->tls != NULL && ghsrv_session_response_cut(s)) {' \
   '      if (d->tls != NULL && ghsrv_session_response_cut(s) && 0) {'
 
+# A cut-off response's connection reset, losing what had not yet been sent.
+plant cut-resets-unsent src/driver/driver.c testTls \
+  'TlsClose.ACutOffCloseDelimitedResponseSendsAllThatWasWritten @ cut-sends-all' \
+  '  GNIO_Result r = gnio_conn_close_truncated(c, GNIO_NEVER,
+      d->timeouts.linger_ms, d->limits.linger_max_discard_bytes);' \
+  '  GNIO_Result r = gnio_conn_close(c, GNIO_END_LOCAL);'
+
 # A policy sent over a non-secure transport (RFC 6797 section 7.2).
 plant hsts-cleartext src/engine/h1.c testH1_engine \
   'H1Secure.StrictTransportSecurityFollowsTheScheme @ hsts-stripped-in-the-clear' \

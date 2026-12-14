@@ -865,6 +865,41 @@ TEST(TlsClose, ACutOffResponseDiscardsNothingAlreadyQueued) {
   EXPECT_TRUE(c.ClosedCleanly()) << "[check: cut-keeps-queued]";
 }
 
+// A response the close delimits, abandoned with most of it still on its way
+// to a client that has not been reading: every byte written arrives, and then
+// an end with no close_notify.
+TEST(TlsClose, ACutOffCloseDelimitedResponseSendsAllThatWasWritten) {
+  static const size_t big = 4u << 20;
+  struct Abandon {
+    static void Now(GHSRV_Request * r, GHSRV_Result result, void *) {
+      EXPECT_EQ(result, GHSRV_OK);
+      EXPECT_EQ(ghsrv_request_abort(r, nullptr), GHSRV_OK);
+      ghsrv_request_release(r);
+    }
+  };
+  TlsServer s;
+  const std::string body(big, 'a');
+  s.handle = [&](GHSRV_Request * r) {
+    GHSRV_ResponseHead h{};
+    h.status = 200;
+    EXPECT_EQ(ghsrv_request_respond(r, &h, 0, nullptr), GHSRV_OK);
+    GHSRV_Completion done{};
+    done.fn = &Abandon::Now;
+    EXPECT_EQ(
+        ghsrv_request_write(r, body.data(), body.size(), 0, &done), GHSRV_OK);
+  };
+  s.Start();
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send("GET / HTTP/1.0\r\n" + s.Host() + "\r\n"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_TRUE(c.ReadToEnd(20000));
+  const size_t head = c.got.find("\r\n\r\n");
+  ASSERT_NE(head, std::string::npos);
+  EXPECT_EQ(c.got.size() - head - 4, big) << "[check: cut-sends-all]";
+  EXPECT_FALSE(c.ClosedCleanly()) << "[check: cut-no-close-notify-large]";
+}
+
 // A client that goes without close_notify while its content is due: the
 // request is canceled, and the content is never reported complete.
 TEST(TlsClose, ATruncatedUploadIsNotTakenForComplete) {

@@ -131,8 +131,6 @@ typedef struct GHSRV_Driver {
   int is_hook;
   GNIO_ConnHandler hook;
   void * hook_ctx;
-  /** A cut-off TLS response is draining before the connection ends. */
-  int cutting;
   GNIO_Conn * conn;           ///< Set at `on_open`; NULL after `on_end`.
   GHSRV_Session * session;    ///< NULL until `on_open` and after `on_end`.
   int depth;                  ///< Driver calls on the stack.

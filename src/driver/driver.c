@@ -172,11 +172,22 @@ static void close_in_stages(GHSRV_Driver * d) {
   }
 }
 
-// Ends the connection of a cut-off close-delimited TLS response once
-// everything written has been taken, with no close_notify.
-static void cut_when_drained(GHSRV_Driver * d) {
-  if (gnio_conn_output_buffered(d->conn) == 0) {
-    (void)gone(d, gnio_conn_close(d->conn, GNIO_END_LOCAL));
+// Ends the connection of a cut-off close-delimited TLS response: what was
+// written is sent, then the FIN with no close_notify, so that the client has
+// all of it and cannot take it for the whole (RFC 8446 section 6.1). As for a
+// staged close, the write rule bounds the sending, so no other bound is set on
+// it, and the lingering close's bounds follow the FIN.
+static void close_truncated(GHSRV_Driver * d) {
+  GNIO_Conn * c = d->conn;
+  d->staged = 1;
+  if (!rule_the_tail(d)) {
+    return;
+  }
+  GNIO_Result r = gnio_conn_close_truncated(c, GNIO_NEVER,
+      d->timeouts.linger_ms, d->limits.linger_max_discard_bytes);
+  if (!gone(d, r) && r != GNIO_OK) {
+    internal_error(d);
+    (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));
   }
 }
 
@@ -184,10 +195,6 @@ static void flush_once(GHSRV_Driver * d) {
   GHSRV_Session * s = d->session;
   GNIO_Conn * c = d->conn;
   if (d->ended || s == NULL || d->staged) {
-    return;
-  }
-  if (d->cutting) {
-    cut_when_drained(d);
     return;
   }
   // 1. The output, as far as the connection has room for it.
@@ -265,10 +272,7 @@ static void flush_once(GHSRV_Driver * d) {
     // side is let go as soon as the FIN is out.
     if (pending == 0) {
       if (d->tls != NULL && ghsrv_session_response_cut(s)) {
-        d->cutting = 1;
-        if (rule_the_tail(d)) {
-          cut_when_drained(d);
-        }
+        close_truncated(d);
       } else {
         close_in_stages(d);
       }
