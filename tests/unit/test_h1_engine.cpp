@@ -1968,6 +1968,38 @@ void Check(void * user, const GHSRV_RequestHead * head, int absolute,
   v->refuse = s->refuse;
 }
 
+// What a gateway's forwarded scheme does to a check of a head.
+void SaysSecure(void * user, const GHSRV_RequestHead *, int,
+    GHSRV_HeadVerdict * v) {
+  const int https = *static_cast<int *>(user);
+  v->secure = https;
+  v->scheme = https ? "https" : "http";
+  v->scheme_len = https ? 5 : 4;
+}
+
+// RFC 6797 section 7.2: the 500 for a request the application failed is held
+// to the request's scheme, as a listed gateway gave it, not the transport's.
+TEST(H1Secure, TheAnswerToAFailedRequestFollowsItsScheme) {
+  for (int https = 0; https < 2; https++) {
+    Conn c;
+    ASSERT_EQ(ghsrv_engine_set_secure(c.e, !https), GHSRV_OK);
+    ghsrv_engine_set_hsts(c.e, "max-age=7");
+    ghsrv_engine_set_head_check(c.e, SaysSecure, &https);
+    auto evs = c.Feed("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+    ASSERT_FALSE(evs.empty());
+    ASSERT_EQ(ghsrv_engine_fail(c.e, c.now, evs[0].exchange), GHSRV_OK);
+    const std::string out = c.Out();
+    EXPECT_EQ(StatusLine(out), "HTTP/1.1 500 Internal Server Error");
+    if (https) {
+      EXPECT_TRUE(Has(out, "Strict-Transport-Security: max-age=7\r\n"))
+          << "[check: fail-hsts-on-a-forwarded-https]";
+    } else {
+      EXPECT_FALSE(Has(out, "max-age"))
+          << "[check: fail-no-hsts-on-a-forwarded-http]";
+    }
+  }
+}
+
 TEST(H1Secure, TheHeadCheckDecidesBeforeTheRequestIsReported) {
   Checked seen;
   {

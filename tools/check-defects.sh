@@ -682,9 +682,9 @@ plant fuzz-cancel-twice src/engine/h1.c fuzz-replay \
 # write nothing more.
 plant fuzz-write-after-close src/engine/h1.c fuzz-replay \
   'a write after close' \
-  '  // whose state the failure leaves unknown, closes after it.
+  '  int written = put_simple_response(h, 500);
   exchange_forget(h);' \
-  '  // whose state the failure leaves unknown, closes after it.'
+  '  int written = put_simple_response(h, 500);'
 
 # A request refused with 417 handed to the application as well.
 plant fuzz-handler-for-refused src/engine/h1.c fuzz-replay \
@@ -1032,19 +1032,18 @@ plant close-outcome-not-abortive src/engine/h1.c testH1_engine \
 # the application may still write. Seen from outside, on the wire.
 plant fuzz-fail-keeps-exchange src/engine/h1.c fuzz-replay \
   'a write after close\|a handler run after the connection said it closes' \
-  '  exchange_forget(h);
-  h->rd = H1_READ_STOPPED;
-  if (!put_simple_response(h, 500)) {
+  '  int written = put_simple_response(h, 500);
+  exchange_forget(h);
+  if (!written) {
     close_now(h, GHSRV_ENGINE_CLOSED);
     return GHSRV_OK;
   }
-  staged_close(h);
-  return GHSRV_OK;' \
-  '  if (!put_simple_response(h, 500)) {
+  staged_close(h);' \
+  '  int written = put_simple_response(h, 500);
+  if (!written) {
     close_now(h, GHSRV_ENGINE_CLOSED);
     return GHSRV_OK;
-  }
-  return GHSRV_OK;'
+  }'
 
 # A session whose content buffer grows by doubling past the unread bound.
 plant content-buffer-past-bound src/session/session.c testSession \
@@ -2365,6 +2364,17 @@ plant h2-connection-cap-below-stream src/core/settings.c testLimits \
           limits->h2_max_stream_buffered_bytes ||
       limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {' \
   '  if (limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {'
+
+# ---- A failed request's answer ------------------------------------------------
+
+# The exchange forgotten before the 500 is written, so the 500 takes the
+# transport's scheme.
+plant fail-answer-forgets-scheme src/engine/h1.c testH1_engine \
+  'H1Secure.TheAnswerToAFailedRequestFollowsItsScheme @ fail-no-hsts-on-a-forwarded-http' \
+  '  int written = put_simple_response(h, 500);
+  exchange_forget(h);' \
+  '  exchange_forget(h);
+  int written = put_simple_response(h, 500);'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

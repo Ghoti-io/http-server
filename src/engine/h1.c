@@ -2125,10 +2125,13 @@ static GHSRV_Result h1_fail(
     return GHSRV_OK;
   }
   // No head yet: the peer is told the server failed, and the connection,
-  // whose state the failure leaves unknown, closes after it.
-  exchange_forget(h);
+  // whose state the failure leaves unknown, closes after it. The answer is
+  // written while the exchange is still known: whether the request was https,
+  // and so whether a policy goes with it, is the exchange's to say.
   h->rd = H1_READ_STOPPED;
-  if (!put_simple_response(h, 500)) {
+  int written = put_simple_response(h, 500);
+  exchange_forget(h);
+  if (!written) {
     close_now(h, GHSRV_ENGINE_CLOSED);
     return GHSRV_OK;
   }
