@@ -24,8 +24,10 @@
  * One listener's record: how it was configured, copied, and the TLS endpoint
  * the library made for it. It is the `ctx` of the listener's `on_accept`,
  * written whole before `net` is told to listen, since an accept may run
- * before the call that listens returns, and it lives until the server is
- * destroyed. Only the TLS settings change after that, by a reload.
+ * before the call that listens returns. Only the TLS settings change after
+ * that, by a reload. A TLS listener's record is released, with its endpoint,
+ * at the first listen after the listener has closed and its connections have
+ * ended; a cleartext one lives until the server is destroyed.
  */
 
 #ifndef GHOTI_IO_GHSRV_LISTENER_H
@@ -68,6 +70,10 @@ typedef struct GHSRV_ListenerRecord {
   size_t port_count;
   char hsts[GHSRV_HSTS_MAX];          ///< The field value; "" for none.
   GCU_MUTEX_T lock;                   ///< Over a reload and a rotation.
+  int tls;                            ///< Set at creation, never changed.
+  /** Reloads and rotations running on the record; the server's lock guards
+   *  it. A record in use is not released. */
+  size_t users;
   GHSRV_TlsBlock * block;             ///< The settings current; NULL: clear.
   GNIO_TlsEndpoint * endpoint;        ///< NULL in the clear.
 } GHSRV_ListenerRecord;

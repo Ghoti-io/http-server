@@ -48,10 +48,12 @@ struct GHSRV_Server {
   GCU_Atomic_Size connections;     ///< Drivers made and not yet ended.
   GCU_Atomic_Size requests;        ///< Requests made and not yet freed.
   GCU_Atomic_Size internal_errors; ///< This library's own errors.
-  GCU_MUTEX_T lock;                ///< Guards the three fields below.
-  GHSRV_ListenerRecord * listeners; ///< Freed with the server.
+  GCU_MUTEX_T lock;                ///< Guards the fields below.
+  GHSRV_ListenerRecord * listeners; ///< Released closed, else with the server.
   int stopping;                    ///< A stop has been asked for.
   uint64_t drain_deadline;         ///< The first stop's, on the system clock.
+  size_t calls;                    ///< Listens, reloads and rotations running.
+  int destroying;                  ///< A destroy is going ahead.
 };
 
 static GHSRV_Result from_net(GNIO_Result r) {
@@ -81,6 +83,23 @@ static int stopping(GHSRV_Server * s) {
   int stop = s->stopping;
   (void)GCU_MUTEX_UNLOCK(s->lock);
   return stop;
+}
+
+// Releases the records of TLS listeners that have closed and whose
+// connections have ended: `net` refuses to destroy an endpoint until then,
+// and nothing else reads a record after that. One a reload or a rotation is
+// using is left for the next time. With the lock held.
+static void release_closed(GHSRV_Server * s) {
+  GHSRV_ListenerRecord ** at = &s->listeners;
+  while (*at != NULL) {
+    GHSRV_ListenerRecord * r = *at;
+    if (r->tls && r->users == 0 && ghsrv_listener_close_tls(r)) {
+      *at = r->next;
+      ghsrv_listener_free(r);
+    } else {
+      at = &r->next;
+    }
+  }
 }
 
 // ---- The driver's hooks ----------------------------------------------------------
@@ -269,24 +288,11 @@ typedef struct ListenOn {
   GCU_Socket_Family family;
 } ListenOn;
 
-static GHSRV_Result listen_on(GHSRV_Server * server, const ListenOn * on,
-    const GHSRV_ListenerConfig * config, int unbuilt,
-    GNIO_Listener ** out_listener) {
-  GHSRV_ListenerConfig defaults;
-  if (config == NULL) {
-    ghsrv_listener_config_default(&defaults);
-    config = &defaults;
-  }
-  const char * why = NULL;
-  GHSRV_Result result = ghsrv_listener_check(config, unbuilt, &why);
-  if (result != GHSRV_OK) {
-    return result;
-  }
-  if (stopping(server)) {
-    return GHSRV_ERR_REFUSED;
-  }
+// Makes the record and listens; the configuration has been checked.
+static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
+    const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener) {
   GHSRV_ListenerRecord * record = NULL;
-  result = ghsrv_listener_create(config, server->base,
+  GHSRV_Result result = ghsrv_listener_create(config, server->base,
       gnio_budget_allocator(gnio_server_budget(server->net)), &record);
   if (result != GHSRV_OK) {
     return result;
@@ -320,6 +326,34 @@ static GHSRV_Result listen_on(GHSRV_Server * server, const ListenOn * on,
   return GHSRV_OK;
 }
 
+static GHSRV_Result listen_on(GHSRV_Server * server, const ListenOn * on,
+    const GHSRV_ListenerConfig * config, int unbuilt,
+    GNIO_Listener ** out_listener) {
+  GHSRV_ListenerConfig defaults;
+  if (config == NULL) {
+    ghsrv_listener_config_default(&defaults);
+    config = &defaults;
+  }
+  const char * why = NULL;
+  GHSRV_Result result = ghsrv_listener_check(config, unbuilt, &why);
+  if (result != GHSRV_OK) {
+    return result;
+  }
+  (void)GCU_MUTEX_LOCK(server->lock);
+  if (server->stopping || server->destroying) {
+    (void)GCU_MUTEX_UNLOCK(server->lock);
+    return GHSRV_ERR_REFUSED;
+  }
+  server->calls++;
+  // Before the new endpoint is made, so that its memory is free for it.
+  release_closed(server);
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  result = listen_made(server, on, config, out_listener);
+  (void)GCU_MUTEX_LOCK(server->lock);
+  server->calls--;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return result;
+}
 GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
     const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
     GNIO_Listener ** out_listener) {
@@ -350,16 +384,32 @@ GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
   return listen_on(server, &on, config, 0, out_listener);
 }
 
-// This server's record of a TLS listener; NULL for any other.
-static GHSRV_ListenerRecord * tls_listener(
-    GHSRV_Server * server, const GNIO_Listener * listener) {
+// Takes this server's record of a TLS listener for a reload or a rotation:
+// until it is given back, no listen releases it and no destroy goes ahead.
+static GHSRV_Result claim(GHSRV_Server * server,
+    const GNIO_Listener * listener, GHSRV_ListenerRecord ** out) {
   (void)GCU_MUTEX_LOCK(server->lock);
   GHSRV_ListenerRecord * r = server->listeners;
   while (r != NULL && r->net != listener) {
     r = r->next;
   }
+  GHSRV_Result result = r == NULL || !r->tls ? GHSRV_ERR_INVALID
+      : server->stopping || server->destroying ? GHSRV_ERR_REFUSED
+                                               : GHSRV_OK;
+  if (result == GHSRV_OK) {
+    r->users++;
+    server->calls++;
+    *out = r;
+  }
   (void)GCU_MUTEX_UNLOCK(server->lock);
-  return r != NULL && r->block != NULL ? r : NULL;
+  return result;
+}
+
+static void give_back(GHSRV_Server * server, GHSRV_ListenerRecord * r) {
+  (void)GCU_MUTEX_LOCK(server->lock);
+  r->users--;
+  server->calls--;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
 }
 
 GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
@@ -367,14 +417,14 @@ GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
   if (server == NULL || listener == NULL || settings == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  GHSRV_ListenerRecord * r = tls_listener(server, listener);
-  if (r == NULL) {
-    return GHSRV_ERR_INVALID;
+  GHSRV_ListenerRecord * r = NULL;
+  GHSRV_Result result = claim(server, listener, &r);
+  if (result != GHSRV_OK) {
+    return result;
   }
-  if (stopping(server)) {
-    return GHSRV_ERR_REFUSED;
-  }
-  return ghsrv_listener_reload(r, settings);
+  result = ghsrv_listener_reload(r, settings);
+  give_back(server, r);
+  return result;
 }
 
 GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
@@ -382,14 +432,14 @@ GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
   if (server == NULL || listener == NULL || key == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  GHSRV_ListenerRecord * r = tls_listener(server, listener);
-  if (r == NULL) {
-    return GHSRV_ERR_INVALID;
+  GHSRV_ListenerRecord * r = NULL;
+  GHSRV_Result result = claim(server, listener, &r);
+  if (result != GHSRV_OK) {
+    return result;
   }
-  if (stopping(server)) {
-    return GHSRV_ERR_REFUSED;
-  }
-  return ghsrv_listener_rotate(r, key, now_unix);
+  result = ghsrv_listener_rotate(r, key, now_unix);
+  give_back(server, r);
+  return result;
 }
 
 GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
@@ -460,16 +510,32 @@ static size_t held(GHSRV_Server * server) {
   return gcu_atomic_size_load(&server->connections) + requests + net_held;
 }
 
+// A destroy that is refused leaves the server as it was.
+static void keep(GHSRV_Server * server) {
+  (void)GCU_MUTEX_LOCK(server->lock);
+  server->destroying = 0;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+}
+
 GHSRV_Result ghsrv_server_destroy(
     GHSRV_Server * server, size_t * out_outstanding) {
   if (server == NULL) {
     return GHSRV_OK;
   }
+  // A listen, a reload or a rotation running on another thread holds the
+  // server: none begins once this goes ahead.
+  (void)GCU_MUTEX_LOCK(server->lock);
+  size_t n = server->calls;
+  server->destroying = n == 0;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
   // Counted here first: a request's memory is the budget's, and `net`
   // destroys the budget with the server, so `net` must never be asked
   // while a request lives.
-  size_t n = held(server);
+  if (n == 0) {
+    n = held(server);
+  }
   if (n > 0) {
+    keep(server);
     if (out_outstanding != NULL) {
       *out_outstanding = n;
     }
@@ -478,6 +544,7 @@ GHSRV_Result ghsrv_server_destroy(
   GNIO_Result r = gnio_server_destroy(server->net, &n);
   if (r == GNIO_ERR_REFUSED) {
     // Something took a connection or a loop between the count and here.
+    keep(server);
     if (out_outstanding != NULL) {
       *out_outstanding = n;
     }

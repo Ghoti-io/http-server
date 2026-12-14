@@ -391,6 +391,10 @@ GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
  * gnio_tls_endpoint_swap(); a refused reload changes nothing. Callable from
  * any thread.
  *
+ * A TLS listener `net` has closed (a failed accept) keeps its TLS memory
+ * until the first listen after its connections have ended, which releases
+ * it; from then on the listener is not one a reload or a rotation knows.
+ *
  * @param server The server.
  * @param listener A TLS listener of this server.
  * @param settings The new settings, as ::GHSRV_ListenerConfig.tls. What the
@@ -398,7 +402,8 @@ GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
  *        started under them have ended (give them a `user_data` ref to learn
  *        when).
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, settings that would be
- *         refused, a cleartext listener or one of another server;
+ *         refused, a cleartext listener, a released one or one of another
+ *         server;
  *         ::GHSRV_ERR_UNSUPPORTED as ::ghsrv_server_listen;
  *         ::GHSRV_ERR_REFUSED once the server is stopping; ::GHSRV_ERR_LIMIT;
  *         ::GHSRV_ERR_OOM.
@@ -449,9 +454,14 @@ GHSRV_API GHSRV_Result ghsrv_server_stop(GHSRV_Server * server,
  * listeners' TLS endpoints are destroyed first; one whose contexts are still
  * held is counted with the rest.
  *
+ * A destroy is refused while a listen, a reload or a rotation runs on
+ * another thread, and one that goes ahead refuses any that would begin. No
+ * call may begin after it has returned ::GHSRV_OK, as the server is gone.
+ *
  * @param server The server; NULL does nothing.
  * @param out_outstanding Receives, when refused, how many things it still
- *        holds: connections, requests not yet freed (one the application
+ *        holds: listens, reloads and rotations running; or else connections,
+ *        requests not yet freed (one the application
  *        holds after its connection has ended included), and what the `net`
  *        server holds (gnio_server_outstanding()). May be NULL.
  * @return ::GHSRV_OK, freed; ::GHSRV_ERR_REFUSED while it holds anything

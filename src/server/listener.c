@@ -396,6 +396,7 @@ GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
   }
   r->allocator = allocator;
   r->protocols = config->protocols;
+  r->tls = config->tls != NULL;
   if (GCU_MUTEX_CREATE(r->lock) != 0) {
     gcu_allocator_free(allocator, r);
     return GHSRV_ERR_OOM;

@@ -1310,11 +1310,10 @@ plant destroy-ignores-connections src/server/server.c testServer \
 # A listener made once the server is stopping.
 plant listen-after-stop src/server/server.c testServer \
   'Server.ListenAfterStopIsRefused' \
-  '  if (stopping(server)) {
-    return GHSRV_ERR_REFUSED;
-  }
-  GHSRV_ListenerRecord * record = NULL;' \
-  '  GHSRV_ListenerRecord * record = NULL;' \
+  '  if (server->stopping || server->destroying) {
+    (void)GCU_MUTEX_UNLOCK(server->lock);' \
+  '  if (server->destroying) {
+    (void)GCU_MUTEX_UNLOCK(server->lock);' \
   '    ghsrv_listener_free(record);
     return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);' \
   '    ghsrv_listener_free(record);
@@ -2039,6 +2038,22 @@ plant proxy-transport-ignored src/driver/driver.c testProxy \
   'Proxy.HstsBehindAGatewayFollowsTheEffectiveScheme @ hsts-behind-gateway' \
   '    v->secure = d->forwarded.https;' \
   '    (void)v;'
+
+# A destroy going ahead while a reload runs.
+plant destroy-during-reload src/server/server.c testTls \
+  'TlsDestroy.NotWhileAReloadRuns @ destroy-waits-for-a-reload' \
+  '    r->users++;
+    server->calls++;' \
+  '    r->users++;' \
+  '  r->users--;
+  server->calls--;' \
+  '  r->users--;'
+
+# A closed listener's TLS kept until the server is destroyed.
+plant closed-tls-kept src/server/server.c testTls \
+  'TlsDestroy.AClosedListenersTlsIsReleased @ closed-tls-released' \
+  '  release_closed(server);' \
+  '  (void)release_closed;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

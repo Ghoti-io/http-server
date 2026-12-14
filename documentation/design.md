@@ -1113,6 +1113,12 @@ listen; connections open keep the settings they were made with, and a refused
 reload changes nothing. `ghsrv_server_rotate_ticket_key` adds a session ticket
 key. A stopping server destroys its endpoints once it holds no connection and no
 request, so `ghsrv_server_destroy` counts them until then.
+A listener `net` has closed on its own, after a failed accept, keeps its TLS
+memory until its connections have ended and another listen is made, which
+releases it: `net` reports no event at that point for the server to act on.
+
+Listens, reloads and rotations may run on any thread. A destroy is refused
+while one is running, and refuses any that would begin.
 
 A server with no RSA key is not refused `h2`: RFC 9113 section 9.2.2 binds
 TLS 1.2 deployments of HTTP/2, so such a listener does not select `h2` on a
