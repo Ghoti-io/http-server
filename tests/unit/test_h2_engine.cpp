@@ -957,6 +957,38 @@ TEST(H2Send, ContentIsBoundedByTheOutputAndByTheCall) {
   EXPECT_EQ(Send(wide, 1, big, 0), 16384) << "[check: h2-quantum]";
 }
 
+// Trailers held for room are not flow controlled (RFC 9113 section 6.9): the
+// content given up for them no longer runs the clock of a shut window.
+TEST(H2Send, HeldTrailersAreNotTimedByAShutWindow) {
+  Rig r;
+  r.limits.output_max_bytes = 1;
+  // The stall is what is timed here, not the floor on the rate.
+  r.timeouts.write_rate_window_ms = 120000;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1000}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.Write();
+  EXPECT_EQ(Send(r, 1, std::string(5000, 'z'), 0), 1000);
+  const uint64_t stall = static_cast<uint64_t>(r.timeouts.write_stall_ms) +
+      r.timeouts.write_rate_grace_ms;
+  // Some of the stall passes, then the output fills and the section waits.
+  r.Tick(kStart + stall - 1000);
+  r.hold_output = true;
+  r.Feed(Ping());
+  const GHSRV_Field t = Field("x-sum", "abc");
+  ASSERT_EQ(ghsrv_engine_send_trailers(r.e, r.now, 1, &t, 1), GHSRV_OK);
+  ASSERT_EQ(r.Sections(1).size(), 1u);
+  r.Tick(kStart + stall);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 0u)
+      << "[check: h2-held-trailers-timed]";
+  r.hold_output = false;
+  r.Write();
+  r.Write();
+  EXPECT_EQ(r.reset(1), -1);
+  ASSERT_EQ(r.Sections(1).size(), 2u);
+  EXPECT_EQ(r.Sections(1)[1], (Fields{{"x-sum", "abc"}}));
+}
+
 // CVE-2019-9511: a window opened an octet at a time draws no frames of one.
 TEST(H2Send, ATinyWindowDrawsNoTinyFrames) {
   Rig r;

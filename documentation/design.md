@@ -1765,7 +1765,8 @@ plant breaks:
   frame.
 - **The HTTP/2 engine's ends**: a CONNECT answered after its head left half
   open; one whose client had ended it not counted; the client's close acted on
-  again at each call that reports an event.
+  again at each call that reports an event; content given up for trailers still
+  timed against a shut window.
 - **Stopping**: the sessions given no drain deadline, so a handler that never
   answers holds its connection until `net`'s backstop; the drain deadline
   replaced by the moment of the stop; the stop never reaching the sessions,

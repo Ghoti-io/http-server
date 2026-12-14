@@ -2211,6 +2211,10 @@ static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
       }
     }
   }
+  // No content follows a trailer section: what was offered and not taken no
+  // longer waits for a window.
+  s->write_pending = 0;
+  s->write_left = 0;
   // A section is as large as a head, so it waits for room as one does.
   if (s->held_final != NULL ||
       (trailers != NULL &&
@@ -2221,7 +2225,7 @@ static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
     s->held_trailers = trailers;
     s->end_held = 1;
     restate(h, s);
-    return GHSRV_OK;
+    return settled(h, exchange, GHSRV_OK);
   }
   int ok = 1;
   if (trailers != NULL) {

@@ -2604,6 +2604,12 @@ plant h2-finish-repeated src/engine/h2.c testH2_engine \
     'H2End.TheCloseIsActedOnOnceHoweverManyEventsWait @ h2-finish-repeated' \
     '  const int first = !h->peer_eof;' '  const int first = 1;'
 
+plant h2-held-trailers-timed src/engine/h2.c testH2_engine \
+    'H2Send.HeldTrailersAreNotTimedByAShutWindow @ h2-held-trailers-timed' \
+    '  s->write_pending = 0;
+  s->write_left = 0;
+  // A section' '  // A section'
+
 plant h2-foreign-ping-ack src/engine/h2.c testH2_engine \
     'H2Drain.AShutdownIsTwoGoaways @ h2-foreign-ping-ack' \
     '        memcmp(cev->data, kDrainPing, sizeof kDrainPing) == 0) {' \
