@@ -1019,6 +1019,34 @@ static int continue_owed(const H1 * h) {
       a == GHSRV_EXPECT_CONTINUE;
 }
 
+// The `Host` the application reads is the request's authority: with an
+// absolute-form target or a proxy's forwarded host, what the client sent is
+// not it (RFC 9112 section 3.2.2). 0 when memory ran out.
+static int agree_host(H1 * h) {
+  const char * authority = h->x.head.authority;
+  size_t len = h->x.head.authority_len;
+  size_t n = h->x.head.field_count;
+  int found = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (name_is(h->fields[i].name, h->fields[i].name_len, "host")) {
+      h->fields[i].value = authority;
+      h->fields[i].value_len = len;
+      found = 1;
+    }
+  }
+  if (found || len == 0) {
+    return 1;
+  }
+  if (!fields_reserve(h, &h->fields, &h->fields_cap, n + 1)) {
+    return 0;
+  }
+  GHSRV_Field host = {"Host", 4, authority, len};
+  h->fields[n] = host;
+  h->x.head.fields = h->fields;
+  h->x.head.field_count = n + 1;
+  return 1;
+}
+
 // The head is complete: check what the codec leaves to the server, then
 // start the exchange and report it.
 static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
@@ -1069,6 +1097,8 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
     return;
   }
   int secure = h->e->secure;
+  GHTTP_TargetForm form = GHTTP_TARGET_ORIGIN;
+  (void)ghttp_request_target_form(req, &form);
   if (h->e->head_check != NULL) {
     GHSRV_HeadVerdict v;
     v.refuse = 0;
@@ -1077,8 +1107,6 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
     v.authority = h->x.head.authority;
     v.authority_len = h->x.head.authority_len;
     v.secure = secure;
-    GHTTP_TargetForm form = GHTTP_TARGET_ORIGIN;
-    (void)ghttp_request_target_form(req, &form);
     h->e->head_check(h->e->head_check_user, &h->x.head,
         form == GHTTP_TARGET_ABSOLUTE, &v);
     h->x.head.scheme = v.scheme;
@@ -1099,6 +1127,11 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
   h->x.https =
       secure && (h->x.head.scheme == NULL || h->x.head.scheme_len == 5);
   h->x.https_known = 1;
+  // A CONNECT's authority is where to connect to, not the host asked.
+  if (form != GHTTP_TARGET_AUTHORITY && !agree_host(h)) {
+    refuse(h, GHSRV_REFUSE_OUT_OF_MEMORY);
+    return;
+  }
   // HTTP/1.0 is answered with the connection closed (RFC 9112 appendix
   // C.2.2), and so is a request that says close (section 9.6).
   h->x.request_close = h->x.version_minor == 0 || close_token;

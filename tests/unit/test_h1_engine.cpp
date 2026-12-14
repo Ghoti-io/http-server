@@ -1883,6 +1883,33 @@ TEST(H1Secure, StrictTransportSecurityFollowsTheScheme) {
   }
 }
 
+// RFC 9112 section 3.2.2: with an absolute-form target the received Host is
+// ignored, so the one reported is the target's authority.
+TEST(H1Secure, TheHostReportedIsTheTargetsAuthority) {
+  {
+    Conn c;
+    auto evs = c.Feed(
+        "GET http://a.example:8/x HTTP/1.1\r\nHost: other\r\n\r\n");
+    ASSERT_FALSE(evs.empty());
+    EXPECT_EQ(evs[0].fields.size(), 1u);
+    EXPECT_EQ(evs[0].fields[0].second, "a.example:8")
+        << "[check: host-is-the-targets]";
+  }
+  {
+    Conn c;
+    auto evs = c.Feed("GET http://a.example/ HTTP/1.0\r\nA: b\r\n\r\n");
+    ASSERT_FALSE(evs.empty());
+    ASSERT_EQ(evs[0].fields.size(), 2u) << "[check: host-added]";
+    EXPECT_EQ(evs[0].fields[1].first, "Host");
+    EXPECT_EQ(evs[0].fields[1].second, "a.example");
+  }
+  // An origin-form request is as sent, and one with no Host gains none.
+  Conn c;
+  auto evs = c.Feed("GET / HTTP/1.0\r\nA: b\r\n\r\n");
+  ASSERT_FALSE(evs.empty());
+  EXPECT_EQ(evs[0].fields.size(), 1u);
+}
+
 // RFC 6797 section 7.2: it is the transport that must be secure, and the
 // "https" a client writes in an absolute-form target does not make it so.
 TEST(H1Secure, ATargetsSchemeAloneNeverSendsAPolicyInTheClear) {

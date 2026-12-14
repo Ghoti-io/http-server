@@ -2077,6 +2077,23 @@ plant forwarded-quadratic src/forwarded/forwarded.c testForwarded \
       return GHSRV_ERR_INVALID;
     }'
 
+# The client's `Host` left beside an authority that is not it.
+plant host-not-replaced src/engine/h1.c testH1_engine \
+  'H1Secure.TheHostReportedIsTheTargetsAuthority @ host-is-the-targets' \
+  '      h->fields[i].value = authority;
+      h->fields[i].value_len = len;' \
+  '      (void)authority;'
+
+plant host-not-added src/engine/h1.c testH1_engine \
+  'H1Secure.TheHostReportedIsTheTargetsAuthority @ host-added' \
+  '  if (found || len == 0) {' \
+  '  if (found || len == 0 || h != NULL) {'
+
+plant host-not-forwarded src/engine/h1.c testProxy \
+  'Proxy.TheHostReadIsTheForwardedOne @ host-is-forwarded' \
+  '  if (form != GHTTP_TARGET_AUTHORITY && !agree_host(h)) {' \
+  '  if (form == GHTTP_TARGET_ABSOLUTE && !agree_host(h)) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

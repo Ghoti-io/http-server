@@ -260,6 +260,37 @@ TEST(Proxy, HstsBehindAGatewayFollowsTheEffectiveScheme) {
       << "[check: gateway-no-hsts-on-a-bad-target] " << c.got;
 }
 
+// The `Host` the handler reads is the authority that was checked: a
+// forwarded host in place of the one the client sent.
+TEST(Proxy, TheHostReadIsTheForwardedOne) {
+  Proxied p;
+  std::atomic<int> seen{0};
+  p.srv.on_request = [&](GHSRV_Request * r) {
+    const GHSRV_RequestHead * h = ghsrv_request_head(r);
+    std::string host;
+    for (size_t i = 0; i < h->field_count; i++) {
+      if (std::string(h->fields[i].name, h->fields[i].name_len) == "Host") {
+        host += std::string(h->fields[i].value, h->fields[i].value_len);
+      }
+    }
+    EXPECT_EQ(host, "b.example") << "[check: host-is-forwarded]";
+    seen++;
+    GHSRV_ResponseHead a{};
+    a.status = 200;
+    a.declares_length = 1;
+    EXPECT_EQ(ghsrv_request_respond(r, &a, 1, nullptr), GHSRV_OK);
+    ghsrv_request_release(r);
+  };
+  p.Start();
+  loopback::Client c;
+  ASSERT_TRUE(c.Connect(p.srv.port));
+  ASSERT_TRUE(c.Send(Get(kForwarded)));
+  ASSERT_TRUE(c.ReadUntil([](const std::string & s) {
+    return loopback::HasResponses(s, 1);
+  }));
+  EXPECT_EQ(seen.load(), 1);
+}
+
 // ---- A PROXY listener ----------------------------------------------------------
 
 TEST(Proxy, BehindAProxyHeaderTheSocketPeerIsWhoIsListed) {

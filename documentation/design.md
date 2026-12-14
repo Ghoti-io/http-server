@@ -1195,6 +1195,9 @@ reaches that is malformed is 400.
 - A request from a listed proxy with none of the fields named is reported as
   the proxy's own, with its address: a proxy's own requests carry none.
 
+The `Host` field the handler reads is the authority the request is checked
+against: the target's for an absolute-form target, whose received `Host` is
+ignored (RFC 9112 section 3.2.2), and a proxy's forwarded host for any other.
 A forwarded host replaces `Host`'s value as the request's authority, never an
 absolute-form target's; a forwarded scheme replaces the transport's. The result
 is checked as above, so an `https` `proto` on a cleartext listener needs

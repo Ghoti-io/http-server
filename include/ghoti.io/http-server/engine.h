@@ -159,7 +159,11 @@ typedef struct GHSRV_Field {
  *
  * At a server the scheme is the one the connection was made with when the
  * request does not carry one (HTTP/1.1), and the authority is the target's
- * when the target is in absolute form and `Host` otherwise.
+ * when the target is in absolute form and `Host` otherwise. The `Host` field
+ * reported agrees with that authority: with an absolute-form target, or a
+ * host a listed proxy forwarded, its value is replaced (or the field added
+ * to a request without one) since what the client sent is not the host the
+ * request is for (RFC 9112 section 3.2.2). CONNECT's `Host` is as received.
  */
 typedef struct GHSRV_RequestHead {
   const char * method;        ///< The method, such as "GET"; case-sensitive.

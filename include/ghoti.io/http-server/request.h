@@ -189,7 +189,9 @@ typedef void (*GHSRV_ReleaseFn)(void * data, void * user_data);
  * The method, scheme, authority, target and fields, as
  * ::GHSRV_RequestHead describes them; the authority and scheme are those the
  * server reconstructed (the target's authority for an absolute-form target,
- * the connection's scheme). It never changes, so any thread may read it.
+ * the connection's scheme). Its `Host` field is that authority too, not what
+ * the client sent where the two differ. It never changes, so any thread may
+ * read it.
  *
  * @param request The request.
  * @return The head, valid until the last reference is released; NULL for
