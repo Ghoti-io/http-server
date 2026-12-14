@@ -251,6 +251,16 @@ GHSRV_Result ghsrv_h2_out_of_memory(
 GHSRV_Result ghsrv_h2_over_budget(
     GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
 
+/**
+ * @brief The TLS layer of an HTTP/2 server engine's connection was asked to
+ *        renegotiate, which RFC 9113 section 9.2.1 makes a connection error:
+ *        `GOAWAY PROTOCOL_ERROR`, every exchange canceled, and the close.
+ *
+ * @return GHSRV_OK, or GHSRV_ERR_INVALID for an engine that is not an HTTP/2
+ *   server or an earlier time.
+ */
+GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms);
+
 /** Faults the tests can plant in an HTTP/1.1 server engine. */
 typedef enum GHSRV_H1Fault {
   GHSRV_H1_FAULT_NONE = 0,

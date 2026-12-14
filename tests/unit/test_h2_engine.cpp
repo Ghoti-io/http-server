@@ -223,15 +223,6 @@ TEST(H2End, TheClientsCloseBetweenFramesIsOrderly) {
   EXPECT_EQ(cut.Count(GHSRV_ENGINE_EVENT_CLOSE), 1u);
 }
 
-TEST(H2End, AShutdownIsAGoaway) {
-  Rig r;
-  r.Open();
-  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, r.now + 1000), GHSRV_OK);
-  r.Drain();
-  EXPECT_EQ(r.goaway(), GHTTP_H2_NO_ERROR);
-  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
-}
-
 // The codec counts what a peer sends per interval of the caller's clock: an
 // engine that does not tell it the time ends a long, honest connection.
 TEST(H2Clock, TheCodecIsToldTheTime) {
@@ -1347,6 +1338,180 @@ TEST(H2Refusals, ARequestThatCannotBeCarriedIsRefused) {
   EXPECT_EQ(ghsrv_h2_over_budget(r.e, r.now, 5), GHSRV_ERR_INVALID)
       << "[check: h2-refused-after-response]";
   EXPECT_EQ(r.reset(5), -1);
+}
+
+// ---- The end of a connection ------------------------------------------------
+
+/** The last stream id and the code of each GOAWAY written, in order. */
+std::vector<std::pair<uint32_t, uint32_t>> Goaways(const Rig & r) {
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  for (const Frame & f : r.Of(GHTTP_H2_GOAWAY)) {
+    out.emplace_back(Read32(f.payload, 0), Read32(f.payload, 4));
+  }
+  return out;
+}
+
+/** The client's answer to the PING the engine sent last. */
+std::string Pong(const Rig & r) {
+  const std::vector<Frame> pings = r.Of(GHTTP_H2_PING);
+  return pings.empty() ? std::string() : Ping(pings.back().payload, true);
+}
+
+const uint32_t kNoStream = 0x7fffffff;
+
+// RFC 9113 section 6.8: a GOAWAY that names no stream, then, once the client
+// has answered a PING sent after it, one that names the last taken.
+TEST(H2Drain, AShutdownIsTwoGoaways) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, r.now + 60000), GHSRV_OK);
+  r.Drain();
+  ASSERT_EQ(Goaways(r).size(), 1u);
+  EXPECT_EQ(Goaways(r)[0].first, kNoStream);
+  EXPECT_EQ(Goaways(r)[0].second, GHTTP_H2_NO_ERROR);
+  ASSERT_EQ(r.Of(GHTTP_H2_PING).size(), 1u);
+  // What the client sent before it saw the GOAWAY is served, and an answer to
+  // some other PING says nothing.
+  r.Feed(Headers(3, Get()) + Ping("12345678", true));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD, 3), 1u);
+  EXPECT_EQ(Goaways(r).size(), 1u) << "[check: h2-foreign-ping-ack]";
+  r.Feed(Pong(r));
+  ASSERT_EQ(Goaways(r).size(), 2u) << "[check: h2-drain-no-final]";
+  EXPECT_EQ(Goaways(r)[1].first, 3u);
+  r.Feed(Headers(5, Get()));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD, 5), 0u);
+  ASSERT_EQ(Respond(r, 1, Response(204), 1), GHSRV_OK);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN);
+  ASSERT_EQ(Respond(r, 3, Response(204), 1), GHSRV_OK);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  r.Drain();
+  EXPECT_EQ(Status(r, 3), "204");
+}
+
+// The answer is waited for no longer than the SETTINGS acknowledgement is, and
+// never past the drain's own end, which cancels what is left.
+TEST(H2Drain, TheDeadlineBoundsTheWaitAndTheExchanges) {
+  Rig waits;
+  waits.timeouts.h2_settings_ack_ms = 4000;
+  waits.Open();
+  waits.Feed(Headers(1, Get()));
+  ASSERT_EQ(ghsrv_engine_shutdown(waits.e, waits.now, kStart + 60000),
+      GHSRV_OK);
+  waits.Drain();
+  waits.Tick(kStart + 3999);
+  EXPECT_EQ(Goaways(waits).size(), 1u);
+  waits.Tick(kStart + 4000);
+  EXPECT_EQ(Goaways(waits).size(), 2u);
+  EXPECT_EQ(waits.state(), GHSRV_ENGINE_OPEN);
+
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, kStart + 100), GHSRV_OK);
+  // A later call brings the end no later.
+  ASSERT_EQ(ghsrv_engine_shutdown(r.e, r.now, kStart + 9000), GHSRV_OK);
+  r.Drain();
+  r.Tick(kStart + 99);
+  EXPECT_EQ(Goaways(r).size(), 1u);
+  r.Tick(kStart + 100);
+  ASSERT_EQ(Goaways(r).size(), 2u) << "[check: h2-ping-past-drain]";
+  EXPECT_EQ(Goaways(r)[1].first, 1u);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_CLOSED) << "[check: h2-drain-not-timed]";
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+
+  // A client that reads nothing does not hold the drain.
+  Rig stuck;
+  stuck.Open();
+  stuck.Feed(Headers(1, Get()));
+  stuck.hold_output = true;
+  ASSERT_EQ(ghsrv_engine_shutdown(stuck.e, stuck.now, kStart + 100),
+      GHSRV_OK);
+  stuck.Tick(kStart + 100);
+  EXPECT_EQ(stuck.state(), GHSRV_ENGINE_ABORTED);
+}
+
+// An idle connection ends by the same two steps.
+TEST(H2Drain, AnIdleConnectionEndsInTwoSteps) {
+  Rig r;
+  r.timeouts.h2_idle_ms = 5000;
+  r.timeouts.h2_settings_ack_ms = 2000;
+  r.Open();
+  r.Tick(kStart + 5000);
+  ASSERT_EQ(Goaways(r).size(), 1u);
+  EXPECT_EQ(Goaways(r)[0].first, kNoStream) << "[check: h2-idle-abrupt]";
+  // A request already on its way is served.
+  r.Feed(Headers(1, Get()) + Pong(r));
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD, 1), 1u);
+  ASSERT_EQ(Goaways(r).size(), 2u);
+  EXPECT_EQ(Goaways(r)[1].first, 1u);
+  ASSERT_EQ(Respond(r, 1, Response(204), 1), GHSRV_OK);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+}
+
+TEST(H2End, AClientsGoawayLetsWhatIsOpenFinish) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Goaway(0, GHTTP_H2_NO_ERROR));
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN) << "[check: h2-peer-goaway-cuts]";
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED), 0u);
+  ASSERT_EQ(Respond(r, 1, Response(204), 1), GHSRV_OK);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  r.Drain();
+  EXPECT_EQ(Status(r, 1), "204");
+  EXPECT_EQ(r.goaway(), GHTTP_H2_NO_ERROR);
+
+  Rig angry;
+  angry.Open();
+  angry.Feed(Headers(1, Get()) + Goaway(0, GHTTP_H2_INTERNAL_ERROR));
+  EXPECT_EQ(angry.state(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_EQ(angry.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+}
+
+// A client that has closed its side is answered for what it sent whole, and
+// nothing waits for what it can no longer send.
+TEST(H2End, AClosedClientIsServedWhatItSentWhole) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Post(), false) + Data(3, "half"));
+  r.Finish();
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 3), 1u)
+      << "[check: h2-eof-incomplete-kept]";
+  EXPECT_EQ(r.reset(3), GHTTP_H2_CANCEL);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN);
+  EXPECT_FALSE(ghsrv_engine_wants_read(r.e));
+  EXPECT_EQ(r.deadline(), GHSRV_DEADLINE_NONE);
+  ASSERT_EQ(Respond(r, 1, Response(204), 1), GHSRV_OK);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_CLOSED);
+  r.Drain();
+  EXPECT_EQ(Status(r, 1), "204");
+
+  // A response the window will never let out is given up.
+  Rig shut;
+  shut.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}});
+  shut.Feed(Headers(1, Get()));
+  shut.Finish();
+  ASSERT_EQ(Respond(shut, 1, Response(200), 0), GHSRV_OK);
+  EXPECT_EQ(Send(shut, 1, "never", 1), 0);
+  shut.Settle();
+  EXPECT_EQ(shut.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u)
+      << "[check: h2-eof-waits-for-window]";
+  EXPECT_EQ(shut.state(), GHSRV_ENGINE_CLOSED);
+}
+
+// RFC 9113 section 9.2.1: a renegotiation on an HTTP/2 connection ends it.
+TEST(H2End, ARenegotiationEndsTheConnection) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(ghsrv_h2_renegotiation(r.e, r.now), GHSRV_OK);
+  r.Drain();
+  r.Settle();
+  EXPECT_EQ(r.goaway(), GHTTP_H2_PROTOCOL_ERROR)
+      << "[check: h2-renegotiation-ignored]";
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u);
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_EQ(ghsrv_h2_renegotiation(NULL, r.now), GHSRV_ERR_INVALID);
 }
 
 } // namespace

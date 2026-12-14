@@ -803,6 +803,17 @@ engine's own answer to a request it does not hand on, is counted with the
 client's resets against the codec's limit, past which the connection ends
 `ENHANCE_YOUR_CALM` (CVE-2025-8671).
 
+**A connection's orderly end** is two `GOAWAY`s (RFC 9113 section 6.8): one
+naming stream 2^31-1, a `PING` after it, and once that is answered, or
+`h2_settings_ack_ms` or the drain's deadline has passed, one naming the last
+stream taken. Requests at or below it are served and the connection closes when
+the last exchange ends. A shutdown and the idle timeout both end a connection
+so; at a shutdown's deadline what is left is canceled. A client's `GOAWAY
+NO_ERROR` lets what is open finish; one with an error cancels it. A client
+that closes its side between frames is answered for the requests it sent
+whole, and what is incomplete, or waits on a window that can no longer open, is
+canceled. A renegotiation is `GOAWAY PROTOCOL_ERROR` (section 9.2.1).
+
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
 what arrives is read and discarded, up to `linger_max_discard_bytes` and

@@ -199,6 +199,7 @@
 #define ghsrv_h1_test_fault GHOTIIO_HTTP_SERVER(ghsrv_h1_test_fault)
 #define ghsrv_h1_server_ops GHOTIIO_HTTP_SERVER(ghsrv_h1_server_ops)
 #define ghsrv_h2_server_ops GHOTIIO_HTTP_SERVER(ghsrv_h2_server_ops)
+#define ghsrv_h2_renegotiation GHOTIIO_HTTP_SERVER(ghsrv_h2_renegotiation)
 #define ghsrv_h2_over_budget GHOTIIO_HTTP_SERVER(ghsrv_h2_over_budget)
 #define ghsrv_h2_out_of_memory GHOTIIO_HTTP_SERVER(ghsrv_h2_out_of_memory)
 #define ghsrv_message_check_fields GHOTIIO_HTTP_SERVER(ghsrv_message_check_fields)

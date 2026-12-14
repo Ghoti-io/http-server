@@ -2418,10 +2418,10 @@ plant h2-write-timeout-ends-connection src/message/message.c testMessage \
 # The engine's HTTP/2 connection: its timers, and the codec's clock.
 plant h2-preface-not-timed src/engine/h2.c testH2_engine \
     'H2Start.ThePrefaceIsTimed @ h2-preface-not-timed' \
-    '  if (!h->settings_seen) {' '  if (!h->settings_seen && h->peer_eof) {'
+    '  if (!h->peer_eof && !h->settings_seen) {' '  if (h->peer_eof && !h->settings_seen) {'
 plant h2-settings-ack-not-timed src/engine/h2.c testH2_engine \
     'H2Start.TheAcknowledgementOfTheServersSettingsIsTimed @ h2-settings-ack-not-timed' \
-    '  if (!h->settings_acked) {' '  if (!h->settings_acked && h->peer_eof) {'
+    '  if (!h->peer_eof && !h->settings_acked) {' '  if (h->peer_eof && !h->settings_acked) {'
 plant h2-clock-not-told src/engine/h2.c testH2_engine \
     'H2Clock.TheCodecIsToldTheTime @ h2-clock-not-told' \
     '  ghttp_h2_conn_tick(h->codec, now);
@@ -2573,6 +2573,40 @@ plant h2-refused-after-response src/engine/h2.c testH2_engine \
     'H2Refusals.ARequestThatCannotBeCarriedIsRefused @ h2-refused-after-response' \
     '  if (s == NULL || s->cancelled || s->responded) {' \
     '  if (s == NULL || s->cancelled) {'
+
+plant h2-foreign-ping-ack src/engine/h2.c testH2_engine \
+    'H2Drain.AShutdownIsTwoGoaways @ h2-foreign-ping-ack' \
+    '        memcmp(cev->data, kDrainPing, sizeof kDrainPing) == 0) {' \
+    '        cev->data != NULL) {'
+plant h2-drain-no-final src/engine/h2.c testH2_engine \
+    'H2Drain.AShutdownIsTwoGoaways @ h2-drain-no-final' \
+    '    if (h->announced && cev->data_len == sizeof kDrainPing &&' \
+    '    if (h->announced && cev->data_len == 0 &&'
+plant h2-ping-past-drain src/engine/h2.c testH2_engine \
+    'H2Drain.TheDeadlineBoundsTheWaitAndTheExchanges @ h2-ping-past-drain' \
+    '  if (e->close_state == GHSRV_ENGINE_OPEN && h->announced &&' \
+    '  if (e->close_state == GHSRV_ENGINE_OPEN && h->announced && !h->draining &&'
+plant h2-drain-not-timed src/engine/h2.c testH2_engine \
+    'H2Drain.TheDeadlineBoundsTheWaitAndTheExchanges @ h2-drain-not-timed' \
+    '  if (h->draining && e->close_state != GHSRV_ENGINE_CLOSED) {' \
+    '  if (h->peer_goaway && e->close_state != GHSRV_ENGINE_CLOSED) {'
+plant h2-idle-abrupt src/engine/h2.c testH2_engine \
+    'H2Drain.AnIdleConnectionEndsInTwoSteps @ h2-idle-abrupt' \
+    '  } else if (due.kind == GHSRV_TIMEOUT_H2_IDLE) {
+    begin_drain(h);' '  } else if (due.kind == GHSRV_TIMEOUT_H2_IDLE) {
+    drain_final(h);'
+plant h2-peer-goaway-cuts src/engine/h2.c testH2_engine \
+    'H2End.AClientsGoawayLetsWhatIsOpenFinish @ h2-peer-goaway-cuts' \
+    '    if (cev->error_code != GHTTP_H2_NO_ERROR) {' '    if (h->peer_goaway == 0) {'
+plant h2-eof-incomplete-kept src/engine/h2.c testH2_engine \
+    'H2End.AClosedClientIsServedWhatItSentWhole @ h2-eof-incomplete-kept' \
+    '        if (!s->cancelled && !s->st.content_complete) {' '        if (0) {'
+plant h2-eof-waits-for-window src/engine/h2.c testH2_engine \
+    'H2End.AClosedClientIsServedWhatItSentWhole @ h2-eof-waits-for-window' \
+    '    if (!s->cancelled && h->peer_eof &&' '    if (!s->cancelled && !h->peer_eof &&'
+plant h2-renegotiation-ignored src/engine/h2.c testH2_engine \
+    'H2End.ARenegotiationEndsTheConnection @ h2-renegotiation-ignored' \
+    '    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);' '    (void)h;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

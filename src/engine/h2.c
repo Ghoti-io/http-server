@@ -150,6 +150,14 @@ typedef struct H2 {
   uint64_t send_window_bytes;
   uint64_t out_total; ///< Octets the transport has taken.
   uint64_t data_end;  ///< Where in them the last content committed ends.
+  /** The connection's end in two steps (RFC 9113 section 6.8): the first
+   *  GOAWAY sent and its PING out, then the one that names a stream. */
+  int announced;
+  int final_sent;
+  int peer_goaway; ///< The client said it opens no more.
+  int draining;    ///< The server is stopping, by `drain_deadline`.
+  uint64_t drain_deadline;
+  uint64_t ping_deadline; ///< How long the PING's answer is waited for.
   /** When the last exchange ended, while there is none. */
   int idle;
   uint64_t idle_since;
@@ -389,11 +397,44 @@ static int codec_failed(const H2 * h) {
   return ghttp_h2_conn_error(h->codec, NULL, NULL) != GHTTP_OK;
 }
 
+// ---- The end in two steps ---------------------------------------------------
+
+static const uint8_t kDrainPing[8] = {'g', 'h', 's', 'r', 'v', 'd', 'r', 'n'};
+
+// The second GOAWAY, naming the last stream taken: those above it are refused.
+static void drain_final(H2 * h) {
+  h->announced = 0;
+  h->final_sent = 1;
+  (void)ghttp_h2_conn_shutdown(h->codec, GHTTP_H2_NO_ERROR, NULL, 0);
+  if (codec_failed(h)) {
+    staged_close(h);
+  }
+}
+
+// The first GOAWAY, which names no stream, and a PING: its answer says the
+// client has seen the GOAWAY, so that what it sent before then is in (RFC 9113
+// section 6.8).
+static void begin_drain(H2 * h) {
+  const GHSRV_Engine * e = h->e;
+  if (e->close_state != GHSRV_ENGINE_OPEN || h->announced || h->final_sent) {
+    return;
+  }
+  if (ghttp_h2_conn_announce_shutdown(h->codec, NULL, 0) != GHTTP_OK ||
+      ghttp_h2_conn_ping(h->codec, kDrainPing) != GHTTP_OK) {
+    drain_final(h);
+    return;
+  }
+  h->announced = 1;
+  h->ping_deadline = min_u64(
+      add_sat(e->now_ms, e->timeouts.h2_settings_ack_ms), h->drain_deadline);
+}
+
 // ---- Timers -----------------------------------------------------------------
 
 typedef struct H2Timer {
   GHSRV_TimeoutKind kind;
   uint32_t stream; ///< 0 for the connection's.
+  int ping;        ///< The wait for the drain's PING, which ends nothing.
   uint64_t deadline;
 } H2Timer;
 
@@ -404,6 +445,7 @@ static void earliest(H2Timer * best, GHSRV_TimeoutKind kind, uint32_t stream,
     best->kind = kind;
     best->stream = stream;
     best->deadline = deadline;
+    best->ping = 0;
   }
 }
 
@@ -412,9 +454,18 @@ static void earliest(H2Timer * best, GHSRV_TimeoutKind kind, uint32_t stream,
 static H2Timer next_timer(const H2 * h) {
   const GHSRV_Engine * e = h->e;
   const GHSRV_Timeouts * t = &e->timeouts;
-  H2Timer best = {GHSRV_TIMEOUT_LINGER, 0, GHSRV_DEADLINE_NONE};
+  H2Timer best = {GHSRV_TIMEOUT_LINGER, 0, 0, GHSRV_DEADLINE_NONE};
   if (e->close_state == GHSRV_ENGINE_ABORTED) {
     return best;
+  }
+  // The second GOAWAY before the drain's end, should both be due at once.
+  if (e->close_state == GHSRV_ENGINE_OPEN && h->announced &&
+      h->ping_deadline < best.deadline) {
+    earliest(&best, GHSRV_TIMEOUT_DRAIN, 0, h->ping_deadline);
+    best.ping = 1;
+  }
+  if (h->draining && e->close_state != GHSRV_ENGINE_CLOSED) {
+    earliest(&best, GHSRV_TIMEOUT_DRAIN, 0, h->drain_deadline);
   }
   // What waits to be written is bounded in every state that still writes it.
   if (h->sending) {
@@ -432,11 +483,12 @@ static H2Timer next_timer(const H2 * h) {
   if (e->close_state != GHSRV_ENGINE_OPEN) {
     return best;
   }
-  if (!h->settings_seen) {
+  // Nothing more arrives from a client that has closed its side.
+  if (!h->peer_eof && !h->settings_seen) {
     earliest(&best, GHSRV_TIMEOUT_H2_PREFACE, 0,
         add_sat(e->start_ms, t->h2_header_block_ms));
   }
-  if (!h->settings_acked) {
+  if (!h->peer_eof && !h->settings_acked) {
     earliest(&best, GHSRV_TIMEOUT_H2_SETTINGS_ACK, 0,
         add_sat(e->start_ms, t->h2_settings_ack_ms));
   }
@@ -470,7 +522,7 @@ static H2Timer next_timer(const H2 * h) {
     earliest(&best, GHSRV_TIMEOUT_WRITE_PROGRESS, s->id, due);
   }
   // A connection with no exchange, and nothing left to send of the last.
-  if (h->idle && output_waiting(h) == 0) {
+  if (h->idle && output_waiting(h) == 0 && !h->announced && !h->final_sent) {
     earliest(&best, GHSRV_TIMEOUT_H2_IDLE, 0,
         add_sat(h->idle_since, t->h2_idle_ms));
   }
@@ -653,8 +705,38 @@ static void time_idle(H2 * h) {
   h->idle = !busy;
 }
 
-// Every clock that what was just done may have started or stopped.
+// Ends a connection that takes no more requests once its last exchange has
+// ended. From a client that has closed its side no window can be opened, so
+// what waits on one is given up.
+static void finish_drain(H2 * h) {
+  if (h->e->close_state != GHSRV_ENGINE_OPEN ||
+      (!h->final_sent && !h->peer_goaway)) {
+    return;
+  }
+  int live = 0;
+  for (size_t i = 0; i < h->stream_count; i++) {
+    H2Stream * s = &h->streams[i];
+    if (!s->cancelled && h->peer_eof &&
+        (stream_shut(h, s) || connection_shut(h, s))) {
+      (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
+      stream_cancel(h, s);
+    }
+    live |= !s->cancelled;
+  }
+  if (live) {
+    return;
+  }
+  if (h->final_sent) {
+    staged_close(h);
+  } else {
+    end_connection(h, GHTTP_H2_NO_ERROR);
+  }
+}
+
+// Every clock that what was just done may have started or stopped, and the
+// end of a connection that was waiting for it.
 static void retime_sending(H2 * h) {
+  finish_drain(h);
   time_bodies(h);
   time_writes(h);
   time_sending(h);
@@ -715,6 +797,11 @@ static int run_timers(H2 * h, uint64_t now) {
   if (due.deadline == GHSRV_DEADLINE_NONE || due.deadline > now) {
     return 0;
   }
+  if (due.ping) {
+    drain_final(h);
+    retime_sending(h);
+    return 1;
+  }
   H2Stream * s = due.stream != 0 ? stream_find(h, due.stream) : NULL;
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);
@@ -739,8 +826,13 @@ static int run_timers(H2 * h, uint64_t now) {
     // The GOAWAY has the same time again to be taken.
     h->sending = 0;
     time_sending(h);
+  } else if (due.kind == GHSRV_TIMEOUT_H2_IDLE) {
+    begin_drain(h);
   } else if (o.action == GHSRV_OUTCOME_GOAWAY) {
     end_connection(h, o.code);
+  } else if (due.kind == GHSRV_TIMEOUT_DRAIN && output_waiting(h) > 0) {
+    // A drain that has run out does not wait for a peer that is not reading.
+    close_now(h, GHSRV_ENGINE_ABORTED);
   } else {
     close_now(h, GHSRV_ENGINE_CLOSED);
   }
@@ -1315,8 +1407,18 @@ static void on_codec_event(
     on_stream_gone(h, cev->stream_id);
     break;
   case GHTTP_H2_EVENT_GOAWAY:
-    // The peer opens no more streams.
-    end_connection(h, GHTTP_H2_NO_ERROR);
+    // The peer opens no more streams. In order, what is open is finished
+    // first (finish_drain); with an error, nothing is worth finishing.
+    if (cev->error_code != GHTTP_H2_NO_ERROR) {
+      end_connection(h, GHTTP_H2_NO_ERROR);
+    }
+    h->peer_goaway = 1;
+    break;
+  case GHTTP_H2_EVENT_PING_ACK:
+    if (h->announced && cev->data_len == sizeof kDrainPing &&
+        memcmp(cev->data, kDrainPing, sizeof kDrainPing) == 0) {
+      drain_final(h);
+    }
     break;
   default:
     break;
@@ -1399,7 +1501,16 @@ static GHSRV_Result h2_finish(
       // section 5.4).
       close_now(h, GHSRV_ENGINE_ABORTED);
     } else {
-      end_connection(h, GHTTP_H2_NO_ERROR);
+      // The requests already whole are served; the rest never will be.
+      drain_final(h);
+      for (size_t i = 0; i < h->stream_count; i++) {
+        H2Stream * s = &h->streams[i];
+        if (!s->cancelled && !s->st.content_complete) {
+          (void)ghttp_h2_conn_reset_stream(
+              h->codec, s->id, GHTTP_H2_CANCEL);
+          stream_cancel(h, s);
+        }
+      }
     }
   } else if (e->close_state == GHSRV_ENGINE_WRITE_DONE) {
     close_now(h, GHSRV_ENGINE_CLOSED);
@@ -1866,11 +1977,29 @@ static GHSRV_Result h2_fail(
 static GHSRV_Result h2_shutdown(
     GHSRV_Engine * e, uint64_t now_ms, uint64_t deadline_ms) {
   H2 * h = state_of(e);
-  (void)deadline_ms;
   tell_time(h, now_ms);
-  if (e->close_state == GHSRV_ENGINE_OPEN) {
-    end_connection(h, GHTTP_H2_NO_ERROR);
+  h->draining = 1;
+  h->drain_deadline = min_u64(h->drain_deadline, deadline_ms);
+  h->ping_deadline = min_u64(h->ping_deadline, h->drain_deadline);
+  begin_drain(h);
+  retime_sending(h);
+  return GHSRV_OK;
+}
+
+// A renegotiation the TLS layer was asked for: RFC 9113 section 9.2.1 makes it
+// a connection error.
+GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms) {
+  if (engine == NULL || engine->ops != &ghsrv_h2_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return GHSRV_ERR_INVALID;
   }
+  H2 * h = state_of(engine);
+  engine->now_ms = now_ms;
+  tell_time(h, now_ms);
+  if (engine->close_state == GHSRV_ENGINE_OPEN) {
+    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);
+  }
+  retime_sending(h);
   return GHSRV_OK;
 }
 
@@ -1920,6 +2049,7 @@ static GHSRV_Result h2_start(GHSRV_Engine * e) {
   ghttp_h2_conn_tick(h->codec, e->now_ms);
   h->idle = 1;
   h->idle_since = e->now_ms;
+  h->drain_deadline = GHSRV_DEADLINE_NONE;
   e->state = h;
   time_sending(h);
   return GHSRV_OK;
