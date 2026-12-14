@@ -2393,6 +2393,31 @@ plant fail-answer-forgets-scheme src/engine/h1.c testH1_engine \
   '  exchange_forget(h);
   int written = put_simple_response(h, 500);'
 
+# ---- HTTP/2: the outcome tables ------------------------------------------------
+
+# A request the server is over budget for answered 503, not refused unprocessed.
+plant h2-over-budget-answered src/message/message.c testMessage \
+  'MessageRefusal.Http2OutcomesAreTheTable @ h2-unprocessed-is-refused-stream' \
+  '  if (unprocessed &&
+      (cause == GHSRV_REFUSE_OVER_BUDGET || cause == GHSRV_REFUSE_DRAINING)) {' \
+  '  if (unprocessed && cause == GHSRV_REFUSE_DRAINING) {'
+
+# One slow stream takes the connection with it.
+plant h2-write-timeout-ends-connection src/message/message.c testMessage \
+  'MessageTimeout.Http2OutcomesAreTheTable @ h2-write-timeout-is-a-stream' \
+  '  case GHSRV_TIMEOUT_H2_HEADER_BLOCK:
+  case GHSRV_TIMEOUT_H2_CONNECTION_WRITE:
+    // Nothing else' \
+  '  case GHSRV_TIMEOUT_WRITE_PROGRESS:
+  case GHSRV_TIMEOUT_H2_HEADER_BLOCK:
+  case GHSRV_TIMEOUT_H2_CONNECTION_WRITE:
+    // Nothing else' \
+  '  case GHSRV_TIMEOUT_BODY_PROGRESS:
+  case GHSRV_TIMEOUT_WRITE_PROGRESS:
+  case GHSRV_TIMEOUT_WS_CLOSE:' \
+  '  case GHSRV_TIMEOUT_BODY_PROGRESS:
+  case GHSRV_TIMEOUT_WS_CLOSE:'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

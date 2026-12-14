@@ -184,10 +184,24 @@ typedef enum GHSRV_TimeoutKind {
   GHSRV_TIMEOUT_H1_HEAD = 1,
   GHSRV_TIMEOUT_H1_IDLE,
   GHSRV_TIMEOUT_H2_HEADER_BLOCK,
+  /**
+   * The peer's connection preface and first SETTINGS are overdue. It runs on
+   * GHSRV_Timeouts::h2_header_block_ms.
+   */
+  GHSRV_TIMEOUT_H2_PREFACE,
   GHSRV_TIMEOUT_H2_IDLE,
   GHSRV_TIMEOUT_H2_SETTINGS_ACK,
   GHSRV_TIMEOUT_BODY_PROGRESS, ///< The body stall or the body rate floor.
-  GHSRV_TIMEOUT_WRITE_PROGRESS, ///< The write stall or the write rate floor.
+  /**
+   * The write stall or the write rate floor of one response: the HTTP/1.1
+   * connection, or one HTTP/2 stream held by its own window.
+   */
+  GHSRV_TIMEOUT_WRITE_PROGRESS,
+  /**
+   * HTTP/2: the same rules applied to the connection, when the transport is
+   * not taking what there is to write.
+   */
+  GHSRV_TIMEOUT_H2_CONNECTION_WRITE,
   GHSRV_TIMEOUT_PHA_ANSWER,
   GHSRV_TIMEOUT_REVOCATION_FETCH,
   GHSRV_TIMEOUT_REVOCATION_URL,
@@ -246,7 +260,6 @@ typedef struct GHSRV_ExchangeState {
    */
   int no_content;
   int response_started;    ///< The response head has been sent.
-  int any_stream_progress; ///< HTTP/2: some stream of the connection made progress.
   unsigned urls_left;      ///< Revocation: URLs not yet tried.
 } GHSRV_ExchangeState;
 
@@ -398,6 +411,11 @@ GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
  * @brief What a refused request gets: the status for each cause, and whether
  *        the connection (HTTP/1.1) or the stream (HTTP/2) ends with it.
  *
+ * HTTP/2 refuses one stream and never the connection.
+ * ::GHSRV_OUTCOME_RESPOND_AND_RESET sends the response and then resets the
+ * stream only if the request is not complete (RFC 9113 section 8.1);
+ * ::GHSRV_OUTCOME_RESET_STREAM resets it without one.
+ *
  * @param role The side that refused it.
  * @param kind The version's engine.
  * @param cause Why.
@@ -406,8 +424,8 @@ GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
  *        with `REFUSED_STREAM`).
  * @param[out] out_outcome What to do.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument or an enum
- *         outside its range; ::GHSRV_ERR_UNSUPPORTED for HTTP/2 or the client
- *         role, whose tables are built with their engines.
+ *         outside its range; ::GHSRV_ERR_UNSUPPORTED for the client role,
+ *         whose tables are built with its engines.
  */
 GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
     GHSRV_EngineKind kind, GHSRV_RefusalCause cause,
@@ -422,9 +440,9 @@ GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
  * @param state Where the exchange is.
  * @param[out] out_outcome What to do.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, an enum
- *         outside its range, or an HTTP/2 timeout asked of HTTP/1.1;
- *         ::GHSRV_ERR_UNSUPPORTED for HTTP/2 or the client role, whose tables
- *         are built with their engines.
+ *         outside its range, or a timeout the version does not have;
+ *         ::GHSRV_ERR_UNSUPPORTED for the client role, whose tables are built
+ *         with its engines.
  */
 GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
     GHSRV_EngineKind kind, GHSRV_TimeoutKind which,

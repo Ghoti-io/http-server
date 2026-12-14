@@ -510,12 +510,72 @@ TEST(MessageRefusal, EachCauseHasItsStatusAndClosesHttp1) {
   }
 }
 
-TEST(MessageRefusal, Http2AndTheClientAreBuiltWithTheirEngines) {
+namespace {
+
+GHSRV_Outcome H2Refuse(GHSRV_RefusalCause cause,
+    const GHSRV_ExchangeState & s) {
+  GHSRV_Outcome o = Untouched();
+  EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
+                GHSRV_ENGINE_HTTP2, cause, &s, &o),
+      GHSRV_OK)
+      << cause;
+  return o;
+}
+
+}  // namespace
+
+// RFC 9113 sections 8.1 and 8.7: a refusal is one stream's, REFUSED_STREAM is
+// only for a request nothing has seen, and any other refusal is answered with
+// its status while one can still be sent.
+TEST(MessageRefusal, Http2OutcomesAreTheTable) {
+  for (int c = GHSRV_REFUSE_MALFORMED; c <= GHSRV_REFUSE_MISDIRECTED; c++) {
+    const auto cause = static_cast<GHSRV_RefusalCause>(c);
+    const bool retry = cause == GHSRV_REFUSE_OVER_BUDGET ||
+        cause == GHSRV_REFUSE_DRAINING;
+    GHSRV_ExchangeState s = NoState();
+    GHSRV_Outcome h1 = Untouched();
+    ASSERT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
+                  GHSRV_ENGINE_HTTP1, cause, &s, &h1),
+        GHSRV_OK);
+    GHSRV_Outcome o = H2Refuse(cause, s);
+    if (retry) {
+      EXPECT_EQ(o.action, GHSRV_OUTCOME_RESET_STREAM)
+          << "[check: h2-unprocessed-is-refused-stream] " << c;
+      EXPECT_EQ(o.status, 0);
+      EXPECT_EQ(o.code, 0x7u) << c;  // REFUSED_STREAM
+    } else {
+      EXPECT_EQ(o.action, GHSRV_OUTCOME_RESPOND_AND_RESET) << c;
+      EXPECT_EQ(o.status, h1.status) << c;
+      EXPECT_EQ(o.code, 0x0u) << c;  // NO_ERROR
+    }
+    EXPECT_EQ(o.cancel_handler, 0) << c;
+
+    s.dispatched = 1;
+    o = H2Refuse(cause, s);
+    EXPECT_EQ(o.action, GHSRV_OUTCOME_RESPOND_AND_RESET)
+        << "[check: h2-dispatched-is-never-refused-stream] " << c;
+    EXPECT_EQ(o.status, h1.status) << c;
+    EXPECT_EQ(o.cancel_handler, 1) << c;
+
+    s.response_started = 1;
+    o = H2Refuse(cause, s);
+    EXPECT_EQ(o.action, GHSRV_OUTCOME_RESET_STREAM) << c;
+    EXPECT_EQ(o.status, 0) << c;
+    const uint32_t code = cause == GHSRV_REFUSE_MALFORMED ? 0x1u
+        : cause == GHSRV_REFUSE_OUT_OF_MEMORY ||
+              cause == GHSRV_REFUSE_INTERNAL
+        ? 0x2u
+        : 0x8u;
+    EXPECT_EQ(o.code, code) << c;
+    EXPECT_EQ(o.cancel_handler, 1) << c;
+  }
+}
+
+TEST(MessageRefusal, TheClientsTablesAreBuiltWithItsEngines) {
   GHSRV_ExchangeState s = NoState();
   for (int cause = GHSRV_REFUSE_MALFORMED; cause <= GHSRV_REFUSE_MISDIRECTED;
        cause++) {
-    for (auto [role, kind] : {std::pair{GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2},
-             std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1},
+    for (auto [role, kind] : {std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1},
              std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP2}}) {
       GHSRV_Outcome o = Untouched();
       const GHSRV_Outcome untouched = o;
@@ -589,19 +649,71 @@ TEST(MessageTimeout, Http1OutcomesAreTheTable) {
   EXPECT_EQ(Fire(GHSRV_TIMEOUT_WS_IDLE, s).code, 1000u);
   // HTTP/2's own timeouts are not HTTP/1.1's.
   for (GHSRV_TimeoutKind k : {GHSRV_TIMEOUT_H2_HEADER_BLOCK,
-           GHSRV_TIMEOUT_H2_IDLE,
-           GHSRV_TIMEOUT_H2_SETTINGS_ACK}) {
+           GHSRV_TIMEOUT_H2_PREFACE, GHSRV_TIMEOUT_H2_IDLE,
+           GHSRV_TIMEOUT_H2_SETTINGS_ACK,
+           GHSRV_TIMEOUT_H2_CONNECTION_WRITE}) {
     EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
                   GHSRV_ENGINE_HTTP1, k, &s, &o),
         GHSRV_ERR_INVALID);
   }
 }
 
-TEST(MessageTimeout, Http2AndTheClientAreBuiltWithTheirEngines) {
+// A stream's timeout ends that stream; what the whole connection waits for
+// ends the connection, with the code of RFC 9113 section 7 that names why.
+TEST(MessageTimeout, Http2OutcomesAreTheTable) {
+  const struct {
+    GHSRV_TimeoutKind kind;
+    GHSRV_OutcomeAction action;
+    uint32_t code;
+    int cancel;
+  } rows[] = {
+      {GHSRV_TIMEOUT_H2_PREFACE, GHSRV_OUTCOME_GOAWAY, 0x1, 1},
+      {GHSRV_TIMEOUT_H2_SETTINGS_ACK, GHSRV_OUTCOME_GOAWAY, 0x4, 1},
+      {GHSRV_TIMEOUT_H2_HEADER_BLOCK, GHSRV_OUTCOME_GOAWAY, 0xb, 1},
+      {GHSRV_TIMEOUT_H2_IDLE, GHSRV_OUTCOME_GOAWAY, 0x0, 1},
+      {GHSRV_TIMEOUT_BODY_PROGRESS, GHSRV_OUTCOME_RESET_STREAM, 0x8, 1},
+      {GHSRV_TIMEOUT_WRITE_PROGRESS, GHSRV_OUTCOME_RESET_STREAM, 0x8, 1},
+      {GHSRV_TIMEOUT_H2_CONNECTION_WRITE, GHSRV_OUTCOME_GOAWAY, 0xb, 1},
+      {GHSRV_TIMEOUT_WS_CLOSE, GHSRV_OUTCOME_RESET_STREAM, 0x8, 0},
+      {GHSRV_TIMEOUT_WS_PING, GHSRV_OUTCOME_WS_PING, 0, 0},
+      {GHSRV_TIMEOUT_WS_IDLE, GHSRV_OUTCOME_WS_CLOSE, 1000, 0},
+      {GHSRV_TIMEOUT_DRAIN, GHSRV_OUTCOME_CLOSE, 0, 1},
+      {GHSRV_TIMEOUT_LINGER, GHSRV_OUTCOME_CLOSE, 0, 0},
+      {GHSRV_TIMEOUT_REVOCATION_FETCH, GHSRV_OUTCOME_UNAVAILABLE, 0, 0},
+      {GHSRV_TIMEOUT_REVOCATION_URL, GHSRV_OUTCOME_UNAVAILABLE, 0, 0},
+  };
+  GHSRV_ExchangeState s = NoState();
+  s.dispatched = 1;
+  for (const auto & r : rows) {
+    GHSRV_Outcome o = Untouched();
+    ASSERT_EQ(ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
+                  GHSRV_ENGINE_HTTP2, r.kind, &s, &o),
+        GHSRV_OK)
+        << r.kind;
+    if (r.kind == GHSRV_TIMEOUT_WRITE_PROGRESS) {
+      EXPECT_EQ(o.action, r.action) << "[check: h2-write-timeout-is-a-stream]";
+    } else {
+      EXPECT_EQ(o.action, r.action) << r.kind;
+    }
+    EXPECT_EQ(o.code, r.code) << r.kind;
+    EXPECT_EQ(o.status, 0) << r.kind;
+    EXPECT_EQ(o.cancel_handler, r.cancel) << r.kind;
+  }
+  for (GHSRV_TimeoutKind k : {GHSRV_TIMEOUT_H1_HEAD, GHSRV_TIMEOUT_H1_IDLE,
+           GHSRV_TIMEOUT_PHA_ANSWER}) {
+    GHSRV_Outcome o = Untouched();
+    EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
+                  GHSRV_ENGINE_HTTP2, k, &s, &o),
+        GHSRV_ERR_INVALID)
+        << k;
+  }
+}
+
+TEST(MessageTimeout, TheClientsTablesAreBuiltWithItsEngines) {
   GHSRV_ExchangeState s = NoState();
   for (int which = GHSRV_TIMEOUT_H1_HEAD; which <= GHSRV_TIMEOUT_DRAIN;
        which++) {
-    for (auto [role, kind] : {std::pair{GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2},
+    for (auto [role, kind] : {std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP2},
              std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1}}) {
       GHSRV_Outcome o = Untouched();
       EXPECT_EQ(ghsrv_message_timeout_outcome(role, kind,
@@ -664,8 +776,9 @@ static_assert(RowsDistinct(), "a field of GHSRV_Timeouts is listed twice");
 
 }  // namespace
 
-// The kinds are exactly the struct's timeouts and the drain: every kind but
-// the drain names some field, and every field names a kind in the enum.
+// The kinds are exactly the struct's timeouts, the drain, and the two that
+// run on another kind's fields: every other kind names some field, and every
+// field names a kind in the enum.
 TEST(MessageDeclared, EveryTimeoutHasAKindAndEveryKindATimeout) {
   std::set<int> named;
   for (const TimeoutRow & row : kRows) {
@@ -675,9 +788,13 @@ TEST(MessageDeclared, EveryTimeoutHasAKindAndEveryKindATimeout) {
   }
   for (int kind = GHSRV_TIMEOUT_H1_HEAD; kind <= GHSRV_TIMEOUT_DRAIN;
        kind++) {
-    // The drain's deadline is given to each stop, not set in the struct.
-    EXPECT_EQ(named.count(kind), kind == GHSRV_TIMEOUT_DRAIN ? 0u : 1u)
-        << kind;
+    // The drain's deadline is given to each stop, not set in the struct. The
+    // preface runs on h2_header_block_ms, and an HTTP/2 connection's writing
+    // on the write fields.
+    const bool borrows = kind == GHSRV_TIMEOUT_DRAIN ||
+        kind == GHSRV_TIMEOUT_H2_PREFACE ||
+        kind == GHSRV_TIMEOUT_H2_CONNECTION_WRITE;
+    EXPECT_EQ(named.count(kind), borrows ? 0u : 1u) << kind;
   }
 }
 

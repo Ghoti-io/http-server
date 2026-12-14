@@ -28,6 +28,8 @@
 
 #include "message_internal.h"
 
+#include <ghoti.io/http/h2frame.h>
+
 #include <stddef.h>
 #include <string.h>
 
@@ -495,6 +497,97 @@ static uint16_t refusal_status(GHSRV_RefusalCause cause) {
   return 0;
 }
 
+// The code a stream is reset with when its response has begun, so that no
+// status can follow (RFC 9113 section 7).
+static uint32_t h2_cut_code(GHSRV_RefusalCause cause) {
+  switch (cause) {
+  case GHSRV_REFUSE_MALFORMED:
+    return GHTTP_H2_PROTOCOL_ERROR;
+  case GHSRV_REFUSE_OUT_OF_MEMORY:
+  case GHSRV_REFUSE_INTERNAL:
+    return GHTTP_H2_INTERNAL_ERROR;
+  default:
+    return GHTTP_H2_CANCEL;
+  }
+}
+
+// HTTP/2: a refusal is one stream's. REFUSED_STREAM says nothing was
+// processed (RFC 9113 section 8.7), so it is only for a request no handler
+// has seen; any other refusal is answered with its status where one can still
+// be sent. NO_ERROR after it asks the peer to stop sending a request whose
+// answer is complete (section 8.1).
+static void h2_refusal(GHSRV_RefusalCause cause,
+    const GHSRV_ExchangeState * state, GHSRV_Outcome * o) {
+  const int cancel = state->dispatched;
+  const int unprocessed = !state->dispatched && !state->response_started;
+  if (unprocessed &&
+      (cause == GHSRV_REFUSE_OVER_BUDGET || cause == GHSRV_REFUSE_DRAINING)) {
+    outcome(o, GHSRV_OUTCOME_RESET_STREAM, 0, GHTTP_H2_REFUSED_STREAM, 0);
+  } else if (state->response_started) {
+    outcome(o, GHSRV_OUTCOME_RESET_STREAM, 0, h2_cut_code(cause), cancel);
+  } else {
+    outcome(o, GHSRV_OUTCOME_RESPOND_AND_RESET, refusal_status(cause),
+        GHTTP_H2_NO_ERROR, cancel);
+  }
+}
+
+// HTTP/2's timeouts: a stream's end that stream, and what the whole
+// connection waits for ends the connection (RFC 9113 sections 5.4 and 6.5.3).
+static GHSRV_Result h2_timeout(GHSRV_TimeoutKind which,
+    const GHSRV_ExchangeState * state, GHSRV_Outcome * o) {
+  const int cancel = state->dispatched;
+  switch (which) {
+  case GHSRV_TIMEOUT_H2_PREFACE:
+    outcome(o, GHSRV_OUTCOME_GOAWAY, 0, GHTTP_H2_PROTOCOL_ERROR, cancel);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_H2_SETTINGS_ACK:
+    outcome(o, GHSRV_OUTCOME_GOAWAY, 0, GHTTP_H2_SETTINGS_TIMEOUT, cancel);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_H2_HEADER_BLOCK:
+  case GHSRV_TIMEOUT_H2_CONNECTION_WRITE:
+    // Nothing else may be sent or received until the block ends (section
+    // 4.3), and a transport that takes nothing carries no stream.
+    outcome(o, GHSRV_OUTCOME_GOAWAY, 0, GHTTP_H2_ENHANCE_YOUR_CALM, cancel);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_H2_IDLE:
+    outcome(o, GHSRV_OUTCOME_GOAWAY, 0, GHTTP_H2_NO_ERROR, cancel);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_BODY_PROGRESS:
+  case GHSRV_TIMEOUT_WRITE_PROGRESS:
+  case GHSRV_TIMEOUT_WS_CLOSE:
+    outcome(o, GHSRV_OUTCOME_RESET_STREAM, 0, GHTTP_H2_CANCEL,
+        which == GHSRV_TIMEOUT_WS_CLOSE ? 0 : cancel);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_DRAIN:
+  case GHSRV_TIMEOUT_LINGER:
+    outcome(o, GHSRV_OUTCOME_CLOSE, 0, 0,
+        which == GHSRV_TIMEOUT_DRAIN ? cancel : 0);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_WS_PING:
+    outcome(o, GHSRV_OUTCOME_WS_PING, 0, 0, 0);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_WS_IDLE:
+    outcome(o, GHSRV_OUTCOME_WS_CLOSE, 0, 1000, 0);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_REVOCATION_FETCH:
+    outcome(o, GHSRV_OUTCOME_UNAVAILABLE, 0, 0, 0);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_REVOCATION_URL:
+    outcome(o,
+        state->urls_left > 0 ? GHSRV_OUTCOME_NEXT_URL
+                             : GHSRV_OUTCOME_UNAVAILABLE,
+        0, 0, 0);
+    return GHSRV_OK;
+  case GHSRV_TIMEOUT_H1_HEAD:
+  case GHSRV_TIMEOUT_H1_IDLE:
+  case GHSRV_TIMEOUT_PHA_ANSWER:
+    // Not HTTP/2's: it has no post-handshake authentication (section
+    // 9.2.3).
+    return GHSRV_ERR_INVALID;
+  }
+  return GHSRV_ERR_INVALID;
+}
+
 GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
     GHSRV_EngineKind kind, GHSRV_RefusalCause cause,
     const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome) {
@@ -503,8 +596,12 @@ GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
       cause > GHSRV_REFUSE_MISDIRECTED) {
     return GHSRV_ERR_INVALID;
   }
-  if (kind != GHSRV_ENGINE_HTTP1 || role != GHSRV_ROLE_SERVER) {
+  if (role != GHSRV_ROLE_SERVER) {
     return GHSRV_ERR_UNSUPPORTED;
+  }
+  if (kind == GHSRV_ENGINE_HTTP2) {
+    h2_refusal(cause, state, out_outcome);
+    return GHSRV_OK;
   }
   // HTTP/1.1 never resynchronizes after a refusal (RFC 9112 section 11.2):
   // every refusal ends the connection. With the response head already sent
@@ -527,8 +624,11 @@ GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
       which > GHSRV_TIMEOUT_DRAIN) {
     return GHSRV_ERR_INVALID;
   }
-  if (kind != GHSRV_ENGINE_HTTP1 || role != GHSRV_ROLE_SERVER) {
+  if (role != GHSRV_ROLE_SERVER) {
     return GHSRV_ERR_UNSUPPORTED;
+  }
+  if (kind == GHSRV_ENGINE_HTTP2) {
+    return h2_timeout(which, state, out_outcome);
   }
   const int cancel = state->dispatched;
   switch (which) {
@@ -581,8 +681,10 @@ GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
         0, 0, 0);
     return GHSRV_OK;
   case GHSRV_TIMEOUT_H2_HEADER_BLOCK:
+  case GHSRV_TIMEOUT_H2_PREFACE:
   case GHSRV_TIMEOUT_H2_IDLE:
   case GHSRV_TIMEOUT_H2_SETTINGS_ACK:
+  case GHSRV_TIMEOUT_H2_CONNECTION_WRITE:
     // Not an HTTP/1.1 timeout.
     return GHSRV_ERR_INVALID;
   }
