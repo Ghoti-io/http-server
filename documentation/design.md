@@ -1208,9 +1208,16 @@ reaches that is malformed is 400.
   what the outermost listed proxy received.
 - `X-Forwarded-For` is walked the same way; `X-Forwarded-Proto` and
   `X-Forwarded-Host`, which carry no chain that can be matched to it, give their
-  last value, the one the nearest proxy wrote. A last field line that ends in
-  no value (empty, or ending in a comma) is 400: taking an earlier one instead
-  would believe the proxy about something the client may have written.
+  last value, the one the nearest proxy wrote. In all three, a last field line
+  that ends in no value (empty, or ending in a comma) is 400: taking an earlier
+  one instead would believe the proxy about something the client may have
+  written. Empty members before the last are passed over.
+- `Forwarded` differs: its empty elements are ignored wherever they stand, the
+  last included. RFC 7239 section 4 defines it as a list, and a recipient of a
+  list ignores empty members (RFC 9110 section 5.6.1). The `X-Forwarded-*`
+  fields have no specification to say so, only the convention that a proxy
+  appends its value at the end, so an empty end is a proxy that wrote nothing
+  where its value belongs.
 - A request from a listed proxy with none of the fields named is reported as
   the proxy's own, with its address: a proxy's own requests carry none.
 

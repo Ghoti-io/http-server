@@ -260,6 +260,33 @@ TEST(Forwarded, AnEmptyLastXForwardedValueIsMalformed) {
   }
 }
 
+// The same for `X-Forwarded-For`, whose last member is what the nearest
+// proxy wrote. Empty members before it are passed over.
+TEST(Forwarded, AnEmptyLastXForwardedForValueIsMalformed) {
+  Walk w(GHSRV_FORWARDED_X_FORWARDED, GHSRV_X_FORWARDED_FOR);
+  for (const char * last : {"", "  ", "192.0.2.9,", "192.0.2.9, ", " , "}) {
+    EXPECT_EQ(w.Read({{"X-Forwarded-For", "192.0.2.7"},
+                  {"X-Forwarded-For", last}}),
+        "invalid")
+        << "[check: xff-empty-last] '" << last << "'";
+  }
+  EXPECT_EQ(w.Read({{"X-Forwarded-For", "192.0.2.9, , 10.0.0.2"}}),
+      "x|192.0.2.9|192.0.2.9:0|-|-");
+  EXPECT_EQ(w.Read({{"X-Forwarded-For", "192.0.2.9,"},
+                {"X-Forwarded-For", ""},
+                {"X-Forwarded-For", ",10.0.0.2"}}),
+      "x|192.0.2.9|192.0.2.9:0|-|-");
+}
+
+// `Forwarded` is a list, whose empty members a recipient ignores (RFC 9110
+// section 5.6.1), at the end as anywhere.
+TEST(Forwarded, AnEmptyForwardedMemberIsIgnored) {
+  Walk w(GHSRV_FORWARDED_FORWARDED);
+  EXPECT_EQ(w.One("for=192.0.2.9, "), "forwarded|192.0.2.9|192.0.2.9:0|-|-");
+  EXPECT_EQ(w.Read({{"Forwarded", "for=192.0.2.9"}, {"Forwarded", ""}}),
+      "forwarded|192.0.2.9|192.0.2.9:0|-|-");
+}
+
 // A quoted-pair is undone before the value is read.
 TEST(Forwarded, AQuotedPairIsUndone) {
   Walk w(GHSRV_FORWARDED_FORWARDED);

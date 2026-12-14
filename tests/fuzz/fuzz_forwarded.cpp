@@ -239,6 +239,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   const Found found = Walk(trust, lines);
   Check(trust, found);
 
+  // Nothing where the nearest proxy appends is refused.
+  if (trust.syntax == GHSRV_FORWARDED_X_FORWARDED &&
+      (trust.x_fields & GHSRV_X_FORWARDED_FOR)) {
+    for (size_t i = lines.size(); i > 0; i--) {
+      if (std::strcmp(lines[i - 1].name, "X-Forwarded-For") != 0) {
+        continue;
+      }
+      const std::string & value = lines[i - 1].value;
+      const size_t end = value.find_last_not_of(" \t");
+      if ((end == std::string::npos || value[end] == ',') &&
+          found.result == GHSRV_OK) {
+        Broken("an empty last X-Forwarded-For value taken");
+      }
+      break;
+    }
+  }
+
   // The walk stopped at a hop it does not follow.
   const bool stopped = found.result == GHSRV_OK &&
       found.source != GHSRV_CLIENT_DIRECT &&

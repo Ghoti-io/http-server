@@ -678,6 +678,13 @@ static GHSRV_Result walk_x(const GHSRV_ProxyTrust * trust,
     GHSRV_ForwardedScratch * scratch, GHSRV_Forwarded * out) {
   char * at = scratch->text;
   if (trust->x_fields & GHSRV_X_FORWARDED_FOR) {
+    // Nothing where the nearest proxy appends: the walk does not start, or it
+    // would take what the client may have written for what that proxy saw.
+    // Empty members before the last are passed over.
+    Slice last;
+    if (last_value(fields, field_count, "x-forwarded-for", &last) < 0) {
+      return GHSRV_ERR_INVALID;
+    }
     int going = 1;
     for (size_t line = field_count; line > 0 && going; line--) {
       const GHSRV_Field * f = &fields[line - 1];

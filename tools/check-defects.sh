@@ -2060,6 +2060,12 @@ plant xfield-empty-last-skipped src/forwarded/forwarded.c testForwarded \
         return 1;
       }'
 
+# An X-Forwarded-For ending in nothing walked from an earlier member.
+plant xff-empty-last-skipped src/forwarded/forwarded.c testForwarded \
+  'Forwarded.AnEmptyLastXForwardedForValueIsMalformed @ xff-empty-last' \
+  '    if (last_value(fields, field_count, "x-forwarded-for", &last) < 0) {' \
+  '    if (last_value(fields, field_count, "x-forwarded-for", &last) < -1) {'
+
 # A parameter given twice compared against every one before it.
 plant forwarded-quadratic src/forwarded/forwarded.c testForwarded \
   'Forwarded.ManyParametersAreCheckedInLinearTime @ parameters-linear' \
