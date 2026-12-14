@@ -2556,6 +2556,57 @@ TEST(H2Refusals, TheDispatchBoundIsJudgedBeforeTheExpectationAndTheLength) {
       << "[check: h2-length-before-bound]";
 }
 
+// What the peer's close leaves undone is done whether or not an event waited.
+TEST(H2End, AClientsCloseWithAnEventWaitingIsStillAClose) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Post(), false));
+  const std::string get = Headers(3, Get());
+  size_t used = 0;
+  GHSRV_EngineEvent ev;
+  ASSERT_EQ(
+      ghsrv_engine_feed(r.e, r.now, get.data(), get.size(), &used, &ev),
+      GHSRV_OK);
+  ASSERT_EQ(ev.type, GHSRV_ENGINE_EVENT_HEAD);
+  r.Finish();
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_END, 3), 1u);
+  EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_CANCELLED, 1), 1u)
+      << "[check: h2-finish-swallowed]";
+  EXPECT_NE(r.goaway(), -1);
+}
+
+// The same of HTTP/1.1: the response given after it closes the connection.
+TEST(H2Parity, AClientsCloseWithAnEventWaitingIsStillAClose) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  GHSRV_Engine * e = H1Engine(limits);
+  const std::string post =
+      "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "0\r\nX-Sum: 1\r\n\r\n";
+  size_t at = 0;
+  GHSRV_EngineEvent ev;
+  std::memset(&ev, 0, sizeof ev);
+  for (int i = 0; i < 5 && ev.type != GHSRV_ENGINE_EVENT_TRAILERS; i++) {
+    size_t used = 0;
+    ASSERT_EQ(ghsrv_engine_feed(e, kStart, post.data() + at, post.size() - at,
+                  &used, &ev),
+        GHSRV_OK);
+    at += used;
+  }
+  ASSERT_EQ(ev.type, GHSRV_ENGINE_EVENT_TRAILERS);
+  // The END after the trailers waits.
+  ASSERT_EQ(ghsrv_engine_finish(e, kStart, &ev), GHSRV_OK);
+  ASSERT_EQ(ev.type, GHSRV_ENGINE_EVENT_END);
+  const GHSRV_ResponseHead head = {204, nullptr, 0, 0, 0};
+  ASSERT_EQ(ghsrv_engine_respond(e, kStart, 1, &head, 1), GHSRV_OK);
+  size_t n = 0;
+  (void)ghsrv_engine_output(e, &n);
+  ASSERT_EQ(ghsrv_engine_output_consume(e, kStart, n), GHSRV_OK);
+  EXPECT_EQ(ghsrv_engine_close_state(e), GHSRV_ENGINE_CLOSED)
+      << "[check: h1-finish-swallowed]";
+  ghsrv_engine_destroy(e);
+}
+
 // ---- What the clocks and counts must still do ---------------------------------
 
 // Short write timers, with a stall long enough that only the rate floor acts

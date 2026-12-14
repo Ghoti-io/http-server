@@ -1512,12 +1512,10 @@ static GHSRV_Result h2_finish(
   H2 * h = state_of(e);
   event_clear(ev);
   tell_time(h, now_ms);
-  if (pop_event(h, ev)) {
-    return GHSRV_OK;
-  }
-  if (run_timers(h, now_ms) && pop_event(h, ev)) {
-    return GHSRV_OK;
-  }
+  // An event that waited is reported, and the close still happens: its own
+  // events wait in turn.
+  const int reported = pop_event(h, ev) ||
+      (run_timers(h, now_ms) && pop_event(h, ev));
   h->peer_eof = 1;
   if (e->close_state == GHSRV_ENGINE_OPEN) {
     if (ghttp_h2_conn_finish(h->codec) != GHTTP_OK) {
@@ -1540,7 +1538,9 @@ static GHSRV_Result h2_finish(
     close_now(h, GHSRV_ENGINE_CLOSED);
   }
   retime_sending(h);
-  (void)pop_event(h, ev);
+  if (!reported) {
+    (void)pop_event(h, ev);
+  }
   return GHSRV_OK;
 }
 

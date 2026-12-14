@@ -2797,6 +2797,24 @@ plant h2-expect-before-bound src/engine/h2.c testH2_engine \
     '  if (at_head != GHSRV_EXPECT_FAILED &&
       h->stream_count >= h->e->limits.h2_max_dispatched_streams) {'
 
+plant h2-finish-swallowed src/engine/h2.c testH2_engine \
+    'H2End.AClientsCloseWithAnEventWaitingIsStillAClose @ h2-finish-swallowed' \
+    '  h->peer_eof = 1;
+  if (e->close_state == GHSRV_ENGINE_OPEN) {' \
+    '  if (reported) {
+    return GHSRV_OK;
+  }
+  h->peer_eof = 1;
+  if (e->close_state == GHSRV_ENGINE_OPEN) {'
+
+plant h1-finish-swallowed src/engine/h1.c testH2_engine \
+    'H2Parity.AClientsCloseWithAnEventWaitingIsStillAClose @ h1-finish-swallowed' \
+    '        e->close_state != GHSRV_ENGINE_ABORTED) {
+      h->peer_eof = 1;
+' \
+    '        e->close_state != GHSRV_ENGINE_ABORTED) {
+'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

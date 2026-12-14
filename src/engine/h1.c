@@ -1582,10 +1582,17 @@ static GHSRV_Result h1_finish(
     GHSRV_Engine * e, uint64_t now_ms, GHSRV_EngineEvent * ev) {
   H1 * h = state_of(e);
   event_clear(ev);
-  if (pop_event(h, ev)) {
-    return GHSRV_OK;
-  }
-  if (run_timers(h, now_ms) && pop_event(h, ev)) {
+  if (pop_event(h, ev) ||
+      (run_timers(h, now_ms) && pop_event(h, ev))) {
+    // The peer has closed all the same, which what follows the event needs to
+    // know.
+    if (e->close_state != GHSRV_ENGINE_CLOSED &&
+        e->close_state != GHSRV_ENGINE_ABORTED) {
+      h->peer_eof = 1;
+      if (e->close_state == GHSRV_ENGINE_WRITE_DONE) {
+        close_now(h, GHSRV_ENGINE_CLOSED);
+      }
+    }
     return GHSRV_OK;
   }
   GHSRV_EngineCloseState cs = e->close_state;
