@@ -2437,6 +2437,40 @@ TEST(H2Clocks, TheStallRunsFromWhenTheContentHasLeft) {
   EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
 }
 
+// A connection window reopened does not start the floor again: it is the
+// client's time for all the content that waits.
+TEST(H2Clocks, AConnectionWindowReopenedDoesNotRenewTheFloor) {
+  Rig r;
+  r.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1u << 20}});
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  Fill(r, 1, 200000);
+  int periods = 0;
+  for (; periods < 20 && r.goaway() < 0; periods++) {
+    r.Tick(r.now + 19000);
+    if (r.goaway() >= 0) {
+      break;
+    }
+    r.Feed(WindowUpdate(0, 1024));
+    (void)Send(r, 1, std::string(5000, 'z'), 0);
+  }
+  EXPECT_LE(periods, 3) << "[check: h2-connection-floor-renewed]";
+  EXPECT_NE(r.goaway(), -1);
+
+  // Opened as fast as it is used, it is never short.
+  Rig q;
+  q.Open({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 1u << 20}});
+  q.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(q, 1, Response(200), 0), GHSRV_OK);
+  Fill(q, 1, 200000);
+  for (int i = 0; i < 100; i++) {
+    q.Tick(q.now + 9000);
+    q.Feed(WindowUpdate(0, 16384) + WindowUpdate(1, 16384));
+    (void)Fill(q, 1, 16384);
+    ASSERT_EQ(q.goaway(), -1) << i;
+  }
+}
+
 // RFC 9110 section 10.1.1: a client that waits for a 100 is not late while the
 // 100 is still here, whether it waits for room or is queued behind other
 // content.

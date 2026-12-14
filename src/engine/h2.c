@@ -152,6 +152,9 @@ typedef struct H2 {
   /** The clocks on the connection's own writing: what waits for the
    *  transport, or for the connection's window. */
   int sending;
+  /** The clocks stopped with content still to send, and when. */
+  int send_paused;
+  uint64_t paused_at;
   uint64_t send_last;
   uint64_t send_window_start;
   uint64_t send_window_bytes;
@@ -724,8 +727,31 @@ static void time_sending(H2 * h) {
   }
   if (waiting && !h->sending) {
     h->send_last = e->now_ms;
-    h->send_window_start = add_sat(e->now_ms, e->timeouts.write_rate_grace_ms);
-    h->send_window_bytes = 0;
+    if (h->send_paused) {
+      // The window goes on: a connection window opened a little at a time
+      // does not renew the floor.
+      h->send_window_start =
+          add_sat(h->send_window_start, e->now_ms - h->paused_at);
+    } else {
+      h->send_window_start =
+          add_sat(e->now_ms, e->timeouts.write_rate_grace_ms);
+      h->send_window_bytes = 0;
+    }
+    h->send_paused = 0;
+  }
+  if (!waiting) {
+    int pending = 0;
+    for (size_t i = 0;
+         !pending && e->close_state == GHSRV_ENGINE_OPEN && i < h->stream_count;
+         i++) {
+      pending = !h->streams[i].cancelled && h->streams[i].write_pending;
+    }
+    if (pending && h->sending) {
+      h->send_paused = 1;
+      h->paused_at = e->now_ms;
+    } else if (!pending) {
+      h->send_paused = 0;
+    }
   }
   h->sending = waiting;
 }
@@ -861,6 +887,7 @@ static int run_timers(H2 * h, uint64_t now) {
     end_connection(h, o.code);
     // The GOAWAY has the same time again to be taken.
     h->sending = 0;
+    h->send_paused = 0;
     time_sending(h);
   } else if (due.kind == GHSRV_TIMEOUT_H2_IDLE) {
     begin_drain(h);
