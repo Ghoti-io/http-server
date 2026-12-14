@@ -581,7 +581,6 @@ GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
         0, 0, 0);
     return GHSRV_OK;
   case GHSRV_TIMEOUT_H2_HEADER_BLOCK:
-  case GHSRV_TIMEOUT_H2_STREAM_HEAD:
   case GHSRV_TIMEOUT_H2_IDLE:
   case GHSRV_TIMEOUT_H2_SETTINGS_ACK:
     // Not an HTTP/1.1 timeout.

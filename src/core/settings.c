@@ -33,6 +33,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/** The window a connection starts with (RFC 9113 section 6.9.2). */
+#define H2_INITIAL_WINDOW 65535u
+
 // Every field of each struct, once, with its position and its default. The
 // defaults and the zero checks are generated from these lists, and the
 // assertions below tie each list to its struct: each field must sit at the
@@ -48,39 +51,40 @@
   X(4, ws_max_upgrade_body_bytes, GHSRV_DEFAULT_WS_MAX_UPGRADE_BODY_BYTES)   \
   X(5, h2_max_stream_buffered_bytes,                                         \
       GHSRV_DEFAULT_H2_MAX_STREAM_BUFFERED_BYTES)                            \
-  X(6, pha_max_buffered_bytes, GHSRV_DEFAULT_PHA_MAX_BUFFERED_BYTES)         \
-  X(7, linger_max_discard_bytes, GHSRV_DEFAULT_LINGER_MAX_DISCARD_BYTES)     \
-  X(8, revocation_max_bytes_in_flight,                                       \
+  X(6, h2_max_connection_buffered_bytes,                                     \
+      GHSRV_DEFAULT_H2_MAX_CONNECTION_BUFFERED_BYTES)                        \
+  X(7, pha_max_buffered_bytes, GHSRV_DEFAULT_PHA_MAX_BUFFERED_BYTES)         \
+  X(8, linger_max_discard_bytes, GHSRV_DEFAULT_LINGER_MAX_DISCARD_BYTES)     \
+  X(9, revocation_max_bytes_in_flight,                                       \
       GHSRV_DEFAULT_REVOCATION_MAX_BYTES_IN_FLIGHT)                          \
-  X(9, revocation_max_crl_bytes, GHSRV_DEFAULT_REVOCATION_MAX_CRL_BYTES)     \
-  X(10, revocation_max_fetches_per_loop,                                     \
+  X(10, revocation_max_crl_bytes, GHSRV_DEFAULT_REVOCATION_MAX_CRL_BYTES)    \
+  X(11, revocation_max_fetches_per_loop,                                     \
       GHSRV_DEFAULT_REVOCATION_MAX_FETCHES_PER_LOOP)                         \
-  X(11, h1_max_unread_body_bytes, GHSRV_DEFAULT_H1_MAX_UNREAD_BODY_BYTES)    \
-  X(12, h1_max_drain_bytes, GHSRV_DEFAULT_H1_MAX_DRAIN_BYTES)                \
-  X(13, output_max_bytes, GHSRV_DEFAULT_OUTPUT_MAX_BYTES)
+  X(12, h1_max_unread_body_bytes, GHSRV_DEFAULT_H1_MAX_UNREAD_BODY_BYTES)    \
+  X(13, h1_max_drain_bytes, GHSRV_DEFAULT_H1_MAX_DRAIN_BYTES)                \
+  X(14, output_max_bytes, GHSRV_DEFAULT_OUTPUT_MAX_BYTES)
 
 #define GHSRV_TIMEOUTS_FIELDS(X)                                             \
   X(0, h1_head_ms, GHSRV_DEFAULT_H1_HEAD_MS)                                 \
   X(1, h1_idle_ms, GHSRV_DEFAULT_H1_IDLE_MS)                                 \
   X(2, h2_header_block_ms, GHSRV_DEFAULT_H2_HEADER_BLOCK_MS)                 \
-  X(3, h2_stream_head_ms, GHSRV_DEFAULT_H2_STREAM_HEAD_MS)                   \
-  X(4, h2_idle_ms, GHSRV_DEFAULT_H2_IDLE_MS)                                 \
-  X(5, h2_settings_ack_ms, GHSRV_DEFAULT_H2_SETTINGS_ACK_MS)                 \
-  X(6, body_stall_ms, GHSRV_DEFAULT_STALL_MS)                                \
-  X(7, body_min_bytes_per_second, GHSRV_DEFAULT_MIN_BYTES_PER_SECOND)        \
-  X(8, body_rate_window_ms, GHSRV_DEFAULT_RATE_WINDOW_MS)                    \
-  X(9, body_rate_grace_ms, GHSRV_DEFAULT_RATE_GRACE_MS)                      \
-  X(10, write_stall_ms, GHSRV_DEFAULT_STALL_MS)                              \
-  X(11, write_min_bytes_per_second, GHSRV_DEFAULT_MIN_BYTES_PER_SECOND)      \
-  X(12, write_rate_window_ms, GHSRV_DEFAULT_RATE_WINDOW_MS)                  \
-  X(13, write_rate_grace_ms, GHSRV_DEFAULT_RATE_GRACE_MS)                    \
-  X(14, pha_answer_ms, GHSRV_DEFAULT_PHA_ANSWER_MS)                          \
-  X(15, revocation_fetch_ms, GHSRV_DEFAULT_REVOCATION_FETCH_MS)              \
-  X(16, revocation_url_ms, GHSRV_DEFAULT_REVOCATION_URL_MS)                  \
-  X(17, ws_close_ms, GHSRV_DEFAULT_WS_CLOSE_MS)                              \
-  X(18, ws_ping_interval_ms, GHSRV_DEFAULT_WS_PING_INTERVAL_MS)              \
-  X(19, ws_idle_ms, GHSRV_DEFAULT_WS_IDLE_MS)                                \
-  X(20, linger_ms, GHSRV_DEFAULT_LINGER_MS)
+  X(3, h2_idle_ms, GHSRV_DEFAULT_H2_IDLE_MS)                                 \
+  X(4, h2_settings_ack_ms, GHSRV_DEFAULT_H2_SETTINGS_ACK_MS)                 \
+  X(5, body_stall_ms, GHSRV_DEFAULT_STALL_MS)                                \
+  X(6, body_min_bytes_per_second, GHSRV_DEFAULT_MIN_BYTES_PER_SECOND)        \
+  X(7, body_rate_window_ms, GHSRV_DEFAULT_RATE_WINDOW_MS)                    \
+  X(8, body_rate_grace_ms, GHSRV_DEFAULT_RATE_GRACE_MS)                      \
+  X(9, write_stall_ms, GHSRV_DEFAULT_STALL_MS)                               \
+  X(10, write_min_bytes_per_second, GHSRV_DEFAULT_MIN_BYTES_PER_SECOND)      \
+  X(11, write_rate_window_ms, GHSRV_DEFAULT_RATE_WINDOW_MS)                  \
+  X(12, write_rate_grace_ms, GHSRV_DEFAULT_RATE_GRACE_MS)                    \
+  X(13, pha_answer_ms, GHSRV_DEFAULT_PHA_ANSWER_MS)                          \
+  X(14, revocation_fetch_ms, GHSRV_DEFAULT_REVOCATION_FETCH_MS)              \
+  X(15, revocation_url_ms, GHSRV_DEFAULT_REVOCATION_URL_MS)                  \
+  X(16, ws_close_ms, GHSRV_DEFAULT_WS_CLOSE_MS)                              \
+  X(17, ws_ping_interval_ms, GHSRV_DEFAULT_WS_PING_INTERVAL_MS)              \
+  X(18, ws_idle_ms, GHSRV_DEFAULT_WS_IDLE_MS)                                \
+  X(19, linger_ms, GHSRV_DEFAULT_LINGER_MS)
 
 #define GHSRV_COUNT_FIELD(i, field, value) +1
 
@@ -120,6 +124,18 @@ GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits) {
   }
   GHSRV_LIMITS_FIELDS(GHSRV_REFUSE_ZERO)
 #undef GHSRV_REFUSE_ZERO
+  // A stream identifier is 31 bits, and the number is advertised as
+  // SETTINGS_MAX_CONCURRENT_STREAMS.
+  if (limits->h2_max_dispatched_streams > INT32_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  // One stream's unread content has to fit in the connection's, and the peer
+  // may send the initial connection window before anything can say otherwise.
+  if (limits->h2_max_connection_buffered_bytes <
+          limits->h2_max_stream_buffered_bytes ||
+      limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {
+    return GHSRV_ERR_INVALID;
+  }
   // The WebSocket codec refuses a frame cap above the message cap, and an
   // unfragmented message is one frame, so the larger frame cap could never be
   // reached anyway.

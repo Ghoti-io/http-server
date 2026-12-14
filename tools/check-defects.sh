@@ -2356,6 +2356,16 @@ plant resumed-unjudged src/driver/driver.c testTls \
   '  if (!ghsrv_authority_served(' \
   '  if (0 && !ghsrv_authority_served('
 
+# ---- HTTP/2: the limits --------------------------------------------------------
+
+# A connection buffer that cannot hold one stream's content.
+plant h2-connection-cap-below-stream src/core/settings.c testLimits \
+  'Limits.ValidateRefusesAConnectionBufferBelowItsFloors @ h2-connection-cap-below-stream-cap' \
+  '  if (limits->h2_max_connection_buffered_bytes <
+          limits->h2_max_stream_buffered_bytes ||
+      limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {' \
+  '  if (limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

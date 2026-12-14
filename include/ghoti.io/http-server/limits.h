@@ -78,7 +78,10 @@ typedef struct GHSRV_Limits {
    * HTTP/2: streams whose handler has not finished, counted per connection,
    * a stream the peer has reset included. Past it, a new stream is refused
    * with `REFUSED_STREAM`, which counts against the reset limits as the
-   * peer's own resets do.
+   * peer's own resets do. It is also advertised as
+   * `SETTINGS_MAX_CONCURRENT_STREAMS`, so it is at most 2^31-1, the number of
+   * streams a connection can name (RFC 9113 section 5.1.1), which
+   * ::ghsrv_limits_validate checks.
    */
   size_t h2_max_dispatched_streams;
   /**
@@ -110,6 +113,17 @@ typedef struct GHSRV_Limits {
    * is no floor beyond the rule that no cap is zero.
    */
   size_t h2_max_stream_buffered_bytes;
+  /**
+   * HTTP/2: request content buffered for all of a connection's streams that
+   * their handlers have not read, in bytes. While the total is under it,
+   * connection-level flow-control credit is returned as content is buffered;
+   * at it or above, credit is held back until the total falls. The connection
+   * window bounds what a peer can send past it. Not below
+   * ::GHSRV_Limits::h2_max_stream_buffered_bytes, nor below 65,535, the
+   * connection window a peer starts with (RFC 9113 section 6.9.2), which
+   * ::ghsrv_limits_validate checks.
+   */
+  size_t h2_max_connection_buffered_bytes;
   /**
    * HTTP/1.1 over TLS 1.3: plaintext buffered behind a request that waits for
    * post-handshake authentication, in bytes. Past it, reading stops until
@@ -179,6 +193,8 @@ typedef struct GHSRV_Limits {
 #define GHSRV_DEFAULT_WS_MAX_UPGRADE_BODY_BYTES ((size_t)4 << 10)
 /** Default for GHSRV_Limits::h2_max_stream_buffered_bytes: 256 KiB. */
 #define GHSRV_DEFAULT_H2_MAX_STREAM_BUFFERED_BYTES ((size_t)256 << 10)
+/** Default for GHSRV_Limits::h2_max_connection_buffered_bytes: 4 MiB. */
+#define GHSRV_DEFAULT_H2_MAX_CONNECTION_BUFFERED_BYTES ((size_t)4 << 20)
 /** Default for GHSRV_Limits::pha_max_buffered_bytes: 64 KiB. */
 #define GHSRV_DEFAULT_PHA_MAX_BUFFERED_BYTES ((size_t)64 << 10)
 /** Default for GHSRV_Limits::linger_max_discard_bytes: 64 KiB. */
@@ -208,8 +224,10 @@ GHSRV_API void ghsrv_limits_default(GHSRV_Limits * limits);
  *
  * @param limits The caps.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, for a field that is
- *         zero, for a WebSocket frame cap above the message cap, or for a CRL
- *         cap above the revocation bytes in flight.
+ *         zero, for more than 2^31-1 dispatched HTTP/2 streams, for an HTTP/2
+ *         connection buffer below the stream buffer or below 65,535, for a
+ *         WebSocket frame cap above the message cap, or for a CRL cap above
+ *         the revocation bytes in flight.
  */
 GHSRV_API GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits);
 

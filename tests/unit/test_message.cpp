@@ -589,7 +589,7 @@ TEST(MessageTimeout, Http1OutcomesAreTheTable) {
   EXPECT_EQ(Fire(GHSRV_TIMEOUT_WS_IDLE, s).code, 1000u);
   // HTTP/2's own timeouts are not HTTP/1.1's.
   for (GHSRV_TimeoutKind k : {GHSRV_TIMEOUT_H2_HEADER_BLOCK,
-           GHSRV_TIMEOUT_H2_STREAM_HEAD, GHSRV_TIMEOUT_H2_IDLE,
+           GHSRV_TIMEOUT_H2_IDLE,
            GHSRV_TIMEOUT_H2_SETTINGS_ACK}) {
     EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
                   GHSRV_ENGINE_HTTP1, k, &s, &o),
@@ -624,11 +624,10 @@ struct TimeoutRow {
 // rule's four fields (stall, rate, window, grace) are one kind, because they
 // are one rule. The array's size is tied to the struct's, so a timeout added
 // to the struct fails to compile until it is given a kind here.
-constexpr std::array<TimeoutRow, 21> kRows = {{
+constexpr std::array<TimeoutRow, 20> kRows = {{
     {&GHSRV_Timeouts::h1_head_ms, GHSRV_TIMEOUT_H1_HEAD},
     {&GHSRV_Timeouts::h1_idle_ms, GHSRV_TIMEOUT_H1_IDLE},
     {&GHSRV_Timeouts::h2_header_block_ms, GHSRV_TIMEOUT_H2_HEADER_BLOCK},
-    {&GHSRV_Timeouts::h2_stream_head_ms, GHSRV_TIMEOUT_H2_STREAM_HEAD},
     {&GHSRV_Timeouts::h2_idle_ms, GHSRV_TIMEOUT_H2_IDLE},
     {&GHSRV_Timeouts::h2_settings_ack_ms, GHSRV_TIMEOUT_H2_SETTINGS_ACK},
     {&GHSRV_Timeouts::body_stall_ms, GHSRV_TIMEOUT_BODY_PROGRESS},

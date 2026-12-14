@@ -80,10 +80,12 @@ typedef struct GHSRV_Timeouts {
    * connection is closed with no response, since no request has begun.
    */
   uint32_t h1_idle_ms;
-  /** HTTP/2: a HEADERS frame to the end of its CONTINUATION frames. */
+  /**
+   * HTTP/2: the first byte of a HEADERS frame to the end of its field block,
+   * CONTINUATION frames included (RFC 9113 section 4.3). Also the engine's
+   * start to the peer's connection preface and first SETTINGS (section 3.4).
+   */
   uint32_t h2_header_block_ms;
-  /** HTTP/2: a stream's opening to the end of its request head. */
-  uint32_t h2_stream_head_ms;
   /** HTTP/2: a connection with no open stream. */
   uint32_t h2_idle_ms;
   /** HTTP/2: the server's SETTINGS to the peer's acknowledgment. */
@@ -146,8 +148,6 @@ typedef struct GHSRV_Timeouts {
 #define GHSRV_DEFAULT_H1_IDLE_MS 15000u
 /** Default for GHSRV_Timeouts::h2_header_block_ms: 10 s. */
 #define GHSRV_DEFAULT_H2_HEADER_BLOCK_MS 10000u
-/** Default for GHSRV_Timeouts::h2_stream_head_ms: 10 s. */
-#define GHSRV_DEFAULT_H2_STREAM_HEAD_MS 10000u
 /** Default for GHSRV_Timeouts::h2_idle_ms: 120 s. */
 #define GHSRV_DEFAULT_H2_IDLE_MS 120000u
 /** Default for GHSRV_Timeouts::h2_settings_ack_ms: 10 s. */

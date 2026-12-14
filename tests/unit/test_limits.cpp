@@ -29,7 +29,7 @@ struct Field {
 // added to it fails the size assertion until it is listed here with its
 // default, and the distinctness assertion catches a field listed twice in
 // place of one left out.
-constexpr std::array<Field, 14> kFields = {{
+constexpr std::array<Field, 15> kFields = {{
     {&GHSRV_Limits::body_max_bytes, "body_max_bytes", size_t{8} << 20},
     {&GHSRV_Limits::h2_max_dispatched_streams, "h2_max_dispatched_streams",
         100},
@@ -41,6 +41,8 @@ constexpr std::array<Field, 14> kFields = {{
         size_t{4} << 10},
     {&GHSRV_Limits::h2_max_stream_buffered_bytes,
         "h2_max_stream_buffered_bytes", size_t{256} << 10},
+    {&GHSRV_Limits::h2_max_connection_buffered_bytes,
+        "h2_max_connection_buffered_bytes", size_t{4} << 20},
     {&GHSRV_Limits::pha_max_buffered_bytes, "pha_max_buffered_bytes",
         size_t{64} << 10},
     {&GHSRV_Limits::linger_max_discard_bytes, "linger_max_discard_bytes",
@@ -128,14 +130,16 @@ TEST(Limits, ValidateRefusesEachFieldAtZero) {
   }
 }
 
-// Every field at 1 is a usable, if useless, set: the rules are about zero and
-// about the two orderings, nothing else. In particular any HTTP/2 stream
-// buffer is valid, since any size is a valid flow-control window.
-TEST(Limits, ValidateAcceptsEveryFieldAtOne) {
+// Every field at its smallest is a usable, if useless, set: 1, except the
+// HTTP/2 connection buffer, whose floor is the initial connection window. In
+// particular any HTTP/2 stream buffer is valid, since any size is a valid
+// flow-control window.
+TEST(Limits, ValidateAcceptsEveryFieldAtItsSmallest) {
   GHSRV_Limits l = Defaults();
   for (const Field & f : kFields) {
     l.*f.member = 1;
   }
+  l.h2_max_connection_buffered_bytes = 65535;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
 }
 
@@ -145,6 +149,7 @@ TEST(Limits, ValidateAcceptsEveryFieldAtTheMaximum) {
   for (const Field & f : kFields) {
     l.*f.member = SIZE_MAX;
   }
+  l.h2_max_dispatched_streams = INT32_MAX;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
 }
 
@@ -162,6 +167,32 @@ TEST(Limits, ValidateRefusesACrlCapAboveTheBytesInFlight) {
   l.revocation_max_crl_bytes = l.revocation_max_bytes_in_flight + 1;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID);
   l.revocation_max_crl_bytes = l.revocation_max_bytes_in_flight;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+}
+
+// More streams than a connection can name (RFC 9113 section 5.1.1).
+TEST(Limits, ValidateRefusesMoreStreamsThanAConnectionHas) {
+  GHSRV_Limits l = Defaults();
+  l.h2_max_dispatched_streams = static_cast<size_t>(INT32_MAX) + 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID);
+  l.h2_max_dispatched_streams = INT32_MAX;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+}
+
+// The connection's buffer holds at least one stream's, and at least the
+// window a peer starts with (RFC 9113 section 6.9.2).
+TEST(Limits, ValidateRefusesAConnectionBufferBelowItsFloors) {
+  GHSRV_Limits l = Defaults();
+  l.h2_max_connection_buffered_bytes = l.h2_max_stream_buffered_bytes - 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
+      << "[check: h2-connection-cap-below-stream-cap]";
+  l.h2_max_connection_buffered_bytes = l.h2_max_stream_buffered_bytes;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+  l.h2_max_stream_buffered_bytes = 1;
+  l.h2_max_connection_buffered_bytes = 65534;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
+      << "[check: h2-connection-cap-below-initial-window]";
+  l.h2_max_connection_buffered_bytes = 65535;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
 }
 

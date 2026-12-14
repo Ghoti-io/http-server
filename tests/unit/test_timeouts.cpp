@@ -30,11 +30,10 @@ struct Field {
 // added to it fails the size assertion until it is listed here with its
 // default, and the distinctness assertion catches a field listed twice in
 // place of one left out.
-constexpr std::array<Field, 21> kFields = {{
+constexpr std::array<Field, 20> kFields = {{
     {&GHSRV_Timeouts::h1_head_ms, "h1_head_ms", 10000},
     {&GHSRV_Timeouts::h1_idle_ms, "h1_idle_ms", 15000},
     {&GHSRV_Timeouts::h2_header_block_ms, "h2_header_block_ms", 10000},
-    {&GHSRV_Timeouts::h2_stream_head_ms, "h2_stream_head_ms", 10000},
     {&GHSRV_Timeouts::h2_idle_ms, "h2_idle_ms", 120000},
     {&GHSRV_Timeouts::h2_settings_ack_ms, "h2_settings_ack_ms", 10000},
     {&GHSRV_Timeouts::body_stall_ms, "body_stall_ms", 30000},

@@ -45,13 +45,14 @@ namespace {
 // The fields of each struct in declaration order, so that the decoding below
 // and the rules check every field. The size assertions fail when a field is
 // added to a struct and not here.
-constexpr std::array<size_t GHSRV_Limits::*, 14> kLimitFields = {
+constexpr std::array<size_t GHSRV_Limits::*, 15> kLimitFields = {
     &GHSRV_Limits::body_max_bytes,
     &GHSRV_Limits::h2_max_dispatched_streams,
     &GHSRV_Limits::ws_max_message_bytes,
     &GHSRV_Limits::ws_max_frame_payload,
     &GHSRV_Limits::ws_max_upgrade_body_bytes,
     &GHSRV_Limits::h2_max_stream_buffered_bytes,
+    &GHSRV_Limits::h2_max_connection_buffered_bytes,
     &GHSRV_Limits::pha_max_buffered_bytes,
     &GHSRV_Limits::linger_max_discard_bytes,
     &GHSRV_Limits::revocation_max_bytes_in_flight,
@@ -64,11 +65,10 @@ constexpr std::array<size_t GHSRV_Limits::*, 14> kLimitFields = {
 static_assert(kLimitFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
     "a GHSRV_Limits field is missing");
 
-constexpr std::array<uint32_t GHSRV_Timeouts::*, 21> kTimeoutFields = {
+constexpr std::array<uint32_t GHSRV_Timeouts::*, 20> kTimeoutFields = {
     &GHSRV_Timeouts::h1_head_ms,
     &GHSRV_Timeouts::h1_idle_ms,
     &GHSRV_Timeouts::h2_header_block_ms,
-    &GHSRV_Timeouts::h2_stream_head_ms,
     &GHSRV_Timeouts::h2_idle_ms,
     &GHSRV_Timeouts::h2_settings_ack_ms,
     &GHSRV_Timeouts::body_stall_ms,
@@ -116,7 +116,10 @@ bool LimitsAreValid(const GHSRV_Limits & l) {
       return false;
     }
   }
-  return l.ws_max_frame_payload <= l.ws_max_message_bytes &&
+  return l.h2_max_dispatched_streams <= INT32_MAX &&
+      l.h2_max_connection_buffered_bytes >= l.h2_max_stream_buffered_bytes &&
+      l.h2_max_connection_buffered_bytes >= 65535 &&
+      l.ws_max_frame_payload <= l.ws_max_message_bytes &&
       l.revocation_max_crl_bytes <= l.revocation_max_bytes_in_flight;
 }
 
