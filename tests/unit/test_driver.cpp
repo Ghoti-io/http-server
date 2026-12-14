@@ -1271,3 +1271,87 @@ TEST(H2Socket, ACloseBeforeTheDecisionIsAnHttp1RequestCutShort) {
   EXPECT_TRUE(rig.Ended());
   EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 0u);
 }
+
+// RFC 9113 section 9.2.1: a peer of an HTTP/2 connection that asks its TLS
+// layer to renegotiate has broken the protocol. HTTP/1.1 has no such rule.
+TEST(H2Socket, ARenegotiationEndsAnHttp2Connection) {
+  Clear rig;
+  rig.on_request = [&](GHSRV_Request * r) { rig.got.push_back(r); };
+  rig.Start();
+  rig.Send(kPriorKnowledge);
+  rig.Run();
+  ASSERT_EQ(rig.got.size(), 1u);
+  rig.Call([&] { rig.wrapped.on_tls_renegotiation(rig.conn, rig.d); });
+  rig.Run();
+  h2rig::Reader wire;
+  wire.Add(rig.Received());
+  EXPECT_EQ(wire.goaway(), GHTTP_H2_PROTOCOL_ERROR)
+      << "[check: h2-driver-renegotiation]";
+  EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
+  const GHSRV_ResponseHead head = Sized(200, 0);
+  EXPECT_EQ(ghsrv_request_respond(rig.got[0], &head, 1, nullptr),
+      GHSRV_ERR_CANCELLED);
+
+  Clear h1;
+  h1.Start();
+  h1.Send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+  h1.Run();
+  h1.Call([&] { h1.wrapped.on_tls_renegotiation(h1.conn, h1.d); });
+  h1.Run();
+  EXPECT_FALSE(h1.Ended());
+  EXPECT_EQ(gcu_atomic_size_load(&h1.internal), 0u);
+}
+
+// The GOAWAY of a connection error reaches the peer whatever it goes on
+// sending: the close is in stages, what arrives being read and discarded, not
+// one that resets the connection with that unread.
+TEST(H2Socket, AGoawayIsNotLostToAReset) {
+  Clear rig;
+  rig.Start();
+  rig.Send(kPriorKnowledge);
+  rig.Run();
+  // More than one read of it, and less than a staged close will discard.
+  rig.Send(h2rig::Data(0, "x") + Pattern(40000));
+  rig.Run();
+  h2rig::Reader wire;
+  wire.Add(rig.Received());
+  EXPECT_EQ(wire.goaway(), GHTTP_H2_PROTOCOL_ERROR);
+  EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
+  EXPECT_FALSE(gnio_script_closed_abortively(rig.script))
+      << "[check: h2-goaway-reset]";
+}
+
+// A stopping server tells an HTTP/2 client twice (RFC 9113 section 6.8):
+// first that no more will be taken, then which were; what was taken is
+// answered whole.
+TEST(H2Socket, AStopIsTwoGoawaysAndTheAcceptedAnswered) {
+  Clear rig;
+  rig.on_request = [&](GHSRV_Request * r) { rig.got.push_back(r); };
+  rig.drain_at = kStart + 5000;
+  rig.Start();
+  rig.Send(kPriorKnowledge);
+  rig.Run();
+  ASSERT_EQ(rig.got.size(), 1u);
+  rig.Call([&] { rig.wrapped.on_stop(rig.conn, rig.d); });
+  rig.Run();
+  h2rig::Reader first;
+  first.Add(rig.Received());
+  EXPECT_EQ(first.goaway(), GHTTP_H2_NO_ERROR);
+  EXPECT_EQ(first.goaway_last(), 0x7FFFFFFF) << "[check: h2-stop-untold]";
+  ASSERT_EQ(first.Of(GHTTP_H2_PING).size(), 1u);
+  rig.Send(h2rig::Ping(first.Of(GHTTP_H2_PING)[0].payload, true));
+  rig.Run();
+  rig.Answer(rig.got[0], "whole");
+  rig.Spin();
+  rig.Run();
+  h2rig::Reader all;
+  all.Add(rig.Received());
+  EXPECT_EQ(all.goaway_last(), 1);
+  std::string content;
+  for (const h2rig::Frame & f : all.Of(GHTTP_H2_DATA, 1)) {
+    content += f.payload;
+  }
+  EXPECT_EQ(content, "whole");
+  EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
+  EXPECT_FALSE(gnio_script_closed_abortively(rig.script));
+}

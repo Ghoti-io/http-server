@@ -9,12 +9,14 @@
  */
 
 #include "tls_loopback.h"
+#include "h2_rig.h"
 #include "counting_allocator.h"
 
 #include "../../src/server/listener.h"
 
 #include <ghoti.io/net/budget.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -2001,4 +2003,90 @@ TEST(TlsDestroy, TheServerDestroysItsEndpoints) {
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+// ---- HTTP/2 -----------------------------------------------------------------
+
+namespace {
+
+// A TLS connection that chose h2, and the frames the server writes on it.
+struct H2Tls {
+  tls_loopback::Client c;
+  h2rig::Reader wire;
+  size_t taken = 0;
+
+  bool Connect(uint16_t port, unsigned versions) {
+    Offer offer;
+    offer.alpn = {"h2"};
+    offer.versions = versions;
+    offer.name = "rsa.test";
+    return c.Connect(port, offer) && c.Alpn() == "h2" &&
+        c.Send(h2rig::Preface() + h2rig::SettingsAck());
+  }
+
+  bool Until(const std::function<bool()> & done) {
+    return c.Until([&] {
+      wire.Add(c.got.substr(taken));
+      taken = c.got.size();
+      return done();
+    });
+  }
+};
+
+}  // namespace
+
+// A connection that negotiated h2 is served HTTP/2, over TLS 1.3 and over
+// TLS 1.2, its requests carrying the connection's TLS.
+TEST(TlsH2, ARequestIsServedOnItsStream) {
+  for (unsigned version : {GTLS_VERSION_TLS13, GTLS_VERSION_TLS12}) {
+    SCOPED_TRACE(version);
+    TlsServer s;
+    s.tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+    s.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+    std::atomic<bool> h2{false};
+    s.handle = [&](GHSRV_Request * r) {
+      h2 = std::string(ghsrv_request_protocol(r)) == "HTTP/2" &&
+          std::string(ghsrv_request_scheme(r)) == "https" &&
+          ghsrv_request_tls(r) != nullptr;
+      TlsServer::Ok(r);
+      ghsrv_request_release(r);
+    };
+    s.StartUnbuilt();
+    H2Tls t;
+    ASSERT_TRUE(t.Connect(s.srv.port, version));
+    const std::string authority = "rsa.test:" + std::to_string(s.srv.port);
+    ASSERT_TRUE(t.c.Send(h2rig::Headers(1,
+        {{":method", "GET"}, {":scheme", "https"}, {":authority", authority},
+            {":path", "/"}})));
+    ASSERT_TRUE(t.Until([&] { return !t.wire.Of(GHTTP_H2_DATA, 1).empty(); }))
+        << "[check: h2-alpn-not-served]";
+    EXPECT_EQ(t.wire.Sections(1)[0][0].second, "200");
+    EXPECT_EQ(t.wire.Of(GHTTP_H2_DATA, 1)[0].payload, "ok");
+    EXPECT_TRUE(h2);
+  }
+}
+
+// RFC 9113 section 9.2.2 lets an HTTP/2 connection over TLS 1.2 use none of
+// the suites of its appendix A: those without an ephemeral key exchange or
+// without an AEAD. A renegotiation or a suite of that list would have to end
+// the connection, so what `tls` can negotiate is checked against the list's
+// complement, every value of the two octets, rather than at each connection.
+TEST(TlsH2, NoNegotiableSuiteIsOneHttp2Forbids) {
+  // The IANA code points with an ephemeral exchange and an AEAD.
+  const uint32_t allowed[] = {0x009E, 0x009F, 0x00A2, 0x00A3, 0xC02B, 0xC02C,
+      0xC02F, 0xC030, 0xCCA8, 0xCCA9, 0xCCAA};
+  const uint8_t zeros[64] = {0};
+  unsigned negotiable = 0;
+  for (uint32_t suite = 0; suite <= 0xFFFF; suite++) {
+    GTLS_Tls12Keys keys;
+    if (gtls_tls12_traffic_keys(suite, zeros, zeros, zeros, &keys) !=
+        GTLS_OK) {
+      continue;
+    }
+    negotiable++;
+    EXPECT_NE(std::find(std::begin(allowed), std::end(allowed), suite),
+        std::end(allowed))
+        << std::hex << suite;
+  }
+  EXPECT_GT(negotiable, 0u);
 }

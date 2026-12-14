@@ -200,6 +200,14 @@ GHSRV_EngineCloseState ghsrv_session_close_state(
 /** @brief A response was abandoned part way. */
 int ghsrv_session_response_cut(const GHSRV_Session * session);
 
+/**
+ * @brief The TLS peer of an HTTP/2 session asked to renegotiate, which ends
+ *        the connection (RFC 9113 section 9.2.1).
+ * @return ::GHSRV_OK, or ::GHSRV_ERR_INVALID for a session of another
+ *         protocol, which the request leaves as it is.
+ */
+GHSRV_Result ghsrv_session_renegotiation(GHSRV_Session * session);
+
 /** @brief Begin a graceful end, by @p deadline_ms. */
 GHSRV_Result ghsrv_session_shutdown(
     GHSRV_Session * session, uint64_t deadline_ms);

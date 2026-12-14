@@ -612,8 +612,10 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
     start_hook(d, conn, &l->hooks[hook]);
     break;
   case GHSRV_DISPATCH_H2:
-    // The HTTP/2 session is not built: only the internal listen entry
-    // offers `h2`.
+    if (read_tls(d, conn)) {
+      (void)start_session(d, conn, GHSRV_ENGINE_HTTP2);
+    }
+    break;
   case GHSRV_DISPATCH_CLOSE:
     close_unanswered(d, conn);
     break;
@@ -777,6 +779,22 @@ static void on_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
   leave(d);
 }
 
+// The TLS peer asked to renegotiate, which `tls` declined with a warning:
+// HTTP/2 forbids it altogether and its connection ends; HTTP/1.1 goes on.
+static void on_tls_renegotiation(GNIO_Conn * conn, void * ctx) {
+  GHSRV_Driver * d = (GHSRV_Driver *)ctx;
+  enter(d);
+  if (d->is_hook) {
+    if (d->hook.on_tls_renegotiation != NULL) {
+      d->hook.on_tls_renegotiation(conn, d->hook_ctx);
+    }
+  } else if (d->session != NULL &&
+      ghsrv_session_renegotiation(d->session) == GHSRV_OK) {
+    flush(d);
+  }
+  leave(d);
+}
+
 // ---- Making one -------------------------------------------------------------------
 
 GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
@@ -834,6 +852,7 @@ GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
   h.on_end = on_end;
   h.on_timeout = on_timeout;
   h.on_stop = on_stop;
+  h.on_tls_renegotiation = on_tls_renegotiation;
   *out_handler = h;
   *out_driver = d;
   return GHSRV_OK;

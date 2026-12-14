@@ -1113,6 +1113,36 @@ plant h2-only-serves-http1 src/driver/driver.c testDriver \
     '    if ((protocols & GHSRV_PROTOCOL_HTTP1) != 0) {' \
     '    if (protocols != 0) {'
 
+# The driver's part in HTTP/2: h2 negotiated and not served, a renegotiation
+# not acted on, a connection reset with its GOAWAY, and a stop not told.
+plant h2-alpn-not-served src/driver/driver.c testTls \
+  'TlsH2.ARequestIsServedOnItsStream @ h2-alpn-not-served' \
+    '      (void)start_session(d, conn, GHSRV_ENGINE_HTTP2);' \
+    '      close_unanswered(d, conn);'
+plant h2-driver-renegotiation src/driver/driver.c testDriver \
+  'H2Socket.ARenegotiationEndsAnHttp2Connection @ h2-driver-renegotiation' \
+    '  } else if (d->session != NULL &&
+      ghsrv_session_renegotiation(d->session) == GHSRV_OK) {' \
+    '  } else if (d->session == NULL &&
+      ghsrv_session_renegotiation(d->session) == GHSRV_OK) {'
+plant h2-goaway-reset src/driver/driver.c testDriver \
+  'H2Socket.AGoawayIsNotLostToAReset @ h2-goaway-reset' \
+    '    if (pending == 0) {
+      close_in_stages(d);
+    }
+    break;
+  case GHSRV_ENGINE_CLOSED:' \
+    '    if (pending == 0) {
+      (void)gone(d, gnio_conn_close(c, GNIO_END_LOCAL));
+    }
+    break;
+  case GHSRV_ENGINE_CLOSED:'
+plant h2-stop-untold src/driver/driver.c testDriver \
+  'H2Socket.AStopIsTwoGoawaysAndTheAcceptedAnswered @ h2-stop-untold' \
+    '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {' \
+    '  (void)deadline;
+  if (0) {'
+
 # The bytes kept to recognize the HTTP/2 preface taken from the first feed
 # of a head only, so a preface cut in two is refused with 505 instead of
 # closed silently.

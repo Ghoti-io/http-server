@@ -231,6 +231,8 @@
 #define ghsrv_session_perform GHOTIIO_HTTP_SERVER(ghsrv_session_perform)
 #define ghsrv_session_released GHOTIIO_HTTP_SERVER(ghsrv_session_released)
 #define ghsrv_session_shutdown GHOTIIO_HTTP_SERVER(ghsrv_session_shutdown)
+#define ghsrv_session_renegotiation \
+  GHOTIIO_HTTP_SERVER(ghsrv_session_renegotiation)
 #define ghsrv_session_tick GHOTIIO_HTTP_SERVER(ghsrv_session_tick)
 #define ghsrv_session_wants_read GHOTIIO_HTTP_SERVER(ghsrv_session_wants_read)
 

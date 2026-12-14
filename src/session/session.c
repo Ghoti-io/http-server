@@ -931,6 +931,20 @@ GHSRV_EngineCloseState ghsrv_session_close_state(const GHSRV_Session * s) {
                    : ghsrv_engine_close_state(s->engine);
 }
 
+GHSRV_Result ghsrv_session_renegotiation(GHSRV_Session * s) {
+  if (s == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Result r = ghsrv_h2_renegotiation(s->engine, now(s));
+  if (r != GHSRV_OK) {
+    return r;
+  }
+  enter(s);
+  settle(s);
+  leave(s);
+  return GHSRV_OK;
+}
+
 GHSRV_Result ghsrv_session_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
   if (s == NULL) {
     return GHSRV_ERR_INVALID;

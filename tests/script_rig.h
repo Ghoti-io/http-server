@@ -189,6 +189,10 @@ struct Rig {
         }
         r->wrapped.on_timeout(c, r->d, which);
       };
+      h.on_tls_renegotiation = [](GNIO_Conn * c, void * x) {
+        Rig * r = static_cast<Rig *>(x);
+        r->wrapped.on_tls_renegotiation(c, r->d);
+      };
       h.on_stop = [](GNIO_Conn * c, void * x) {
         Rig * r = static_cast<Rig *>(x);
         r->wrapped.on_stop(c, r->d);
