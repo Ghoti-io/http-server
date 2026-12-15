@@ -90,9 +90,9 @@ def expect(what, facts, **want):
 
 def curl(work, port, *args, path="/whoami", name="toy.test", url=None,
          address=LOCAL):
-    """curl to the example as https://name:port; returns (headers, body,
-    stderr)."""
-    command = ["curl", "-sS", "-v", "--cacert", "root.pem", "--resolve",
+    """curl to the example as https://name:port, over HTTP/1.1 unless @p args
+    say otherwise; returns (headers, body, stderr)."""
+    command = ["curl", "-sS", "-v", "--http1.1", "--cacert", "root.pem", "--resolve",
                "%s:%d:%s" % (name, port, address), "--max-time", "30",
                "-D", "-", "-o", "body"] + list(args) + \
         [url or "https://%s:%d%s" % (name, port, path)]
@@ -210,8 +210,11 @@ def s_client_alpn(tree, prefix, app_dir):
         if "scheme=https" not in out:
             raise Failure("s_client: no answer: %s" % out[-800:])
         out = s_client(work, server.port, ["-alpn", "h2"])
+        if "ALPN protocol: h2" not in out:
+            raise Failure("s_client: h2 was not selected: %s" % out[-800:])
+        out = s_client(work, server.port, ["-alpn", "h2c"])
         if "SSL alert number 120" not in out:
-            raise Failure("s_client: h2 alone was not refused with "
+            raise Failure("s_client: h2c was not refused with "
                           "no_application_protocol: %s" % out[-800:])
     with_server(tree, prefix, app_dir, tls_args(tree), run)
 
@@ -355,7 +358,9 @@ def testssl(tree, prefix, app_dir):
             [("SSLv2", "not offered"), ("SSLv3", "not offered"),
              ("TLS1", "not offered"), ("TLS1_1", "not offered"),
              ("TLS1_3", "offered")])
-        if "http/1.1" not in by_id.get("ALPN", {}).get("finding", ""):
+        # testssl.sh asks for ALPN over TLS 1.2, where this ECDSA identity
+        # is not offered h2 (RFC 9113 section 9.2.2); s_client-alpn has h2.
+        if by_id.get("ALPN", {}).get("finding", "") != "http/1.1":
             raise Failure("testssl.sh: ALPN %r" % by_id.get("ALPN"))
         hsts = by_id.get("HSTS_time", {}).get("finding", "")
         if "31536000" not in hsts:

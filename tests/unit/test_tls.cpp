@@ -84,20 +84,6 @@ struct TlsServer {
     srv.Start(&config);
     // The certificate's names are asked with the port: the tests name it.
   }
-  // Listens through the entry that takes HTTP/2 too.
-  void StartUnbuilt() {
-    ASSERT_EQ(ghsrv_server_create(&srv.config, &srv.server), GHSRV_OK);
-    ASSERT_EQ(ghsrv_server_run_threads(srv.server, 1), GHSRV_OK);
-    GCU_Socket_Address a;
-    ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
-        GCU_SOCKET_OK);
-    ASSERT_EQ(ghsrv_server_listen_unbuilt(
-                  srv.server, &a, &config, &srv.listener),
-        GHSRV_OK);
-    GCU_Socket_Address bound;
-    ASSERT_EQ(gnio_listener_address(srv.listener, &bound), GNIO_OK);
-    srv.port = bound.port;
-  }
 
   std::string Host(const std::string & name = "toy.test") const {
     return "Host: " + name + ":" + std::to_string(srv.port) + "\r\n";
@@ -258,6 +244,7 @@ TEST(TlsAlpn, NoProtocolAndHttp10AreServedInHttp1) {
 
 TEST(TlsAlpn, AnH1ListenerDoesNotOfferH2) {
   TlsServer s;
+  s.config.protocols = GHSRV_PROTOCOL_HTTP1;
   s.Start();
   tls_loopback::Client c;
   Offer offer;
@@ -293,7 +280,7 @@ TEST(TlsAlpn, TheH2PrefaceOnAnH1SessionIsClosedWithNoResponse) {
 TEST(TlsAlpn, AnH2OnlyListenerNeverServesHttp1) {
   TlsServer s;
   s.config.protocols = GHSRV_PROTOCOL_HTTP2;
-  s.StartUnbuilt();
+  s.Start();
   tls_loopback::Client c;
   ASSERT_TRUE(c.Connect(s.srv.port));
   (void)c.Send(s.Get());
@@ -311,7 +298,7 @@ TEST(TlsAlpn, WithoutAnRsaKeyH2IsSelectedUnderTls13Only) {
   s.tls.Only(0);
   s.tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   s.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
-  s.StartUnbuilt();
+  s.Start();
   Offer offer;
   offer.alpn = {"h2", "http/1.1"};
   {
@@ -330,7 +317,7 @@ TEST(TlsAlpn, WithAnRsaKeyH2IsSelectedUnderTls12) {
   TlsServer s;
   s.tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   s.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
-  s.StartUnbuilt();
+  s.Start();
   tls_loopback::Client c;
   Offer offer;
   offer.name = "rsa.test";
@@ -1145,7 +1132,7 @@ TEST(TlsAlpn, ASingleKeyThatIsNotRsaNarrowsH2) {
   s.tls.config.key = p.toy.key;
   s.tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   s.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
-  s.StartUnbuilt();
+  s.Start();
   tls_loopback::Client c;
   Offer offer;
   offer.alpn = {"h2", "http/1.1"};
@@ -2051,7 +2038,7 @@ TEST(TlsH2, ARequestIsServedOnItsStream) {
       TlsServer::Ok(r);
       ghsrv_request_release(r);
     };
-    s.StartUnbuilt();
+    s.Start();
     H2Tls t;
     ASSERT_TRUE(t.Connect(s.srv.port, version));
     const std::string authority = "rsa.test:" + std::to_string(s.srv.port);

@@ -469,9 +469,9 @@ so each engine owes role plants of its own when it is built: HTTP/1.1,
 HTTP/2, and the WebSocket and client paths that use them.
 
 **What is built.** Every call is declared, with its arguments, its checks and
-its results, and the HTTP/1.1 server fills in the first table of entry points.
-HTTP/2, and HTTP/1.1 as a client, are not built yet: `ghsrv_engine_create`
-succeeds for them and reports the protocol and role, such an engine has no
+its results, and the HTTP/1.1 and HTTP/2 servers each fill in a table of entry
+points. The client role is not built yet: `ghsrv_engine_create` succeeds for it
+and reports the protocol and role, such an engine has no
 output, no deadline and no wish to read, and every call that would run a
 protocol checks its arguments, role and time, keeps the time, and returns
 `GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. The HTTP/1.1 client is
@@ -1347,8 +1347,9 @@ handshake that offers ALPN and shares nothing with the list fails with
 | Selected | What serves the connection |
 | --- | --- |
 | `http/1.1`, `http/1.0` | the HTTP/1.1 session |
-| none (the client offered no ALPN, or cleartext) | the HTTP/1.1 session; a listener of HTTP/2 alone closes the connection, with `close_notify` and no response |
-| `h2` | the HTTP/2 session, once it exists |
+| none, over TLS (the client offered no ALPN) | the HTTP/1.1 session; a listener of HTTP/2 alone closes the connection, with `close_notify` and no response |
+| none, cleartext | with both protocols, what begins with HTTP/2's connection preface is served as HTTP/2 and anything else as HTTP/1.1, decided at the first octet that differs; a listener of one protocol serves that one |
+| `h2` | the HTTP/2 session |
 | a hook's name | the hook: its `accept` gives a `net` connection handler, and every callback of the connection goes to it. A NULL `on_timeout` ends the connection as `net` would |
 
 The HTTP/2 connection preface on an HTTP/1.1 session, over TLS or not, is
@@ -1661,9 +1662,9 @@ The TLS and proxy cases, over the test hierarchy of `tests/data/tls`:
 | Peer | What it requires |
 | --- | --- |
 | curl | a `GET` and a 200 kB upload over TLS 1.3 and 1.2; HTTP/1.0 and a client offering no protocol served; `Strict-Transport-Security` once; a `Host` the certificate does not cover answered 421, and one that differs only in case and a trailing dot served |
-| `openssl s_client` | ALPN `http/1.1`; `h2` alone refused with `no_application_protocol`; a client certificate reported, and its absence; `close_notify` when an idle connection is closed |
+| `openssl s_client` | ALPN `http/1.1` and `h2`; `h2c` refused with `no_application_protocol`; a client certificate reported, and its absence; `close_notify` when an idle connection is closed |
 | `gnutls-cli` | TLS 1.3 and 1.2 with the certificate verified; an unknown server name refused |
-| testssl.sh | TLS 1.2 and 1.3 offered; no SSL 2 or 3 or TLS 1.0 or 1.1; ALPN `http/1.1`; HSTS for a year; no HIGH or CRITICAL finding outside the list below |
+| testssl.sh | TLS 1.2 and 1.3 offered; no SSL 2 or 3 or TLS 1.0 or 1.1; ALPN `http/1.1` alone, since it asks over TLS 1.2, where this ECDSA identity is not offered `h2`; HSTS for a year; no HIGH or CRITICAL finding outside the list below |
 | haproxy | PROXY versions 1 and 2 into a TLS listener, the client taken from the header; `Forwarded` and `X-Forwarded-*` from a proxy that terminates TLS in front of a cleartext listener (a gateway); TLS terminated and opened again with `Forwarded`; a `Forwarded` or `X-Forwarded-For` the client sent itself not believed |
 
 testssl.sh runs twice. Its own ClientHellos offer no extended master secret,
@@ -1686,8 +1687,8 @@ listed proxies believed. The early head timer is there for the lower bound:
 every connection still closes inside the upper one.
 
 The HTTP/2 cases run over TLS with ALPN `h2` and in the clear with prior
-knowledge. The public listen entry does not take HTTP/2, so they run against a
-copy of the tree edited to take it, and fail if that edit no longer applies.
+knowledge. The HTTP/1.1 cases over TLS have curl ask for HTTP/1.1, since a
+listener serves both unless told otherwise.
 
 | Peer | What it requires |
 | --- | --- |

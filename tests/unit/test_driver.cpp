@@ -1215,7 +1215,8 @@ TEST(H2Socket, AnUpgradeToH2cIsIgnored) {
       "HTTP2-Settings: AAMAAABkAAQAoAAAAAIAAAAA\r\n\r\n");
   rig.Run();
   EXPECT_EQ(rig.version, "HTTP/1.1");
-  EXPECT_EQ(rig.Received().substr(0, 15), "HTTP/1.1 200 OK");
+  EXPECT_EQ(rig.Received().substr(0, 15), "HTTP/1.1 200 OK")
+      << "[check: h2c-upgrade-ignored]";
 }
 
 // Part of the preface is a request head begun, timed as one.

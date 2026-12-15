@@ -1572,7 +1572,9 @@ plant completion-lost-at-loop-destroy src/request/request.c testDriver \
     '  if (refused == GCU_LOOP_ERR_STATE && 0 && loop == call->request->loop &&'
 
 # A connection whose session cannot be made for want of memory left open
-# and silent, with neither a response nor a close.
+# and silent, with neither a response nor a close. Where the protocol is
+# still being told apart, a connection with no session is closed at its
+# first octets, so that is left off too.
 plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
   'Budget.EveryAllocationOfAConnectionRefusedInTurn @ sweep-arm-silent' \
     '    (void)gone(d, gnio_conn_close(conn,
@@ -1581,6 +1583,7 @@ plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
   }
   flush(d);' \
     '    (void)conn;
+    d->sniffing = 0;
     return 0;
   }
   flush(d);'
@@ -1711,10 +1714,27 @@ plant empty-set-accepted src/server/listener.c testListener \
     '  if ((c->protocols & ~known) != 0) {'
 
 # The public entry takes HTTP/2, which nothing serves.
-plant h2-accepted-early src/server/listener.c testListener \
-  'ListenerConfig.Http2IsUnsupportedUntilItIsBuilt @ h2-refused-publicly' \
-    '  if (!unbuilt && (config->protocols & GHSRV_PROTOCOL_HTTP2) != 0) {' \
-    '  if (!unbuilt && 0) {'
+plant h2-default-left-http1 src/server/server.c testListener \
+  'ListenerConfig.ADefaultListenerServesBothProtocols @ h2-on-by-default' \
+    '  config->protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;' \
+    '  config->protocols = GHSRV_PROTOCOL_HTTP1;'
+plant h2c-upgrade-answered-101 src/engine/h1.c testDriver \
+  'H2Socket.AnUpgradeToH2cIsIgnored @ h2c-upgrade-ignored' \
+    '  // section 10.1.1).
+  GHSRV_MessageInfo info;
+  fill_info(h, &info);
+  GHSRV_ExpectAction expect;' \
+    '  // section 10.1.1).
+  GHSRV_MessageInfo info;
+  fill_info(h, &info);
+  GHSRV_ExpectAction expect;
+  for (size_t i = 0; i < n; i++) {
+    if (h->fields[i].value_len == 3 &&
+        memcmp(h->fields[i].value, "h2c", 3) == 0) {
+      (void)out_str(h,
+          "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n");
+    }
+  }'
 
 # RFC 9113 section 9.2.2's suite not asked for.
 plant h2-suite-unchecked src/server/listener.c testListener \

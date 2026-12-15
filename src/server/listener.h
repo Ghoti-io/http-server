@@ -86,14 +86,12 @@ typedef struct GHSRV_ListenerRecord {
  * @brief Why a configuration would be refused.
  *
  * @param config The configuration.
- * @param unbuilt Take ::GHSRV_PROTOCOL_HTTP2, whose engine is not built: for
- *        the parts of HTTP/2 over TLS that are.
  * @param out_why Receives a static sentence, or NULL.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID; ::GHSRV_ERR_UNSUPPORTED;
  *         ::GHSRV_ERR_OOM.
  */
 GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
-    int unbuilt, const char ** out_why);
+    const char ** out_why);
 
 /**
  * @brief Make a record from a configuration ::ghsrv_listener_check accepted.
@@ -128,14 +126,6 @@ void ghsrv_listener_release(GHSRV_ListenerRecord * record);
 
 /** @brief Release a record and free it. NULL does nothing. */
 void ghsrv_listener_free(GHSRV_ListenerRecord * record);
-
-/**
- * @brief ::ghsrv_server_listen taking ::GHSRV_PROTOCOL_HTTP2 too (server.c):
- *        what of HTTP/2 over TLS is built can be exercised with it.
- */
-GHSRV_Result ghsrv_server_listen_unbuilt(GHSRV_Server * server,
-    const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
-    GNIO_Listener ** out_listener);
 
 #ifdef __cplusplus
 }

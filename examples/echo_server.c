@@ -21,9 +21,9 @@
 /**
  * @file
  *
- * An HTTP/1.1 echo server: every request is answered with its own content
- * (echo.h says how), and a `GET` of `/whoami` with what the server knows of
- * the request.
+ * An HTTP/1.1 and HTTP/2 echo server: every request is answered with its own
+ * content (echo.h says how), and a `GET` of `/whoami` with what the server
+ * knows of the request.
  *
  *     echo_server [--address A] [--port P] [--threads N] [--size N]
  *                 [--max-per-address N] [--write-stall-ms N] [--idle-ms N]

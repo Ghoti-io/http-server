@@ -302,7 +302,7 @@ static const char * config_problem(const GHSRV_ListenerConfig * c) {
 }
 
 GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
-    int unbuilt, const char ** out_why) {
+    const char ** out_why) {
   *out_why = NULL;
   if (config == NULL) {
     *out_why = "no configuration";
@@ -311,10 +311,6 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
   *out_why = config_problem(config);
   if (*out_why != NULL) {
     return GHSRV_ERR_INVALID;
-  }
-  if (!unbuilt && (config->protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
-    *out_why = "HTTP/2 is not built yet";
-    return GHSRV_ERR_UNSUPPORTED;
   }
   GHSRV_Result r = check_hooks(config, out_why);
   if (r != GHSRV_OK || config->tls == NULL) {

@@ -121,8 +121,8 @@ typedef struct GHSRV_ServerConfig {
 
 /** @brief Serve HTTP/1.0 and HTTP/1.1 (::GHSRV_ListenerConfig). */
 #define GHSRV_PROTOCOL_HTTP1 1u
-/** @brief Serve HTTP/2. The HTTP/2 engine is not built yet: a listener that
- *         asks for it is ::GHSRV_ERR_UNSUPPORTED. */
+/** @brief Serve HTTP/2 (RFC 9113): chosen by ALPN `h2` over TLS, and in the
+ *         clear by the client's connection preface (section 3.3). */
 #define GHSRV_PROTOCOL_HTTP2 2u
 
 /**
@@ -206,7 +206,8 @@ typedef struct GHSRV_ListenerConfig {
    *  protocol. `on_accept`, `on_closed`, `ctx`, `tls` and
    *  `forwarding_proxies` must be unset: the server sets them. */
   GNIO_ListenerConfig net;
-  /** ::GHSRV_PROTOCOL_HTTP1 and ::GHSRV_PROTOCOL_HTTP2, or'ed; not 0. */
+  /** ::GHSRV_PROTOCOL_HTTP1 and ::GHSRV_PROTOCOL_HTTP2, or'ed; not 0. Both by
+   *  default. */
   unsigned protocols;
   /**
    * TLS from the start of every connection; NULL for cleartext. `alpn` and
@@ -354,8 +355,8 @@ GHSRV_API const char * ghsrv_listener_config_problem(
  * @param out_listener Receives the listener; may be NULL.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, a configuration
  *         ::ghsrv_listener_config_problem describes, no loop attached, or a
- *         listener `net` refuses; ::GHSRV_ERR_UNSUPPORTED for HTTP/2, early
- *         data or post-handshake authentication; ::GHSRV_ERR_REFUSED once
+ *         listener `net` refuses; ::GHSRV_ERR_UNSUPPORTED for early data
+ *         or post-handshake authentication; ::GHSRV_ERR_REFUSED once
  *         the server is stopping; ::GHSRV_ERR_IO when the system refused (an
  *         address in use, say); ::GHSRV_ERR_OOM.
  */

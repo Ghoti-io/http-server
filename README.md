@@ -23,7 +23,8 @@ connection, and can send HSTS. `Forwarded` or `X-Forwarded-*` is believed from
 listed proxies only. The request object carries a request's head and content to
 the application and its response back, from the connection's thread or any
 other, and everything a connection or a request holds is charged to one memory
-budget. HTTP/2 and WebSocket, under *Scope*, are not built yet. No interface is
+budget. A listener serves HTTP/2 (RFC 9113) as well as HTTP/1.1 unless told
+otherwise. WebSocket, under *Scope*, is not built yet. No interface is
 stable until the suite's first release.
 
 ## Scope
@@ -143,8 +144,8 @@ curl --data-binary @file http://127.0.0.1:8080/
   back, one deadline per connection, a close state that says when to
   half-close, close or reset) and made with an explicit role, server or
   client. Events carry the head, the content or the trailer fields they
-  report. The HTTP/1.1 server is built behind it; HTTP/2, and HTTP/1.1 as a
-  client, are not yet, and every call that would run one returns
+  report. The HTTP/1.1 and HTTP/2 servers are built behind it; the client role
+  is not yet, and every call that would run one returns
   `GHSRV_ERR_UNSUPPORTED`.
 - `request.h`: `GHSRV_Request`, reference counted from any thread
   (`ghsrv_request_retain`, `ghsrv_request_release`) and valid until its last

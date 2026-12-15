@@ -188,7 +188,6 @@
 #define ghsrv_listener_free GHOTIIO_HTTP_SERVER(ghsrv_listener_free)
 #define ghsrv_listener_reload GHOTIIO_HTTP_SERVER(ghsrv_listener_reload)
 #define ghsrv_listener_rotate GHOTIIO_HTTP_SERVER(ghsrv_listener_rotate)
-#define ghsrv_server_listen_unbuilt GHOTIIO_HTTP_SERVER(ghsrv_server_listen_unbuilt)
 #define ghsrv_session_response_cut GHOTIIO_HTTP_SERVER(ghsrv_session_response_cut)
 #define ghsrv_tls_record_create GHOTIIO_HTTP_SERVER(ghsrv_tls_record_create)
 #define ghsrv_tls_record_info GHOTIIO_HTTP_SERVER(ghsrv_tls_record_info)

@@ -69,14 +69,15 @@ def h2_200(what, headers):
 
 def curl_h2_tls(tree, prefix, app_dir):
     def run(server, work):
-        headers, body, _ = curl(work, server.port)
+        headers, body, _ = curl(work, server.port, "--http2")
         h2_200("h2 GET", headers)
         expect("h2 GET", said(body), protocol="HTTP/2", scheme="https",
                alpn="h2", tls="0304", sni=NAME,
                authority="%s:%d" % (NAME, server.port))
         # HTTP/2 over TLS 1.2 needs a suite that signs with RSA (RFC 9113
         # section 9.2.2), which this identity's key cannot: it is not offered.
-        headers, body, _ = curl(work, server.port, "--tls-max", "1.2")
+        headers, body, _ = curl(work, server.port, "--http2", "--tls-max",
+                                "1.2")
         expect("an ECDSA key over TLS 1.2", said(body), protocol="HTTP/1.1",
                tls="0303", alpn="http/1.1")
         headers, body, _ = curl(work, server.port, "--http1.1")
@@ -84,8 +85,8 @@ def curl_h2_tls(tree, prefix, app_dir):
     with_server(tree, prefix, app_dir, tls_args(tree), run)
 
     def rsa(server, work):
-        headers, body, _ = curl(work, server.port, "--tls-max", "1.2",
-                                name="rsa.test")
+        headers, body, _ = curl(work, server.port, "--http2", "--tls-max",
+                                "1.2", name="rsa.test")
         h2_200("h2 over TLS 1.2", headers)
         expect("h2 over TLS 1.2", said(body), protocol="HTTP/2", tls="0303",
                alpn="h2", suite="c02f")
@@ -98,7 +99,7 @@ def curl_h2_tls(tree, prefix, app_dir):
 def curl_h2_upload(tree, prefix, app_dir):
     def run(server, work):
         data = payload(work, 3000000)
-        headers, body, _ = curl(work, server.port, "--data-binary",
+        headers, body, _ = curl(work, server.port, "--http2", "--data-binary",
                                 "@payload", "-H", "Expect: 100-continue",
                                 "--expect100-timeout", "20", path="/upload")
         if not re.search(r"(?m)^HTTP/2 100", headers):
@@ -106,7 +107,7 @@ def curl_h2_upload(tree, prefix, app_dir):
         h2_200("h2 upload", headers)
         if body.encode("latin-1") != data:
             raise Failure("h2 upload: the body came back changed")
-        headers, body, _ = curl(work, server.port, "--data-binary",
+        headers, body, _ = curl(work, server.port, "--http2", "--data-binary",
                                 "@payload", path="/digest")
         h2_200("h2 digest", headers)
         expect("h2 digest", said(body), length=str(len(data)),

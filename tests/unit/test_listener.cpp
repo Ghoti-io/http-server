@@ -33,13 +33,10 @@ struct Config {
     const char * p = ghsrv_listener_config_problem(&c);
     return p == nullptr ? "" : p;
   }
-  // The result and sentence of the check that takes HTTP/2 too.
-  GHSRV_Result Unbuilt(std::string * why = nullptr) const {
+  GHSRV_Result Checked(std::string * why) const {
     const char * p = nullptr;
-    GHSRV_Result r = ghsrv_listener_check(&c, 1, &p);
-    if (why != nullptr) {
-      *why = p == nullptr ? "" : p;
-    }
+    GHSRV_Result r = ghsrv_listener_check(&c, &p);
+    *why = p == nullptr ? "" : p;
     return r;
   }
 };
@@ -70,11 +67,11 @@ GHSRV_Result Listen(const GHSRV_ListenerConfig & c) {
   return r;
 }
 
-TEST(ListenerConfig, TheDefaultsAreCleartextHttp1) {
+TEST(ListenerConfig, TheDefaultsAreCleartextHttp1AndHttp2) {
   GHSRV_ListenerConfig c;
   std::memset(&c, 0xff, sizeof c);
   ghsrv_listener_config_default(&c);
-  EXPECT_EQ(c.protocols, GHSRV_PROTOCOL_HTTP1);
+  EXPECT_EQ(c.protocols, GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2);
   EXPECT_EQ(c.tls, nullptr);
   EXPECT_EQ(c.hook_count, 0u);
   EXPECT_EQ(c.trust.proxy_count, 0u);
@@ -98,13 +95,15 @@ TEST(ListenerConfig, TheProtocolsAreKnownAndSome) {
   EXPECT_FALSE(c.Accepted());
 }
 
-TEST(ListenerConfig, Http2IsUnsupportedUntilItIsBuilt) {
+TEST(ListenerConfig, ADefaultListenerServesBothProtocols) {
+  GHSRV_ListenerConfig d;
+  ghsrv_listener_config_default(&d);
+  EXPECT_EQ(d.protocols, GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2)
+      << "[check: h2-on-by-default]";
   Config c;
   c.c.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
-  EXPECT_FALSE(c.Accepted());
-  EXPECT_EQ(Listen(c.c), GHSRV_ERR_UNSUPPORTED)
-      << "[check: h2-refused-publicly]";
-  EXPECT_EQ(c.Unbuilt(), GHSRV_OK);
+  EXPECT_TRUE(c.Accepted()) << c.Problem();
+  EXPECT_EQ(Listen(c.c), GHSRV_OK) << "[check: h2-listens]";
 }
 
 TEST(ListenerConfig, TheAlpnListIsTheServers) {
@@ -173,27 +172,27 @@ TEST(ListenerConfig, Http2OverTls12NeedsItsSuiteAndGroup) {
   Config c;
   c.c.protocols = GHSRV_PROTOCOL_HTTP2;
   c.tls.config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
-  EXPECT_EQ(c.Unbuilt(&why), GHSRV_OK) << why;
+  EXPECT_EQ(c.Checked(&why), GHSRV_OK) << why;
   c.tls.config.tls12_suites = other;
   c.tls.config.tls12_suite_count = 1;
-  EXPECT_EQ(c.Unbuilt(&why), GHSRV_ERR_INVALID)
+  EXPECT_EQ(c.Checked(&why), GHSRV_ERR_INVALID)
       << "[check: h2-suite-required]";
   EXPECT_NE(why.find("AES128"), std::string::npos) << why;
   // With HTTP/1.1 alone the suite is the application's choice.
   c.c.protocols = GHSRV_PROTOCOL_HTTP1;
-  EXPECT_EQ(c.Unbuilt(&why), GHSRV_OK) << why;
+  EXPECT_EQ(c.Checked(&why), GHSRV_OK) << why;
 
   Config g;
   g.c.protocols = GHSRV_PROTOCOL_HTTP2;
   g.tls.config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
   g.tls.config.groups = x25519;
   g.tls.config.group_count = 1;
-  EXPECT_EQ(g.Unbuilt(&why), GHSRV_ERR_INVALID)
+  EXPECT_EQ(g.Checked(&why), GHSRV_ERR_INVALID)
       << "[check: h2-group-required]";
   EXPECT_NE(why.find("secp256r1"), std::string::npos) << why;
   // Under TLS 1.3 alone neither is asked.
   g.tls.config.versions = GTLS_VERSION_TLS13;
-  EXPECT_EQ(g.Unbuilt(&why), GHSRV_OK) << why;
+  EXPECT_EQ(g.Checked(&why), GHSRV_OK) << why;
 }
 
 // A listener of HTTP/2 alone, over TLS 1.2 alone, with no RSA key, could
@@ -204,15 +203,15 @@ TEST(ListenerConfig, AnH2ListenerThatCouldServeNothingIsRefused) {
   c.tls.Only(0);
   c.c.protocols = GHSRV_PROTOCOL_HTTP2;
   c.tls.config.versions = GTLS_VERSION_TLS12;
-  EXPECT_EQ(c.Unbuilt(&why), GHSRV_ERR_INVALID)
+  EXPECT_EQ(c.Checked(&why), GHSRV_ERR_INVALID)
       << "[check: h2-rsa-required] " << why;
   EXPECT_NE(why.find("RSA"), std::string::npos) << why;
   // With HTTP/1.1 too it serves that; under TLS 1.3 too it serves h2.
   c.c.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
-  EXPECT_EQ(c.Unbuilt(&why), GHSRV_OK) << why;
+  EXPECT_EQ(c.Checked(&why), GHSRV_OK) << why;
   c.c.protocols = GHSRV_PROTOCOL_HTTP2;
   c.tls.config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
-  EXPECT_EQ(c.Unbuilt(&why), GHSRV_OK) << why;
+  EXPECT_EQ(c.Checked(&why), GHSRV_OK) << why;
 }
 
 TEST(ListenerConfig, HooksNeedTlsAndNamesOfTheirOwn) {
