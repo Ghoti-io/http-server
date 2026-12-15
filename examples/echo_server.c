@@ -477,6 +477,10 @@ int main(int argc, char ** argv) {
 
   (void)ghsrv_server_stop(server, 5000);
   (void)ghsrv_server_join(server);
+  // A `/slow/N` thread holds its request until its time is up.
+  while (gcu_atomic_size_load(echo_slow_running()) > 0) {
+    gcu_thread_sleep(10);
+  }
   size_t held = 0;
   r = ghsrv_server_destroy(server, &held);
   if (r != GHSRV_OK) {

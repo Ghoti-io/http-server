@@ -1632,10 +1632,8 @@ plant echo-answers-before-reading examples/echo.h testEcho \
 # empty, so its response is chunked and carries a body.
 plant echo-get-without-content-read examples/echo.h testEcho \
   'EchoLoopback.HeadAndGetWithoutContentAreEmpty @ get-without-content-is-empty' \
-    '  if (is_head || !has_content) {
-    h.declares_length = 1;' \
-    '  if (is_head || (0 && !has_content)) {
-    h.declares_length = 1;'
+    '  } else if (is_head || !has_content) {' \
+    '  } else if (is_head || (0 && !has_content)) {'
 
 # The echo reading its next piece before the last is taken into the
 # output, so a client that does not read makes the server queue copies of
@@ -1650,6 +1648,25 @@ plant echo-reads-ahead-of-its-writes examples/echo.h testEcho \
       (!end && ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK)) {
     echo_done(x);
   }'
+
+# The targets a client tests with: fewer bytes than asked for, a digest of
+# the last piece alone, no trailer section, and the slow answer at once.
+plant echo-large-short examples/echo.h testEcho \
+  'EchoRoutes.LargeIsThatManyBytesOfThePattern @ echo-large-short' \
+    '    generate = (uint64_t)large;' \
+    '    generate = (uint64_t)large - 1;'
+plant echo-digest-partial examples/echo.h testEcho \
+  'EchoRoutes.DigestSaysWhatTheContentWas @ echo-digest-partial' \
+    '  x->digest = echo_digest(x->digest, data, len);' \
+    '  x->digest = echo_digest(ECHO_DIGEST_EMPTY, data, len);'
+plant echo-trailers-dropped examples/echo.h testEcho \
+  'EchoRoutes.TrailersFollowTheEchoedContent @ echo-trailers-dropped' \
+    '  if (ghsrv_request_finish(x->request, fields, n, &done) != GHSRV_OK) {' \
+    '  if (ghsrv_request_finish(x->request, fields, 0, &done) != GHSRV_OK) {'
+plant echo-slow-at-once examples/echo.h testEcho \
+  'EchoRoutes.SlowAnswersAfterItsTime @ echo-slow-at-once' \
+    '  gcu_thread_sleep(slow->ms);' \
+    '  gcu_thread_sleep(0);'
 
 # ---- TLS, proxies and HTTPS -----------------------------------------------------
 

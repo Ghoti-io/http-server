@@ -313,6 +313,96 @@ TEST(EchoGenerate, GetReturnsTheGeneratedBytes) {
   EXPECT_EQ(sha256::Hex(BodyOf(c.got)), sha256::Hex(want));
 }
 
+// One exchange over the script, and what came back.
+std::string Exchange(const std::string & request) {
+  Rig rig;
+  EchoConfig echo{};
+  rig.on_request = [&](GHSRV_Request * r) { echo_handler(r, &echo); };
+  rig.Start();
+  rig.Send(request);
+  rig.Run();
+  return rig.Received();
+}
+
+std::string Pattern(uint64_t n) {
+  std::string out(n, '\0');
+  for (uint64_t i = 0; i < n; i++) {
+    out[i] = static_cast<char>(echo_pattern(i));
+  }
+  return out;
+}
+
+TEST(EchoRoutes, LargeIsThatManyBytesOfThePattern) {
+  const std::string out = Exchange("GET /large/40000 HTTP/1.1\r\nHost: a\r\n\r\n");
+  EXPECT_NE(out.find("\r\nContent-Length: 40000\r\n"), std::string::npos);
+  EXPECT_EQ(BodyOf(out), Pattern(40000)) << "[check: echo-large-short]";
+  // Past the most it sends, and what is not a number, are no such target.
+  for (const char * t : {"/large/1073741825", "/large/1x", "/large/"}) {
+    EXPECT_EQ(BodyOf(Exchange(std::string("GET ") + t +
+                  " HTTP/1.1\r\nHost: a\r\n\r\n")),
+        "")
+        << t;
+  }
+}
+
+// The digest is FNV-1a's, of all the content however it was framed.
+TEST(EchoRoutes, DigestSaysWhatTheContentWas) {
+  // The published values of the empty string and of "foobar".
+  EXPECT_EQ(echo_digest(ECHO_DIGEST_EMPTY, nullptr, 0),
+      UINT64_C(0xcbf29ce484222325));
+  // Sent in two pieces, so that it is read in two.
+  Rig rig;
+  EchoConfig echo{};
+  rig.on_request = [&](GHSRV_Request * r) { echo_handler(r, &echo); };
+  rig.Start();
+  rig.Send("POST /digest HTTP/1.1\r\nHost: a\r\n"
+           "Transfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n");
+  rig.Run();
+  rig.Send("3\r\nbar\r\n0\r\n\r\n");
+  rig.Run();
+  EXPECT_EQ(BodyOf(rig.Received()), "length=6\nfnv1a64=85944171f73967e8\n")
+      << "[check: echo-digest-partial]";
+  EXPECT_EQ(BodyOf(Exchange(
+                "GET /digest HTTP/1.1\r\nHost: a\r\n\r\n")),
+      "length=0\nfnv1a64=cbf29ce484222325\n");
+}
+
+TEST(EchoRoutes, TrailersFollowTheEchoedContent) {
+  const std::string out = Exchange(
+      "POST /trailers HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
+      "\r\n6\r\nfoobar\r\n0\r\nx-check: 7\r\nother: 1\r\n\r\n");
+  EXPECT_NE(out.find("Transfer-Encoding: chunked\r\n"), std::string::npos);
+  EXPECT_EQ(BodyOf(out), "foobar");
+  EXPECT_NE(out.find("\r\n0\r\nx-echo-length: 6\r\n"
+                     "x-echo-digest: 85944171f73967e8\r\nx-check: 7\r\n\r\n"),
+      std::string::npos)
+      << "[check: echo-trailers-dropped]" << out;
+}
+
+TEST(EchoRoutes, SlowAnswersAfterItsTime) {
+  loopback::Server srv;
+  EchoConfig echo{};
+  srv.config.handler = echo_handler;
+  srv.config.handler_user = &echo;
+  srv.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  const auto began = std::chrono::steady_clock::now();
+  ASSERT_TRUE(c.Send("GET /slow/200 HTTP/1.1\r\nHost: x\r\n\r\n"));
+  ASSERT_TRUE(c.ReadUntil([](const std::string & s) {
+    return loopback::HasResponses(s, 1);
+  }));
+  EXPECT_GE(std::chrono::steady_clock::now() - began,
+      std::chrono::milliseconds(200))
+      << "[check: echo-slow-at-once]";
+  // The thread lets its request go after answering it, and the server
+  // cannot be destroyed until then.
+  while (gcu_atomic_size_load(echo_slow_running()) > 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(BodyOf(c.got), "slow\n");
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

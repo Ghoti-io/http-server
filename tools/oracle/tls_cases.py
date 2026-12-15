@@ -47,11 +47,12 @@ def tls_args(tree, *more):
             "--name", "toy.test", "--name", "*.toy.test"] + list(more)
 
 
-def peer(name, work, command, stdin=None, timeout=120):
+def peer(name, work, command, stdin=None, timeout=120, extra=()):
     """Runs @p command in the pinned image of peer @p name, with @p work at
-    /work; returns (exit status, stdout, stderr)."""
+    /work and @p extra given to the engine; returns (exit status, stdout,
+    stderr)."""
     cmd = [ENGINE, "run", "--rm", "--init", "-i", "--network", "host"] + \
-        engine_args(user=False) + \
+        engine_args(user=False) + list(extra) + \
         ["-v", "%s:/work:z" % work, "-w", "/work", images()[name]] + command
     try:
         r = subprocess.run(cmd, input=stdin, capture_output=True,

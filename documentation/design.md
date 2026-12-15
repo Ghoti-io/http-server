@@ -1475,7 +1475,12 @@ never reported ended unless its framing said so.
 `examples/echo.h` is a handler that answers every request with its own
 content, and a `GET` of `/whoami` with what the server knows of the request
 (scheme, authority, client, peer, TLS version, suite, ALPN protocol, server
-name, client certificate), and `examples/echo_server.c` a program that serves
+name, client certificate). Four more targets give a client something
+particular to test: `/large/N` (N bytes of the pattern), `/digest` (the
+content's length and FNV-1a digest), `/trailers` (the content echoed, then a
+trailer section with the same two and the request's own `x-` trailers) and
+`/slow/N` (answered after N milliseconds from another thread, at most four
+seconds). `examples/echo_server.c` a program that serves
 it (`--address`, `--port`, `--threads`, `--size`, `--max-per-address`,
 `--write-stall-ms`, `--idle-ms`; it prints `listening on <address>:<port>`,
 and stops, drains for five seconds and destroys its server on SIGINT or

@@ -39,9 +39,22 @@
  *   `generate` bytes of a fixed pattern instead when `generate` is set
  *   (::echo_pattern says which byte is where).
  * - A `GET` of `/whoami` is answered with what the server knows of the
- *   request instead, one `name=value` line each: scheme, authority, where the
- *   client is named from and, over TLS, what the handshake settled
+ *   request instead, one `name=value` line each: protocol, scheme, authority,
+ *   where the client is named from and, over TLS, what the handshake settled
  *   (::echo_whoami).
+ *
+ * Four more targets give a client something particular to test:
+ *
+ * - `/large/N`: N bytes of the pattern (at most ::ECHO_LARGE_MAX).
+ * - `/digest`: the content's length and FNV-1a digest, one `name=value` line
+ *   each, once all of it has been read. The digest tells a changed byte from
+ *   the one sent; it is not a cryptographic one.
+ * - `/trailers`: the content echoed with no declared length, then a trailer
+ *   section: `x-echo-length`, `x-echo-digest`, and every field of the
+ *   request's own trailer section whose name begins `x-`, unchanged.
+ * - `/slow/N`: `slow` after N milliseconds (at most ::ECHO_SLOW_MAX_MS),
+ *   from a thread of its own, so that a later request can be answered first
+ *   where the connection allows it.
  *
  * The handler checks nothing: a client that wants to know it got its bytes
  * back compares them, or a digest of them, itself.
@@ -55,7 +68,9 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/cutil/thread.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -70,6 +85,32 @@ static inline uint8_t echo_pattern(uint64_t at) {
   return (uint8_t)('a' + (x % 26u));
 }
 
+/** The most `/large/N` sends. */
+#define ECHO_LARGE_MAX ((uint64_t)1 << 30)
+/** The longest `/slow/N` waits. */
+#define ECHO_SLOW_MAX_MS 4000u
+/** The most request trailer fields `/trailers` sends back. */
+#define ECHO_TRAILERS_MAX 8
+
+/** The digest of no bytes (FNV-1a, 64 bits). */
+#define ECHO_DIGEST_EMPTY UINT64_C(0xcbf29ce484222325)
+
+/** The digest of what @p digest covers followed by these bytes. */
+static inline uint64_t echo_digest(
+    uint64_t digest, const uint8_t * data, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    digest = (digest ^ data[i]) * UINT64_C(0x100000001b3);
+  }
+  return digest;
+}
+
+/** What is done with a request's content. */
+typedef enum EchoRoute {
+  ECHO_BACK,     ///< Sent back as it arrives.
+  ECHO_DIGEST,   ///< Counted and digested; the response says both.
+  ECHO_TRAILERS  ///< Sent back, then a trailer section about it.
+} EchoRoute;
+
 /** How the handler answers. */
 typedef struct EchoConfig {
   /** Bytes of the pattern a `GET` gets; 0 for an empty 200. */
@@ -83,6 +124,9 @@ typedef struct EchoExchange {
   uint64_t at;    ///< The next pattern offset.
   GHSRV_ResponseHead head; ///< The response, begun with the first piece.
   int responded;
+  EchoRoute route;
+  uint64_t length; ///< Content read so far.
+  uint64_t digest; ///< Of it.
   uint8_t chunk[16384];
 } EchoExchange;
 
@@ -129,11 +173,71 @@ static void echo_finished(
   echo_done((EchoExchange *)user_data);
 }
 
+static inline void echo_field(GHSRV_Field * f, const char * name,
+    const char * value) {
+  memset(f, 0, sizeof *f);
+  f->name = name;
+  f->name_len = strlen(name);
+  f->value = value;
+  f->value_len = strlen(value);
+}
+
+// Ends a `/trailers` response.
+static void echo_trail(EchoExchange * x) {
+  char length[24];
+  char digest[24];
+  (void)snprintf(length, sizeof length, "%llu", (unsigned long long)x->length);
+  (void)snprintf(digest, sizeof digest, "%016llx",
+      (unsigned long long)x->digest);
+  GHSRV_Field fields[2 + ECHO_TRAILERS_MAX];
+  echo_field(&fields[0], "x-echo-length", length);
+  echo_field(&fields[1], "x-echo-digest", digest);
+  size_t n = 2;
+  size_t count = 0;
+  const GHSRV_Field * got = ghsrv_request_trailers(x->request, &count);
+  for (size_t i = 0; i < count && n < 2 + ECHO_TRAILERS_MAX; i++) {
+    if (got[i].name_len > 2 && (got[i].name[0] == 'x' || got[i].name[0] == 'X') &&
+        got[i].name[1] == '-') {
+      fields[n++] = got[i];
+    }
+  }
+  GHSRV_Completion done;
+  memset(&done, 0, sizeof done);
+  done.fn = echo_finished;
+  done.user_data = x;
+  if (ghsrv_request_finish(x->request, fields, n, &done) != GHSRV_OK) {
+    echo_done(x);
+  }
+}
+
+// Answers `/digest`.
+static void echo_report(EchoExchange * x) {
+  int n = snprintf((char *)x->chunk, sizeof x->chunk,
+      "length=%llu\nfnv1a64=%016llx\n", (unsigned long long)x->length,
+      (unsigned long long)x->digest);
+  x->head.declares_length = 1;
+  x->head.content_length = (uint64_t)n;
+  if (ghsrv_request_respond(x->request, &x->head, 0, NULL) == GHSRV_OK) {
+    (void)ghsrv_request_write(x->request, x->chunk, (size_t)n, 1, NULL);
+  }
+  echo_done(x);
+}
+
 static void echo_read(GHSRV_Request * request, GHSRV_Result result,
     const uint8_t * data, size_t len, int end, void * user_data) {
   EchoExchange * x = (EchoExchange *)user_data;
   if (result != GHSRV_OK) {
     echo_done(x);
+    return;
+  }
+  x->length += len;
+  x->digest = echo_digest(x->digest, data, len);
+  if (x->route == ECHO_DIGEST) {
+    if (end) {
+      echo_report(x);
+    } else if (ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK) {
+      echo_done(x);
+    }
     return;
   }
   if (!x->responded) {
@@ -148,6 +252,15 @@ static void echo_read(GHSRV_Request * request, GHSRV_Result result,
   done.fn = end ? echo_finished : echo_written;
   done.user_data = x;
   // The view is valid until the next read, and the write copies it.
+  if (end && x->route == ECHO_TRAILERS) {
+    if (len > 0 &&
+        ghsrv_request_write(request, data, len, 0, NULL) != GHSRV_OK) {
+      echo_done(x);
+      return;
+    }
+    echo_trail(x);
+    return;
+  }
   if (ghsrv_request_write(request, data, len, end, &done) != GHSRV_OK) {
     echo_done(x);
   }
@@ -206,6 +319,7 @@ static inline void echo_whoami(GHSRV_Request * request) {
   char text[GCU_SOCKET_ADDRESS_STRING_MAX + 32];
   size_t n = 0;
   const GHSRV_RequestHead * head = ghsrv_request_head(request);
+  echo_text(body, sizeof body, &n, "protocol", ghsrv_request_protocol(request));
   echo_text(body, sizeof body, &n, "scheme", ghsrv_request_scheme(request));
   if (head != NULL && head->authority != NULL) {
     echo_line(body, sizeof body, &n, "authority", head->authority,
@@ -259,6 +373,78 @@ static inline void echo_whoami(GHSRV_Request * request) {
   ghsrv_request_release(request);
 }
 
+// The number that follows @p prefix and ends the target; -1 when the target
+// is not that.
+static inline int64_t echo_number_after(
+    const char * target, size_t len, const char * prefix, uint64_t most) {
+  const size_t n = strlen(prefix);
+  if (len <= n || memcmp(target, prefix, n) != 0) {
+    return -1;
+  }
+  uint64_t value = 0;
+  for (size_t i = n; i < len; i++) {
+    if (target[i] < '0' || target[i] > '9') {
+      return -1;
+    }
+    value = value * 10 + (uint64_t)(target[i] - '0');
+    if (value > most) {
+      return -1;
+    }
+  }
+  return (int64_t)value;
+}
+
+/** How many `/slow/N` threads still hold their request. A program waits for
+ *  none before it destroys its server, which refuses while one does. */
+static inline GCU_Atomic_Size * echo_slow_running(void) {
+  static GCU_Atomic_Size running;
+  return &running;
+}
+
+/** One `/slow/N` request. */
+typedef struct EchoSlow {
+  GHSRV_Request * request;
+  unsigned ms;
+} EchoSlow;
+
+// Waits, then answers. Calls on a request may come from any thread; one on a
+// request that has been canceled meanwhile is refused.
+static GCU_THREAD_FUNC_RETURN_T GCU_THREAD_FUNC_CALLING_CONVENTION echo_wait(
+    GCU_THREAD_FUNC_ARG_T arg) {
+  EchoSlow * slow = (EchoSlow *)arg;
+  gcu_thread_sleep(slow->ms);
+  static const char body[] = "slow\n";
+  GHSRV_ResponseHead h;
+  memset(&h, 0, sizeof h);
+  h.status = 200;
+  h.declares_length = 1;
+  h.content_length = sizeof body - 1;
+  if (ghsrv_request_respond(slow->request, &h, 0, NULL) == GHSRV_OK) {
+    (void)ghsrv_request_write(slow->request, body, sizeof body - 1, 1, NULL);
+  }
+  ghsrv_request_release(slow->request);
+  free(slow);
+  (void)gcu_atomic_size_fetch_sub(echo_slow_running(), 1);
+  return (GCU_THREAD_FUNC_RETURN_T)0;
+}
+
+static inline void echo_slow(GHSRV_Request * request, unsigned ms) {
+  EchoSlow * slow = (EchoSlow *)malloc(sizeof *slow);
+  GCU_Thread thread;
+  if (slow != NULL) {
+    slow->request = request;
+    slow->ms = ms;
+    (void)gcu_atomic_size_fetch_add(echo_slow_running(), 1);
+    if (gcu_thread_create(&thread, echo_wait, slow) == 0) {
+      (void)gcu_thread_detach(thread);
+      return;
+    }
+    (void)gcu_atomic_size_fetch_sub(echo_slow_running(), 1);
+    free(slow);
+  }
+  ghsrv_request_release(request); // answered 500 by the server
+}
+
 /**
  * @brief The handler: pass it to the server with an ::EchoConfig as its
  *        user data.
@@ -272,6 +458,24 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
     echo_whoami(request);
     return;
   }
+  int64_t large = -1;
+  EchoRoute route = ECHO_BACK;
+  if (head != NULL) {
+    const int64_t ms = echo_number_after(
+        head->target, head->target_len, "/slow/", ECHO_SLOW_MAX_MS);
+    if (ms >= 0) {
+      echo_slow(request, (unsigned)ms);
+      return;
+    }
+    large = echo_number_after(
+        head->target, head->target_len, "/large/", ECHO_LARGE_MAX);
+    if (head->target_len == 7 && memcmp(head->target, "/digest", 7) == 0) {
+      route = ECHO_DIGEST;
+    } else if (head->target_len == 9 &&
+        memcmp(head->target, "/trailers", 9) == 0) {
+      route = ECHO_TRAILERS;
+    }
+  }
   EchoExchange * x = (EchoExchange *)malloc(sizeof *x);
   if (head == NULL || x == NULL) {
     free(x);
@@ -282,6 +486,9 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
   x->left = 0;
   x->at = 0;
   x->responded = 0;
+  x->route = route;
+  x->length = 0;
+  x->digest = ECHO_DIGEST_EMPTY;
   int is_head = head->method_len == 4 && memcmp(head->method, "HEAD", 4) == 0;
   int is_get = head->method_len == 3 && memcmp(head->method, "GET", 3) == 0;
   int has_content = 0;
@@ -306,10 +513,14 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
   GHSRV_ResponseHead h;
   memset(&h, 0, sizeof h);
   h.status = 200;
-  if (is_get && config != NULL && config->generate > 0) {
+  uint64_t generate = config != NULL ? config->generate : 0;
+  if (large >= 0) {
+    generate = (uint64_t)large;
+  }
+  if (is_get && generate > 0) {
     h.declares_length = 1;
-    h.content_length = config->generate;
-    x->left = config->generate;
+    h.content_length = generate;
+    x->left = generate;
     if (ghsrv_request_respond(request, &h, 0, NULL) != GHSRV_OK) {
       echo_done(x);
       return;
@@ -317,14 +528,16 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
     echo_generate(request, GHSRV_OK, x);
     return;
   }
-  if (is_head || !has_content) {
+  if (route != ECHO_BACK && !is_head) {
+    // Read even when there is none: what is answered is about the content.
+  } else if (is_head || !has_content) {
     h.declares_length = 1;
     h.content_length = 0;
     (void)ghsrv_request_respond(request, &h, 1, NULL);
     echo_done(x);
     return;
   }
-  if (has_length) {
+  if (has_length && route == ECHO_BACK) {
     h.declares_length = 1;
     h.content_length = length;
   }

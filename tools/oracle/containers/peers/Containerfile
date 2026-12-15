@@ -3,7 +3,9 @@
 # do, and slowhttptest, which opens many connections and sends a request
 # head, or a request body, or reads a response, slowly enough to keep each
 # connection open for as long as the server allows; testssl.sh, which probes
-# what a TLS server offers; and haproxy, a proxy in front of one. All are run
+# what a TLS server offers; haproxy, a proxy in front of one; and nghttp2's
+# nghttp and h2load, HTTP/2 clients that show the frames and drive many
+# streams at once. All are run
 # against
 # this library's echo example (examples/echo_server.c) by
 # tools/oracle/interop.py, slowhttp.py and tls_cases.py, and are oracles by
@@ -34,4 +36,5 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
       slowhttptest=1.9.0-1+b1 \
       haproxy=3.0.11-1+deb13u3 \
       testssl.sh=3.2.1+dfsg-1 \
+      nghttp2-client=1.64.0-1.1+deb13u1 \
     && rm -rf /var/lib/apt/lists/*

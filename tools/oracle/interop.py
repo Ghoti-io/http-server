@@ -11,7 +11,8 @@
 # published by the Free Software Foundation.
 #
 """Interoperability: independent peers against the echo example (curl,
-slowhttptest, `openssl s_client`, `gnutls-cli`, testssl.sh and haproxy).
+slowhttptest, `openssl s_client`, `gnutls-cli`, testssl.sh, haproxy, nghttp
+and h2load).
 
     interop.py check  --tree DIR --prefix DIR [--app-dir DIR] [--only CASE]... [--repeat N]
     interop.py plants --tree DIR --prefix DIR [--app-dir DIR] [--only PLANT]...
@@ -32,6 +33,10 @@ libraries under --prefix, and each peer in the image containers/IMAGES names
 for it; all of them share the host's network, so the peers reach the example
 on 127.0.0.1.
 
+The listen entry the library makes public does not take HTTP/2, so the HTTP/2
+cases run against a copy of the tree in which it does (`LIFT`, an exact
+textual edit like a plant's).
+
 Before anything runs, each peer's image is asked for its version, and any
 that is not the version containers/IMAGES names fails the run: a drift is
 never skipped.
@@ -51,6 +56,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import h2_cases  # noqa: E402
 import slowhttp  # noqa: E402
 import tls_cases  # noqa: E402
 from common import (ENGINE, EchoServer, Failure, check_pins,  # noqa: E402
@@ -325,12 +331,17 @@ CURL_CASES = [
 
 def case_names():
     return ([n for n, _ in CURL_CASES] + [n for n, _ in STOP_CASES] +
-            [n for n, _ in slowhttp.CASES] + [n for n, _ in tls_cases.CASES])
+            [n for n, _ in slowhttp.CASES] + [n for n, _ in tls_cases.CASES] +
+            [n for n, _ in H2_CASES])
 
 
-def run_tls(tree, prefix, app_dir, only=None):
+def run_h2(tree, prefix, app_dir, only=None):
+    return run_tls(tree, prefix, app_dir, only, H2_CASES)
+
+
+def run_tls(tree, prefix, app_dir, only=None, cases=tls_cases.CASES):
     failed = []
-    for name, fn in tls_cases.CASES:
+    for name, fn in cases:
         if only is not None and name != only:
             continue
         try:
@@ -398,6 +409,40 @@ def run_slow(tree, prefix, app_dir, only=None):
     return failed
 
 
+H2_CASES = h2_cases.CASES
+
+
+# A listener that takes HTTP/2 through the public entry, and by default:
+# (file, old, new).
+LIFT = [
+    ("src/server/listener.c",
+     "  if (!unbuilt && (config->protocols & GHSRV_PROTOCOL_HTTP2) != 0) {",
+     "  if (0 && !unbuilt && (config->protocols & GHSRV_PROTOCOL_HTTP2) != 0) {"),
+    ("src/server/server.c",
+     "  config->protocols = GHSRV_PROTOCOL_HTTP1;",
+     "  config->protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;"),
+]
+
+
+def edit(copy, path, old, new):
+    target = os.path.join(copy, path)
+    text = open(target).read()
+    if text.count(old) != 1:
+        raise Failure("THE PATCH DID NOT APPLY (anchor matched %d times), "
+                      "nothing was tested" % text.count(old))
+    open(target, "w").write(text.replace(old, new))
+
+
+def lifted(tree, prefix, scratch):
+    """A copy of @p tree under @p scratch that takes HTTP/2, built."""
+    copy = os.path.join(scratch, "tree")
+    copy_sources(tree, copy)
+    for path, old, new in LIFT:
+        edit(copy, path, old, new)
+    build_example(copy, prefix)
+    return copy
+
+
 # Each plant: (name, file, case it must fail, [(old, new), ...]). Each takes
 # the mechanism away whole: a timer is both armed (the deadline) and run.
 PLANTS = [
@@ -456,6 +501,20 @@ PLANTS = [
     ("interop-haproxy-authority-unchecked", "src/driver/driver.c",
      "haproxy-reencrypt",
      [("  if (!ghsrv_authority_served(\n", "  if (0 && !ghsrv_authority_served(\n")]),
+    # h2 chosen by ALPN and the connection closed on.
+    ("interop-curl-h2-not-served", "src/driver/driver.c", "curl-h2-tls",
+     [("      (void)start_session(d, conn, GHSRV_ENGINE_HTTP2);\n",
+       "      close_unanswered(d, conn);\n")]),
+    # A response's trailer section left out.
+    ("interop-nghttp-trailers-dropped", "src/engine/h2.c", "nghttp-trailers",
+     [("  if (!s->no_data && field_count > 0) {", "  if (0) {")]),
+    # A finished stream keeping its place, so the connection fills and
+    # refuses.
+    ("interop-h2load-places-kept", "src/engine/h2.c", "h2load-tls",
+     [("    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, "
+       "GHTTP_H2_NO_ERROR);\n  }\n  stream_drop(h, s);",
+       "    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, "
+       "GHTTP_H2_NO_ERROR);\n  }")]),
 ]
 
 
@@ -492,19 +551,17 @@ def run_plants(tree, prefix, app_dir, only=None):
         copy = os.path.join(scratch, "tree")
         try:
             copy_sources(tree, copy)
-            target = os.path.join(copy, path)
-            text = open(target).read()
+            if case in [n for n, _ in H2_CASES]:
+                for lift_path, old, new in LIFT:
+                    edit(copy, lift_path, old, new)
             for old, new in edits:
-                if text.count(old) != 1:
-                    raise Failure("THE PATCH DID NOT APPLY (anchor matched %d "
-                                  "times), nothing was tested" % text.count(old))
-                text = text.replace(old, new)
-            open(target, "w").write(text)
+                edit(copy, path, old, new)
             build_example(copy, prefix)
             runner = {n: run_curl for n, _ in CURL_CASES}
             runner.update({n: run_stop for n, _ in STOP_CASES})
             runner.update({n: run_slow for n, _ in slowhttp.CASES})
             runner.update({n: run_tls for n, _ in tls_cases.CASES})
+            runner.update({n: run_h2 for n, _ in H2_CASES})
             if case not in runner:
                 raise Failure("no case named %s, nothing was tested" % case)
             failed = runner[case](copy, prefix, app_dir, only=case)
@@ -556,9 +613,12 @@ def main():
             tls_names = [n for n, _ in tls_cases.CASES]
             tls_only = [n for n in a.only or [] if n in tls_names]
             curl_only = [n for n in curl_only if n not in tls_names]
+            h2_names = [n for n, _ in H2_CASES]
+            h2_only = [n for n in a.only or [] if n in h2_names]
+            curl_only = [n for n in curl_only if n not in h2_names]
             slow_only = [n for n in a.only or []
                          if not n.startswith(("curl-", "stop-"))
-                         and n not in tls_names]
+                         and n not in tls_names + h2_names]
             for _ in range(a.repeat):
                 if a.only is None or curl_only:
                     for n in curl_only or [None]:
@@ -572,6 +632,12 @@ def main():
                 if a.only is None or tls_only:
                     for n in tls_only or [None]:
                         failed += run_tls(tree, prefix, a.app_dir, only=n)
+                if a.only is None or h2_only:
+                    with tempfile.TemporaryDirectory(
+                            prefix="ghsrv-h2-") as scratch:
+                        copy = lifted(tree, prefix, scratch)
+                        for n in h2_only or [None]:
+                            failed += run_h2(copy, prefix, a.app_dir, only=n)
             if failed:
                 print("interop: FAILED: " + ", ".join(failed))
                 return 1
