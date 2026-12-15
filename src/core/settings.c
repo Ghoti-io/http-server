@@ -154,8 +154,15 @@ GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits) {
       limits->ws_max_control_per_interval > UINT32_MAX) {
     return GHSRV_ERR_INVALID;
   }
-  if (limits->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN ||
-      limits->ws_stream_chunk_bytes > limits->ws_max_frame_payload) {
+  // A deployment that never streams a message is not made to know the chunk;
+  // one that does gets a part of at most the frame it is cut from, which is
+  // the engine's to decide (the chunk is not required to be below the cap).
+  if (limits->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN) {
+    return GHSRV_ERR_INVALID;
+  }
+  // The engine adds a frame and a margin to the output bound; a bound so near
+  // the top of size_t that the sum would wrap is not a bound.
+  if (limits->output_max_bytes > SIZE_MAX / 4) {
     return GHSRV_ERR_INVALID;
   }
   // A CRL larger than everything the server lets be in flight could never be

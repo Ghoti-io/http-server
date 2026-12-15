@@ -62,6 +62,7 @@
 #include <ghoti.io/http-server/timeouts.h>
 
 #include <ghoti.io/http/ws_conn.h>
+#include <ghoti.io/http/ws_frame.h>
 #include <ghoti.io/http/ws_handshake.h>
 
 #include <stddef.h>
@@ -73,7 +74,15 @@ extern "C" {
 
 /** The largest frame the engine makes of the data it is given. */
 #define GHSRV_WS_SEND_QUANTUM_MAX ((size_t)65536)
-/** Room in the codec's queue for the replies the peer provokes. */
+/** The codec's room for one frame of @p n octets of data at its worst: compressed data can grow. */
+#define GHSRV_WS_FRAME_WORST(n) ((n) + (n) / 8 + 128 + GHTTP_WS_MAX_HEADER_LEN)
+/** The most a control frame takes of the queue: a 2-octet header and 125 octets. */
+#define GHSRV_WS_CONTROL_MAX ((size_t)127)
+/**
+ * Room in the codec's queue, past the output bound and one frame at its
+ * worst, for the Pongs a peer's Pings provoke, the Pings of the engine and the
+ * application, and the Close.
+ */
 #define GHSRV_WS_CONTROL_SLACK ((size_t)1024)
 /** Messages shorter than this go uncompressed unless the application says otherwise. */
 #define GHSRV_WS_COMPRESS_MIN_DEFAULT ((size_t)128)
@@ -264,7 +273,16 @@ void ghsrv_ws_shutdown(GHSRV_Ws * ws, uint64_t now_ms, uint64_t deadline_ms);
 /** @brief The transport reset or ended with no Close: ended, 1006. */
 void ghsrv_ws_abort(GHSRV_Ws * ws, uint64_t now_ms);
 
-/** @brief The peer ended its octets (a half-close): ends it unless it has ended. */
+/**
+ * @brief The peer ended its octets (a half-close): ends it unless it has ended.
+ *
+ * The engine cannot see the octets a carrier holds and has not fed it, and a
+ * Close among them would be dropped for a 1006. So the carrier calls this only
+ * once ghsrv_ws_wants_read() is non-zero and everything it holds has been fed
+ * (a feed that consumed less than it was given means the engine is not
+ * reading: those octets are fed again first). A delivery held at the end is
+ * still delivered, ahead of the final Close.
+ */
 void ghsrv_ws_input_ended(GHSRV_Ws * ws, uint64_t now_ms);
 
 /** @brief An allocation failed beyond the engine's sight: Close 1011, the end. */

@@ -258,8 +258,9 @@ TEST(WsEngine, AMessageOfTheCapIsDeliveredAndOneOctetMoreIsNot) {
 
 TEST(WsEngine, AFrameHeaderPastTheFrameCapIsRefusedBeforeItsPayload) {
   Rig r;
+  r.limits.ws_max_frame_payload = 256u << 10;  // below the message cap
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  r.Feed(header_only(2, 2u << 20));
+  r.Feed(header_only(2, 300u << 10));
   ASSERT_EQ(r.got.size(), 1u) << "[check: frame-cap-16]";
   EXPECT_EQ(r.got[0], Close(1009, false));
 }

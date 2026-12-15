@@ -58,6 +58,8 @@
  *   message is never delivered once a CLOSE has been;
  * - exactly one CLOSE is delivered once the WebSocket has ended and its
  *   deliveries are taken, and none after it;
+ * - the memory held at any moment stays within what the limits allow, and
+ *   none is left after destroy;
  * - the output never exceeds the bound, a frame of it is never masked,
  *   a control frame carries at most 125 octets, a Close carries a code that
  *   may be sent, and no data frame follows a Close;
@@ -74,6 +76,7 @@
 #include <ghoti.io/http/http.h>
 
 #include "../../src/engine/ws_internal.h"
+#include "../counting_allocator.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -212,6 +215,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   params.streaming = (settings & 4) != 0;
   params.write_clocks = (settings & 0x20) != 0;
   params.compress_min_bytes = 16;
+  counting_allocator::Counting alloc;
+  params.allocator = &alloc.allocator;
   uint64_t now = 1000;
   GHSRV_Ws * ws = nullptr;
   REQUIRE(ghsrv_ws_create(&params, now, &ws) == GHSRV_OK, "a valid set was refused");
@@ -222,7 +227,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   size_t closes = 0;
   bool closed_seen = false;
   size_t cap = params.streaming ? limits.ws_stream_chunk_bytes : limits.ws_max_message_bytes;
-  const size_t out_bound = limits.output_max_bytes + GHSRV_WS_SEND_QUANTUM_MAX + GHSRV_WS_CONTROL_SLACK + 64;
+  const size_t out_bound = limits.output_max_bytes + GHSRV_WS_FRAME_WORST(GHSRV_WS_SEND_QUANTUM_MAX) + GHSRV_WS_CONTROL_SLACK;
 
   auto take = [&]() {
     GHSRV_WsEvent e;
@@ -364,6 +369,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     taken.append(reinterpret_cast<const char *>(p), n);
   }
   CheckOutput(taken);
+  // What the engine held at most is bounded by what it was configured to
+  // hold: a message in assembly (twice, for the decoder's growth), the output
+  // queue and the codec's compression state, and a margin for the codec.
+  const size_t mem_bound = 3 * limits.ws_max_message_bytes + 2 * out_bound + (3u << 20);
+  REQUIRE(alloc.peak.load() <= mem_bound, "the engine held more memory than its limits allow");
+  if (ghsrv_ws_phase(ws) == GHSRV_WS_DONE || ghsrv_ws_phase(ws) == GHSRV_WS_ABORTED) {
+    REQUIRE(closes == 1 || ghsrv_ws_has_delivery(ws), "an ended WebSocket delivered no single CLOSE");
+  }
   ghsrv_ws_destroy(ws);
+  REQUIRE(alloc.allocations.load() == alloc.frees.load(), "memory was left allocated after destroy");
   return 0;
 }

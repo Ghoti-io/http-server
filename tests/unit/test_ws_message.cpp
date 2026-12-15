@@ -17,6 +17,7 @@
 
 #include <ghoti.io/http/http.h>
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -284,7 +285,7 @@ TEST(WsMessage, TheRefusalsAreTheCodecsAndCloseTheConnection) {
   {
     Head h = ExtendedConnect();
     h.fields = {{"Sec-WebSocket-Version", "8"}};
-    cases.push_back({"h2 version", h, GHSRV_ENGINE_HTTP2, 426});
+    cases.push_back({"h2 version", h, GHSRV_ENGINE_HTTP2, 400});
   }
   for (auto & c : cases) {
     Answer a(c.h, c.kind, 1);
@@ -293,7 +294,13 @@ TEST(WsMessage, TheRefusalsAreTheCodecsAndCloseTheConnection) {
     EXPECT_EQ(a.a.status, c.status) << c.what;
     EXPECT_STRNE(a.a.reason, "") << c.what;
     EXPECT_EQ(a.Field("Content-Length"), "0") << c.what;
-    EXPECT_EQ(a.Field("Connection"), c.kind == GHSRV_ENGINE_HTTP2 ? "(absent)" : "close") << c.what;
+    // A 426 names what to upgrade to; HTTP/2 has no such field, so another
+    // version is a 400 that names the version (RFC 9110 15.5.22, RFC 6455 4.4).
+    bool mismatch = std::string(c.what) == "version" || std::string(c.what) == "h2 version";
+    EXPECT_EQ(a.Field("Connection"),
+        c.kind == GHSRV_ENGINE_HTTP2 ? "(absent)" : (c.status == 426 ? "close, Upgrade" : "close")) << c.what;
+    EXPECT_EQ(a.Field("Upgrade"), c.status == 426 ? "websocket" : "(absent)") << c.what;
+    EXPECT_EQ(a.Field("Sec-WebSocket-Version"), mismatch ? "13" : "(absent)") << c.what;
   }
 }
 
@@ -309,7 +316,7 @@ TEST(WsMessage, TheAgreedParametersAndSubprotocolAreReported) {
   Head h = Upgrade();
   h.fields.push_back({"Sec-WebSocket-Protocol", "chat, v2"});
   h.fields.push_back({"Sec-WebSocket-Extensions", "permessage-deflate"});
-  const char * subs[] = {"v2", "chat"};
+  const char * subs[] = {"v2", "chat"};  // the server's order decides
   GHSRV_WsHandshakeOptions o = Opts();
   o.subprotocols = subs;
   o.subprotocol_count = 2;
@@ -360,6 +367,98 @@ TEST(WsMessage, AnOriginThatIsNotTheRequestsOwnIsRefusedWith403UnlessAllowed) {
     EXPECT_TRUE(a.a.accepted);
     EXPECT_EQ(seen, "https://evil.test");
   }
+}
+
+namespace {
+struct Hook {
+  int calls = 0;
+  std::string seen;
+  int answer = 0;
+};
+int Ask(void * ctx, const char * origin, size_t n) {
+  Hook * h = static_cast<Hook *>(ctx);
+  h->calls++;
+  h->seen.assign(origin, n);
+  return h->answer;
+}
+}  // namespace
+
+TEST(WsMessage, AHookThatSaysNoLeavesTheOriginRefusedWith403) {
+  Head h = Upgrade();
+  h.fields.push_back({"Origin", "https://evil.test"});
+  Hook hook;
+  GHSRV_WsHandshakeOptions o = Opts();
+  o.origin_allowed = Ask;
+  o.origin_ctx = &hook;
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+  EXPECT_EQ(hook.calls, 1);
+  EXPECT_EQ(hook.seen, "https://evil.test");
+  EXPECT_FALSE(a.a.accepted) << "[check: ws-origin-hook-ignored]";
+  EXPECT_EQ(a.a.status, 403);
+}
+
+TEST(WsMessage, AnAbsentOriginIsAcceptedAndNeverAsked) {
+  Head h = Upgrade();
+  Hook hook;
+  GHSRV_WsHandshakeOptions o = Opts();
+  o.origin_allowed = Ask;
+  o.origin_ctx = &hook;
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+  EXPECT_TRUE(a.a.accepted) << "[check: ws-origin-absent-refused]";
+  EXPECT_EQ(hook.calls, 0);
+}
+
+TEST(WsMessage, TheRequestsOwnOriginIsNotAskedAbout) {
+  Head h = Upgrade();
+  h.fields.push_back({"Origin", "https://example.test"});
+  Hook hook;
+  GHSRV_WsHandshakeOptions o = Opts();
+  o.origin_allowed = Ask;
+  o.origin_ctx = &hook;
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+  EXPECT_TRUE(a.a.accepted);
+  EXPECT_EQ(hook.calls, 0) << "[check: ws-origin-same-asked]";
+}
+
+TEST(WsMessage, AnOriginIsAMatchOnlyForTheSameSchemeHostAndPort) {
+  struct Case { const char * origin; bool same; };
+  const Case cases[] = {
+    {"https://example.test", true},
+    {"HTTPS://EXAMPLE.TEST", true},
+    {"https://example.test:443", true},
+    {"http://example.test", false},
+    {"https://example.test:8443", false},
+    {"https://user@example.test", false},
+    {"https://example.test/path", false},
+    {"null", false},
+    {"", false},
+    {"https://exämple.test", false},
+    {"https://example.test:", false},
+  };
+  for (const Case & c : cases) {
+    Head h = Upgrade();
+    h.fields.push_back({"Origin", c.origin});
+    Hook hook;
+    GHSRV_WsHandshakeOptions o = Opts();
+    o.origin_allowed = Ask;
+    o.origin_ctx = &hook;
+    Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+    EXPECT_EQ(a.a.accepted != 0, c.same) << "origin [" << c.origin << "]";
+    EXPECT_EQ(hook.calls, c.same ? 0 : 1) << c.origin;
+  }
+}
+
+TEST(WsMessage, AHostThatIsNotTheAuthorityOverHttp2IsMalformed_Rfc9113_8_3_1) {
+  Head h = ExtendedConnect();
+  h.fields.push_back({"Host", "evil.test"});
+  Answer a(h, GHSRV_ENGINE_HTTP2, 0, nullptr);
+  ASSERT_EQ(a.r, GHSRV_OK);
+  EXPECT_FALSE(a.a.accepted) << "[check: ws-h2-host-differs]";
+  EXPECT_EQ(a.a.status, 400);
+  Head same = ExtendedConnect();
+  same.fields.push_back({"Host", "EXAMPLE.test"});
+  Answer b(same, GHSRV_ENGINE_HTTP2, 0, nullptr);
+  EXPECT_TRUE(b.a.accepted) << "the same host in other case is the same";
 }
 
 TEST(WsMessage, AnOriginIsJudgedOverHttp2Too) {
@@ -488,6 +587,41 @@ TEST(WsMessage, ALongUnterminatedQuotedParameterIs400WithinABoundedAllocation_CV
   EXPECT_FALSE(a.a.accepted);
   EXPECT_EQ(a.a.status, 400);
   EXPECT_LT(alloc.peak.load(), 1u << 20);
+}
+
+TEST(WsMessage, EveryAllocationOfAHandshakeFailingInTurnIsAnAnswerAndLeaksNothing) {
+  Head base = Upgrade();
+  base.fields.push_back({"Origin", "https://evil.test"});
+  base.fields.push_back({"Sec-WebSocket-Extensions", "permessage-deflate"});
+  size_t total = 0;
+  for (int arm = 0; arm < 3; arm++) {
+    for (long n = -1; n <= static_cast<long>(total); n++) {
+      counting_allocator::Counting alloc;
+      alloc.fail_at = n;
+      alloc.sticky = (arm == 1);
+      {
+        Head h = base;
+        GHSRV_WsHandshakeOptions o = Opts();
+        o.deflate = 1;
+        Hook hook;
+        hook.answer = arm == 2;
+        o.origin_allowed = Ask;
+        o.origin_ctx = &hook;
+        Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o, &alloc.allocator);
+        if (n < 0) {
+          ASSERT_EQ(a.r, GHSRV_OK);
+          total = std::max(total, alloc.allocations.load());
+        } else if (a.r == GHSRV_OK) {
+          // An allocation that was never needed: the answer is the ordinary one.
+          EXPECT_EQ(a.a.status != 0, true);
+        } else {
+          EXPECT_EQ(a.r, GHSRV_ERR_OOM) << "n " << n << " [check: ws-handshake-oom-sweep]";
+        }
+      }
+      EXPECT_EQ(alloc.allocations.load(), alloc.frees.load()) << "a leak at " << n;
+    }
+  }
+  EXPECT_GT(total, 20u);
 }
 
 int main(int argc, char ** argv) {

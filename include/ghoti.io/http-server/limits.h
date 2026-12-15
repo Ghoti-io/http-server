@@ -192,10 +192,11 @@ typedef struct GHSRV_Limits {
   /**
    * WebSocket: the most octets of a message one read delivers when the
    * application asks for a message in parts. At least 4, so that a part of
-   * text can end on a code point, and not above
-   * ::GHSRV_Limits::ws_max_frame_payload; both are checked by
-   * ::ghsrv_limits_validate. Memory held for receiving is one part, plus
-   * at most three octets that complete its last code point.
+   * text can end on a code point; checked by ::ghsrv_limits_validate. A part
+   * is also never larger than the frame it is cut from, so a value above
+   * ::GHSRV_Limits::ws_max_frame_payload acts as that cap. Memory held for
+   * receiving is one part, plus at most three octets that complete its last
+   * code point.
    */
   size_t ws_stream_chunk_bytes;
   /**

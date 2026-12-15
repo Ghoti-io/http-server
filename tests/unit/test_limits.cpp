@@ -109,7 +109,7 @@ TEST(Limits, DefaultSetsEveryFieldWhateverTheStructHeldBefore) {
 TEST(Limits, DefaultsAreTheAcceptedValues) {
   const GHSRV_Limits l = Defaults();
   for (const Field & f : kFields) {
-    EXPECT_EQ(l.*f.member, f.accepted) << f.name;
+    EXPECT_EQ(l.*f.member, f.accepted) << f.name << " [check: limit-default]";
   }
 }
 
@@ -161,6 +161,7 @@ TEST(Limits, ValidateAcceptsEveryFieldAtTheMaximum) {
     l.*f.member = SIZE_MAX;
   }
   l.h2_max_dispatched_streams = INT32_MAX;
+  l.output_max_bytes = SIZE_MAX / 4;  // the engine's sums must not wrap
   l.ws_max_fragments = UINT32_MAX;
   l.ws_max_control_per_interval = UINT32_MAX;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
@@ -176,17 +177,24 @@ TEST(Limits, ValidateRefusesAFrameCapAboveTheMessageCap) {
 }
 
 // A part of text has to hold a code point, and no part is larger than a frame.
-TEST(Limits, ValidateRefusesAStreamingChunkOutsideItsBounds) {
+TEST(Limits, ValidateRefusesAStreamingChunkBelowACodePointAndNotOneAboveTheFrameCap) {
   GHSRV_Limits l = Defaults();
+  // A deployment that lowers the frame cap and never streams is not made to
+  // lower a setting it does not use.
   l.ws_stream_chunk_bytes = l.ws_max_frame_payload + 1;
-  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
-      << "[check: ws-chunk-above-frame-cap]";
-  l.ws_stream_chunk_bytes = l.ws_max_frame_payload;
-  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK) << "[check: ws-chunk-above-frame-cap]";
   l.ws_stream_chunk_bytes = 3;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
       << "[check: ws-chunk-below-a-code-point]";
   l.ws_stream_chunk_bytes = 4;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+}
+
+TEST(Limits, ValidateRefusesAnOutputBoundThatTheEnginesSumWouldWrap) {
+  GHSRV_Limits l = Defaults();
+  l.output_max_bytes = SIZE_MAX - 100;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID) << "[check: ws-output-max-wraps]";
+  l.output_max_bytes = SIZE_MAX / 4;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
 }
 

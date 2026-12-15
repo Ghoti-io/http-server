@@ -127,7 +127,7 @@ bool LimitsAreValid(const GHSRV_Limits & l) {
       l.ws_max_fragments <= UINT32_MAX &&
       l.ws_max_control_per_interval <= UINT32_MAX &&
       l.ws_stream_chunk_bytes >= 4 &&
-      l.ws_stream_chunk_bytes <= l.ws_max_frame_payload &&
+      l.output_max_bytes <= SIZE_MAX / 4 &&
       l.revocation_max_crl_bytes <= l.revocation_max_bytes_in_flight;
 }
 

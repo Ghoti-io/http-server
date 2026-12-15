@@ -2928,6 +2928,38 @@ plant ws-origin-unjudged src/message/ws_message.c testWs_message \
     '  if (sr.accepted && sr.has_origin' \
     '  if (0 && sr.accepted && sr.has_origin'
 
+# An allocation failure while the codec's request is built is an invalid head.
+plant ws-message-oom-as-invalid src/message/ws_message.c testWs_message \
+  'WsMessage.EveryAllocationOfAHandshakeFailingInTurnIsAnAnswerAndLeaksNothing @ ws-handshake-oom-sweep' \
+    '    result = sr == GHTTP_ERR_OOM ? GHSRV_ERR_OOM : GHSRV_ERR_INVALID;' \
+    '    result = GHSRV_ERR_INVALID;'
+
+# A hook that says no is overruled.
+plant ws-origin-hook-ignored src/message/ws_message.c testWs_message \
+  'WsMessage.AHookThatSaysNoLeavesTheOriginRefusedWith403 @ ws-origin-hook-ignored' \
+    '      && !(options->origin_allowed
+           && options->origin_allowed(options->origin_ctx, sr.origin, sr.origin_len))) {' \
+    '      && !(options->origin_allowed
+           && (options->origin_allowed(options->origin_ctx, sr.origin, sr.origin_len) || 1))) {'
+
+# A request with no Origin is refused when a hook is present.
+plant ws-origin-absent-refused src/message/ws_message.c testWs_message \
+  'WsMessage.AnAbsentOriginIsAcceptedAndNeverAsked @ ws-origin-absent-refused' \
+    '  if (sr.accepted && sr.has_origin' \
+    '  if (sr.accepted && (sr.has_origin || options->origin_allowed)'
+
+# The request's own origin is put to the hook.
+plant ws-origin-same-asked src/message/ws_message.c testWs_message \
+  'WsMessage.TheRequestsOwnOriginIsNotAskedAbout @ ws-origin-same-asked' \
+    '      && !ghsrv_origin_same(sr.origin, sr.origin_len, options->https,' \
+    '      && !!ghsrv_origin_same(sr.origin, sr.origin_len, options->https,'
+
+# A Host that is not the :authority passes.
+plant ws-h2-host-differs src/message/ws_message.c testWs_message \
+  'WsMessage.AHostThatIsNotTheAuthorityOverHttp2IsMalformed_Rfc9113_8_3_1 @ ws-h2-host-differs' \
+    '  if (kind == GHSRV_ENGINE_HTTP2 && host_differs(head)) {' \
+    '  if (0 && kind == GHSRV_ENGINE_HTTP2 && host_differs(head)) {'
+
 # The Origin is judged before the request is validated: a request with a bad
 # Origin and nothing else wrong is the same 403 as one with everything wrong.
 plant ws-origin-before-validation src/message/ws_message.c testWs_message \
@@ -2941,7 +2973,7 @@ plant ws-origin-before-validation src/message/ws_message.c testWs_message \
 plant ws-role-assumed src/engine/ws.c testWs_engine \
   'WsEngine.OnlyTheServerRoleIsBuilt @ role-assumed' \
     '  if (p->role != GHSRV_ROLE_SERVER) {
-    return GHSRV_ERR_UNSUPPORTED;  // S7
+    return GHSRV_ERR_UNSUPPORTED;  // the client role is not provided
   }' \
     '  (void)0;'
 
@@ -2971,13 +3003,11 @@ plant ws-message-default src/engine/ws.c testWs_engine \
     '  cl.max_message_bytes = msg;' \
     '  cl.max_message_bytes = (uint64_t)16 << 20;'
 
-# The frame cap is left at the codec's 16 MiB.
-plant ws-frame-cap-16 src/engine/ws.c testWs_engine \
+# The frame cap is left at the message cap (the codec allows no more), not the server's own.
+plant ws-frame-cap-not-applied src/engine/ws.c testWs_engine \
   'WsEngine.AFrameHeaderPastTheFrameCapIsRefusedBeforeItsPayload @ frame-cap-16' \
-    '  cl.max_frame_payload = frame;
-  cl.max_message_bytes = msg;' \
-    '  cl.max_frame_payload = (uint64_t)16 << 20;
-  cl.max_message_bytes = (uint64_t)16 << 20;'
+    '  cl.max_frame_payload = frame;' \
+    '  cl.max_frame_payload = msg;'
 
 # A WebSocket's own lower cap is not applied.
 plant ws-per-connection-cap-ignored src/engine/ws.c testWs_engine \
@@ -3011,7 +3041,7 @@ plant ws-codec-unticked src/engine/ws.c testWs_engine \
 # The part size is not the server's.
 plant ws-stream-chunk-unset src/engine/ws.c testWs_engine \
   'WsEngineStream.APartIsAtMostTheChunkAndThePartsJoinToTheMessage @ stream-chunk-unset' \
-    'ghttp_ws_conn_set_streaming(ws->c, l->ws_stream_chunk_bytes)' \
+    'ghttp_ws_conn_set_streaming(ws->c, chunk)' \
     'ghttp_ws_conn_set_streaming(ws->c, (size_t)1 << 20)'
 
 # Streaming lifts the message cap.
@@ -3208,19 +3238,301 @@ plant ws-deflate-pressed src/message/ws_message.c testWs_message \
     '  so.enable_deflate = options->deflate && !options->pressed;' \
     '  so.enable_deflate = options->deflate;'
 
+# ---- WebSocket engine: what the fuzz harness checks --------------------------------
+
+# A ping that moves no clock: the deadline stays in the past.
+plant fuzz-ws-ping-clock src/engine/ws.c fuzz-replay \
+    'a tick left a deadline that is not in the future' \
+    '      ws->ping_at = ghsrv_rate_add_sat(ws->ping_at, ws->t.ws_ping_interval_ms);
+      if (ws->ping_at <= now) {
+        ws->ping_at = ghsrv_rate_add_sat(now, ws->t.ws_ping_interval_ms);
+      }' ''
+
+# Reading on while a delivery is held.
+plant fuzz-ws-read-ahead src/engine/ws.c fuzz-replay \
+    'octets were read while a delivery was held' \
+    '  while (!ws->held_set && ws->phase < GHSRV_WS_DONE) {' \
+    '  while (ws->phase < GHSRV_WS_DONE) {'
+
+# A part larger than the chunk.
+plant fuzz-ws-part-over-chunk src/engine/ws.c fuzz-replay \
+    'a delivery larger than the cap' \
+    'ghttp_ws_conn_set_streaming(ws->c, chunk)' \
+    'ghttp_ws_conn_set_streaming(ws->c, chunk * 2)'
+
+# An abort that tells the application nothing.
+plant fuzz-ws-abort-silent src/engine/ws.c fuzz-replay \
+    'an aborted WebSocket delivered no CLOSE' \
+    '  ws->drain_on = 0;
+  end_event(ws, 1006);' \
+    '  ws->drain_on = 0;'
+
+# The final CLOSE delivered again.
+plant fuzz-ws-close-twice src/engine/ws.c fuzz-replay \
+    'has_delivery disagrees with take' \
+    '  if (ws->final_pending && !ws->final_delivered) {' \
+    '  if (ws->final_pending) {'
+
+# More memory held than the limits allow.
+plant fuzz-ws-memory-bound src/engine/ws.c fuzz-replay \
+    'the engine held more memory than its limits allow' \
+    '  ws->a = a;
+  ws->t = *p->timeouts;' \
+    '  ws->a = a;
+  ws->t = *p->timeouts;
+  (void)gcu_allocator_malloc(a, (size_t)8 << 20);'
+
+# Memory left after the engine is destroyed.
+plant fuzz-ws-leak src/engine/ws.c fuzz-replay \
+    'memory was left allocated after destroy' \
+    '  if (ws) {
+    ghttp_ws_conn_destroy(ws->c);
+    gcu_allocator_free(ws->a, ws);' \
+    '  if (ws) {
+    gcu_allocator_free(ws->a, ws);'
+
+# ---- WebSocket engine: clocks and ends the first review found unguarded -------
+
+plant ws-unfreeze-keeps-frame-clock src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.AFrameClockStartsAgainWhenTheApplicationReadsAfterAHeldPart @ unfreeze-restarts-frame-clock' \
+    '  arm_peer_clocks(ws, now);
+  if (ws->fr_on) {
+    ghsrv_rate_restart(&ws->fr, now);
+  }
+}' \
+    '  arm_peer_clocks(ws, now);
+}'
+
+plant ws-ping-no-catch-up src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.APingAfterALongGapIsOneAndTheNextIsAnIntervalFromNow @ ping-catch-up' \
+    '      if (ws->ping_at <= now) {
+        ws->ping_at = ghsrv_rate_add_sat(now, ws->t.ws_ping_interval_ms);
+      }
+' \
+    ''
+
+plant ws-second-stop-ignored src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.ASecondStopWithAnEarlierDeadlineMovesTheDeadlineUp @ second-stop-earlier' \
+    '  if (!ws->drain_on || deadline_ms < ws->drain_at) {' \
+    '  if (!ws->drain_on) {'
+
+plant ws-write-deadline-no-window src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.TheWriteDeadlineIsTheEarlierOfTheStallAndTheEndOfTheRateWindow @ write-window-in-deadline' \
+    'min_u64(ghsrv_rate_stall_at(&ws->wr, ws->t.write_stall_ms),
+                            ghsrv_rate_window_end(&ws->wr, ws->t.write_rate_window_ms))' \
+    'ghsrv_rate_stall_at(&ws->wr, ws->t.write_stall_ms)'
+
+plant ws-oom-after-close-kept-open src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.AnAllocationFailureAfterOurCloseEndsTheWebSocketAtOnce @ oom-after-close' \
+    '    end_event(ws, 1011);
+  } else {
+    abort_ws(ws);
+  }' \
+    '    end_event(ws, 1011);
+  }'
+
+plant ws-close-timer-early src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.AnIdleCloseWithASilentPeerEndsAtTheCloseTime @ close-silent-peer' \
+    'now >= ws->close_at) {
+    abort_ws(ws);
+    return;
+  }
+  // A frame that is taking too long.' \
+    'now + 1 >= ws->close_at) {
+    abort_ws(ws);
+    return;
+  }
+  // A frame that is taking too long.'
+
+plant ws-frame-stall-early src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.AFrameCutAtEveryOctetIsHeldToTheStallTimeAndNotBeyond @ cut-frame-stall' \
+    'now >= ghsrv_rate_stall_at(&ws->fr, ws->t.body_stall_ms)) {
+      ws->fr_on = 0;' \
+    'now + 1 >= ghsrv_rate_stall_at(&ws->fr, ws->t.body_stall_ms)) {
+      ws->fr_on = 0;'
+
+plant ws-idle-state-kept src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.ThousandIdleCompressedConnectionsHoldNoCompressionState @ idle-state-per-connection' \
+    '  ws->output_max = l->output_max_bytes;
+' \
+    '  ws->output_max = l->output_max_bytes;
+  (void)gcu_allocator_malloc(a, 65536);
+'
+
+plant ws-worst-case-exceeded src/engine/ws.c testWs_engine_verify \
+  'WsEngineVerify.TheWorstCaseOfOneConnectionAtTheDefaultsIsWithinTheStatedFigure @ worst-case-memory' \
+    '  ws->quantum = quantum;
+' \
+    '  ws->quantum = quantum;
+  (void)gcu_allocator_malloc(a, (size_t)6 << 20);
+'
+
+plant ws-oom-mapped-ok src/engine/ws.c testWs_engine_parity \
+  'WsEngineParity.EveryAllocationFailingInTurnEndsAWebSocketAndLeaksNothing @ sweep-send-outcome' \
+    '    case GHTTP_ERR_OOM: return GHSRV_ERR_OOM;' \
+    '    case GHTTP_ERR_OOM: return GHSRV_OK;'
+
+plant ws-send-failure-swallowed src/engine/ws.c testWs_engine_parity \
+  'WsEngineParity.EveryAllocationFailingInTurnEndsAWebSocketAndLeaksNothing @ sweep-send-outcome' \
+    '      result = after_send(ws, r);
+      break;' \
+    '      (void)after_send(ws, r);
+      break;'
+
+plant ws-create-leak-on-error src/engine/ws.c testWs_engine_parity \
+  'WsEngineParity.EveryAllocationFailingInTurnEndsAWebSocketAndLeaksNothing @ sweep-leak' \
+    '  if (r != GHTTP_OK) {
+    gcu_allocator_free(a, ws);
+    return r == GHTTP_ERR_OOM' \
+    '  if (r != GHTTP_OK) {
+    return r == GHTTP_ERR_OOM'
+
+# ---- The WebSocket defaults, each one planted ---------------------------------
+
+plant limit-default-ws-max-message-bytes include/ghoti.io/http-server/limits.h testLimits \
+  'Limits.DefaultsAreTheAcceptedValues @ limit-default' \
+    '#define GHSRV_DEFAULT_WS_MAX_MESSAGE_BYTES ((size_t)1 << 20)' \
+    '#define GHSRV_DEFAULT_WS_MAX_MESSAGE_BYTES ((size_t)16 << 20)'
+
+plant limit-default-ws-max-frame-payload include/ghoti.io/http-server/limits.h testLimits \
+  'Limits.DefaultsAreTheAcceptedValues @ limit-default' \
+    '#define GHSRV_DEFAULT_WS_MAX_FRAME_PAYLOAD ((size_t)1 << 20)' \
+    '#define GHSRV_DEFAULT_WS_MAX_FRAME_PAYLOAD ((size_t)512 << 10)'
+
+plant limit-default-ws-max-upgrade-body-bytes include/ghoti.io/http-server/limits.h testLimits \
+  'Limits.DefaultsAreTheAcceptedValues @ limit-default' \
+    '#define GHSRV_DEFAULT_WS_MAX_UPGRADE_BODY_BYTES ((size_t)4 << 10)' \
+    '#define GHSRV_DEFAULT_WS_MAX_UPGRADE_BODY_BYTES ((size_t)64 << 10)'
+
+plant limit-default-ws-stream-chunk-bytes include/ghoti.io/http-server/limits.h testLimits \
+  'Limits.DefaultsAreTheAcceptedValues @ limit-default' \
+    '#define GHSRV_DEFAULT_WS_STREAM_CHUNK_BYTES ((size_t)64 << 10)' \
+    '#define GHSRV_DEFAULT_WS_STREAM_CHUNK_BYTES ((size_t)32 << 10)'
+
+plant limit-default-ws-max-fragments include/ghoti.io/http-server/limits.h testLimits \
+  'Limits.DefaultsAreTheAcceptedValues @ limit-default' \
+    '#define GHSRV_DEFAULT_WS_MAX_FRAGMENTS ((size_t)1024)' \
+    '#define GHSRV_DEFAULT_WS_MAX_FRAGMENTS ((size_t)65536)'
+
+plant limit-default-ws-max-control-per-interval include/ghoti.io/http-server/limits.h testLimits \
+  'Limits.DefaultsAreTheAcceptedValues @ limit-default' \
+    '#define GHSRV_DEFAULT_WS_MAX_CONTROL_PER_INTERVAL ((size_t)128)' \
+    '#define GHSRV_DEFAULT_WS_MAX_CONTROL_PER_INTERVAL ((size_t)100000)'
+
+plant limit-default-ws-max-expansion-ratio include/ghoti.io/http-server/limits.h testLimits \
+  'Limits.DefaultsAreTheAcceptedValues @ limit-default' \
+    '#define GHSRV_DEFAULT_WS_MAX_EXPANSION_RATIO ((size_t)1032)' \
+    '#define GHSRV_DEFAULT_WS_MAX_EXPANSION_RATIO ((size_t)100000)'
+
+plant limit-default-output-max-bytes include/ghoti.io/http-server/limits.h testLimits \
+  'Limits.DefaultsAreTheAcceptedValues @ limit-default' \
+    '#define GHSRV_DEFAULT_OUTPUT_MAX_BYTES ((size_t)64 << 10)' \
+    '#define GHSRV_DEFAULT_OUTPUT_MAX_BYTES ((size_t)1 << 20)'
+
+# ---- WebSocket: what the first review found ---------------------------------
+
+plant ws-admit-not-worst src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.ACompressedFrameIsAdmittedWhenTheQueueIsJustUnderItsBound @ send-compressed-admit' \
+    '  ws->buffered_max = ws->output_max + GHSRV_WS_FRAME_WORST(quantum) + GHSRV_WS_CONTROL_SLACK;' \
+    '  ws->buffered_max = ws->output_max + quantum + GHSRV_WS_CONTROL_SLACK;'
+
+plant ws-ping-unreserved src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.AnApplicationThatPingsInALoopIsRefusedBeforeTheRoomOfTheCloseAndThePongIsUsed @ ping-unreserved' \
+    '  size_t reserve = 2 * GHSRV_WS_CONTROL_MAX;' \
+    '  size_t reserve = 0;'
+
+plant ws-drain-close-gated-on-room src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.AStopSendsItsCloseWithTheQueueFullOfPings @ drain-full-queue' \
+    '  if (ws->phase == GHSRV_WS_OPEN) {
+    close_for(ws, 1001, "going away");' \
+    '  if (ws->phase == GHSRV_WS_OPEN && ghttp_ws_conn_output_size(ws->c) < ws->output_max) {
+    close_for(ws, 1001, "going away");'
+
+plant ws-idle-close-gated-on-room src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.TheIdleCloseIsQueuedWithTheQueueFullAndNoDeadlineIsLeftInThePast @ idle-full-queue' \
+    '      close_for(ws, 1000, "idle");' \
+    '      if (ghttp_ws_conn_output_size(ws->c) < ws->output_max) {
+        close_for(ws, 1000, "idle");
+      }'
+
+plant ws-ping-clock-stuck src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.APingThatCannotBeQueuedStillMovesItsClock @ ping-clock-stuck' \
+    '      if (ping_room(ws, 0)) {
+        (void)ghttp_ws_conn_send_ping(ws->c, NULL, 0);
+        sync(ws);
+      }
+      ws->ping_at = ghsrv_rate_add_sat(ws->ping_at, ws->t.ws_ping_interval_ms);
+      if (ws->ping_at <= now) {
+        ws->ping_at = ghsrv_rate_add_sat(now, ws->t.ws_ping_interval_ms);
+      }' \
+    '      if (ping_room(ws, 0)) {
+        (void)ghttp_ws_conn_send_ping(ws->c, NULL, 0);
+        sync(ws);
+        ws->ping_at = ghsrv_rate_add_sat(ws->ping_at, ws->t.ws_ping_interval_ms);
+        if (ws->ping_at <= now) {
+          ws->ping_at = ghsrv_rate_add_sat(now, ws->t.ws_ping_interval_ms);
+        }
+      }'
+
+plant ws-write-grace-once src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.TheWriteGraceAppliesToOutputThatBeginsLongAfterTheLast @ write-grace-per-output' \
+    '    ghsrv_rate_set_grace(&ws->wr, ws->now, ws->t.write_rate_grace_ms);
+' \
+    ''
+
+plant ws-held-kept-on-close src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.ACloseSentWhileAMessageIsHeldIsAnsweredAndTheCloseTimerDoesNotRunOut @ close-while-held' \
+    '    if (discarding(ws) && ws->held_set && ws->held.type == GHSRV_WS_EV_MESSAGE) {' \
+    '    if (0 && discarding(ws) && ws->held_set && ws->held.type == GHSRV_WS_EV_MESSAGE) {'
+
+plant ws-closing-keeps-messages src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.ACloseSentWhileAMessageIsHeldIsAnsweredAndTheCloseTimerDoesNotRunOut @ closing-discards' \
+    'EVENT_BINARY) && discarding(ws)) {' \
+    'EVENT_BINARY) && 0 && discarding(ws)) {'
+
+plant ws-reoffer-unchecked src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.TheRemainderOfATextMessageIsCheckedWhateverWasOfferedBefore @ reoffer-validated' \
+    '  if (!binary) {
+    // The whole call before any of it: nothing is queued from text that is not UTF-8.' \
+    '  if (!binary && !ws->send_open) {
+    // The whole call before any of it: nothing is queued from text that is not UTF-8.'
+
+plant ws-chunk-above-frame src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.APartIsNeverLargerThanTheFrameItIsCutFromWhateverTheChunkSays @ chunk-lowered-to-frame' \
+    '  size_t chunk = min_size(min_size(l->ws_stream_chunk_bytes, frame), (size_t)1 << 30);' \
+    '  size_t chunk = min_size(l->ws_stream_chunk_bytes, (size_t)1 << 30);'
+
+plant ws-output-wrap-unchecked src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.AnOutputBoundThatTheMarginWouldWrapIsRefusedAtCreation @ output-wrap-create' \
+    '      || l->output_max_bytes > SIZE_MAX / 4) {' \
+    '      || 0) {'
+
+plant ws-read-after-close src/engine/ws.c testWs_engine_review \
+  'WsEngineReview.OctetsAfterThePeersCloseAreNotReadAndNotAnError @ after-close-unread' \
+    '  return ws && !ws->held_set && ws->phase < GHSRV_WS_DONE;' \
+    '  return ws && !ws->held_set && ws->phase < GHSRV_WS_ABORTED;'
+
 # ---- WebSocket: the limits -----------------------------------------------------
 
-# A streaming part larger than the frame it is cut from.
+# The chunk is refused for being above the frame cap, which a deployment that
+# never streams would then have to know.
 plant ws-chunk-above-frame-cap src/core/settings.c testLimits \
-  'Limits.ValidateRefusesAStreamingChunkOutsideItsBounds @ ws-chunk-above-frame-cap' \
-    '      limits->ws_stream_chunk_bytes > limits->ws_max_frame_payload) {' \
-    '      0) {'
+  'Limits.ValidateRefusesAStreamingChunkBelowACodePointAndNotOneAboveTheFrameCap @ ws-chunk-above-frame-cap' \
+    '  if (limits->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN) {' \
+    '  if (limits->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN ||
+      limits->ws_stream_chunk_bytes > limits->ws_max_frame_payload) {'
+
+# An output bound the engine's margin would wrap.
+plant ws-output-max-wraps src/core/settings.c testLimits \
+  'Limits.ValidateRefusesAnOutputBoundThatTheEnginesSumWouldWrap @ ws-output-max-wraps' \
+    '  if (limits->output_max_bytes > SIZE_MAX / 4) {' \
+    '  if (0) {'
 
 # A part too small to hold one code point of text.
 plant ws-chunk-below-a-code-point src/core/settings.c testLimits \
-  'Limits.ValidateRefusesAStreamingChunkOutsideItsBounds @ ws-chunk-below-a-code-point' \
-    '  if (limits->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN ||' \
-    '  if (limits->ws_stream_chunk_bytes < 1 ||'
+  'Limits.ValidateRefusesAStreamingChunkBelowACodePointAndNotOneAboveTheFrameCap @ ws-chunk-below-a-code-point' \
+    '  if (limits->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN) {' \
+    '  if (limits->ws_stream_chunk_bytes < 1) {'
 
 # A fragment cap the codec's 32-bit count would wrap.
 plant ws-fragments-past-32-bits src/core/settings.c testLimits \

@@ -962,11 +962,37 @@ and no handshake of its own, and the message layer decides the handshake
 request that was otherwise acceptable). The server role only is built; a
 client is refused as unsupported.
 
+**The handshake and its refusals.** Over HTTP/1.1 a 426 names what to upgrade
+to, so it carries `Upgrade: websocket` and `Connection: close, Upgrade` beside
+`Sec-WebSocket-Version: 13` (RFC 9110 section 15.5.22); HTTP/2 has no such
+field, so a version mismatch there is a 400 that still names the version. A
+`Sec-WebSocket-Key` on an extended CONNECT is ignored, as RFC 8441 section 5
+says it is not used. A `Host` that names another entity than `:authority` is
+malformed (RFC 9113 section 8.3.1). The subprotocol is the first of the
+server's list, in the server's order, that the client offered; RFC 6455
+section 4.2.2 leaves the choice to the server, and the reference
+implementations the differential compares against choose the same way.
+
+**The `Origin` comparison** follows RFC 6454 and RFC 6455 section 10.2: the
+scheme case-insensitively, the host ASCII-folded with its IPv6 brackets
+removed, the port as a number with the scheme's default when absent. An empty
+value, `null`, a path, userinfo, non-ASCII octets and a trailing colon are
+never the same origin, so they go to the application's hook or are refused
+403. Three points are looser or stricter than a reading of "identical" and all
+are safe: one trailing dot on the host is ignored; an IPv6 literal is compared
+as text, so a non-canonical spelling is refused; a list of origins (RFC 6454
+section 7.3) is refused or handed to the hook as it came. A request with no
+`Origin` is accepted, since only browsers send one and the check protects
+them; two are a 400.
+
 **One codec, the server's limits.** The engine owns a `GHTTP_WsConn` and gives
 it the server's caps: the frame and message caps (lowered, never raised, by a
 WebSocket's own), the fragment count, control frames per interval, the
-decompression ratio, and an output bound of `output_max_bytes` plus one send
-quantum and a slack for control frames. Every allocation, the compressor's
+decompression ratio, and an output bound of `output_max_bytes` plus the
+worst case of one send quantum's frame (the quantum, an eighth more for a
+compressor that expands, and a header) and a slack for control frames. The
+queue's test and the codec's refusal are the same sum, so a send the engine
+admits is never refused by the codec for room. Every allocation, the compressor's
 included, goes through the connection's allocator, so the budget counts it.
 The codec is ticked on every timed call, which is what renews its
 per-interval counts.
@@ -975,7 +1001,13 @@ per-interval counts.
 part when `ws_stream_chunk_bytes` asks for parts, or the Close) and stops.
 While a delivery is held nothing is read and the peer's clocks stand still, so
 an application that does not read is held by TCP and is not mistaken for a
-silent peer. A frame whose end no octet follows is finished by a feed of no
+silent peer. That is a cost, not only a protection: while the application
+holds a delivery, a peer that has gone away is not noticed, since the idle
+clock stands still, so a connection whose application never reads stays until
+the application releases it or the server stops. A Close the application
+sends while it holds a message drops that message (it was never told the
+connection ended; the peer's Close that follows is still delivered), and
+reading resumes at once, so the closing handshake runs on its own timer. A frame whose end no octet follows is finished by a feed of no
 octets, which `ghsrv_ws_pending` says is due. The codec's event data is valid
 only until its next feed, so the engine never decodes inside `take`.
 
@@ -983,15 +1015,26 @@ only until its next feed, so the engine never decodes inside `take`.
 much; a call over the message cap, or over it with what earlier calls of the
 same message sent, is refused before anything is queued; text is validated as
 UTF-8 for the whole call before any of it is framed. Data is cut into frames
-of at most 64 KiB. A ping or a Close is queued whatever the data queue holds.
+of at most 64 KiB. Room is kept for control frames: a Ping is refused with
+`GHSRV_ERR_LIMIT` before the room for one Pong and one Close of the largest
+size is used up, and a Close, an answering Pong and the idle or stop Close
+are queued whatever the data queue holds, so a full queue never keeps a
+connection from ending. Control frames the peer provokes are bounded by a
+rate (the codec's control frames per interval), not by the queue: in one
+interval up to that many may be queued, twice what one count suggests when
+two intervals meet.
 
 **Timers.** A ping every `ws_ping_interval_ms` and a Close 1000 after
 `ws_idle_ms` of silence, both measured from the last frame the peer
 completed (a Pong counts); a frame in progress is held to the body rate floor
 and the stall time and ended with 1008; after our Close the peer owes its own
-within `ws_close_ms`, counted from the moment our Close has left the output;
+within `ws_close_ms`, counted from the moment our Close has left the output
+(RFC 6455 section 7.1.7: a server may close the connection when the peer
+does not answer; the clock does not run against a peer whose answer our own
+held delivery is waiting on, because reading resumes when our Close is sent);
 on HTTP/1.1 the write floor and stall apply to output the transport does not
-take. A stop sends Close 1001 and ends the WebSocket at the stop's deadline.
+take, and the write grace is given again each time output begins to wait, as
+for a response. A stop sends Close 1001 and ends the WebSocket at the stop's deadline.
 `next_deadline` is the earliest of these, and a tick that does nothing leaves
 it in the future.
 
@@ -1001,8 +1044,21 @@ WebSocket holds no compression state; an application may allow takeover. The
 extension is not offered while the memory budget is pressed. Messages under
 `compress_min_bytes` are sent uncompressed.
 
+**Memory.** The engine holds, per WebSocket, the codec, its two buffers
+and the queue; a message in assembly is held whole unless streaming is on.
+Measured, the largest receive peak is about one and a half times the message
+cap (the assembly buffer growing by doubling); the stated bound is that, not
+the cap itself.
+
 **Ending.** A codec failure ends the WebSocket with one final delivery, a
-Close carrying the code the codec chose; an abort delivers 1006. An
+Close carrying the code the codec chose; an abort delivers 1006. Every ended
+WebSocket has exactly one final Close delivery, clean or not, and it is the
+last thing the application is told. Octets after the peer's Close are not
+read and are not an error (RFC 6455 section 5.5.1: a peer that has received a
+Close discards further data), so an HTTP/1.1 connection ends in the staged
+close like any other. The carrier calls `input_ended` only when reading is
+wanted and no octet it holds is unfed, so a Close already in its buffer is
+never dropped for the end of the input. An
 allocation failure closes with 1011. A send after the end is
 `GHSRV_ERR_CANCELLED`; a send after our own Close is invalid.
 

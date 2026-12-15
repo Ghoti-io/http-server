@@ -77,7 +77,7 @@ typedef int (*GHSRV_WsOriginFn)(void * ctx, const char * origin, size_t origin_l
 
 /** @brief What a handshake is answered with. */
 typedef struct GHSRV_WsHandshakeOptions {
-  /** The subprotocols served, in order; the first the client offered is chosen. */
+  /** The subprotocols served, in order of preference; the first of them that the client offered is chosen. */
   const char * const * subprotocols;
   size_t subprotocol_count;
   /** Offer permessage-deflate, with these parameters. */

@@ -43,6 +43,7 @@ struct GHSRV_Ws {
   GHTTP_WsConn * c;
   GHSRV_Timeouts t;
   size_t output_max;
+  size_t buffered_max;    // the codec's queue bound
   size_t quantum;
   size_t max_message;
   int write_clocks;
@@ -85,9 +86,6 @@ struct GHSRV_Ws {
   int send_binary;
   uint64_t send_total;
   GHTTP_WsUtf8 send_utf8;
-  int pend_valid;
-  size_t pend_len;
-  int pend_end;
 };
 
 static uint64_t min_u64(uint64_t a, uint64_t b) {
@@ -125,7 +123,7 @@ GHSRV_Result ghsrv_ws_create(
     return GHSRV_ERR_INVALID;
   }
   if (p->role != GHSRV_ROLE_SERVER) {
-    return GHSRV_ERR_UNSUPPORTED;  // S7
+    return GHSRV_ERR_UNSUPPORTED;  // the client role is not provided
   }
   const GHSRV_Limits * l = p->limits;
   size_t msg = l->ws_max_message_bytes;
@@ -137,9 +135,14 @@ GHSRV_Result ghsrv_ws_create(
     frame = min_size(frame, p->max_frame_payload);
   }
   frame = min_size(frame, msg);
+  // A part is never larger than the frame it is cut from (and the codec
+  // takes no part above half the address space).
+  size_t chunk = min_size(min_size(l->ws_stream_chunk_bytes, frame), (size_t)1 << 30);
+  size_t quantum = min_size(frame, GHSRV_WS_SEND_QUANTUM_MAX);
   if (msg == 0 || frame == 0 || l->output_max_bytes == 0
-      || (p->streaming && (l->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN))
-      || l->ws_max_fragments == 0 || l->ws_max_control_per_interval == 0) {
+      || (p->streaming && chunk < GHSRV_WS_STREAM_CHUNK_MIN)
+      || l->ws_max_fragments == 0 || l->ws_max_control_per_interval == 0
+      || l->output_max_bytes > SIZE_MAX / 4) {
     return GHSRV_ERR_INVALID;
   }
   const GHSRV_Allocator * a = p->allocator ? p->allocator : ghsrv_allocator_default();
@@ -151,7 +154,12 @@ GHSRV_Result ghsrv_ws_create(
   ws->a = a;
   ws->t = *p->timeouts;
   ws->output_max = l->output_max_bytes;
-  ws->quantum = min_size(frame, GHSRV_WS_SEND_QUANTUM_MAX);
+  ws->quantum = quantum;
+  // The data loop admits a frame while the queue is below the output bound, so
+  // the codec must have room for one frame at its worst (compressed data can
+  // grow) above that, and the margin past it belongs to the replies a peer
+  // provokes and to the Close.
+  ws->buffered_max = ws->output_max + GHSRV_WS_FRAME_WORST(quantum) + GHSRV_WS_CONTROL_SLACK;
   ws->max_message = msg;
   ws->write_clocks = p->write_clocks;
   ws->now = now_ms;
@@ -165,7 +173,7 @@ GHSRV_Result ghsrv_ws_create(
   cl.max_control_per_interval = (uint32_t)(l->ws_max_control_per_interval > UINT32_MAX
           ? UINT32_MAX : l->ws_max_control_per_interval);
   cl.interval_ms = CONTROL_INTERVAL_MS;
-  cl.max_buffered_bytes = ws->output_max + ws->quantum + GHSRV_WS_CONTROL_SLACK;
+  cl.max_buffered_bytes = ws->buffered_max;
   cl.max_expansion_ratio = l->ws_max_expansion_ratio;
   GHTTP_Result r = ghttp_ws_conn_create(a, GHTTP_WS_SERVER, &cl, p->negotiated, &ws->c);
   if (r != GHTTP_OK) {
@@ -174,13 +182,13 @@ GHSRV_Result ghsrv_ws_create(
   }
   ghttp_ws_conn_tick(ws->c, now_ms);
   ghttp_ws_conn_set_compress_min(ws->c, p->compress_min_bytes);
-  if (p->streaming && ghttp_ws_conn_set_streaming(ws->c, l->ws_stream_chunk_bytes) != GHTTP_OK) {
+  if (p->streaming && ghttp_ws_conn_set_streaming(ws->c, chunk) != GHTTP_OK) {
     ghttp_ws_conn_destroy(ws->c);
     gcu_allocator_free(a, ws);
     return GHSRV_ERR_INVALID;
   }
   ghttp_ws_utf8_init(&ws->send_utf8);
-  ghsrv_rate_start(&ws->wr, now_ms, ws->t.write_rate_grace_ms);
+  ghsrv_rate_start(&ws->wr, now_ms, 0);
   arm_peer_clocks(ws, now_ms);
   *out = ws;
   return GHSRV_OK;
@@ -229,6 +237,9 @@ static void abort_ws(GHSRV_Ws * ws) {
 // The output has started to wait: the write clocks run from now.
 static void output_may_have_started(GHSRV_Ws * ws) {
   if (ws->write_clocks && !ws->wr_on && out_size(ws) > 0) {
+    // Each time output begins to wait the first window opens after the grace
+    // period, as for each response of the HTTP/1.1 engine.
+    ghsrv_rate_set_grace(&ws->wr, ws->now, ws->t.write_rate_grace_ms);
     ghsrv_rate_open_window(&ws->wr, ws->now);
     ws->wr_on = 1;
   }
@@ -245,6 +256,15 @@ static void codec_failed(GHSRV_Ws * ws) {
     ws->close_timer_on = 0;
   }
   end_event(ws, code ? code : 1011);
+}
+
+// This end has sent its Close and awaits the peer's: the application has said
+// it is finished (RFC 6455 section 7.1.1), so messages that were already on
+// their way are not delivered. Holding one would stop the reading of the
+// Close that is awaited, and the close timer would run out against a silence
+// this end caused.
+static int discarding(const GHSRV_Ws * ws) {
+  return ws->close_marked && ws->we_closed_first && ws->phase == GHSRV_WS_CLOSING;
 }
 
 // What the codec has done since the last call that may have done it: queued a
@@ -265,6 +285,14 @@ static void sync(GHSRV_Ws * ws) {
       ws->fr_on = 0;
     } else if (ws->phase < GHSRV_WS_CLOSING) {
       ws->phase = GHSRV_WS_CLOSING;
+    }
+    if (discarding(ws) && ws->held_set && ws->held.type == GHSRV_WS_EV_MESSAGE) {
+      ws->held_set = 0;
+      ws->frozen = 0;
+      if (ws->fr_on) {
+        ghsrv_rate_restart(&ws->fr, ws->now);
+      }
+      ws->pump_after = 1;  // the peer's Close may be in the octets already given
     }
   } else if (st == GHTTP_WS_STATE_CLOSED && ws->phase < GHSRV_WS_DONE) {
     ws->phase = GHSRV_WS_DONE;
@@ -366,6 +394,9 @@ static void feed_inner(GHSRV_Ws * ws, const uint8_t * data, size_t len, size_t *
     sync(ws);
     if (ev.type == GHTTP_WS_EVENT_NEED_MORE) {
       return;
+    }
+    if ((ev.type == GHTTP_WS_EVENT_TEXT || ev.type == GHTTP_WS_EVENT_BINARY) && discarding(ws)) {
+      continue;
     }
     if (ev.type == GHTTP_WS_EVENT_TEXT || ev.type == GHTTP_WS_EVENT_BINARY
         || ev.type == GHTTP_WS_EVENT_CLOSE) {
@@ -533,9 +564,7 @@ GHSRV_Result ghsrv_ws_send(GHSRV_Ws * ws, uint64_t now_ms, int binary,
   if (len > ws->max_message || ws->send_total > ws->max_message - len) {
     return GHSRV_ERR_LIMIT;
   }
-  int reoffer = ws->pend_valid && ws->pend_len == len && ws->pend_end == end;
-  ws->pend_valid = 0;
-  if (!binary && !reoffer) {
+  if (!binary) {
     // The whole call before any of it: nothing is queued from text that is not UTF-8.
     GHTTP_WsUtf8 v = ws->send_utf8;
     if (len > 0 && ghttp_ws_utf8_feed(&v, data, len) != GHTTP_OK) {
@@ -581,12 +610,15 @@ GHSRV_Result ghsrv_ws_send(GHSRV_Ws * ws, uint64_t now_ms, int binary,
     }
   }
   sync(ws);
-  if (result == GHSRV_OK && off < len) {
-    ws->pend_valid = 1;
-    ws->pend_len = len - off;
-    ws->pend_end = end;
-  }
   return result;
+}
+
+// A Ping is queued only while the margin keeps room for the Pong a peer's Ping
+// provokes and for the Close, which cannot be refused.
+static int ping_room(const GHSRV_Ws * ws, size_t len) {
+  size_t have = ghttp_ws_conn_output_size(ws->c);
+  size_t reserve = 2 * GHSRV_WS_CONTROL_MAX;
+  return have + 2 + len + reserve <= ws->buffered_max;
 }
 
 GHSRV_Result ghsrv_ws_ping(
@@ -597,6 +629,12 @@ GHSRV_Result ghsrv_ws_ping(
   enter(ws, now_ms);
   if (ws->phase == GHSRV_WS_ABORTED || ws->final_pending || ws->final_delivered) {
     return GHSRV_ERR_CANCELLED;
+  }
+  if (len > GHTTP_WS_MAX_CONTROL_PAYLOAD) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (!ping_room(ws, len)) {
+    return GHSRV_ERR_LIMIT;
   }
   return after_send(ws, ghttp_ws_conn_send_ping(ws->c, data, len));
 }
@@ -618,10 +656,11 @@ GHSRV_Result ghsrv_ws_close(GHSRV_Ws * ws, uint64_t now_ms, uint16_t code,
 
 // Close with a code of our own: the same as the application's, from a clock.
 static void close_for(GHSRV_Ws * ws, uint16_t code, const char * reason) {
-  if (ws->phase == GHSRV_WS_OPEN && ghttp_ws_conn_state(ws->c) == GHTTP_WS_STATE_OPEN) {
-    (void)ghttp_ws_conn_close(ws->c, code, reason, strlen(reason));
+  if (ws->phase == GHSRV_WS_OPEN && ghttp_ws_conn_state(ws->c) == GHTTP_WS_STATE_OPEN
+      && ghttp_ws_conn_close(ws->c, code, reason, strlen(reason)) == GHTTP_OK) {
     sync(ws);
   } else {
+    // A Close that cannot be queued leaves nothing to wait for.
     abort_ws(ws);
   }
 }
@@ -664,9 +703,14 @@ static void run_timers(GHSRV_Ws * ws) {
   if (peer_clocks_run(ws) && !ws->fr_on) {
     if (now >= ws->idle_at) {
       close_for(ws, 1000, "idle");
-    } else if (now >= ws->ping_at) {
-      (void)ghttp_ws_conn_send_ping(ws->c, NULL, 0);
-      sync(ws);
+    }
+    // Each clock that has run out changes state or moves its own time, so a
+    // deadline is never left in the past.
+    if (peer_clocks_run(ws) && now >= ws->ping_at) {
+      if (ping_room(ws, 0)) {
+        (void)ghttp_ws_conn_send_ping(ws->c, NULL, 0);
+        sync(ws);
+      }
       ws->ping_at = ghsrv_rate_add_sat(ws->ping_at, ws->t.ws_ping_interval_ms);
       if (ws->ping_at <= now) {
         ws->ping_at = ghsrv_rate_add_sat(now, ws->t.ws_ping_interval_ms);

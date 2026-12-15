@@ -133,12 +133,19 @@ static GHSRV_Result build_request(const GHSRV_RequestHead * head,
     result = GHSRV_ERR_OOM;
     goto done;
   }
-  if (ghttp_request_set_method(r, method) != GHTTP_OK
-      || ghttp_request_set_target(r, target) != GHTTP_OK
-      || ghttp_request_set_version(r, kind == GHSRV_ENGINE_HTTP2 ? 1 : (int)version_minor) != GHTTP_OK) {
-    goto done;
+  GHTTP_Result sr = ghttp_request_set_method(r, method);
+  if (sr == GHTTP_OK) {
+    sr = ghttp_request_set_target(r, target);
   }
-  if (protocol && ghttp_request_set_protocol(r, protocol) != GHTTP_OK) {
+  if (sr == GHTTP_OK) {
+    sr = ghttp_request_set_version(r, kind == GHSRV_ENGINE_HTTP2 ? 1 : (int)version_minor);
+  }
+  if (sr == GHTTP_OK && protocol) {
+    sr = ghttp_request_set_protocol(r, protocol);
+  }
+  if (sr != GHTTP_OK) {
+    // An allocation that failed is an allocation, not a head the codec cannot hold.
+    result = sr == GHTTP_ERR_OOM ? GHSRV_ERR_OOM : GHSRV_ERR_INVALID;
     goto done;
   }
   GHTTP_Headers * h = ghttp_request_headers(r);
@@ -182,6 +189,52 @@ done:
   return GHSRV_OK;
 }
 
+/** Whether @p a and @p b are the same text ignoring ASCII case. */
+static int same_ci(const char * a, size_t an, const char * b, size_t bn) {
+  if (an != bn) {
+    return 0;
+  }
+  for (size_t i = 0; i < an; i++) {
+    if (lower((unsigned char)a[i]) != lower((unsigned char)b[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/** Whether the head carries a Host field that is not its `:authority`. */
+static int host_differs(const GHSRV_RequestHead * head) {
+  if (!head->authority || head->authority_len == 0) {
+    return 0;
+  }
+  for (size_t i = 0; i < head->field_count; i++) {
+    const GHSRV_Field * f = &head->fields[i];
+    if (equals_ci(f->name, f->name_len, "host")
+        && !same_ci(f->value, f->value_len, head->authority, head->authority_len)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/** Answer a request that is malformed before the codec sees it: a 400 with no body. */
+static GHSRV_Result refuse_malformed(const GHSRV_Allocator * allocator, GHSRV_WsHandshake * out) {
+  GHTTP_Response * response = NULL;
+  if (ghttp_response_create(allocator, &response) != GHTTP_OK) {
+    return GHSRV_ERR_OOM;
+  }
+  if (ghttp_response_set_status(response, 400, "Bad Request") != GHTTP_OK
+      || ghttp_headers_add(ghttp_response_headers(response), "Content-Length", "0") != GHTTP_OK) {
+    ghttp_response_destroy(response);
+    return GHSRV_ERR_OOM;
+  }
+  out->accepted = 0;
+  out->status = 400;
+  out->reason = "the Host is not the :authority";
+  out->response = response;
+  return GHSRV_OK;
+}
+
 /** Make the response the 403 an `Origin` that is not allowed gets: no body, and over HTTP/1.1 the connection closes. */
 static GHSRV_Result refuse_origin(GHSRV_EngineKind kind, GHTTP_Response * response) {
   GHTTP_Headers * h = ghttp_response_headers(response);
@@ -214,6 +267,12 @@ GHSRV_Result ghsrv_message_ws_handshake(const GHSRV_RequestHead * head,
     allocator = ghsrv_allocator_default();
   }
   memset(out, 0, sizeof(*out));
+  if (kind == GHSRV_ENGINE_HTTP2 && host_differs(head)) {
+    // RFC 9113 section 8.3.1: a Host that names another entity than
+    // `:authority` is malformed. The engine refuses it before a handshake is
+    // reached; this is the same rule held where the handshake is judged.
+    return refuse_malformed(allocator, out);
+  }
   GHTTP_Request * request = NULL;
   GHSRV_Result r = build_request(head, kind, version_minor, allocator, &request);
   if (r != GHSRV_OK) {
