@@ -1,0 +1,3 @@
+#!/bin/sh
+exec python3 -c 'import h2, hpack, hyperframe
+print("h2 %s (hpack %s, hyperframe %s)" % (h2.__version__, hpack.__version__, hyperframe.__version__))'

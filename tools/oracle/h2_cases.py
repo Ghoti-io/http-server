@@ -16,11 +16,16 @@ TLS with `h2` chosen by ALPN and in the clear with prior knowledge. Each takes
 
 import os
 import re
+import shutil
+import signal
+import threading
+import time
 
 from common import Failure
 from tls_cases import (curl, expect, fixtures, peer, said, status, tls_args,
                        with_server)
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = "toy.test"
 NAMED = ("--add-host", "%s:127.0.0.1" % NAME)
 
@@ -235,6 +240,75 @@ def h2load_cleartext(tree, prefix, app_dir):
                 lambda server, work: load(server, work, "http", 20000))
 
 
+# ---- Go's x/net/http2, checking what it is answered ---------------------------
+
+def h2verify(server, work, tls):
+    command = ["h2verify", "-addr", "127.0.0.1:%d" % server.port, "-name",
+               NAME] + (["-ca", "root.pem"] if tls else [])
+    rc, out, err = peer("h2verify", work, command, timeout=600, extra=NAMED)
+    if rc != 0 or out.count("wrong 0, connections 1") != 3:
+        raise Failure("h2verify exited %d: %s" % (rc, (out + err)[-1500:]))
+
+
+def h2verify_tls(tree, prefix, app_dir):
+    with_server(tree, prefix, app_dir, tls_args(tree),
+                lambda server, work: h2verify(server, work, True))
+
+
+def h2verify_cleartext(tree, prefix, app_dir):
+    with_server(tree, prefix, app_dir, [],
+                lambda server, work: h2verify(server, work, False))
+
+
+# ---- Python's h2 ------------------------------------------------------------------
+
+def scripted(server, work, scenario, tls):
+    shutil.copy2(os.path.join(HERE, "h2_client.py"),
+                 os.path.join(work, "h2_client.py"))
+    command = ["python3", "h2_client.py", scenario, str(server.port)] + \
+        (["root.pem"] if tls else [])
+    rc, out, err = peer("h2", work, command, extra=NAMED)
+    if rc != 0:
+        raise Failure("h2 %s exited %d: %s" % (scenario, rc,
+                                               (out + err)[-1500:]))
+
+
+def h2_case(scenario, tls):
+    def run(tree, prefix, app_dir):
+        with_server(tree, prefix, app_dir, tls_args(tree) if tls else [],
+                    lambda server, work: scripted(server, work, scenario, tls))
+    return run
+
+
+def h2_stop(tree, prefix, app_dir):
+    """The example stopped with a request under way: the client sees the two
+    GOAWAY and the whole response, and the example exits 0."""
+    def run(server, work):
+        ready = os.path.join(work, "ready")
+        stopped = []
+
+        def stop_when_ready():
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline and not os.path.exists(ready):
+                time.sleep(0.05)
+            if os.path.exists(ready):
+                stopped.append(server.stop(signal.SIGTERM))
+
+        watcher = threading.Thread(target=stop_when_ready)
+        watcher.start()
+        try:
+            scripted(server, work, "goaway", True)
+        finally:
+            watcher.join()
+        if not stopped or stopped[0][0] != 0:
+            raise Failure("the example did not stop cleanly: %r" % stopped)
+    # The client may run as another user and writes into the work directory.
+    def open_work(server, work):
+        os.chmod(work, 0o777)
+        run(server, work)
+    with_server(tree, prefix, app_dir, tls_args(tree), open_work)
+
+
 CASES = [
     ("curl-h2-tls", curl_h2_tls),
     ("curl-h2-upload", curl_h2_upload),
@@ -246,4 +320,11 @@ CASES = [
     ("nghttp-small-windows", nghttp_small_windows),
     ("h2load-tls", h2load_tls),
     ("h2load-cleartext", h2load_cleartext),
+    ("h2verify-tls", h2verify_tls),
+    ("h2verify-cleartext", h2verify_cleartext),
+    ("h2-misdirected", h2_case("misdirected", True)),
+    ("h2-trailers", h2_case("trailers", False)),
+    ("h2-held-window", h2_case("held-window", True)),
+    ("h2-refused", h2_case("refused", True)),
+    ("h2-goaway", h2_stop),
 ]

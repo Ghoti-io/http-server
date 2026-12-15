@@ -1594,9 +1594,13 @@ which speaks HTTP/1.1 and HTTP/1.0 as most programs that talk to a server do;
 slowhttptest, which holds connections open as long as a server allows;
 `openssl s_client` and `gnutls-cli`, two other TLS implementations;
 testssl.sh, which probes what a TLS server offers; and haproxy, a proxy in
-front of one. Each is an oracle by its behavior only. curl, slowhttptest,
-testssl.sh and haproxy run in an image built from
-`tools/oracle/containers/peers/Containerfile` (`make interop-build`); the two
+front of one; and, over HTTP/2, curl, `nghttp` and `h2load` (nghttp2's
+clients), a client built on Go's `golang.org/x/net/http2` and Python's `h2`.
+Each is an oracle by its behavior only. curl, slowhttptest,
+testssl.sh, haproxy and nghttp2's clients run in an image built from
+`tools/oracle/containers/peers/Containerfile`, the Go client and `h2` in one
+built from `tools/oracle/containers/h2peers/Containerfile` (`make
+interop-build` builds both); the two
 command-line TLS clients run in the images `libs/certificate` and `libs/tls`
 build for their own oracles (`make oracle-build` in the former, `make
 oracle-build-gnutls` in the latter). The example runs in the build image, all
@@ -1677,6 +1681,22 @@ authority, TLS 1.2 not offered, a proxy's forwarded authority not checked, no
 `Strict-Transport-Security` never written, and a forwarded element left of the
 listed proxies believed. The early head timer is there for the lower bound:
 every connection still closes inside the upper one.
+
+The HTTP/2 cases run over TLS with ALPN `h2` and in the clear with prior
+knowledge. The public listen entry does not take HTTP/2, so they run against a
+copy of the tree edited to take it, and fail if that edit no longer applies.
+
+| Peer | What it requires |
+| --- | --- |
+| curl | HTTP/2 over TLS 1.3, and over TLS 1.2 where the identity allows one of HTTP/2's suites (an ECDSA-only identity is served HTTP/1.1 there); uploads echoed byte for byte; 421 for a `Host` the certificate does not cover; prior knowledge in the clear; an `Upgrade: h2c` request answered as HTTP/1.1 |
+| `nghttp` | many streams on one connection, each answered with its own bytes; the trailer section; windows far smaller than the content |
+| `h2load` | many requests on few connections, over TLS and in the clear, all succeeding |
+| Go `golang.org/x/net/http2` | one connection, 100 streams at a time of differing sizes, some canceled, at three stream windows: every response is its own request's bytes |
+| `h2` (Python) | 421 on the one stream whose authority is not covered, the others served; a trailer section; a response held by a zero window and released; streams over the limit refused with REFUSED_STREAM; the two GOAWAY of a stop, with the request under way answered |
+
+Their plants: HTTP/2 not served, the trailer section never written, a
+stream's place kept after it ends, and what arrives on one stream handed to
+another's request.
 
 ## Plants
 

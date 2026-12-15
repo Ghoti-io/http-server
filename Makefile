@@ -426,21 +426,23 @@ check-defects: ## Fail unless the tests catch each planted defect
 		BUILD=$(BUILD_TYPE) $(if $(PREFIX),PREFIX=$(PREFIX))
 
 # Interoperability (tools/oracle/interop.py): curl, slowhttptest, testssl.sh,
-# haproxy, openssl s_client and gnutls-cli against the echo example. These run
-# on a host with a container engine, not in the build image: the example runs
-# in the build image and each peer in the image
-# tools/oracle/containers/IMAGES names, on the host's network. The openssl
-# and gnutls-cli images are built by libs/certificate's and libs/tls's own
-# targets. They are
-# not part of `make test`, which needs no container engine. check-interop
-# fails, never skips, when a peer is not the pinned version; interop-plants
-# requires that each planted defect fail the case written for it.
+# haproxy, openssl s_client and gnutls-cli over HTTP/1.1, and curl, nghttp,
+# h2load, a Go client and Python's h2 over HTTP/2, against the echo example.
+# These run on a host with a container engine, not in the build image: the
+# example runs in the build image and each peer in the image
+# tools/oracle/containers/IMAGES names, on the host's network. The openssl and
+# gnutls-cli images are built by libs/certificate's and libs/tls's own
+# targets. They are not part of `make test`, which needs no container engine.
+# check-interop fails, never skips, when a peer is not the pinned version;
+# interop-plants requires that each planted defect fail the case written for it.
 PYTHON ?= python3
 INTEROP_PEERS := $(shell awk -F'\t' '!/^\#/ && NF >= 2 {print $$2; exit}' tools/oracle/containers/IMAGES)
+INTEROP_H2 := $(shell awk -F'\t' '$$1 == "h2" {print $$2; exit}' tools/oracle/containers/IMAGES)
 INTEROP_ARGS = --tree $(CURDIR) --app-dir $(APP_DIR) $(if $(PREFIX),--prefix $(PREFIX),--prefix /usr/local)
 
-interop-build: ## Build the pinned interoperability peers' image
+interop-build: ## Build the pinned interoperability peers' images
 	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_PEERS) tools/oracle/containers/peers
+	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_H2) tools/oracle/containers/h2peers
 
 check-interop: ## Run the interoperability peers against the echo example (needs a container engine)
 	$(PYTHON) tools/oracle/interop.py check $(INTEROP_ARGS)

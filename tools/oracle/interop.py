@@ -515,6 +515,14 @@ PLANTS = [
        "GHTTP_H2_NO_ERROR);\n  }\n  stream_drop(h, s);",
        "    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, "
        "GHTTP_H2_NO_ERROR);\n  }")]),
+    # What arrives on one stream handed to another's request.
+    ("interop-h2verify-crossed-streams", "src/session/session.c",
+     "h2verify-tls",
+     [("  GHSRV_Request * r = find(s, ev->exchange);\n"
+       "  if (r == NULL || r->cancelled || ev->len == 0) {",
+       "  GHSRV_Request * r =\n"
+       "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
+       "  if (r == NULL || r->cancelled || ev->len == 0) {")]),
 ]
 
 

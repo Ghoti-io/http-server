@@ -81,6 +81,8 @@ def peers_image():
 ASKED = {
     "openssl": (["openssl", "version"], "OpenSSL %s "),
     "gnutls-cli": (["gnutls-cli", "--version"], "gnutls-cli %s\n"),
+    "h2verify": (["h2verify", "-version"], "h2verify %s\n"),
+    "h2": (["h2-version"], "h2 %s\n"),
 }
 
 
