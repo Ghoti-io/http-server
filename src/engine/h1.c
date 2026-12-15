@@ -45,6 +45,7 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include "engine_internal.h"
+#include "rate_internal.h"
 #include "policy_internal.h"
 #include "../message/message_internal.h"
 
@@ -176,18 +177,10 @@ typedef struct H1 {
   // Timers: each a start, measured against the clock.
   uint64_t idle_start;
   uint64_t head_start;
-  uint64_t body_last;        ///< The last request byte, or the resumption.
-  uint64_t body_grace_end;   ///< When the body rate floor starts to apply.
-  uint64_t body_win_start;   ///< The rate window's own start.
-  uint64_t body_win_bytes;
+  GHSRV_Rate body;           ///< The request content's clocks (rate.c).
   int body_on;               ///< The body timers run for this exchange.
-  int body_failed;           ///< A body rate window ended below the floor.
-  uint64_t write_last;       ///< The last write progress, or output's start.
-  uint64_t write_grace_end;
+  GHSRV_Rate wr;             ///< What is written: the last progress, or output's start.
   int write_win_running;
-  uint64_t write_win_start;
-  uint64_t write_win_bytes;
-  int write_failed;          ///< A write rate window ended below the floor.
   int linger_running;
   uint64_t linger_start;
   size_t linger_discarded;
@@ -328,10 +321,8 @@ static int out_str(H1 * h, const char * s) {
 static void output_started(H1 * h, size_t before) {
   if (before == 0 && h->out_len > 0) {
     uint64_t now = h->e->now_ms;
-    h->write_last = now;
     h->write_win_running = 1;
-    h->write_win_start = now > h->write_grace_end ? now : h->write_grace_end;
-    h->write_win_bytes = 0;
+    ghsrv_rate_open_window(&h->wr, now);
   }
 }
 
@@ -339,7 +330,7 @@ static void output_discard(H1 * h) {
   h->out_off = 0;
   h->out_len = 0;
   h->write_win_running = 0;
-  h->write_failed = 0;
+  h->wr.failed = 0;
 }
 
 // ---- Events -----------------------------------------------------------------
@@ -525,7 +516,8 @@ static int put_simple_response(H1 * h, unsigned status) {
     h->out_len = before;
     return 0;
   }
-  h->write_grace_end = add_sat(h->e->now_ms, h->e->timeouts.write_rate_grace_ms);
+  ghsrv_rate_set_grace(
+      &h->wr, h->e->now_ms, h->e->timeouts.write_rate_grace_ms);
   output_started(h, before);
   return 1;
 }
@@ -984,11 +976,7 @@ static int head_target(H1 * h, const GHTTP_Request * req) {
 
 static void body_timers_start(H1 * h) {
   uint64_t now = h->e->now_ms;
-  h->body_last = now;
-  h->body_grace_end = add_sat(now, h->e->timeouts.body_rate_grace_ms);
-  h->body_win_start = h->body_grace_end;
-  h->body_win_bytes = 0;
-  h->body_failed = 0;
+  ghsrv_rate_start(&h->body, now, h->e->timeouts.body_rate_grace_ms);
   h->body_on = 1;
 }
 
@@ -996,10 +984,7 @@ static void body_timers_start(H1 * h) {
 // resumes after the application caught up, or the rest of a request is
 // discarded after its response. A window begun before is not the peer's.
 static void body_timers_restart(H1 * h, uint64_t now) {
-  h->body_last = now;
-  h->body_win_start = now > h->body_grace_end ? now : h->body_grace_end;
-  h->body_win_bytes = 0;
-  h->body_failed = 0;
+  ghsrv_rate_restart(&h->body, now);
   h->body_on = 1;
 }
 
@@ -1199,27 +1184,13 @@ static int body_timing(const H1 * h) {
 // bytes counted in it alone; a window below the floor fails its transfer.
 static void roll_windows(H1 * h, uint64_t now) {
   const GHSRV_Timeouts * t = &h->e->timeouts;
-  if (body_timing(h) && !h->body_failed) {
-    while (now >= add_sat(h->body_win_start, t->body_rate_window_ms)) {
-      if (h->body_win_bytes * 1000u <
-          (uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms) {
-        h->body_failed = 1;
-        break;
-      }
-      h->body_win_start += t->body_rate_window_ms;
-      h->body_win_bytes = 0;
-    }
+  if (body_timing(h) && !h->body.failed) {
+    ghsrv_rate_roll(&h->body, now, t->body_rate_window_ms,
+        t->body_min_bytes_per_second);
   }
-  if (h->write_win_running && h->out_len > 0 && !h->write_failed) {
-    while (now >= add_sat(h->write_win_start, t->write_rate_window_ms)) {
-      if (h->write_win_bytes * 1000u <
-          (uint64_t)t->write_min_bytes_per_second * t->write_rate_window_ms) {
-        h->write_failed = 1;
-        break;
-      }
-      h->write_win_start += t->write_rate_window_ms;
-      h->write_win_bytes = 0;
-    }
+  if (h->write_win_running && h->out_len > 0 && !h->wr.failed) {
+    ghsrv_rate_roll(&h->wr, now, t->write_rate_window_ms,
+        t->write_min_bytes_per_second);
   }
 }
 
@@ -1241,12 +1212,12 @@ static uint64_t h1_next_deadline(const GHSRV_Engine * e) {
   // one included: a peer that stops reading must not hold it forever.
   uint64_t d = GHSRV_DEADLINE_NONE;
   if (h->out_len > 0) {
-    if (h->write_failed) {
+    if (h->wr.failed) {
       return e->now_ms;
     }
-    d = add_sat(h->write_last, t->write_stall_ms);
+    d = ghsrv_rate_stall_at(&h->wr, t->write_stall_ms);
     if (h->write_win_running) {
-      d = min_u64(d, add_sat(h->write_win_start, t->write_rate_window_ms));
+      d = min_u64(d, ghsrv_rate_window_end(&h->wr, t->write_rate_window_ms));
     }
   }
   if (cs == GHSRV_ENGINE_CLOSED) {
@@ -1274,11 +1245,11 @@ static uint64_t h1_next_deadline(const GHSRV_Engine * e) {
     break;
   }
   if (body_timing(h)) {
-    if (h->body_failed) {
+    if (h->body.failed) {
       return e->now_ms;
     }
-    d = min_u64(d, add_sat(h->body_last, t->body_stall_ms));
-    d = min_u64(d, add_sat(h->body_win_start, t->body_rate_window_ms));
+    d = min_u64(d, ghsrv_rate_stall_at(&h->body, t->body_stall_ms));
+    d = min_u64(d, ghsrv_rate_window_end(&h->body, t->body_rate_window_ms));
   }
   return d;
 }
@@ -1294,8 +1265,8 @@ static int run_timers(H1 * h, uint64_t now) {
   // Write progress first, and in a closing state too: output the peer does
   // not take is dropped with an abortive close.
   if (h->out_len > 0 &&
-      (h->write_failed || now >= add_sat(h->write_last, t->write_stall_ms))) {
-    h->write_failed = 0;
+      (h->wr.failed || now >= ghsrv_rate_stall_at(&h->wr, t->write_stall_ms))) {
+    h->wr.failed = 0;
     on_timeout(h, GHSRV_TIMEOUT_WRITE_PROGRESS);
     return 1;
   }
@@ -1323,8 +1294,9 @@ static int run_timers(H1 * h, uint64_t now) {
     return 1;
   }
   if (body_timing(h) &&
-      (h->body_failed || now >= add_sat(h->body_last, t->body_stall_ms))) {
-    h->body_failed = 0;
+      (h->body.failed ||
+          now >= ghsrv_rate_stall_at(&h->body, t->body_stall_ms))) {
+    h->body.failed = 0;
     on_timeout(h, GHSRV_TIMEOUT_BODY_PROGRESS);
     return 1;
   }
@@ -1391,10 +1363,7 @@ static void body_progress(H1 * h, size_t n) {
     body_timers_start(h);
   }
   uint64_t now = h->e->now_ms;
-  h->body_last = now;
-  if (now >= h->body_win_start) {
-    h->body_win_bytes += n;
-  }
+  ghsrv_rate_progress(&h->body, now, n);
 }
 
 // Follows the request line through bytes the parser has taken.
@@ -1686,16 +1655,17 @@ static GHSRV_Result h1_output_consume(
     return GHSRV_OK;
   }
   roll_windows(h, now_ms);
-  h->write_last = now_ms;
-  if (h->write_win_running && now_ms >= h->write_win_start) {
-    h->write_win_bytes += n;
+  if (h->write_win_running) {
+    ghsrv_rate_progress(&h->wr, now_ms, n);
+  } else {
+    h->wr.last = now_ms;
   }
   h->out_off += n;
   h->out_len -= n;
   if (h->out_len == 0) {
     h->out_off = 0;
     h->write_win_running = 0;
-    h->write_failed = 0;
+    h->wr.failed = 0;
     if (h->rd == H1_READ_IDLE) {
       h->idle_start = now_ms;
     }
@@ -1879,7 +1849,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     h->out_len = before;
     return GHSRV_ERR_OOM;
   }
-  h->write_grace_end = add_sat(e->now_ms, e->timeouts.write_rate_grace_ms);
+  ghsrv_rate_set_grace(&h->wr, e->now_ms, e->timeouts.write_rate_grace_ms);
   output_started(h, before);
   h->x.wr = H1_WRITE_BODY;
   h->x.st.response_started = 1;

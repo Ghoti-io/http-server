@@ -540,32 +540,38 @@ plant head-timeout-per-byte src/engine/h1.c testH1_engine \
 # No body stall timeout.
 plant body-stall-missing src/engine/h1.c testH1_engine \
   'H1Timeout.ABodyStallTimesOutAt30Seconds' \
-    '      (h->body_failed || now >= add_sat(h->body_last, t->body_stall_ms))) {' \
-    '      (h->body_failed)) {'
+    '      (h->body.failed ||
+          now >= ghsrv_rate_stall_at(&h->body, t->body_stall_ms))) {' \
+    '      (h->body.failed)) {'
 
 # The body rate floor never applied.
-plant body-floor-missing src/engine/h1.c testH1_engine \
+plant body-floor-missing src/engine/rate.c testH1_engine \
   'H1Timeout.TheBodyRateFloorApplies' \
-    '        h->body_failed = 1;
-        break;' \
-    '        break;'
+    '      r->failed = 1;
+      break;' \
+    '      break;'
 
 # The write window measured from the last write rather than its own start.
 plant write-window-from-last-call src/engine/h1.c testH1_engine \
   'H1Timeout.WriteProgressIsMeasuredOverAWindow' \
-    '  if (h->write_win_running && now_ms >= h->write_win_start) {
-    h->write_win_bytes += n;
+    '  if (h->write_win_running) {
+    ghsrv_rate_progress(&h->wr, now_ms, n);
+  } else {
+    h->wr.last = now_ms;
   }' \
-    '  if (h->write_win_running && now_ms >= h->write_win_start) {
-    h->write_win_start = now_ms;
-    h->write_win_bytes = n;
+    '  if (h->write_win_running) {
+    ghsrv_rate_progress(&h->wr, now_ms, n);
+    h->wr.win_start = now_ms;
+    h->wr.win_bytes = n;
+  } else {
+    h->wr.last = now_ms;
   }'
 
 # No write stall timeout.
 plant write-stall-missing src/engine/h1.c testH1_engine \
   'H1Timeout.AWriteStallCancelsAndResets' \
-    '      (h->write_failed || now >= add_sat(h->write_last, t->write_stall_ms))) {' \
-    '      (h->write_failed)) {'
+    '      (h->wr.failed || now >= ghsrv_rate_stall_at(&h->wr, t->write_stall_ms))) {' \
+    '      (h->wr.failed)) {'
 
 # The idle timeout never closing.
 plant idle-never-closes src/engine/h1.c testH1_engine \
@@ -742,7 +748,7 @@ plant discard-window-stale src/engine/h1.c testH1_engine \
     '    if (h->body_on) {
       body_timers_restart(h, h->e->now_ms);' \
     '    if (h->body_on) {
-      h->body_last = h->e->now_ms;'
+      h->body.last = h->e->now_ms;'
 
 # Output waiting in a closed connection is never bounded.
 plant write-stall-closed src/engine/h1.c testH1_engine \
@@ -761,7 +767,7 @@ plant failed-flag-spins src/engine/h1.c testH1_engine \
     return e->now_ms;
   }
   GHSRV_EngineCloseState cs = e->close_state;' \
-    '  if (h->pending_count > 0 || h->body_failed) {
+    '  if (h->pending_count > 0 || h->body.failed) {
     return e->now_ms;
   }
   GHSRV_EngineCloseState cs = e->close_state;'
@@ -783,9 +789,14 @@ plant stall-after-head-408 src/message/message.c testH1_engine \
 # Output taken does not push the write stall back.
 plant write-stall-not-reset src/engine/h1.c testH1_engine \
   'H1Timeout.OutputTakenPushesTheWriteStallBack' \
-    '  roll_windows(h, now_ms);
-  h->write_last = now_ms;' \
-    '  roll_windows(h, now_ms);'
+    '  if (h->write_win_running) {
+    ghsrv_rate_progress(&h->wr, now_ms, n);
+  } else {
+    h->wr.last = now_ms;
+  }' \
+    '  if (h->write_win_running && now_ms >= h->wr.win_start) {
+    h->wr.win_bytes += n;
+  }'
 
 # The engine keeps the first calendar it was given.
 plant date-frozen src/engine/engine.c testH1_engine \
@@ -804,10 +815,10 @@ plant date-frozen-session src/session/session.c testSession \
     '  if (s->config.unix_s != NULL && !s->engine->has_wall_clock) {'
 
 # The body floor taken as 1000 bytes a second rather than 1024.
-plant floor-1000 src/engine/h1.c testH1_engine \
+plant floor-1000 src/engine/rate.c testH1_engine \
   'H1Timeout.TheBodyFloorIsExactly10240BytesAWindow' \
-    '(uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms)' \
-    '(uint64_t)1000 * t->body_rate_window_ms)'
+    '(uint64_t)min_bytes_per_second * window_ms' \
+    '(uint64_t)1000 * window_ms'
 
 # Exactly the drain bound left unread closes.
 plant drain-bound-ge src/engine/h1.c testH1_engine \
@@ -1539,12 +1550,12 @@ plant head-deadline-not-armed src/engine/h1.c testDriver \
 
 plant body-window-not-armed src/engine/h1.c testDriver \
   'H1Socket.SlowBodyClosedByTheRateFloor @ slow-body-408-at-floor' \
-    '    d = min_u64(d, add_sat(h->body_win_start, t->body_rate_window_ms));' \
+    '    d = min_u64(d, ghsrv_rate_window_end(&h->body, t->body_rate_window_ms));' \
     '    (void)0;'
 
 plant write-window-not-armed src/engine/h1.c testDriver \
   'H1Socket.SlowReaderClosedByTheWriteRule @ slow-reader-ended-at-floor' \
-    '      d = min_u64(d, add_sat(h->write_win_start, t->write_rate_window_ms));' \
+    '      d = min_u64(d, ghsrv_rate_window_end(&h->wr, t->write_rate_window_ms));' \
     '      (void)0;'
 
 # The engine reading bytes without first running the timers that have
@@ -2854,6 +2865,32 @@ plant ws-control-past-32-bits src/core/settings.c testLimits \
   'Limits.ValidateRefusesFragmentAndControlCapsPast32Bits @ ws-control-past-32-bits' \
     '      limits->ws_max_control_per_interval > UINT32_MAX) {' \
     '      0) {'
+
+# ---- The rate window --------------------------------------------------------
+
+# A window exactly at the floor judged as below it.
+plant rate-floor-at-the-floor-fails src/engine/rate.c testRate \
+  'Rate.AWindowAtTheFloorPassesAndOneByteBelowFails' \
+    '    if (r->win_bytes * 1000u < (uint64_t)min_bytes_per_second * window_ms) {' \
+    '    if (r->win_bytes * 1000u <= (uint64_t)min_bytes_per_second * window_ms) {'
+
+# A restart that forgets the grace period.
+plant rate-restart-forgets-grace src/engine/rate.c testRate \
+  'Rate.ARestartKeepsTheGraceAndForgetsTheWindowBeforeIt' \
+    'void ghsrv_rate_restart(GHSRV_Rate * r, uint64_t now) {
+  r->last = now;
+  r->win_start = now > r->grace_end ? now : r->grace_end;' \
+    'void ghsrv_rate_restart(GHSRV_Rate * r, uint64_t now) {
+  r->last = now;
+  r->win_start = now;'
+
+# Octets that arrive before the window opens counted in it.
+plant rate-counts-before-the-window src/engine/rate.c testRate \
+  'Rate.OctetsBeforeTheWindowOpensAreNotCountedButAreProgress' \
+    '  if (now >= r->win_start) {
+    r->win_bytes += n;' \
+    '  if (1) {
+    r->win_bytes += n;'
 
 # ---- A failed request's answer ------------------------------------------------
 
