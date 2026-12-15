@@ -1,0 +1,574 @@
+/**
+ * @file
+ *
+ * The WebSocket on a session over HTTP/1.1: the hook, the accept, the
+ * request's content read before the switch, the 100 and the 101, the octets
+ * after the request, the close order, and the end of the connection. Driven
+ * through the session with a clock the test moves; no sockets.
+ *
+ * Copyright 2026 by Corey Pennycuff
+ */
+
+#include <gtest/gtest.h>
+
+#include <ghoti.io/http-server/http-server.h>
+
+#include "../../src/engine/engine_internal.h"
+#include "../../src/session/session_internal.h"
+#include "../ws_rig.h"
+
+#include <cstring>
+#include <functional>
+#include <string>
+#include <deque>
+#include <vector>
+
+namespace {
+
+using wsrig::Frame;
+
+constexpr int64_t kWall = 784111777;
+
+std::string Handshake(const std::string & extra = "",
+    const std::string & version = "HTTP/1.1") {
+  return "GET /chat " + version +
+      "\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n" + extra + "\r\n";
+}
+
+struct Got {
+  GHSRV_Result result = GHSRV_ERR_INTERNAL;
+  wsrig::Delivery d;
+  bool has_event = false;
+};
+
+struct AcceptResult {
+  bool done = false;
+  GHSRV_Result result = GHSRV_ERR_INTERNAL;
+  unsigned status = 0;
+};
+
+struct Rig {
+  GCU_Loop * loop = nullptr;
+  GHSRV_Session * s = nullptr;
+  uint64_t now = 1000000;
+  bool pressed = false;
+  bool allow_origin = false;
+  bool has_origin_hook = false;
+  GHSRV_Limits limits;
+  GHSRV_Timeouts timeouts;
+  std::vector<GHSRV_Request *> hooked;
+  std::vector<GHSRV_Request *> ordinary;
+  std::deque<Got> reads;
+  AcceptResult accepted;
+
+  Rig() {
+    ghsrv_limits_default(&limits);
+    ghsrv_timeouts_default(&timeouts);
+  }
+
+  void Make() {
+    ASSERT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
+    GHSRV_SessionConfig c{};
+    c.kind = GHSRV_ENGINE_HTTP1;
+    c.limits = &limits;
+    c.timeouts = &timeouts;
+    c.loop = loop;
+    c.pressed = [](void * u) { return static_cast<Rig *>(u)->pressed ? 1 : 0; };
+    c.pressed_user = this;
+    c.handler = [](GHSRV_Request * r, void * u) {
+      static_cast<Rig *>(u)->ordinary.push_back(r);
+    };
+    c.handler_user = this;
+    c.ws_upgrade = [](GHSRV_Request * r, void * u) {
+      static_cast<Rig *>(u)->hooked.push_back(r);
+    };
+    c.ws_origin_allowed = [](GHSRV_Request *, const char *, size_t, void * u) {
+      return static_cast<Rig *>(u)->allow_origin ? 1 : 0;
+    };
+    c.ws_user = this;
+    c.now_ms = [](void * u) { return static_cast<Rig *>(u)->now; };
+    c.unix_s = [](void *) { return kWall; };
+    c.clock_user = this;
+    ASSERT_EQ(ghsrv_session_create(&c, &s), GHSRV_OK);
+  }
+
+  ~Rig() {
+    ghsrv_session_destroy(s);
+    Spin();
+    for (GHSRV_Request * r : hooked) {
+      ghsrv_request_release(r);
+    }
+    for (GHSRV_Request * r : ordinary) {
+      ghsrv_request_release(r);
+    }
+    Spin();
+    gcu_loop_destroy(loop);
+  }
+
+  void Spin() {
+    for (int i = 0; i < 100 && gcu_loop_pending(loop) > 0; i++) {
+      gcu_loop_run_once(loop, 0);
+    }
+  }
+
+  void In(const std::string & bytes) {
+    ASSERT_EQ(ghsrv_session_input(s,
+                  reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()),
+        GHSRV_OK);
+    Spin();
+  }
+
+  std::string Out() {
+    std::string all;
+    for (;;) {
+      size_t n = 0;
+      const uint8_t * p = ghsrv_session_output(s, &n);
+      if (n == 0) {
+        break;
+      }
+      all.append(reinterpret_cast<const char *>(p), n);
+      EXPECT_EQ(ghsrv_session_output_consume(s, n), GHSRV_OK);
+    }
+    Spin();
+    return all;
+  }
+
+  void Tick(uint64_t to) {
+    now = to;
+    ASSERT_EQ(ghsrv_session_tick(s), GHSRV_OK);
+    Spin();
+  }
+
+  // Accepts the first hooked request.
+  GHSRV_Result Accept(const GHSRV_WsOptions * o = nullptr) {
+    accepted = AcceptResult();
+    GHSRV_Result r = ghsrv_request_ws_accept(hooked.at(0), o,
+        [](GHSRV_Request *, GHSRV_Result res, unsigned status, void * u) {
+          AcceptResult * a = static_cast<AcceptResult *>(u);
+          a->done = true;
+          a->result = res;
+          a->status = status;
+        },
+        &accepted, nullptr);
+    Spin();
+    return r;
+  }
+
+  GHSRV_Result last_read_rc = GHSRV_OK;
+
+  void Read() {
+    reads.emplace_back();
+    last_read_rc = ghsrv_request_ws_read(hooked.at(0),
+                  [](GHSRV_Request *, GHSRV_Result res, const GHSRV_WsEvent * e,
+                      void * u) {
+                    Got * g = static_cast<Got *>(u);
+                    g->result = res;
+                    if (e != nullptr && e->type != GHSRV_WS_EV_NONE) {
+                      g->has_event = true;
+                      g->d.type = e->type;
+                      g->d.binary = e->binary;
+                      g->d.data.assign(
+                          reinterpret_cast<const char *>(e->data), e->len);
+                      g->d.more = e->more;
+                      g->d.code = e->code;
+                      g->d.clean = e->clean;
+                    }
+                  },
+                  &reads.back(), nullptr);
+    Spin();
+  }
+
+  // The session is open on a WebSocket: the handshake sent and accepted, the
+  // 101 taken.
+  std::string Open(const std::string & extra = "") {
+    In(Handshake(extra));
+    EXPECT_EQ(hooked.size(), 1u);
+    EXPECT_EQ(Accept(), GHSRV_OK);
+    return Out();
+  }
+};
+
+bool Has(const std::string & s, const std::string & part) {
+  return s.find(part) != std::string::npos;
+}
+
+TEST(WsSession, AHandshakeGoesToTheHookAndEverythingElseToTheHandler) {
+  Rig t;
+  t.Make();
+  t.In(Handshake());
+  EXPECT_EQ(t.hooked.size(), 1u);
+  EXPECT_EQ(t.ordinary.size(), 0u);
+  Rig u;
+  u.Make();
+  u.In("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+  EXPECT_EQ(u.hooked.size(), 0u);
+  EXPECT_EQ(u.ordinary.size(), 1u);
+}
+
+TEST(WsSession, AnUpgradeInHttp10IsAnOrdinaryRequest_Rfc9110_7_8) {
+  Rig t;
+  t.Make();
+  t.In(Handshake("", "HTTP/1.0"));
+  EXPECT_EQ(t.hooked.size(), 0u) << "[check: http10-hooked]";
+  EXPECT_EQ(t.ordinary.size(), 1u);
+}
+
+TEST(WsSession, TheSwitchIsWrittenWithTheAcceptKeyAndTheAcceptReportsIt) {
+  Rig t;
+  t.Make();
+  std::string out = t.Open();
+  EXPECT_EQ(out.rfind("HTTP/1.1 101 Switching Protocols\r\n", 0), 0u) << out;
+  EXPECT_TRUE(Has(out, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"))
+      << out;
+  EXPECT_TRUE(t.accepted.done);
+  EXPECT_EQ(t.accepted.result, GHSRV_OK);
+  EXPECT_EQ(t.accepted.status, 101u);
+  EXPECT_EQ(ghsrv_session_close_state(t.s), GHSRV_ENGINE_OPEN);
+}
+
+TEST(WsSession, OctetsAfterTheRequestAreTheWebSocketsAndNeverTheParsers) {
+  Rig t;
+  t.Make();
+  // The Ping rides in the same packet as the request.
+  t.In(Handshake() + wsrig::ping("hi"));
+  ASSERT_EQ(t.Accept(), GHSRV_OK);
+  std::string out = t.Out();
+  size_t end = out.find("\r\n\r\n");
+  ASSERT_NE(end, std::string::npos) << out;
+  EXPECT_EQ(out.rfind("HTTP/1.1 101", 0), 0u) << "[check: ws-before-101]";
+  auto frames = wsrig::frames_of(out.substr(end + 4));
+  ASSERT_EQ(frames.size(), 1u) << out << " [check: postframe-parsed]";
+  EXPECT_EQ(frames[0].opcode, 10);
+  EXPECT_EQ(frames[0].payload, "hi");
+  EXPECT_FALSE(Has(out, "400"));
+}
+
+TEST(WsSession, The100IsWrittenBeforeThe101WithAndWithoutContent) {
+  {
+    Rig t;
+    t.Make();
+    // No content: the 100 is owed all the same (RFC 9110 section 7.8).
+    t.In(Handshake("Expect: 100-continue\r\n"));
+    ASSERT_EQ(t.Accept(), GHSRV_OK);
+    std::string out = t.Out();
+    size_t c = out.find("HTTP/1.1 100 Continue\r\n\r\n");
+    size_t sw = out.find("HTTP/1.1 101");
+    ASSERT_NE(sw, std::string::npos) << out;
+    ASSERT_NE(c, std::string::npos) << out << " [check: 100-omitted]";
+    EXPECT_LT(c, sw) << "[check: 101-before-100]";
+    EXPECT_EQ(out.find("HTTP/1.1 100", c + 1), std::string::npos)
+        << "the 100 goes once";
+  }
+  {
+    Rig t;
+    t.Make();
+    t.In(Handshake("Expect: 100-continue\r\nContent-Length: 3\r\n"));
+    ASSERT_EQ(t.Accept(), GHSRV_OK);
+    std::string first = t.Out();
+    EXPECT_TRUE(Has(first, "HTTP/1.1 100 Continue\r\n\r\n")) << first;
+    EXPECT_FALSE(Has(first, "101")) << first;
+    t.In("abc");
+    std::string second = t.Out();
+    EXPECT_TRUE(Has(second, "HTTP/1.1 101 Switching Protocols")) << second;
+    EXPECT_FALSE(Has(second, "100 Continue")) << "once";
+  }
+}
+
+TEST(WsSession, TheRequestContentIsReadAndDiscardedBeforeTheSwitch) {
+  Rig t;
+  t.Make();
+  // Some content has arrived with the head, the rest has not.
+  t.In(Handshake("Content-Length: 6\r\n") + "abc");
+  ASSERT_EQ(t.Accept(), GHSRV_OK);
+  std::string waiting = t.Out();
+  EXPECT_FALSE(Has(waiting, "101")) << waiting;
+  EXPECT_FALSE(t.accepted.done) << "[check: body-unread]";
+  // The rest, and a frame behind it: the content is not a frame.
+  t.In("def" + wsrig::ping("p"));
+  std::string out = t.Out();
+  EXPECT_TRUE(Has(out, "101 Switching Protocols")) << out;
+  EXPECT_TRUE(t.accepted.done);
+  size_t end = out.find("\r\n\r\n");
+  auto frames = wsrig::frames_of(out.substr(end + 4));
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].opcode, 10);
+  EXPECT_EQ(frames[0].payload, "p");
+}
+
+TEST(WsSession, ContentOverTheCapIs413AndTheConnectionCloses) {
+  {
+    // Declared: answered at the head, before any 100.
+    Rig t;
+    t.Make();
+    t.In(Handshake("Expect: 100-continue\r\nContent-Length: 100000\r\n"));
+    ASSERT_EQ(t.Accept(), GHSRV_OK);
+    std::string out = t.Out();
+    EXPECT_TRUE(t.accepted.done);
+    EXPECT_EQ(t.accepted.result, GHSRV_ERR_REFUSED);
+    EXPECT_EQ(t.accepted.status, 413u);
+    EXPECT_EQ(out.rfind("HTTP/1.1 413", 0), 0u) << out;
+    EXPECT_FALSE(Has(out, "100 Continue")) << out;
+    EXPECT_TRUE(Has(out, "Connection: close\r\n")) << "[check: body-413-kept]";
+    EXPECT_NE(ghsrv_session_close_state(t.s), GHSRV_ENGINE_OPEN);
+  }
+  {
+    // Chunked: counted as it is read.
+    Rig t;
+    t.Make();
+    t.In(Handshake("Transfer-Encoding: chunked\r\n"));
+    ASSERT_EQ(t.Accept(), GHSRV_OK);
+    EXPECT_FALSE(t.accepted.done);
+    std::string chunk = std::string(1000, 'x');
+    char head[16];
+    std::snprintf(head, sizeof head, "%zx\r\n", chunk.size());
+    for (int i = 0; i < 6 && !t.accepted.done; i++) {
+      t.In(std::string(head) + chunk + "\r\n");
+    }
+    EXPECT_TRUE(t.accepted.done) << "[check: body-count-chunked]";
+    EXPECT_EQ(t.accepted.result, GHSRV_ERR_REFUSED);
+    EXPECT_EQ(t.accepted.status, 413u);
+    std::string out = t.Out();
+    EXPECT_EQ(out.rfind("HTTP/1.1 413", 0), 0u) << out;
+  }
+}
+
+TEST(WsSession, ARefusedHandshakeIsAnsweredAndTheConnectionClosesAfterIt) {
+  Rig t;
+  t.Make();
+  // No key: a 400 from the handshake.
+  t.In("GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n"
+       "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n");
+  ASSERT_EQ(t.hooked.size(), 1u);
+  ASSERT_EQ(t.Accept(), GHSRV_OK);
+  EXPECT_EQ(t.accepted.result, GHSRV_ERR_REFUSED);
+  EXPECT_EQ(t.accepted.status, 400u);
+  std::string out = t.Out();
+  EXPECT_EQ(out.rfind("HTTP/1.1 400", 0), 0u) << out;
+  EXPECT_TRUE(Has(out, "Connection: close\r\n")) << out;
+  EXPECT_EQ(ghsrv_session_close_state(t.s), GHSRV_ENGINE_WRITE_DONE);
+}
+
+TEST(WsSession, AnOriginThatIsNotItsOwnIs403UnlessTheHookAllowsIt) {
+  {
+    Rig t;
+    t.Make();
+    t.In(Handshake("Origin: http://evil.example\r\n"));
+    ASSERT_EQ(t.Accept(), GHSRV_OK);
+    EXPECT_EQ(t.accepted.result, GHSRV_ERR_REFUSED);
+    EXPECT_EQ(t.accepted.status, 403u);
+    EXPECT_EQ(t.Out().rfind("HTTP/1.1 403", 0), 0u);
+  }
+  {
+    Rig t;
+    t.Make();
+    t.allow_origin = true;
+    t.In(Handshake("Origin: http://evil.example\r\n"));
+    ASSERT_EQ(t.Accept(), GHSRV_OK);
+    EXPECT_EQ(t.accepted.result, GHSRV_OK);
+    EXPECT_EQ(t.accepted.status, 101u);
+  }
+  {
+    Rig t;
+    t.Make();
+    t.In(Handshake("Origin: http://example.com\r\n"));
+    ASSERT_EQ(t.Accept(), GHSRV_OK);
+    EXPECT_EQ(t.accepted.status, 101u) << "its own origin needs no hook";
+  }
+}
+
+TEST(WsSession, AnAcceptedHandleIsNotAResponse) {
+  Rig t;
+  t.Make();
+  t.Open();
+  GHSRV_ResponseHead h{};
+  h.status = 200;
+  EXPECT_EQ(ghsrv_request_respond(t.hooked[0], &h, 1, nullptr), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_request_write(t.hooked[0], "x", 1, 0, nullptr), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_request_read(t.hooked[0],
+                [](GHSRV_Request *, GHSRV_Result, const uint8_t *, size_t, int,
+                    void *) {},
+                nullptr, nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(t.Accept(), GHSRV_ERR_INVALID) << "once";
+}
+
+TEST(WsSession, MessagesGoBothWaysAndTheHttpTimersDoNotRunOnAnOpenWebSocket) {
+  Rig t;
+  t.Make();
+  t.Open();
+  t.Read();
+  t.In(wsrig::text("hello"));
+  ASSERT_TRUE(t.reads[0].has_event);
+  EXPECT_EQ(t.reads[0].d.data, "hello");
+  EXPECT_FALSE(t.reads[0].d.binary);
+  ASSERT_EQ(ghsrv_request_ws_send(t.hooked[0], 0, "world", 5, 1, nullptr), GHSRV_OK);
+  t.Spin();
+  auto frames = wsrig::frames_of(t.Out());
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].opcode, 1);
+  EXPECT_EQ(frames[0].payload, "world");
+  // Past the HTTP idle time, short of the first Ping: nothing happens.
+  t.Tick(t.now + 29000);
+  EXPECT_EQ(ghsrv_session_close_state(t.s), GHSRV_ENGINE_OPEN)
+      << "[check: http-timers-run]";
+  EXPECT_EQ(t.Out(), "");
+  t.Tick(t.now + 2000);
+  auto ping = wsrig::frames_of(t.Out());
+  ASSERT_EQ(ping.size(), 1u);
+  EXPECT_EQ(ping[0].opcode, 9);
+}
+
+TEST(WsSession, TheCloseHandshakeEndsWithTheServersFinFirst) {
+  Rig t;
+  t.Make();
+  t.Open();
+  t.Read();
+  t.In(wsrig::close_frame(1000, "bye"));
+  ASSERT_TRUE(t.reads[0].has_event);
+  EXPECT_EQ(t.reads[0].d.type, GHSRV_WS_EV_CLOSE);
+  EXPECT_EQ(t.reads[0].d.code, 1000);
+  EXPECT_TRUE(t.reads[0].d.clean);
+  auto frames = wsrig::frames_of(t.Out());
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].code(), 1000);
+  // Both Closes are out, and the client has not closed TCP: the server
+  // half-closes first (RFC 6455 section 7.1.1), and does not reset.
+  EXPECT_EQ(ghsrv_session_close_state(t.s), GHSRV_ENGINE_WRITE_DONE)
+      << "[check: reset-not-fin] [check: waits-for-peer-close]";
+  // The client's FIN completes the close.
+  ASSERT_EQ(ghsrv_session_input_end(t.s), GHSRV_OK);
+  EXPECT_EQ(ghsrv_session_close_state(t.s), GHSRV_ENGINE_CLOSED);
+  // The one CLOSE was the last: the handle is done.
+  t.Read();
+  EXPECT_EQ(t.last_read_rc, GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(t.s->live_count, 0u);
+}
+
+TEST(WsSession, APeerThatClosesTcpFirstEndsTheWebSocketWith1006) {
+  Rig t;
+  t.Make();
+  t.Open();
+  t.Read();
+  ASSERT_EQ(ghsrv_session_input_end(t.s), GHSRV_OK);
+  t.Spin();
+  ASSERT_TRUE(t.reads[0].has_event) << "[check: peer-eof-ignored]";
+  EXPECT_EQ(t.reads[0].d.type, GHSRV_WS_EV_CLOSE);
+  EXPECT_EQ(t.reads[0].d.code, 1006);
+  EXPECT_FALSE(t.reads[0].d.clean);
+  EXPECT_EQ(ghsrv_session_close_state(t.s), GHSRV_ENGINE_CLOSED);
+}
+
+TEST(WsSession, ACloseAndTheFinTogetherInTheBufferAreNotDropped) {
+  Rig t;
+  t.Make();
+  t.Open();
+  // The application is not reading: the engine holds the text, and the Close
+  // behind it, and the peer's FIN, wait in the session's buffer.
+  t.In(wsrig::text("a") + wsrig::close_frame(1000));
+  ASSERT_EQ(ghsrv_session_input_end(t.s), GHSRV_OK);
+  t.Read();
+  ASSERT_TRUE(t.reads[0].has_event);
+  EXPECT_EQ(t.reads[0].d.data, "a");
+  t.Read();
+  ASSERT_TRUE(t.reads[1].has_event) << "[check: a8-fin-dropped]";
+  EXPECT_EQ(t.reads[1].d.type, GHSRV_WS_EV_CLOSE);
+  EXPECT_EQ(t.reads[1].d.code, 1000);
+  EXPECT_TRUE(t.reads[1].d.clean);
+}
+
+TEST(WsSession, ReleasingTheHandleWithoutClosingIs1011) {
+  Rig t;
+  t.Make();
+  t.Open();
+  ghsrv_request_release(t.hooked[0]);
+  t.hooked.clear();
+  t.Spin();
+  auto frames = wsrig::frames_of(t.Out());
+  ASSERT_EQ(frames.size(), 1u) << "[check: release-no-close]";
+  EXPECT_EQ(frames[0].code(), 1011);
+}
+
+TEST(WsSession, AStopSendsClose1001ToAnOpenWebSocket) {
+  Rig t;
+  t.Make();
+  t.Open();
+  ASSERT_EQ(ghsrv_session_shutdown(t.s, t.now + 10000), GHSRV_OK);
+  auto frames = wsrig::frames_of(t.Out());
+  ASSERT_EQ(frames.size(), 1u) << "[check: drain-session-1001]";
+  EXPECT_EQ(frames[0].code(), 1001);
+}
+
+TEST(WsSession, AnAcceptAfterAStopIs503) {
+  Rig t;
+  t.Make();
+  // Content still to come: the refusal does not wait for it.
+  t.In(Handshake("Content-Length: 5\r\n"));
+  ASSERT_EQ(ghsrv_session_shutdown(t.s, t.now + 10000), GHSRV_OK);
+  ASSERT_EQ(t.Accept(), GHSRV_OK);
+  EXPECT_EQ(t.accepted.result, GHSRV_ERR_REFUSED) << "[check: accept-after-drain]";
+  EXPECT_EQ(t.accepted.status, 503u);
+  EXPECT_EQ(t.Out().rfind("HTTP/1.1 503", 0), 0u);
+}
+
+TEST(WsSession, AnUpgradeThatTheBudgetPressedBeforeThe101IsRefused503) {
+  Rig t;
+  t.Make();
+  t.In(Handshake());
+  t.pressed = true;
+  ASSERT_EQ(t.Accept(), GHSRV_OK);
+  EXPECT_EQ(t.accepted.result, GHSRV_ERR_REFUSED) << "[check: upgrade-pressed]";
+  EXPECT_EQ(t.accepted.status, 503u);
+}
+
+TEST(WsSession, ABudgetPressedAtTheAcceptOffersNoDeflate) {
+  Rig t;
+  t.Make();
+  // The content is still to come: the handshake is judged now, the switch
+  // made when it has arrived, and the pressure is over by then.
+  t.In(Handshake("Sec-WebSocket-Extensions: permessage-deflate\r\nContent-Length: 1\r\n"));
+  t.pressed = true;
+  ASSERT_EQ(t.Accept(), GHSRV_OK);
+  t.pressed = false;
+  t.In("x");
+  std::string out = t.Out();
+  EXPECT_TRUE(Has(out, "101 Switching Protocols")) << out;
+  EXPECT_FALSE(Has(out, "permessage-deflate")) << "[check: deflate-pressed-accept]";
+  Rig u;
+  u.Make();
+  u.In(Handshake("Sec-WebSocket-Extensions: permessage-deflate\r\n"));
+  ASSERT_EQ(u.Accept(), GHSRV_OK);
+  EXPECT_TRUE(Has(u.Out(), "Sec-WebSocket-Extensions: permessage-deflate"))
+      << "an unpressed budget offers it";
+}
+
+TEST(WsSession, TheEngineWritesNoSwitchForARequestThatIsNotComplete) {
+  GHSRV_Engine * e = nullptr;
+  ASSERT_EQ(ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, nullptr,
+                nullptr, 1000000, nullptr, &e),
+      GHSRV_OK);
+  std::string head = Handshake("Content-Length: 3\r\n");
+  GHSRV_EngineEvent ev;
+  size_t used = 0;
+  ASSERT_EQ(ghsrv_engine_feed(e, 1000000,
+                reinterpret_cast<const uint8_t *>(head.data()), head.size(),
+                &used, &ev),
+      GHSRV_OK);
+  ASSERT_EQ(ev.type, GHSRV_ENGINE_EVENT_HEAD);
+  const uint64_t x = ev.exchange;
+  GHSRV_Field f = {"Upgrade", 7, "websocket", 9};
+  EXPECT_EQ(ghsrv_h1_ws_answer(e, 1000000, x, 101, &f, 1, 1), GHSRV_ERR_INVALID)
+      << "[check: answer-incomplete]";
+  size_t n = 0;
+  (void)ghsrv_engine_output(e, &n);
+  EXPECT_EQ(n, 0u);
+  ghsrv_engine_destroy(e);
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

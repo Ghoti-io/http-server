@@ -91,6 +91,7 @@ enum {
   H2_BY_NEED,      ///< Those waiting to write, the most window needed first.
   H2_BY_TURN,      ///< Those that can write, the one served longest ago first.
   H2_BY_LEAST,     ///< Those that can write, the least window needed first.
+  H2_BY_WSEND,     ///< Tunnels whose end is waited for, by when the wait ends.
   H2_ORDERS
 };
 
@@ -111,6 +112,9 @@ typedef struct H2Stream {
   unsigned https : 1;          ///< The request's effective scheme.
   unsigned is_head : 1;
   unsigned is_connect : 1;
+  unsigned is_ws : 1;     ///< An Extended CONNECT for a WebSocket (RFC 8441).
+  unsigned tunnel : 1;    ///< Its 200 was given: the stream is the WebSocket's.
+  unsigned ws_wait : 1;   ///< This end's END_STREAM is out; the peer's is waited for.
   unsigned expects_continue : 1;
   unsigned responded : 1; ///< The final response head has been given.
   unsigned no_data : 1;   ///< The response carries no content.
@@ -123,6 +127,7 @@ typedef struct H2Stream {
   /** The clocks on the request content, run while the client can send it. */
   unsigned body_running : 1;
   unsigned body_begun : 1;  ///< The grace has been given.
+  uint64_t ws_deadline;     ///< When the wait for the peer's END_STREAM ends.
   uint64_t body_last;       ///< When content last arrived.
   uint64_t body_grace_end;
   uint64_t body_win_start;
@@ -588,6 +593,7 @@ typedef struct H2Timer {
   GHSRV_TimeoutKind kind;
   uint32_t stream; ///< 0 for the connection's.
   int ping;        ///< The wait for the drain's PING, which ends nothing.
+  int ws_end;      ///< A tunnel's wait for the peer's END_STREAM.
   uint64_t deadline;
 } H2Timer;
 
@@ -599,6 +605,7 @@ static void earliest(H2Timer * best, GHSRV_TimeoutKind kind, uint32_t stream,
     best->stream = stream;
     best->deadline = deadline;
     best->ping = 0;
+    best->ws_end = 0;
   }
 }
 
@@ -640,7 +647,7 @@ static uint64_t write_deadline(const H2 * h, const H2Stream * s) {
 static H2Timer next_timer(const H2 * h) {
   const GHSRV_Engine * e = h->e;
   const GHSRV_Timeouts * t = &e->timeouts;
-  H2Timer best = {GHSRV_TIMEOUT_LINGER, 0, 0, GHSRV_DEADLINE_NONE};
+  H2Timer best = {GHSRV_TIMEOUT_LINGER, 0, 0, 0, GHSRV_DEADLINE_NONE};
   if (e->close_state == GHSRV_ENGINE_ABORTED) {
     return best;
   }
@@ -683,6 +690,13 @@ static H2Timer next_timer(const H2 * h) {
   if (h->begun && h->block) {
     earliest(&best, GHSRV_TIMEOUT_H2_HEADER_BLOCK, 0,
         add_sat(h->begun_time, t->h2_header_block_ms));
+  }
+  // A tunnel this end has ended waits for the peer's end, and no longer than
+  // the closing handshake does.
+  const H2Stream * wsend = first(h, H2_BY_WSEND);
+  if (wsend != NULL && wsend->ws_deadline < best.deadline) {
+    earliest(&best, GHSRV_TIMEOUT_LINGER, wsend->id, wsend->ws_deadline);
+    best.ws_end = 1;
   }
   const H2Stream * body = first(h, H2_BY_BODY);
   if (body != NULL) {
@@ -800,7 +814,7 @@ static void continue_queued(H2 * h, H2Stream * s) {
 // still on its way out.
 static int body_due(const H2 * h, const H2Stream * s) {
   if (h->e->close_state != GHSRV_ENGINE_OPEN || s->cancelled ||
-      s->st.content_complete) {
+      s->st.content_complete || s->is_ws) {
     return 0;
   }
   if (s->expects_continue && !s->st.continue_sent && !s->st.content_received &&
@@ -908,6 +922,7 @@ static void restate(H2 * h, H2Stream * s) {
   order_set(h, H2_BY_EVENT, s, s->end_pending || s->cancel_pending, s->id);
   order_set(h, H2_BY_HELD, s, holds(s), s->held_seq);
   order_set(h, H2_BY_CREDIT, s, s->credit_held > 0, s->id);
+  order_set(h, H2_BY_WSEND, s, s->ws_wait && live, s->ws_deadline);
 }
 
 static void restate_id(H2 * h, uint32_t id) {
@@ -1105,6 +1120,17 @@ static int run_timers(H2 * h, uint64_t now) {
     retime_sending(h);
     return 1;
   }
+  if (due.ws_end) {
+    // The closing handshake is over and the peer has not ended its half: the
+    // stream is reset CANCEL (RFC 9113 section 8.1) and let go.
+    H2Stream * w = stream_find(h, due.stream);
+    if (w != NULL) {
+      (void)ghttp_h2_conn_reset_stream(h->codec, w->id, GHTTP_H2_CANCEL);
+      stream_drop(h, w);
+    }
+    retime_sending(h);
+    return 1;
+  }
   H2Stream * s = due.stream != 0 ? stream_find(h, due.stream) : NULL;
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);
@@ -1240,6 +1266,21 @@ static void abandon(H2 * h, H2Stream * s) {
   stream_cancel(h, s);
 }
 
+// This end has ended the tunnel it carries: its END_STREAM is out. The peer's
+// half closes it, and a peer that does not end its half within the closing
+// handshake's time has the stream reset CANCEL (RFC 9113 section 8.1) by
+// run_timers.
+static void tunnel_end(H2 * h, H2Stream * s) {
+  s->write_pending = 0;
+  if (s->st.content_complete) {
+    stream_drop(h, s);
+    return;
+  }
+  s->ws_wait = 1;
+  s->ws_deadline = add_sat(h->e->now_ms, h->e->timeouts.ws_close_ms);
+  restate(h, s);
+}
+
 // The response is complete. A request still arriving is no longer wanted: its
 // stream is reset with NO_ERROR (RFC 9113 section 8.1), and the exchange
 // forgotten.
@@ -1294,7 +1335,9 @@ static void flush_held(H2 * h) {
     }
     const int done = s->end_held;
     release_held(h, s);
-    if (done) {
+    if (done && s->tunnel) {
+      tunnel_end(h, s);
+    } else if (done) {
       response_done(h, s);
     } else {
       restate(h, s);
@@ -1522,7 +1565,12 @@ static void on_request(
   memset(head, 0, sizeof *head);
   head->method = ghttp_request_method(req);
   head->method_len = strlen(head->method);
-  const int connect = bytes_are(head->method, head->method_len, "CONNECT");
+  const int method_connect =
+      bytes_are(head->method, head->method_len, "CONNECT");
+  // An Extended CONNECT (RFC 8441) is a request with a target, a scheme and an
+  // authority that names a host: not the CONNECT that names where to connect.
+  const int ext = method_connect && cev->protocol != NULL;
+  const int connect = method_connect && !ext;
   size_t n = 0;
   if (!take_fields(h, ghttp_request_headers_const(req), &n)) {
     refuse(h, id, GHSRV_REFUSE_OUT_OF_MEMORY, ended, h->e->secure);
@@ -1530,6 +1578,18 @@ static void on_request(
   }
   head->fields = n > 0 ? h->fields : NULL;
   head->field_count = n;
+  if (ext) {
+    head->protocol = cev->protocol;
+    head->protocol_len = strlen(cev->protocol);
+    // Only the WebSocket is carried (RFC 9110 section 15.6.2): any other is
+    // not implemented, and so is every one when no handler is registered (the
+    // setting that lets a client send one was never advertised).
+    if (!h->e->ws_enabled ||
+        !bytes_are(head->protocol, head->protocol_len, "websocket")) {
+      answer(h, id, 501, ended, h->e->secure, 1);
+      return;
+    }
+  }
 
   // The authority: `:authority`, or else `Host`, of which there is one, and it
   // must be one (RFC 9110 section 7.2), which the codec does not ask. A `Host`
@@ -1627,7 +1687,7 @@ static void on_request(
   // Content declared over the cap is refused before any of it is sent (RFC
   // 9110 section 15.5.14).
   uint64_t declared = 0;
-  if (!connect &&
+  if (!connect && !ext &&
       (!declared_length(head, &declared) ||
           declared > h->e->limits.body_max_bytes)) {
     refuse(h, id, GHSRV_REFUSE_BODY, ended, https);
@@ -1647,6 +1707,7 @@ static void on_request(
   s->https = https != 0;
   s->is_head = bytes_are(head->method, head->method_len, "HEAD");
   s->is_connect = connect != 0;
+  s->is_ws = ext != 0;
   s->expects_continue = wanted == GHSRV_EXPECT_CONTINUE;
   s->st.head_byte_seen = 1;
   s->st.dispatched = 1;
@@ -1715,9 +1776,11 @@ static void on_data(
   }
   if (len > 0) {
     s->st.content_received = 1;
-    note_body(h, s, len > counted ? len - counted : 0);
+    if (!s->is_ws) {
+      note_body(h, s, len > counted ? len - counted : 0);
+    }
     s->received += len;
-    if (s->received > h->e->limits.body_max_bytes) {
+    if (!s->is_ws && s->received > h->e->limits.body_max_bytes) {
       content_too_large(h, s);
       return;
     }
@@ -1986,7 +2049,9 @@ static void rules_info(const H2Stream * s, GHSRV_MessageInfo * info) {
   memset(info, 0, sizeof *info);
   info->kind = GHSRV_ENGINE_HTTP2;
   // The rules ask only whether the method is HEAD or CONNECT.
-  info->method = s->is_head ? "HEAD" : s->is_connect ? "CONNECT" : "GET";
+  info->method = s->is_head ? "HEAD"
+      : (s->is_connect || s->is_ws) ? "CONNECT"
+                                    : "GET";
   info->method_len = strlen(info->method);
 }
 
@@ -2267,7 +2332,11 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
     s->short_sent = 1;
   }
   if (end && taken == len) {
-    response_done(h, s);
+    if (s->tunnel) {
+      tunnel_end(h, s);
+    } else {
+      response_done(h, s);
+    }
   }
   return settled(h, exchange, GHSRV_OK);
 }
@@ -2457,6 +2526,77 @@ GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms) {
   return GHSRV_OK;
 }
 
+// ---- WebSocket (RFC 8441) ---------------------------------------------------
+
+GHSRV_Result ghsrv_h2_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
+    uint64_t exchange, unsigned status, const GHSRV_Field * fields,
+    size_t count, int accept) {
+  if (engine == NULL || engine->ops != &ghsrv_h2_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  H2 * h = state_of(engine);
+  engine->now_ms = now_ms;
+  tell_time(h, now_ms);
+  H2Stream * s = NULL;
+  GHSRV_Result k = known(h, exchange, &s);
+  if (k != GHSRV_OK) {
+    return k;
+  }
+  if (!s->is_ws || s->responded ||
+      (accept ? status != 200 : status < 400 || status > 599)) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_MessageInfo info;
+  rules_info(s, &info);
+  info.status = status;
+  info.fields = fields;
+  info.field_count = count;
+  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  static const uint64_t kNone = 0;
+  GHTTP_Response * r =
+      build_response(h, s->https, status, fields, count, accept ? NULL : &kNone);
+  if (r == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  s->responded = 1;
+  s->st.response_started = 1;
+  s->tunnel = accept != 0;
+  s->no_data = !accept;
+  s->end_held = !accept;
+  // The tunnel carries opaque octets, with no length to count; a refusal has
+  // none of its own.
+  if (ghsrv_message_length_start(&s->sent,
+          accept ? GHSRV_CONTENT_TUNNEL : GHSRV_CONTENT_FRAMED, !accept, 0) !=
+      GHSRV_OK) {
+    ghttp_response_destroy(r);
+    s->responded = 0;
+    s->tunnel = 0;
+    return GHSRV_ERR_INTERNAL;
+  }
+  if (h->order[H2_BY_HELD].n > 0 || !output_has_room(h)) {
+    hold(h, s, r, 0);
+    return settled(h, exchange, GHSRV_OK);
+  }
+  const int ok = written(
+      h, s, ghttp_h2_conn_send_response(h->codec, s->id, r, !accept));
+  ghttp_response_destroy(r);
+  if (!ok) {
+    return settled(h, exchange, GHSRV_ERR_CANCELLED);
+  }
+  if (!accept) {
+    response_done(h, s);
+  }
+  return settled(h, exchange, GHSRV_OK);
+}
+
+int ghsrv_h2_peer_goaway(const GHSRV_Engine * engine) {
+  return engine != NULL && engine->ops == &ghsrv_h2_server_ops &&
+      state_of(engine)->peer_goaway;
+}
+
 // ---- For the tests ----------------------------------------------------------
 
 uint64_t ghsrv_h2_test_visits(const GHSRV_Engine * engine) {
@@ -2489,6 +2629,8 @@ size_t ghsrv_h2_test_disagreements(const GHSRV_Engine * engine) {
         s->end_pending || s->cancel_pending, s->id);
     wrong += !order_holds(h, s, H2_BY_HELD, holds(s), s->held_seq);
     wrong += !order_holds(h, s, H2_BY_CREDIT, s->credit_held > 0, s->id);
+    wrong += !order_holds(
+        h, s, H2_BY_WSEND, s->ws_wait && alive, s->ws_deadline);
     if (!open) {
       continue; // no stream's clock is read once the connection is ending
     }
@@ -2546,6 +2688,9 @@ static void codec_limits(const GHSRV_Engine * e, GHTTP_H2Limits * cl) {
   // left out of the way.
   cl->max_body_bytes = UINT64_MAX;
   cl->manual_flow_control = 1;
+  // RFC 8441 section 3: advertised only to a server that has a handler for
+  // what it opens.
+  cl->enable_connect_protocol = e->ws_enabled != 0;
   size_t output = l->output_max_bytes > cl->max_buffered_bytes
       ? l->output_max_bytes
       : cl->max_buffered_bytes;

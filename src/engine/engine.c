@@ -143,6 +143,15 @@ GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
     const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
     const GHSRV_Timeouts * timeouts, uint64_t now_ms,
     const GHSRV_Allocator * allocator, GHSRV_Engine ** out_engine) {
+  return ghsrv_engine_create_ws(role, kind, ops, limits, timeouts, now_ms,
+      allocator, 0, out_engine);
+}
+
+GHSRV_Result ghsrv_engine_create_ws(GHSRV_Role role, GHSRV_EngineKind kind,
+    const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
+    const GHSRV_Timeouts * timeouts, uint64_t now_ms,
+    const GHSRV_Allocator * allocator, int ws_enabled,
+    GHSRV_Engine ** out_engine) {
   if (out_engine == NULL || !role_is_valid(role) || !kind_is_valid(kind) ||
       now_ms > GHSRV_TIME_MAX) {
     return GHSRV_ERR_INVALID;
@@ -178,6 +187,7 @@ GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
   e->now_ms = now_ms;
   e->allocator = allocator;
   e->ops = ops;
+  e->ws_enabled = ws_enabled != 0;
   e->state = NULL;
   e->close_state = GHSRV_ENGINE_OPEN;
   e->has_wall_clock = 0;

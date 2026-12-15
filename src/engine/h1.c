@@ -141,6 +141,7 @@ typedef struct H1 {
   int draining;
   uint64_t drain_deadline;
   int peer_eof;
+  int upgraded;              ///< Switched protocols: the WebSocket owns the connection.
 
   // The output, bytes [out_off, out_off + out_len) of out.
   uint8_t * out;
@@ -2137,6 +2138,113 @@ GHSRV_Result ghsrv_h1_over_budget(
 void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault) {
   if (engine != NULL && engine->ops == &ghsrv_h1_server_ops) {
     state_of(engine)->fault = fault;
+  }
+}
+
+
+// ---- The WebSocket carrier -------------------------------------------------------
+
+// Whether the request carried `Expect: 100-continue`.
+static int expects_continue(const H1 * h) {
+  for (size_t i = 0; i < h->x.head.field_count; i++) {
+    const GHSRV_Field * f = &h->x.head.fields[i];
+    if (name_is(f->name, f->name_len, "expect") &&
+        name_is(f->value, f->value_len, "100-continue")) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+GHSRV_Result ghsrv_h1_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
+    uint64_t exchange, unsigned status, const GHSRV_Field * fields,
+    size_t count, int upgrade) {
+  if (engine == NULL || engine->ops != &ghsrv_h1_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX ||
+      (fields == NULL && count > 0)) {
+    return GHSRV_ERR_INVALID;
+  }
+  H1 * h = state_of(engine);
+  GHSRV_Result k = known(h, exchange);
+  if (k != GHSRV_OK) {
+    return k;
+  }
+  if (h->x.wr != H1_WRITE_NONE || engine->close_state != GHSRV_ENGINE_OPEN) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  size_t before = h->out_len;
+  if (upgrade) {
+    // RFC 9110 section 7.8: the request is complete before the 101, and a 100
+    // (Continue) the client was waiting for comes first, whether or not any
+    // content came.
+    if (status != 101 || !h->x.st.content_complete || h->x.version_minor < 1 ||
+        h->draining) {
+      return GHSRV_ERR_INVALID;
+    }
+    int ok = 1;
+    if (expects_continue(h) && !h->x.st.continue_sent) {
+      ok = out_str(h, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    ok = ok && put_status_line(h, 101) && put_fields(h, fields, count) &&
+        out_str(h, "\r\n");
+    if (!ok) {
+      h->out_len = before;
+      return GHSRV_ERR_OOM;
+    }
+    ghsrv_rate_set_grace(&h->wr, now_ms, engine->timeouts.write_rate_grace_ms);
+    output_started(h, before);
+    exchange_forget(h);
+    h->rd = H1_READ_STOPPED;
+    h->body_on = 0;
+    h->upgraded = 1;
+    return GHSRV_OK;
+  }
+  // A refusal: its fields as the handshake chose them, its content none, and
+  // the connection closed after it (the bytes after the head cannot be told
+  // from the next request's).
+  if (status < 400) {
+    return GHSRV_ERR_INVALID;
+  }
+  int ok = put_status_line(h, status) && put_date(h) &&
+      put_response_fields(h, fields, count, status) &&
+      out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n");
+  if (!ok) {
+    h->out_len = before;
+    return GHSRV_ERR_OOM;
+  }
+  ghsrv_rate_set_grace(&h->wr, now_ms, engine->timeouts.write_rate_grace_ms);
+  output_started(h, before);
+  h->x.wr = H1_WRITE_BODY;
+  h->x.closing = 1;
+  response_done(h);
+  return GHSRV_OK;
+}
+
+int ghsrv_h1_is_upgraded(const GHSRV_Engine * engine) {
+  return engine != NULL && engine->ops == &ghsrv_h1_server_ops &&
+      state_of(engine)->upgraded;
+}
+
+void ghsrv_h1_upgraded_end(
+    GHSRV_Engine * engine, uint64_t now_ms, int abort, int peer_eof) {
+  if (engine == NULL || engine->ops != &ghsrv_h1_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return;
+  }
+  H1 * h = state_of(engine);
+  if (!h->upgraded) {
+    return;
+  }
+  engine->now_ms = now_ms;
+  if (peer_eof) {
+    h->peer_eof = 1;
+  }
+  if (abort) {
+    close_now(h, GHSRV_ENGINE_ABORTED);
+  } else {
+    // The server's FIN first (RFC 6455 section 7.1.1), then a bounded wait.
+    staged_close(h);
   }
 }
 

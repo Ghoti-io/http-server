@@ -419,6 +419,9 @@ static int start_session(
   sc.requests_live = d->config.hooks.requests_live;
   sc.pressed = d->config.hooks.pressed;
   sc.pressed_user = d->config.hooks.user;
+  sc.ws_upgrade = d->config.ws_upgrade;
+  sc.ws_origin_allowed = d->config.ws_origin_allowed;
+  sc.ws_user = d->config.ws_user;
   sc.scheme = d->tls != NULL ? "https" : d->config.scheme;
   sc.secure = d->tls != NULL;
   if (l != NULL) {

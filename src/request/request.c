@@ -512,6 +512,20 @@ static void on_read_complete(GCU_Loop_Op * op, void * user_data) {
   call_free(c);
 }
 
+static void on_accept_complete(GCU_Loop_Op * op, void * user_data) {
+  (void)op;
+  GHSRV_Call * c = (GHSRV_Call *)user_data;
+  c->ws_accept_fn(c->request, c->result, c->ws_status, c->read_user);
+  call_free(c);
+}
+
+static void on_ws_read_complete(GCU_Loop_Op * op, void * user_data) {
+  (void)op;
+  GHSRV_Call * c = (GHSRV_Call *)user_data;
+  c->ws_read_fn(c->request, c->result, &c->ws_event, c->read_user);
+  call_free(c);
+}
+
 void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,
     const uint8_t * data, size_t len, int end) {
   call->result = result;
@@ -545,6 +559,10 @@ static void on_call(GCU_Loop_Op * op, void * user_data) {
   if (r != GHSRV_OK) {
     if (c->kind == GHSRV_CALL_READ) {
       ghsrv_call_deliver_read(c, r, NULL, 0, 0);
+    } else if (c->kind == GHSRV_CALL_WS_READ) {
+      ghsrv_call_deliver_ws_read(c, r, NULL);
+    } else if (c->kind == GHSRV_CALL_WS_ACCEPT) {
+      ghsrv_call_report_accept(c, r, 0);
     } else {
       ghsrv_call_complete(c, r);
     }
@@ -715,5 +733,194 @@ GHSRV_Result ghsrv_request_read(GHSRV_Request * request, GHSRV_ReadFn fn,
   c->read_fn = fn;
   c->read_user = user_data;
   c->read_loop = loop;
+  return noted(request, submit(c));
+}
+
+// ---- The WebSocket calls ---------------------------------------------------------
+
+void ghsrv_call_report_accept(
+    GHSRV_Call * call, GHSRV_Result result, unsigned status) {
+  call->ws_status = status;
+  // The accept's outcome travels as a completion whose function is the
+  // accept's own report.
+  call->result = result;
+  gcu_loop_op_init(&call->op, on_accept_complete, call);
+  GCU_Loop * loop = call->read_loop != NULL ? call->read_loop : call->request->loop;
+  GCU_Loop_Result posted = post(loop, &call->op);
+  if (posted != GCU_LOOP_OK) {
+    report_unposted(call, loop, &call->op, posted);
+  }
+}
+
+void ghsrv_call_deliver_ws_read(
+    GHSRV_Call * call, GHSRV_Result result, const GHSRV_WsEvent * event) {
+  call->result = result;
+  memset(&call->ws_event, 0, sizeof call->ws_event);
+  if (event != NULL) {
+    call->ws_event = *event;
+  }
+  GCU_Loop * loop = call->read_loop != NULL ? call->read_loop : call->request->loop;
+  gcu_loop_op_init(&call->op, on_ws_read_complete, call);
+  GCU_Loop_Result posted = post(loop, &call->op);
+  if (posted != GCU_LOOP_OK) {
+    report_unposted(call, loop, &call->op, posted);
+  }
+}
+
+void ghsrv_ws_options_default(GHSRV_WsOptions * options) {
+  if (options == NULL) {
+    return;
+  }
+  memset(options, 0, sizeof *options);
+  options->deflate = 1;
+  options->compress_min_bytes = GHSRV_WS_COMPRESS_MIN_DEFAULT;
+}
+
+GHSRV_Result ghsrv_request_ws_accept(GHSRV_Request * request,
+    const GHSRV_WsOptions * options, GHSRV_WsAcceptFn done, void * user_data,
+    GCU_Loop * loop) {
+  if (request == NULL || request->loop == NULL || done == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_WsOptions o;
+  if (options != NULL) {
+    o = *options;
+  } else {
+    ghsrv_ws_options_default(&o);
+  }
+  if (!fields_are_valid(o.fields, o.field_count) ||
+      (o.subprotocol_count > 0 && o.subprotocols == NULL)) {
+    return GHSRV_ERR_INVALID;
+  }
+  size_t fbytes = 0;
+  size_t extra = 0;
+  if (!fields_size(o.fields, o.field_count, &fbytes) ||
+      o.subprotocol_count > SIZE_MAX / sizeof(char *) ||
+      !add_size(&extra, o.subprotocol_count * sizeof(char *)) ||
+      !add_size(&extra, fbytes)) {
+    return noted(request, GHSRV_ERR_OOM);
+  }
+  for (size_t i = 0; i < o.subprotocol_count; i++) {
+    if (o.subprotocols[i] == NULL || !add_size(&extra, strlen(o.subprotocols[i]) + 1)) {
+      return GHSRV_ERR_INVALID;
+    }
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_WS_ACCEPT, NULL, extra, &c);
+  if (r != GHSRV_OK) {
+    return noted(request, r);
+  }
+  char * p = (char *)call_extra(c);
+  const char ** ptrs = (const char **)p;
+  p += o.subprotocol_count * sizeof(char *);
+  GHSRV_Field * fields = (GHSRV_Field *)p;
+  p = copy_fields(fields, o.fields, o.field_count);
+  for (size_t i = 0; i < o.subprotocol_count; i++) {
+    size_t n = strlen(o.subprotocols[i]) + 1;
+    memcpy(p, o.subprotocols[i], n);
+    ptrs[i] = p;
+    p += n;
+  }
+  c->ws_options = o;
+  c->ws_options.subprotocols = o.subprotocol_count > 0 ? ptrs : NULL;
+  c->ws_options.fields = o.field_count > 0 ? fields : NULL;
+  c->ws_accept_fn = done;
+  c->read_user = user_data;
+  c->read_loop = loop;
+  return noted(request, submit(c));
+}
+
+GHSRV_Result ghsrv_request_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
+    void * user_data, GCU_Loop * loop) {
+  if (request == NULL || request->loop == NULL || fn == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_WS_READ, NULL, 0, &c);
+  if (r != GHSRV_OK) {
+    return noted(request, r);
+  }
+  c->ws_read_fn = fn;
+  c->read_user = user_data;
+  c->read_loop = loop;
+  return noted(request, submit(c));
+}
+
+static GHSRV_Result ws_send_call(GHSRV_Request * request, int binary,
+    const void * data, size_t len, int end, int copy, GHSRV_ReleaseFn release,
+    void * release_user, const GHSRV_Completion * done) {
+  if (request == NULL || request->loop == NULL || (data == NULL && len > 0)) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r =
+      call_new(request, GHSRV_CALL_WS_SEND, done, copy ? len : 0, &c);
+  if (r != GHSRV_OK) {
+    return noted(request, r);
+  }
+  if (copy) {
+    if (len > 0) {
+      memcpy(call_extra(c), data, len);
+    }
+    c->data = (const uint8_t *)call_extra(c);
+  } else {
+    c->data = (const uint8_t *)data;
+    c->release = release;
+    c->release_user = release_user;
+  }
+  c->len = len;
+  c->end = end != 0;
+  c->ws_binary = binary != 0;
+  return noted(request, submit(c));
+}
+
+GHSRV_Result ghsrv_request_ws_send(GHSRV_Request * request, int binary,
+    const void * data, size_t len, int end, const GHSRV_Completion * done) {
+  return ws_send_call(request, binary, data, len, end, 1, NULL, NULL, done);
+}
+
+GHSRV_Result ghsrv_request_ws_send_handover(GHSRV_Request * request,
+    int binary, void * data, size_t len, int end, GHSRV_ReleaseFn release,
+    void * release_user, const GHSRV_Completion * done) {
+  return ws_send_call(
+      request, binary, data, len, end, 0, release, release_user, done);
+}
+
+GHSRV_Result ghsrv_request_ws_ping(GHSRV_Request * request, const void * data,
+    size_t len, const GHSRV_Completion * done) {
+  if (request == NULL || request->loop == NULL || (data == NULL && len > 0) ||
+      len > 125) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_WS_PING, done, len, &c);
+  if (r != GHSRV_OK) {
+    return noted(request, r);
+  }
+  if (len > 0) {
+    memcpy(call_extra(c), data, len);
+  }
+  c->data = (const uint8_t *)call_extra(c);
+  c->len = len;
+  return noted(request, submit(c));
+}
+
+GHSRV_Result ghsrv_request_ws_close(GHSRV_Request * request, uint16_t code,
+    const void * reason, size_t reason_len, const GHSRV_Completion * done) {
+  if (request == NULL || request->loop == NULL ||
+      (reason == NULL && reason_len > 0) || reason_len > 123) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_WS_CLOSE, done, reason_len, &c);
+  if (r != GHSRV_OK) {
+    return noted(request, r);
+  }
+  if (reason_len > 0) {
+    memcpy(call_extra(c), reason, reason_len);
+  }
+  c->data = (const uint8_t *)call_extra(c);
+  c->len = reason_len;
+  c->ws_code = code;
   return noted(request, submit(c));
 }

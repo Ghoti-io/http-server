@@ -33,6 +33,8 @@
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/mutex.h>
+#include "server_internal.h"
+
 #include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/clock.h>
 
@@ -45,6 +47,11 @@ struct GHSRV_Server {
   GHSRV_Timeouts timeouts;
   GHSRV_Handler handler;
   void * handler_user;
+  /** The WebSocket registration, fixed at creation (server_internal.h). */
+  void (*ws_upgrade)(GHSRV_Request * request, void * ws_user);
+  int (*ws_origin_allowed)(GHSRV_Request * request, const char * origin,
+      size_t origin_len, void * ws_user);
+  void * ws_user;
   GCU_Atomic_Size connections;     ///< Drivers made and not yet ended.
   GCU_Atomic_Size requests;        ///< Requests made and not yet freed.
   GCU_Atomic_Size internal_errors; ///< This library's own errors.
@@ -129,6 +136,9 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.clock = gnio_clock_system();
   c.handler = s->handler;
   c.handler_user = s->handler_user;
+  c.ws_upgrade = s->ws_upgrade;
+  c.ws_origin_allowed = s->ws_origin_allowed;
+  c.ws_user = s->ws_user;
   c.scheme = "http";
   c.listener = listener;
   c.info = info;
@@ -187,6 +197,11 @@ void ghsrv_server_config_default(GHSRV_ServerConfig * config) {
 
 GHSRV_Result ghsrv_server_create(
     const GHSRV_ServerConfig * config, GHSRV_Server ** out_server) {
+  return ghsrv_server_create_ws(config, NULL, out_server);
+}
+
+GHSRV_Result ghsrv_server_create_ws(const GHSRV_ServerConfig * config,
+    const GHSRV_WsRegistration * registration, GHSRV_Server ** out_server) {
   if (config == NULL || out_server == NULL || config->handler == NULL ||
       ghsrv_limits_validate(&config->limits) != GHSRV_OK ||
       ghsrv_timeouts_validate(&config->timeouts) != GHSRV_OK) {
@@ -204,6 +219,11 @@ GHSRV_Result ghsrv_server_create(
   s->timeouts = config->timeouts;
   s->handler = config->handler;
   s->handler_user = config->handler_user;
+  if (registration != NULL) {
+    s->ws_upgrade = registration->upgrade;
+    s->ws_origin_allowed = registration->origin_allowed;
+    s->ws_user = registration->user;
+  }
   gcu_atomic_size_init(&s->connections, 0);
   gcu_atomic_size_init(&s->requests, 0);
   gcu_atomic_size_init(&s->internal_errors, 0);

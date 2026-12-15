@@ -66,6 +66,7 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include "session_internal.h"
+#include "session_private.h"
 
 #include "../engine/engine_internal.h"
 
@@ -180,7 +181,11 @@ static void fail_waiting(GHSRV_Request * r, GHSRV_Result result) {
   if (r->read != NULL) {
     GHSRV_Call * c = r->read;
     r->read = NULL;
-    ghsrv_call_deliver_read(c, result, NULL, 0, 0);
+    if (c->kind == GHSRV_CALL_WS_READ) {
+      ghsrv_call_deliver_ws_read(c, result, NULL);
+    } else {
+      ghsrv_call_deliver_read(c, result, NULL, 0, 0);
+    }
   }
   while (r->writes != NULL) {
     GHSRV_Call * c = r->writes;
@@ -193,6 +198,9 @@ static void fail_waiting(GHSRV_Request * r, GHSRV_Result result) {
 // The library is done with the request: its response ended, or it was
 // canceled. Its waiting calls are told, and the library's reference goes.
 static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
+  if (r->ws != NULL) {
+    ghsrv_sessws_gone(s, r);
+  }
   unlink_request(s, r);
   r->response_ended = 1;
   fail_waiting(r, r->cancelled ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID);
@@ -220,6 +228,9 @@ static void cancel(GHSRV_Session * s, GHSRV_Request * r) {
 // is done with the request: the waiting calls are told now.
 static void cancel_and_keep(GHSRV_Session * s, GHSRV_Request * r) {
   r->cancelled = 1;
+  if (r->ws != NULL) {
+    ghsrv_sessws_gone(s, r);
+  }
   drop_unread(s, r);
   delivered(s, r);
   fail_waiting(r, GHSRV_ERR_CANCELLED);
@@ -353,13 +364,22 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   r->unseen = &s->unseen;
   live_add(s, r);
   const uint64_t exchange = ev->exchange;
-  s->config.handler(r, s->config.handler_user);
+  if (ghsrv_sessws_wants(s, ev->request)) {
+    if (!ghsrv_sessws_attach(s, r)) {
+      out_of_memory(s, r, exchange);
+      return;
+    }
+    s->config.ws_upgrade(r, s->config.ws_user);
+  } else {
+    s->config.handler(r, s->config.handler_user);
+  }
   // A handler that returned with no final response sent has not refused the
   // content, so a client waiting for 100 (Continue) is told to send it now
   // rather than when the content is first read (RFC 9110 section 10.1.1).
   // The request is found again: the handler may have ended it already.
   r = find(s, exchange);
-  if (r != NULL && !r->cancelled && !r->head_sent && !r->content_wanted) {
+  if (r != NULL && !r->cancelled && !r->head_sent && !r->content_wanted &&
+      r->ws == NULL) {
     if (ghsrv_engine_consume(s->engine, now(s), exchange, 0) == GHSRV_OK) {
       r->content_wanted = 1;
     }
@@ -369,6 +389,9 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
 static void on_body(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   GHSRV_Request * r = find(s, ev->exchange);
   if (r == NULL || r->cancelled || ev->len == 0) {
+    return;
+  }
+  if (r->ws != NULL && ghsrv_sessws_on_body(s, r, ev)) {
     return;
   }
   if (!grow(s->allocator, &r->body, &r->body_cap, r->body_len + ev->len,
@@ -428,7 +451,11 @@ static void handle(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     r = find(s, ev->exchange);
     if (r != NULL && !r->cancelled) {
       r->content_end = 1;
-      to_deliver(s, r);
+      if (r->ws != NULL) {
+        ghsrv_sessws_on_end(s, r);
+      } else {
+        to_deliver(s, r);
+      }
     }
     break;
   case GHSRV_ENGINE_EVENT_CANCELLED:
@@ -467,6 +494,18 @@ static void read_events(GHSRV_Session * s) {
   for (;;) {
     GHSRV_EngineEvent ev;
     size_t used = 0;
+    if (s->ws_upgraded) {
+      // The octets are the WebSocket's; the engine only reports what its
+      // own clocks and close have to say.
+      if (ghsrv_engine_tick(s->engine, now(s), &ev) != GHSRV_OK) {
+        break;
+      }
+      handle(s, &ev);
+      if (ev.type == GHSRV_ENGINE_EVENT_NONE || s->closed) {
+        break;
+      }
+      continue;
+    }
     if (ghsrv_engine_feed(s->engine, now(s), s->in_len > 0 ? s->in : NULL,
             s->in_len, &used, &ev) != GHSRV_OK) {
       break;
@@ -486,7 +525,7 @@ static void read_events(GHSRV_Session * s) {
     if (ev.type != GHSRV_ENGINE_EVENT_NONE) {
       continue;
     }
-    if (s->in_len > 0 || !s->input_ended || s->finished) {
+    if (s->ws_upgraded || s->in_len > 0 || !s->input_ended || s->finished) {
       break;
     }
     s->finished = 1;
@@ -608,6 +647,15 @@ static int write_all(GHSRV_Session * s) {
   uint64_t dropped[WRITE_DROPPED_MAX];
   size_t ndropped = 0;
   while (s->engine->ops->next_writer(s->engine, &exchange)) {
+    if (ghsrv_sessws_owns(s, exchange)) {
+      // A WebSocket's tunnel: its turn is its framed octets, which the
+      // request that began it may no longer be there to hold.
+      if (!ghsrv_sessws_write(s, exchange)) {
+        break;
+      }
+      moved = 1;
+      continue;
+    }
     GHSRV_Request * r = find(s, exchange);
     if (r == NULL || r->writes == NULL) {
       // The engine thinks it has content to send that nothing here holds, so
@@ -646,9 +694,11 @@ static void deliver_all(GHSRV_Session * s) {
 // Brings everything up to date after any change: events read, queued
 // content written, until neither moves; then reads delivered.
 static void settle(GHSRV_Session * s) {
+  ghsrv_sessws_poll(s);
   if (s->reading) {
     // Inside the handler: the reading loop picks the change up.
     write_all(s);
+    (void)ghsrv_sessws_pump(s);
     return;
   }
   // A request the application let go of without the notice reaching here
@@ -662,9 +712,13 @@ static void settle(GHSRV_Session * s) {
       }
     }
   }
+  int moved;
   do {
     read_events(s);
-  } while (write_all(s) && !s->closed);
+    moved = ghsrv_sessws_poll(s);
+    moved |= write_all(s);
+    moved |= ghsrv_sessws_pump(s);
+  } while (moved && !s->closed);
   read_events(s);
   deliver_all(s);
 }
@@ -725,7 +779,21 @@ static GHSRV_Result perform(GHSRV_Session * s, GHSRV_Call * c) {
     // Kept for its place in the engine only.
     return GHSRV_ERR_CANCELLED;
   }
+  if (r->ws != NULL && ghsrv_sessws_http_refused(r, c->kind)) {
+    // An accepted WebSocket is not answered, written or read as a response.
+    return GHSRV_ERR_INVALID;
+  }
   switch (c->kind) {
+  case GHSRV_CALL_WS_ACCEPT:
+  case GHSRV_CALL_WS_READ:
+  case GHSRV_CALL_WS_SEND:
+  case GHSRV_CALL_WS_PING:
+  case GHSRV_CALL_WS_CLOSE:
+    result = ghsrv_sessws_perform(s, c);
+    if (result != GHSRV_OK) {
+      return result;
+    }
+    break;
   case GHSRV_CALL_RESPOND:
     if (r->writes != NULL) {
       // Content is still queued, so a final head is already out.
@@ -768,6 +836,10 @@ static GHSRV_Result perform(GHSRV_Session * s, GHSRV_Call * c) {
     }
     break;
   case GHSRV_CALL_ABORT:
+    if (r->ws != NULL && ghsrv_sessws_abort(s, r)) {
+      ghsrv_call_complete(c, GHSRV_OK);
+      break;
+    }
     result = ghsrv_engine_abort(s->engine, now(s), r->exchange);
     if (result != GHSRV_OK) {
       return result;
@@ -806,8 +878,11 @@ void ghsrv_session_released(GHSRV_Session * s, GHSRV_Request * r) {
   }
   enter(s);
   // The application let go of a request whose response it never ended: the
-  // handler failed, and the client is told so rather than left waiting.
-  fail_exchange(s, r);
+  // handler failed, and the client is told so rather than left waiting. A
+  // WebSocket that is open is closed 1011 instead.
+  if (r->ws == NULL || !ghsrv_sessws_released(s, r)) {
+    fail_exchange(s, r);
+  }
   settle(s);
   leave_and_wake(s);
 }
@@ -831,9 +906,13 @@ GHSRV_Result ghsrv_session_create(
   s->loop = config->loop;
   s->config = *config;
   gcu_atomic_size_init(&s->unseen, 0);
-  GHSRV_Result r = ghsrv_engine_create(GHSRV_ROLE_SERVER, config->kind,
-      config->limits, config->timeouts,
-      config->now_ms(config->clock_user), a, &s->engine);
+  GHSRV_Result r = ghsrv_engine_create_ws(GHSRV_ROLE_SERVER, config->kind,
+      (config->kind == GHSRV_ENGINE_HTTP1 || config->kind == GHSRV_ENGINE_HTTP2)
+          ? ghsrv_engine_ops_for(GHSRV_ROLE_SERVER, config->kind)
+          : NULL,
+      config->limits,
+      config->timeouts, config->now_ms(config->clock_user), a,
+      config->ws_upgrade != NULL, &s->engine);
   if (r != GHSRV_OK) {
     gcu_allocator_free(a, s);
     return r;
@@ -862,6 +941,7 @@ void ghsrv_session_destroy(GHSRV_Session * s) {
   while (s->live_count > 0) {
     cancel(s, s->live[s->live_count - 1]);
   }
+  ghsrv_sessws_destroy(s);
   ghsrv_engine_destroy(s->engine);
   gcu_allocator_free(s->allocator, s->live);
   gcu_allocator_free(s->allocator, s->in);
@@ -905,6 +985,7 @@ GHSRV_Result ghsrv_session_tick(GHSRV_Session * s) {
   // Not stopped by the connection's close: an engine that has closed with
   // output still to write keeps that output's write timers (a peer that
   // stops reading must not hold it forever), and only a tick runs them.
+  ghsrv_sessws_tick(s);
   for (int i = 0; i < TICK_ROUNDS; i++) {
     uint64_t t = now(s);
     if (ghsrv_engine_next_deadline(s->engine) > t) {
@@ -929,12 +1010,32 @@ const uint8_t * ghsrv_session_output(
     }
     return NULL;
   }
-  return ghsrv_engine_output(s->engine, out_len);
+  size_t n = 0;
+  const uint8_t * out = ghsrv_engine_output(s->engine, &n);
+  if (n == 0) {
+    // The switch is written before anything of the WebSocket's.
+    out = ghsrv_sessws_output(s, &n);
+  }
+  if (out_len != NULL) {
+    *out_len = n;
+  }
+  return out;
 }
 
 GHSRV_Result ghsrv_session_output_consume(GHSRV_Session * s, size_t n) {
   if (s == NULL) {
     return GHSRV_ERR_INVALID;
+  }
+  size_t engine_len = 0;
+  (void)ghsrv_engine_output(s->engine, &engine_len);
+  size_t ws_len = 0;
+  (void)ghsrv_sessws_output(s, &ws_len);
+  if (engine_len == 0 && ws_len > 0) {
+    ghsrv_sessws_output_consume(s, n);
+    enter(s);
+    settle(s);
+    leave(s);
+    return GHSRV_OK;
   }
   GHSRV_Result r = ghsrv_engine_output_consume(s->engine, now(s), n);
   if (r != GHSRV_OK) {
@@ -949,13 +1050,21 @@ GHSRV_Result ghsrv_session_output_consume(GHSRV_Session * s, size_t n) {
 int ghsrv_session_wants_read(const GHSRV_Session * s) {
   // Bytes the engine has not taken yet are read first; reading more would
   // only grow them.
+  if (s != NULL && s->ws_upgraded) {
+    return !s->closed && !s->input_ended && s->in_len == 0 &&
+        ghsrv_sessws_wants_read(s);
+  }
   return s != NULL && !s->closed && !s->input_ended && s->in_len == 0 &&
       ghsrv_engine_wants_read(s->engine);
 }
 
 uint64_t ghsrv_session_next_deadline(const GHSRV_Session * s) {
-  return s == NULL ? GHSRV_DEADLINE_NONE
-                   : ghsrv_engine_next_deadline(s->engine);
+  if (s == NULL) {
+    return GHSRV_DEADLINE_NONE;
+  }
+  uint64_t d = ghsrv_engine_next_deadline(s->engine);
+  uint64_t w = ghsrv_sessws_next_deadline(s);
+  return w < d ? w : d;
 }
 
 int ghsrv_session_response_cut(const GHSRV_Session * s) {
@@ -985,6 +1094,17 @@ GHSRV_Result ghsrv_session_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
   if (s == NULL) {
     return GHSRV_ERR_INVALID;
   }
+  s->shutting = 1;
+  ghsrv_sessws_shutdown_tunnels(s, deadline_ms);
+  if (s->ws_upgraded) {
+    // The connection is the WebSocket's: it is told, and the HTTP engine's
+    // drain would end it without the Close.
+    enter(s);
+    ghsrv_sessws_shutdown(s, deadline_ms);
+    settle(s);
+    leave(s);
+    return GHSRV_OK;
+  }
   GHSRV_Result r = ghsrv_engine_shutdown(s->engine, now(s), deadline_ms);
   if (r != GHSRV_OK) {
     return r;
@@ -993,4 +1113,22 @@ GHSRV_Result ghsrv_session_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
   settle(s);
   leave(s);
   return GHSRV_OK;
+}
+
+// ---- For the WebSocket half ------------------------------------------------------
+
+uint64_t ghsrv_sess_now(GHSRV_Session * s) {
+  return now(s);
+}
+
+GHSRV_Request * ghsrv_sess_find(GHSRV_Session * s, uint64_t exchange) {
+  return find(s, exchange);
+}
+
+void ghsrv_sess_let_go(GHSRV_Session * s, GHSRV_Request * r) {
+  let_go(s, r);
+}
+
+void ghsrv_sess_cancel(GHSRV_Session * s, GHSRV_Request * r) {
+  cancel(s, r);
 }

@@ -116,6 +116,11 @@ typedef struct GHSRV_DriverConfig {
    *  NULL for an HTTP/1.1 connection with no such settings. */
   const struct GHSRV_ListenerRecord * listener;
   GHSRV_DriverHooks hooks;
+  /** The WebSocket registration (session_internal.h); NULL: none. */
+  void (*ws_upgrade)(GHSRV_Request * request, void * ws_user);
+  int (*ws_origin_allowed)(GHSRV_Request * request, const char * origin,
+      size_t origin_len, void * ws_user);
+  void * ws_user;
 } GHSRV_DriverConfig;
 
 /** @brief A driver. */

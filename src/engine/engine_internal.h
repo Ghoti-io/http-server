@@ -186,6 +186,10 @@ struct GHSRV_Engine {
   int keep_cut_output;
   GHSRV_HeadCheckFn head_check; ///< NULL for none.
   void * head_check_user;
+  /** A WebSocket handler is registered: HTTP/2 advertises
+   *  SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441) and no other time. Fixed at
+   *  create, because the setting is the connection's first frame. */
+  int ws_enabled;
 };
 
 /**
@@ -284,6 +288,27 @@ GHSRV_Result ghsrv_h2_over_budget(
  */
 GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms);
 
+/**
+ * @brief Answers the Extended CONNECT of a WebSocket (RFC 8441) the server
+ *        engine reported: @p accept with a 200 begins the tunnel, and the
+ *        octets of both ways are then the stream's DATA (the request's through
+ *        the body events and ghsrv_engine_consume(), the response's through
+ *        ghsrv_engine_send_body(), whose @c end sends END_STREAM and waits,
+ *        for as long as the closing handshake does, for the peer's before the
+ *        stream is reset CANCEL). Without @p accept it is a refusal, a
+ *        complete response of 400 or more.
+ *
+ * @return GHSRV_OK, GHSRV_ERR_INVALID for an exchange that is not such a
+ *   request or was answered, GHSRV_ERR_CANCELLED, or GHSRV_ERR_OOM.
+ */
+GHSRV_Result ghsrv_h2_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
+    uint64_t exchange, unsigned status, const GHSRV_Field * fields,
+    size_t count, int accept);
+
+/** Whether the client of an HTTP/2 server engine has said it opens no more
+ *  streams: its tunnels are told to close (RFC 9113 section 6.8). */
+int ghsrv_h2_peer_goaway(const GHSRV_Engine * engine);
+
 /** How many times an HTTP/2 server engine has looked at one of its exchanges
  *  to bring its clocks up to date, so that the tests can hold that what one
  *  exchange does costs the others nothing. */
@@ -294,6 +319,41 @@ uint64_t ghsrv_h2_test_visits(const GHSRV_Engine * engine);
  *  harness ask after their calls; it walks every exchange, so nothing else
  *  should. */
 size_t ghsrv_h2_test_disagreements(const GHSRV_Engine * engine);
+
+/**
+ * @brief Answer a WebSocket handshake on an HTTP/1.1 exchange with the
+ *        response the handshake made.
+ *
+ * With @p upgrade the 101 (status 101) is written with @p fields as they are,
+ * after the `100 (Continue)` the request expects when none went (RFC 9110
+ * section 7.8), and the engine then reads no more HTTP, keeps its output until
+ * it is written, and reports no event for the exchange: the octets after the
+ * request are the WebSocket's. The request must be complete. Without it, a
+ * refusal (status 400 or more) is written, with `Date`, the policy's fields,
+ * @p fields, no content and `Connection: close`, and the connection closes in
+ * stages after it.
+ *
+ * @return GHSRV_OK; GHSRV_ERR_INVALID for an engine that is not an HTTP/1.1
+ *   server, an earlier time, an exchange that is not the live one or has been
+ *   answered, an upgrade of a request that is incomplete, HTTP/1.0 or draining;
+ *   GHSRV_ERR_CANCELLED; GHSRV_ERR_OOM, which writes nothing.
+ */
+GHSRV_Result ghsrv_h1_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
+    uint64_t exchange, unsigned status, const GHSRV_Field * fields,
+    size_t count, int upgrade);
+
+/** @brief Whether an HTTP/1.1 engine has switched protocols. */
+int ghsrv_h1_is_upgraded(const GHSRV_Engine * engine);
+
+/**
+ * @brief The WebSocket on an upgraded HTTP/1.1 connection has ended: close in
+ *        stages (the server's FIN first, then a bounded read and discard), or
+ *        with @p abort at once. @p peer_eof says the peer's stream ended, which
+ *        leaves nothing to wait for. Does nothing to an engine that has not
+ *        been upgraded.
+ */
+void ghsrv_h1_upgraded_end(
+    GHSRV_Engine * engine, uint64_t now_ms, int abort, int peer_eof);
 
 /** Faults the tests can plant in an HTTP/1.1 server engine. */
 typedef enum GHSRV_H1Fault {
@@ -329,6 +389,16 @@ GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
     const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
     const GHSRV_Timeouts * timeouts, uint64_t now_ms,
     const GHSRV_Allocator * allocator, GHSRV_Engine ** out_engine);
+
+/**
+ * @brief ::ghsrv_engine_create_with for a connection of a server that has a
+ *        WebSocket handler (@p ws_enabled non-zero).
+ */
+GHSRV_Result ghsrv_engine_create_ws(GHSRV_Role role, GHSRV_EngineKind kind,
+    const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
+    const GHSRV_Timeouts * timeouts, uint64_t now_ms,
+    const GHSRV_Allocator * allocator, int ws_enabled,
+    GHSRV_Engine ** out_engine);
 
 #ifdef __cplusplus
 }

@@ -123,7 +123,20 @@ typedef struct GHSRV_SessionConfig {
    */
   int (*prepare)(void * prepare_user, GHSRV_Request * request);
   void * prepare_user;
+  /**
+   * The WebSocket registration (D-S6-2): a request that is a handshake goes to
+   * `ws_upgrade` instead of `handler`, and an HTTP/2 connection advertises
+   * the setting. NULL: none registered, every request is ordinary.
+   */
+  void (*ws_upgrade)(GHSRV_Request * request, void * ws_user);
+  /** Decides a request whose Origin is not its own; NULL refuses it. */
+  int (*ws_origin_allowed)(GHSRV_Request * request, const char * origin,
+      size_t origin_len, void * ws_user);
+  void * ws_user;
 } GHSRV_SessionConfig;
+
+/** One WebSocket on a session: the request that is its handle, and its engine. */
+typedef struct GHSRV_WsConn GHSRV_WsConn;
 
 /** @brief A session; see the file's description. */
 struct GHSRV_Session {
@@ -150,6 +163,24 @@ struct GHSRV_Session {
   int has_addresses;       ///< peer and local were given.
   GCU_Socket_Address peer;
   GCU_Socket_Address local;
+  /** The WebSocket of an HTTP/1.1 session, from dispatch (session_ws.c). */
+  GHSRV_WsConn * wsc;
+  int ws_upgraded;         ///< HTTP/1.1: the connection is the WebSocket's.
+  int shutting;            ///< A stop has reached this session.
+  /** HTTP/2: the tunnels, those with a deadline (a heap of them, so that the
+   *  next one is the first), and those that something happened to since they
+   *  were last looked at (session_ws.c). */
+  GHSRV_WsConn ** wtun;
+  size_t wtun_n;
+  size_t wtun_cap;
+  GHSRV_WsConn ** wheap;
+  size_t wheap_n;
+  size_t wheap_cap;
+  GHSRV_WsConn ** wdirty;
+  size_t wdirty_n;
+  size_t wdirty_cap;
+  int wgoaway;             ///< The tunnels were told of the client's GOAWAY.
+  uint64_t ws_visits;      ///< Tunnels looked at, for the tests.
 };
 
 typedef struct GHSRV_Session GHSRV_Session;

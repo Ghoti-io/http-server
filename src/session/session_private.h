@@ -1,0 +1,130 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * What session.c and session_ws.c share: the session's own helpers that the
+ * WebSocket half needs, and the hooks the first calls in the second. Not for
+ * anything outside src/session/.
+ */
+
+#ifndef GHOTI_IO_GHSRV_SESSION_PRIVATE_H
+#define GHOTI_IO_GHSRV_SESSION_PRIVATE_H
+
+#include <ghoti.io/http-server/macros.h>
+
+#include "session_internal.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---- From session.c --------------------------------------------------------
+
+/** The clock's time, the calendar told to the engine. */
+uint64_t ghsrv_sess_now(GHSRV_Session * s);
+/** The live request of an exchange; NULL for none. */
+GHSRV_Request * ghsrv_sess_find(GHSRV_Session * s, uint64_t exchange);
+/** The library is done with the request: its calls told, its reference let go. */
+void ghsrv_sess_let_go(GHSRV_Session * s, GHSRV_Request * r);
+/** The engine ended the request's exchange (the engine's own cancel). */
+void ghsrv_sess_cancel(GHSRV_Session * s, GHSRV_Request * r);
+
+// ---- From session_ws.c -----------------------------------------------------
+
+/** Whether a request head is a WebSocket handshake this session serves. */
+int ghsrv_sessws_wants(const GHSRV_Session * s, const GHSRV_RequestHead * head);
+
+/**
+ * A dispatched request that is a handshake: it gets its WebSocket record and
+ * goes to the registration's hook.
+ * @return 0 when memory ran out, and the request is refused as any is.
+ */
+int ghsrv_sessws_attach(GHSRV_Session * s, GHSRV_Request * r);
+
+/** Content of the request arrived; non-zero when the WebSocket took it. */
+int ghsrv_sessws_on_body(
+    GHSRV_Session * s, GHSRV_Request * r, const GHSRV_EngineEvent * ev);
+
+/** The request's content is complete. */
+void ghsrv_sessws_on_end(GHSRV_Session * s, GHSRV_Request * r);
+
+/** The request is gone (canceled, or the connection ended). */
+void ghsrv_sessws_gone(GHSRV_Session * s, GHSRV_Request * r);
+
+/** The application let go of the request; non-zero when the WebSocket dealt with it. */
+int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r);
+
+/** An abort of an open WebSocket: non-zero when it was one. */
+int ghsrv_sessws_abort(GHSRV_Session * s, GHSRV_Request * r);
+
+/** HTTP/2: whether @p exchange is a tunnel of this session's. */
+int ghsrv_sessws_owns(const GHSRV_Session * s, uint64_t exchange);
+
+/**
+ * HTTP/2: the tunnel's turn to write: what its WebSocket has framed, as much
+ * as the engine takes. Zero when the engine took none and its window is shut
+ * (it names the exchange again when that changes).
+ */
+int ghsrv_sessws_write(GHSRV_Session * s, uint64_t exchange);
+
+/** HTTP/2: the client's GOAWAY and the like, looked at once per pass. */
+int ghsrv_sessws_poll(GHSRV_Session * s);
+
+/** HTTP/2: a stop reached the connection: every open tunnel is told. */
+void ghsrv_sessws_shutdown_tunnels(GHSRV_Session * s, uint64_t deadline_ms);
+
+/** For the tests: tunnels looked at so far. */
+uint64_t ghsrv_sessws_test_visits(const GHSRV_Session * s);
+
+/** Whether an HTTP call of @p kind is refused on this request: it is a WebSocket that has been accepted. */
+int ghsrv_sessws_http_refused(const GHSRV_Request * r, GHSRV_CallKind kind);
+
+/** A call of a WebSocket kind; the result as perform's. */
+GHSRV_Result ghsrv_sessws_perform(GHSRV_Session * s, GHSRV_Call * c);
+
+/** Brings every WebSocket up to date; non-zero when anything moved. */
+int ghsrv_sessws_pump(GHSRV_Session * s);
+
+/** The WebSocket's output: the octets after the carrier's own. */
+const uint8_t * ghsrv_sessws_output(const GHSRV_Session * s, size_t * len);
+void ghsrv_sessws_output_consume(GHSRV_Session * s, size_t n);
+
+/** The earliest the WebSockets need a tick. */
+uint64_t ghsrv_sessws_next_deadline(const GHSRV_Session * s);
+
+/** Runs the WebSockets' clocks. */
+void ghsrv_sessws_tick(GHSRV_Session * s);
+
+/** Whether the WebSocket wants octets (HTTP/1.1 upgraded). */
+int ghsrv_sessws_wants_read(const GHSRV_Session * s);
+
+/** A stop reached the session: the WebSockets are sent 1001. */
+void ghsrv_sessws_shutdown(GHSRV_Session * s, uint64_t deadline_ms);
+
+/** The session is ending: every WebSocket's engine freed. */
+void ghsrv_sessws_destroy(GHSRV_Session * s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GHSRV_SESSION_PRIVATE_H
