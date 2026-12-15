@@ -19,6 +19,7 @@ alone, since h2 takes nothing more once it has read one.
 Runs inside the pinned image of peer `h2`, against the echo example on
 127.0.0.1. Exits 0, or says why not and exits 1."""
 
+import select
 import socket
 import ssl
 import sys
@@ -238,6 +239,8 @@ def goaway(port, cafile):
                  ping.serialize())
     held = b""
     seen = []
+    order = []
+    early = False
     body = b""
     status = None
     while True:
@@ -262,12 +265,19 @@ def goaway(port, cafile):
                     with open("/work/ready", "w") as f:
                         f.write("ready\n")
                 else:
+                    order.append("PING")
+                    # The second GOAWAY is for after this is answered
+                    # (RFC 9113 section 6.8): hold the answer back and see
+                    # that nothing comes meanwhile.
+                    readable, _, _ = select.select([sock], [], [], 0.5)
+                    early = early or bool(readable) or len(held) > 0
                     answer = hf.PingFrame(0)
                     answer.opaque_data = frame.opaque_data
                     answer.flags.add("ACK")
                     sock.sendall(answer.serialize())
             elif isinstance(frame, hf.GoAwayFrame):
                 seen.append((frame.last_stream_id, frame.error_code))
+                order.append("GOAWAY")
             elif isinstance(frame, hf.HeadersFrame):
                 status = dict(decoder.decode(frame.data)).get(":status")
             elif isinstance(frame, hf.DataFrame):
@@ -275,6 +285,8 @@ def goaway(port, cafile):
             elif isinstance(frame, hf.RstStreamFrame):
                 raise Failed("RST_STREAM %d" % frame.error_code)
     check("GOAWAY", seen, [(0x7FFFFFFF, 0), (1, 0)])
+    check("the order", order, ["GOAWAY", "PING", "GOAWAY"])
+    check("nothing before the PING was answered", early, False)
     check("status", status, "200")
     check("content", body, b"slow\n")
 

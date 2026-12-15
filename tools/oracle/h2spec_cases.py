@@ -42,6 +42,18 @@ def known(mode):
     return out
 
 
+def expected_count(mode):
+    """How many cases h2spec runs in @p mode: the `#count <mode> <n>` line of
+    the known-differences file, so a section that stops running shows."""
+    with open(os.path.join(HERE, "h2spec-known-differences.tsv")) as f:
+        for line in f:
+            words = line.split()
+            if len(words) == 3 and words[0] == "#count" and words[1] == mode:
+                return int(words[2])
+    raise Failure("h2spec-known-differences.tsv has no #count line for %s"
+                  % mode)
+
+
 def results(path):
     """{(section, case): what went wrong, or None} of a JUnit report, and how
     many were skipped."""
@@ -57,15 +69,20 @@ def results(path):
             bad = case.find("failure")
             if bad is None:
                 bad = case.find("error")
+            if key in out:
+                raise Failure("h2spec ran two cases named %s: they would "
+                              "hide each other's verdict" % (key,))
             out[key] = None if bad is None else " ".join(
                 (bad.text or bad.get("message") or "failed").split())
     return out, skipped
 
 
 def judge(mode, got, skipped, said):
-    if len(got) < 140:
-        raise Failure("h2spec %s: only %d cases ran: %s"
-                      % (mode, len(got), said[-1500:]))
+    want = expected_count(mode)
+    if len(got) + skipped != want:
+        raise Failure("h2spec %s: %d cases ran and %d were skipped, and %d "
+                      "are expected: %s"
+                      % (mode, len(got), skipped, want, said[-1500:]))
     listed = known(mode)
     wrong = ["failed and not listed: %s\t%s\t(%s)" % (key + (why,))
              for key, why in sorted(got.items())

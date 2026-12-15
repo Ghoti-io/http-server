@@ -1,0 +1,11 @@
+#!/bin/sh
+# What the image was built from: the commit the checkout is at and the release
+# tag that commit carries, both read from the checkout when the image was built
+# (the binary itself reports no release), and that the binary runs at all. The
+# pin is compared with this, so a build of another tag cannot pass for the
+# pinned one.
+h2spec --version > /dev/null 2>&1 || exit 1
+tag=$(cat /usr/local/share/h2spec-tag)
+commit=$(cat /usr/local/share/h2spec-commit)
+[ -n "$tag" ] && [ -n "$commit" ] || exit 1
+echo "h2spec $tag ($commit)"

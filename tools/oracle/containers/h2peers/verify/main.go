@@ -36,6 +36,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -195,7 +196,7 @@ func (r round) one(number, i int, size int, cancel, slow bool) string {
 func main() {
 	flag.Parse()
 	if *version {
-		fmt.Println("h2verify x/net v0.50.0 " + runtime.Version())
+		fmt.Println("h2verify x/net " + netVersion() + " " + runtime.Version())
 		return
 	}
 	random := rand.New(rand.NewSource(*seed))
@@ -237,6 +238,23 @@ func main() {
 			}(i, size, cancel, slow)
 		}
 		wait.Wait()
+		// What was canceled left its place free: as many requests as the
+		// server allows at once, with the same connection, are all served.
+		var settled sync.WaitGroup
+		var late atomic.Int32
+		for i := 0; i < 100; i++ {
+			settled.Add(1)
+			go func(i int) {
+				defer settled.Done()
+				if why := r.one(number, 100000+i, 500, false, false); why != "" {
+					if late.Add(1) <= 5 {
+						fmt.Printf("after the storm, request %d: %s\n", i, why)
+					}
+				}
+			}(i)
+		}
+		settled.Wait()
+		bad.Add(late.Load())
 		fmt.Printf("window %d: verified %d, canceled %d, wrong %d, "+
 			"connections %d\n", window, verified.Load(), canceled.Load(),
 			bad.Load(), r.connections.Load())
@@ -249,4 +267,19 @@ func main() {
 	if failed {
 		os.Exit(1)
 	}
+}
+
+// netVersion is the version of golang.org/x/net this binary was built with,
+// as the build recorded it, so that a binary built against another cannot
+// say it is the pinned one.
+func netVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if ok {
+		for _, dep := range info.Deps {
+			if dep.Path == "golang.org/x/net" {
+				return dep.Version
+			}
+		}
+	}
+	return "unknown"
 }

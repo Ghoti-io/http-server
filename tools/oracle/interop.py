@@ -510,6 +510,102 @@ PLANTS = [
      [("  cl->max_body_bytes = UINT64_MAX;\n",
        "  cl->max_body_bytes = UINT64_MAX;\n"
        "  cl->max_cookie_fields = 1;\n")]),
+    # The peers that have a case of their own for HTTP/2 each get one plant
+    # that case alone can catch. A mechanism shared with a case above is
+    # planted again, named for the case it is to fail.
+    # The server answering any name on any connection: no 421 is ever sent.
+    ("interop-chromium-own-name-served", "examples/echo.h", "h2-chromium",
+     [("    if (!own) {\n      (void)gcu_atomic_size_fetch_add(echo_misdirected(), 1);",
+       "    if (0) {\n      (void)gcu_atomic_size_fetch_add(echo_misdirected(), 1);")]),
+    ("interop-firefox-own-name-served", "examples/echo.h", "h2-firefox",
+     [("    if (!own) {\n      (void)gcu_atomic_size_fetch_add(echo_misdirected(), 1);",
+       "    if (0) {\n      (void)gcu_atomic_size_fetch_add(echo_misdirected(), 1);")]),
+    # No first GOAWAY: the stop is announced once, not twice.
+    ("interop-h2-goaway-announced-once", "src/engine/h2.c", "h2-goaway",
+     [("  if (ghttp_h2_conn_announce_shutdown(h->codec, NULL, 0) != GHTTP_OK ||\n"
+       "      ghttp_h2_conn_ping(h->codec, kDrainPing) != GHTTP_OK) {",
+       "  if (ghttp_h2_conn_ping(h->codec, kDrainPing) != GHTTP_OK) {")]),
+    # The second GOAWAY sent without waiting for the PING's answer.
+    ("interop-h2-goaway-final-unawaited", "src/engine/h2.c", "h2-goaway",
+     [("  h->announced = 1;\n  h->ping_deadline = min_u64(",
+       "  h->announced = 1;\n  drain_final(h);\n  h->ping_deadline = min_u64(")]),
+    # A window the peer opens by its SETTINGS wakes no writer.
+    ("interop-h2-window-opened-unheard", "src/engine/h2.c", "h2-held-window",
+     [("    h->settings_seen = 1;\n    restate_all(h);",
+       "    h->settings_seen = 1;")]),
+    # More streams advertised than the dispatch bound serves.
+    ("interop-h2-refused-cap-too-high", "src/engine/h2.c", "h2-refused",
+     [("  cl->max_concurrent_streams = (uint32_t)l->h2_max_dispatched_streams;",
+       "  cl->max_concurrent_streams =\n"
+       "      (uint32_t)l->h2_max_dispatched_streams + 10;")]),
+    # An authority the certificate does not cover served.
+    ("interop-h2-misdirected-served", "src/authority/authority.c",
+     "h2-misdirected",
+     [("  return origin->cert != NULL &&\n      gcert_x509_verify_host("
+       "origin->cert, a.host, n, NULL) == GCERT_OK;", "  return 1;")]),
+    ("interop-curl-h2-421-served", "src/authority/authority.c", "curl-h2-421",
+     [("  return origin->cert != NULL &&\n      gcert_x509_verify_host("
+       "origin->cert, a.host, n, NULL) == GCERT_OK;", "  return 1;")]),
+    # A request's trailer section never looked at.
+    ("interop-h2-request-trailers-swallowed", "src/engine/h2.c", "h2-trailers",
+     [("    on_trailers(h, cev, ev);", "    if (0) {\n      on_trailers(h, cev, ev);\n    }")]),
+    ("interop-firefox-crumbs-capped", "src/engine/h2.c", "h2-firefox",
+     [("  cl->max_body_bytes = UINT64_MAX;\n",
+       "  cl->max_body_bytes = UINT64_MAX;\n"
+       "  cl->max_cookie_fields = 1;\n")]),
+    # No 100 for a request that expects one, over HTTP/2 as over HTTP/1.1.
+    ("interop-curl-h2-100-dropped", "src/message/message.c", "curl-h2-upload",
+     [("          !state->no_content) {\n        a = GHSRV_EXPECT_CONTINUE;",
+       "          !state->no_content) {\n        a = GHSRV_EXPECT_NONE;")]),
+    # The preface is not recognized: prior knowledge is HTTP/1.1's to refuse.
+    ("interop-curl-h2-prior-knowledge-unserved", "src/driver/driver.c",
+     "curl-h2-prior-knowledge",
+     [("  if (start_session(d, conn, GHSRV_ENGINE_HTTP2) &&\n"
+       "      feed(d, conn, preface(), GHTTP_H2_PREFACE_SIZE) && len > same) {",
+       "  if (start_session(d, conn, GHSRV_ENGINE_HTTP1) &&\n"
+       "      feed(d, conn, preface(), GHTTP_H2_PREFACE_SIZE) && len > same) {")]),
+    # An h2c upgrade accepted.
+    ("interop-curl-h2-upgrade-answered", "src/engine/h1.c",
+     "curl-h2-upgrade-ignored",
+     [("  // section 10.1.1).\n  GHSRV_MessageInfo info;\n  fill_info(h, &info);\n"
+       "  GHSRV_ExpectAction expect;",
+       "  // section 10.1.1).\n  GHSRV_MessageInfo info;\n  fill_info(h, &info);\n"
+       "  GHSRV_ExpectAction expect;\n"
+       "  for (size_t i = 0; i < n; i++) {\n"
+       "    if (h->fields[i].value_len == 3 &&\n"
+       "        memcmp(h->fields[i].value, \"h2c\", 3) == 0) {\n"
+       "      (void)out_str(h,\n"
+       "          \"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: h2c\\r\\n\\r\\n\");\n"
+       "    }\n  }")]),
+    # One stream at a time: the quick request waits behind the slow one.
+    ("interop-nghttp-one-stream-at-a-time", "src/engine/h2.c",
+     "nghttp-multiplex",
+     [("  cl->max_concurrent_streams = (uint32_t)l->h2_max_dispatched_streams;",
+       "  cl->max_concurrent_streams = 1;")]),
+    # Half of what an upload's reader consumed given back as credit.
+    ("interop-nghttp-credit-short", "src/engine/h2.c",
+     "nghttp-small-windows",
+     [("    (void)ghttp_h2_conn_consume_stream(h->codec, s->id, n);\n"
+       "    return_credit(h);",
+       "    (void)ghttp_h2_conn_consume_stream(h->codec, s->id, n / 2);\n"
+       "    return_credit(h);")]),
+    ("interop-h2load-cleartext-places-kept", "src/engine/h2.c",
+     "h2load-cleartext",
+     [("    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, "
+       "GHTTP_H2_NO_ERROR);\n  }\n  stream_drop(h, s);",
+       "    (void)ghttp_h2_conn_reset_stream(h->codec, s->id, "
+       "GHTTP_H2_NO_ERROR);\n  }")]),
+    ("interop-h2verify-cleartext-crossed-streams", "src/session/session.c",
+     "h2verify-cleartext",
+     [("  GHSRV_Request * r = find(s, ev->exchange);\n"
+       "  if (r == NULL || r->cancelled || ev->len == 0) {",
+       "  GHSRV_Request * r =\n"
+       "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
+       "  if (r == NULL || r->cancelled || ev->len == 0) {")]),
+    ("interop-h2spec-tls-trailers-end-the-connection", "src/engine/h2.c",
+     "h2spec-tls",
+     [("    on_trailers(h, cev, ev);",
+       "    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);")]),
 ]
 
 

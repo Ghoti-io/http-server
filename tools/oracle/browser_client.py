@@ -265,6 +265,12 @@ def run(browser, port):
          again["navigation"] == "h2" and three.get("sni") == "b.toy.test" and
          three.get("peer") not in (None, first.get("peer")),
          (first.get("peer"), again))
+    # Told it was misdirected, not merely on another connection from the
+    # start: the server counts the 421s it sent.
+    browser.navigate(origin % "b.toy.test" + "/misdirected")
+    count = said(json.loads(browser.evaluate(DOCUMENT))["text"])
+    need("a 421 was sent and obeyed", int(count.get("misdirected", "0")) >= 1,
+         count)
 
 
 def main():
