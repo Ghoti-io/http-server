@@ -1718,6 +1718,24 @@ plant h2-default-left-http1 src/server/server.c testListener \
   'ListenerConfig.ADefaultListenerServesBothProtocols @ h2-on-by-default' \
     '  config->protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;' \
     '  config->protocols = GHSRV_PROTOCOL_HTTP1;'
+plant h2-session-write-per-frame src/session/session.c testSession \
+  'H2Session.ABatchOfTinyWindowUpdatesCostsOneWrite @ h2-session-write-per-frame' \
+  '  if (len > 0) {
+    memcpy(s->in + s->in_len, data, len);
+    s->in_len += len;
+  }
+  enter(s);
+  settle(s);
+  leave(s);' \
+  '  enter(s);
+  for (size_t at = 0; at < len; at += 13) {
+    const size_t n = len - at < 13 ? len - at : 13;
+    memcpy(s->in + s->in_len, data + at, n);
+    s->in_len += n;
+    settle(s);
+  }
+  leave(s);'
+
 plant h2-request-fields-leaked src/engine/h2.c testDriver \
   'H2Socket.EveryAllocationRefusedInTurnLeaksNothing @ h2-sweep-balance' \
     '  gcu_allocator_free(e->allocator, h->fields);

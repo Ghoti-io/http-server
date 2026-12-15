@@ -1893,7 +1893,8 @@ plant breaks:
 - **The HTTP/2 session**: the exchange table and the engine's operations; turns
   not taken, or taken by one request forever; content queued behind a
   completed write forgotten, or behind a held head never offered; a canceled
-  request's place given up while the application holds it.
+  request's place given up while the application holds it; a write pass for
+  each frame rather than for each read.
 - **The HTTP/2 driver**: the preface awaited whole before a short request is
   answered; its octets lost, or untimed; an HTTP/2-only listener answering
   HTTP/1.1; `h2` chosen by ALPN and not served; a renegotiation ignored; a

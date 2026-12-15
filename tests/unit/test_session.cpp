@@ -1495,6 +1495,33 @@ TEST(H2Session, ContentBehindAHeldHeadIsSent) {
   EXPECT_EQ(small.Content(3), "late") << "[check: h2-session-behind-head]";
 }
 
+// Writers are looked at once for what one read brought, not once a frame: a
+// window opened an octet at a time in one batch gets one DATA frame.
+TEST(H2Session, ABatchOfTinyWindowUpdatesCostsOneWrite) {
+  H2Server srv;
+  srv.Take();
+  srv.Send(Preface({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}}) +
+      SettingsAck());
+  srv.Send(Headers(1, Get()));
+  ASSERT_EQ(srv.got.size(), 1u);
+  const GHSRV_ResponseHead head = Head(200);
+  ASSERT_EQ(ghsrv_request_respond(srv.got[0], &head, 0, nullptr), GHSRV_OK);
+  const std::string content(1000, 'a');
+  ASSERT_EQ(ghsrv_request_write(srv.got[0], content.data(), content.size(), 1,
+                nullptr),
+      GHSRV_OK);
+  srv.Take();
+  ASSERT_EQ(srv.Content(1), "");
+  std::string updates;
+  for (int i = 0; i < 1000; i++) {
+    updates += WindowUpdate(1, 1);
+  }
+  srv.Send(updates);
+  EXPECT_EQ(srv.Content(1), content);
+  EXPECT_EQ(srv.wire.Of(GHTTP_H2_DATA, 1).size(), 1u)
+      << "[check: h2-session-write-per-frame]";
+}
+
 // With little left of the connection's window, what needs no more than that
 // goes, whatever has waited longer.
 TEST(H2Session, ASmallWriteFitsWhatIsLeftOfTheConnectionsWindow) {
