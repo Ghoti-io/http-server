@@ -1595,11 +1595,12 @@ slowhttptest, which holds connections open as long as a server allows;
 `openssl s_client` and `gnutls-cli`, two other TLS implementations;
 testssl.sh, which probes what a TLS server offers; and haproxy, a proxy in
 front of one; and, over HTTP/2, curl, `nghttp` and `h2load` (nghttp2's
-clients), a client built on Go's `golang.org/x/net/http2` and Python's `h2`.
+clients), a client built on Go's `golang.org/x/net/http2`, Python's `h2` and
+h2spec.
 Each is an oracle by its behavior only. curl, slowhttptest,
 testssl.sh, haproxy and nghttp2's clients run in an image built from
-`tools/oracle/containers/peers/Containerfile`, the Go client and `h2` in one
-built from `tools/oracle/containers/h2peers/Containerfile` (`make
+`tools/oracle/containers/peers/Containerfile`, the Go client, `h2` and h2spec
+in one built from `tools/oracle/containers/h2peers/Containerfile` (`make
 interop-build` builds both); the two
 command-line TLS clients run in the images `libs/certificate` and `libs/tls`
 build for their own oracles (`make oracle-build` in the former, `make
@@ -1695,8 +1696,21 @@ copy of the tree edited to take it, and fail if that edit no longer applies.
 | `h2` (Python) | 421 on the one stream whose authority is not covered, the others served; a trailer section; a response held by a zero window and released; streams over the limit refused with REFUSED_STREAM; the two GOAWAY of a stop, with the request under way answered |
 
 Their plants: HTTP/2 not served, the trailer section never written, a
-stream's place kept after it ends, and what arrives on one stream handed to
-another's request.
+stream's place kept after it ends, what arrives on one stream handed to
+another's request, and a trailer section that ends the connection.
+
+h2spec 2.6.0 runs its `generic`, `http2` and `hpack` groups in strict mode,
+147 cases, over TLS and in the clear. It follows RFC 7540, which RFC 9113
+replaced, so a few cases fail against a server that is right:
+`tools/oracle/h2spec-known-differences.tsv` names each with its reason. A
+failing case the file does not name fails the gate, and so does a case it
+names that passes, so that the file cannot outlive what it records.
+
+| h2spec case | Modes | Why it fails here |
+| --- | --- | --- |
+| `http2/3.5`, invalid connection preface | cleartext | a listener in the clear takes HTTP/1.1 too, so what does not begin with the preface is an HTTP/1.1 request |
+| `http2/5.3.1`, HEADERS that depends on itself | both | RFC 9113 section 5.3.2 removes RFC 7540 priority signaling |
+| `http2/5.3.1`, PRIORITY that depends on itself | both | the same |
 
 ## Plants
 

@@ -83,6 +83,7 @@ ASKED = {
     "gnutls-cli": (["gnutls-cli", "--version"], "gnutls-cli %s\n"),
     "h2verify": (["h2verify", "-version"], "h2verify %s\n"),
     "h2": (["h2-version"], "h2 %s\n"),
+    "h2spec": (["h2spec-version"], "h2spec %s\n"),
 }
 
 

@@ -201,9 +201,9 @@ defects one at a time, requiring that a test catches each (`check-defects`). `ma
 
 `make check-interop` runs curl, slowhttptest, `openssl s_client`,
 `gnutls-cli`, testssl.sh and haproxy against the echo example over HTTP/1.1,
-and curl, nghttp, h2load, a client built on Go's `golang.org/x/net/http2` and
-Python's `h2` over HTTP/2, each at the
-version `tools/oracle/containers/IMAGES` pins, and fails if one is another;
+and curl, nghttp, h2load, a client built on Go's `golang.org/x/net/http2`,
+Python's `h2` and h2spec over HTTP/2, each at the version
+`tools/oracle/containers/IMAGES` pins, and fails if one is another;
 `make interop-plants` requires that each planted defect fail the case written
 for it. Both need a container engine (podman, or docker through
 `GHSRV_CONTAINER`), the peers' images (`make interop-build`) and the two TLS

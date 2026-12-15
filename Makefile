@@ -427,7 +427,8 @@ check-defects: ## Fail unless the tests catch each planted defect
 
 # Interoperability (tools/oracle/interop.py): curl, slowhttptest, testssl.sh,
 # haproxy, openssl s_client and gnutls-cli over HTTP/1.1, and curl, nghttp,
-# h2load, a Go client and Python's h2 over HTTP/2, against the echo example.
+# h2load, a Go client, Python's h2 and h2spec over HTTP/2, against the echo
+# example.
 # These run on a host with a container engine, not in the build image: the
 # example runs in the build image and each peer in the image
 # tools/oracle/containers/IMAGES names, on the host's network. The openssl and

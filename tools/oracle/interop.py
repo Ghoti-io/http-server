@@ -57,6 +57,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import h2_cases  # noqa: E402
+import h2spec_cases  # noqa: E402
 import slowhttp  # noqa: E402
 import tls_cases  # noqa: E402
 from common import (ENGINE, EchoServer, Failure, check_pins,  # noqa: E402
@@ -409,7 +410,7 @@ def run_slow(tree, prefix, app_dir, only=None):
     return failed
 
 
-H2_CASES = h2_cases.CASES
+H2_CASES = h2_cases.CASES + h2spec_cases.CASES
 
 
 # A listener that takes HTTP/2 through the public entry, and by default:
@@ -523,6 +524,11 @@ PLANTS = [
        "  GHSRV_Request * r =\n"
        "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
        "  if (r == NULL || r->cancelled || ev->len == 0) {")]),
+    # A request that ends in a trailer section costs the connection.
+    ("interop-h2spec-trailers-end-the-connection", "src/engine/h2.c",
+     "h2spec-cleartext",
+     [("    on_trailers(h, cev, ev);",
+       "    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);")]),
 ]
 
 

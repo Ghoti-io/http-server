@@ -1,15 +1,17 @@
 # The HTTP/2 peers that are programs of a library rather than Debian
 # packages, pinned, in one image: a client built on Go's golang.org/x/net/http2
 # (verify/main.go), which drives many streams at once and checks that each is
-# answered with its own bytes; and Python's h2, with hpack and hyperframe,
-# which tools/oracle/h2_client.py scripts frame by frame. Both are run against this library's echo example by
+# answered with its own bytes; Python's h2, with hpack and hyperframe, which
+# tools/oracle/h2_client.py scripts frame by frame; and h2spec, the
+# conformance suite. All are run against this library's echo example by
 # tools/oracle/interop.py, and are oracles by their behavior only.
 #
 # Everything the build reads is pinned. An image built here cannot be pinned
 # by digest, so the base is pinned by digest and Debian's packages by full apt
 # version against a dated snapshot of the archive; the Go modules by go.sum
-# (the module proxy is only a download path); and the Python wheels by the
-# digest of each file. The version each peer prints when it runs is the
+# (the module proxy is only a download path); the Python wheels by the digest
+# of each file; and h2spec by the commit its v2.6.0 tag names, built here from
+# source with its own go.sum. The version each peer prints when it runs is the
 # run-time check, against containers/IMAGES.
 #
 # The URL is http because the slim base carries no CA certificates; apt
@@ -25,13 +27,18 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
     && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99snapshot \
     && apt-get update -qq \
     && apt-get install -y --no-install-recommends golang-1.24-go=1.24.4-1 \
-      ca-certificates=20250419 \
+      ca-certificates=20250419 git \
     && rm -rf /var/lib/apt/lists/*
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 COPY verify/go.mod verify/go.sum verify/main.go /src/verify/
 RUN cd /src/verify && /usr/lib/go-1.24/bin/go mod download \
     && GOFLAGS=-mod=readonly /usr/lib/go-1.24/bin/go build -trimpath \
       -o /out/h2verify .
+RUN git clone -q https://github.com/summerwind/h2spec /src/h2spec \
+    && cd /src/h2spec \
+    && git checkout -q 70ac2294010887f48b18e2d64f5cccd48421fad1 \
+    && GOFLAGS=-mod=readonly /usr/lib/go-1.24/bin/go build -trimpath \
+      -o /out/h2spec ./cmd/h2spec
 
 FROM ${BASE}
 ARG SNAPSHOT
@@ -45,7 +52,9 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --no-compile --break-system-packages \
     --require-hashes -r /tmp/requirements.txt
-COPY --from=gobuild /out/h2verify /usr/local/bin/
+COPY --from=gobuild /out/h2verify /out/h2spec /usr/local/bin/
+RUN printf '#!/bin/sh\necho "h2spec 2.6.0 (70ac2294010887f48b18e2d64f5cccd48421fad1)"\n' \
+      > /usr/local/bin/h2spec-version
 COPY h2-version /usr/local/bin/h2-version
-RUN chmod +x /usr/local/bin/h2-version
+RUN chmod +x /usr/local/bin/h2spec-version /usr/local/bin/h2-version
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
