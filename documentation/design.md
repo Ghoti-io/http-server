@@ -164,10 +164,11 @@ build.
   (`GHSRV_Role`) and protocol (`GHSRV_EngineKind`), bytes in and out, the time
   and one deadline, the close state, the application's calls, the events and
   what they carry, and every check the protocols share (*The engines* below).
-  The HTTP/1.1 server is built behind it (*The HTTP/1.1 server engine*).
+  The HTTP/1.1 and HTTP/2 servers are built behind it (*The HTTP/1.1 server
+  engine*, *The HTTP/2 server engine*).
 - The shared message layer, internal to the library: `Expect`, the content
   rule, the fields the library owns, `Date`, the content-length count, and the
-  HTTP/1.1 server's refusal and timeout outcomes (*The shared message layer*
+  refusal and timeout outcomes (*The shared message layer*
   below).
 - `GHSRV_Request` with its reference count, its head, and the calls that read
   its content and answer it from any thread (*The request object* below); and,
@@ -187,15 +188,17 @@ build.
   over each `net` connection (*Serving on sockets* below).
 - The echo example, `examples/echo.h` and `examples/echo_server.c` (*The
   echo example* below), which the loopback tests serve.
-- `make check-interop` and `make interop-plants`, curl and slowhttptest
-  against the echo example (*Interoperability* below).
+- `make check-interop` and `make interop-plants`, independent clients,
+  servers in front and conformance suites against the echo example
+  (*Interoperability* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
-- Unit tests of all of the above; three fuzz harnesses: `fuzz_forwarded.cpp`,
+- Unit tests of all of the above; four fuzz harnesses: `fuzz_forwarded.cpp`,
   which drives the forwarding fields' walk; `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, NULL settings, and
   engine creation in every role and protocol and at every creation time, the
-  edges of the time range included; and `fuzz_h1_engine.cpp`, which drives the
-  HTTP/1.1 engine (*The HTTP/1.1 server engine*); and the gates `make test`
+  edges of the time range included; `fuzz_h1_engine.cpp`, which drives the
+  HTTP/1.1 engine (*The HTTP/1.1 server engine*), and `fuzz_h2_engine.cpp`,
+  which drives the HTTP/2 engine; and the gates `make test`
   runs. The harness decodes every multi-byte field from fixed-width
   little-endian bytes, so a seed means the same input on a 32-bit or
   big-endian host as on the one that wrote it. `make fuzz-replay`, one of
@@ -352,6 +355,22 @@ nor 65,535; `ws_max_frame_payload` not above
 `ws_max_message_bytes` and `revocation_max_crl_bytes` not above
 `revocation_max_bytes_in_flight` (a CRL larger than everything allowed in
 flight could never be held).
+
+**What one HTTP/2 connection can hold**, with the defaults, when its peer does
+its worst:
+
+| What | Bound | Set by |
+| --- | --- | --- |
+| request content not yet read | 5 MiB: the 4 MiB past which connection credit is held back, and the connection window of 1 MiB behind it | `h2_max_connection_buffered_bytes` |
+| output not yet taken | about 1.25 MiB: DATA is committed only under `output_max_bytes`, and what else a peer provokes, heads and control frames, ends the connection 256 KiB past the codec's own 1 MiB | `output_max_bytes`, the codec |
+| request heads | 100 exchanges held at once, each head at most 64 KiB decoded, 100 fields and 256 cookie fields | `h2_max_dispatched_streams`, the codec's limits |
+| header decoding | one block of at most 64 KiB at a time, and a 4 KiB dynamic table each way | the codec |
+
+That is under 13 MiB for the worst case, all of it charged to the server's
+budget, which refuses new requests before it is spent (*Memory pressure*).
+Response content the client has not taken is held by each request's queue of
+writes, by reference or copied as the call asked, so it is as much as the
+application queues before waiting for its completions.
 
 ## The engines
 
@@ -724,8 +743,11 @@ against `:authority`, the content length) and resets the stream with
 `PROTOCOL_ERROR` for a breach: among them a control character in a field value
 (RFC 9110 section 5.5, which HTTP/1.1's parser refuses with 400) and a `Host`
 that is not the `:authority` after scheme-based normalization (RFC 9113 section
-8.3.1). A header list or field past the codec's limits is the same reset: no
-431 is sent over HTTP/2. Then, per stream, in HTTP/1.1's order and by the same
+8.3.1). A header section past the codec's limit on its decoded size, its field
+count or its cookie fields is a reset of the stream with `ENHANCE_YOUR_CALM`,
+the block decoded to its end so that the compression state is kept; one field
+over 16 KiB, a block over 64 KiB or one in too many `CONTINUATION` frames ends
+the connection. No 431 is sent over HTTP/2. Then, per stream, in HTTP/1.1's order and by the same
 code:
 
 1. the authority (`:authority`, else the one `Host`) and `Host` must be
@@ -857,6 +879,40 @@ expectation it cannot meet and content over the cap, the same `Date` and
 `Strict-Transport-Security`, and the same results for the application's calls
 on a response. `fuzz_h2_engine` checks what the engine promises whatever
 arrives.
+
+**What the client is told**, cause by cause. "Counted" means it spends the
+codec's budget of resets and refusals in an interval, past which the
+connection ends `ENHANCE_YOUR_CALM`.
+
+| Cause | What is sent | Counted |
+| --- | --- | --- |
+| more than `h2_max_dispatched_streams` exchanges, or the memory budget pressed, before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | yes |
+| a request the engine answers itself (400, 413, 417, 421) | the response, then `RST_STREAM NO_ERROR` if the request is not complete | yes |
+| a malformed request | `RST_STREAM PROTOCOL_ERROR` | yes |
+| a header section over the codec's limits | `RST_STREAM ENHANCE_YOUR_CALM` | yes |
+| content passing `body_max_bytes` by count | 413 and `RST_STREAM NO_ERROR`, or `RST_STREAM CANCEL` when a response is under way | no |
+| content stalled or too slow; a response a client's window holds too long | `RST_STREAM CANCEL` | yes |
+| the application ends the response before the request is over | `RST_STREAM NO_ERROR` | no |
+| the application aborts | `RST_STREAM CANCEL` | no |
+| the application fails, or gives content short of its declared length, or a head over the client's limit | `RST_STREAM INTERNAL_ERROR` | no |
+| a header block not finished in time; a connection that takes nothing for too long | `GOAWAY ENHANCE_YOUR_CALM` | |
+| no preface or first `SETTINGS` in time; a renegotiation | `GOAWAY PROTOCOL_ERROR` | |
+| no acknowledgement of this end's `SETTINGS` in time | `GOAWAY SETTINGS_TIMEOUT` | |
+| no open stream for `h2_idle_ms`; a stop | two `GOAWAY NO_ERROR` (below) | |
+
+**What HTTP/2 does not do here**, each for a reason:
+
+- **No 431.** Over-limit header sections are reset, as above: the codec
+  refuses them as it decodes, before there is an exchange to answer.
+- **No priorities.** RFC 7540's are deprecated and refused by setting; RFC
+  9218's `priority` field reaches the application and a `PRIORITY_UPDATE` is
+  checked, and neither orders anything: requests with content to send take
+  turns.
+- **No push.** RFC 9113 section 8.4 keeps it, and clients have dropped it.
+- **No `Upgrade: h2c`**, which RFC 9113 removed; the request is served in
+  HTTP/1.1.
+- **No extended CONNECT** (RFC 8441), so no WebSocket over HTTP/2 yet, and no
+  tunnel for a CONNECT.
 
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
@@ -1096,8 +1152,10 @@ are the application's to manage:
 
 ## Serving on sockets
 
-An HTTP/1.1 connection is served by a driver (`src/driver/`, internal): one
-per `net` connection, holding the connection layer's session for it. The
+A connection is served by a driver (`src/driver/`, internal): one per `net`
+connection, holding the connection layer's session for it. The session runs
+one engine, HTTP/1.1's or HTTP/2's, makes a request object for each exchange
+and carries the application's calls to it. The
 driver is the connection's handler, and every one of the connection's
 callbacks is mapped to the session in one place:
 
@@ -1109,6 +1167,7 @@ callbacks is mapped to the session in one place:
 | hang-up while reading is paused | nothing: a client may send several requests and close its side while it still reads every response (RFC 9112 section 9.3.2); the held bytes and then the end of the stream arrive when reading resumes |
 | room to write | flushes |
 | the connection's deadline | ticks the session, then flushes |
+| a TLS renegotiation asked for | tells the session, which ends an HTTP/2 connection (RFC 9113 section 9.2.1), then flushes |
 | the write rule, on a staged close's tail | closes |
 | open, on a connection given to a protocol hook | the hook's handler has every callback from then on |
 | the server stopping | tells the session to shut down by the drain deadline, then flushes |
@@ -1137,6 +1196,25 @@ in this order:
    handler's next call). Set during a connection call to a time already
    passed, the alarm fires at the end of that call (`gnio_conn_set_deadline`).
 4. The close state.
+
+**Which HTTP, in the clear.** A cleartext listener that takes both protocols
+compares a connection's first octets with HTTP/2's preface and decides at the
+first that differs, which is HTTP/1.1, or at the twenty-fourth, which is
+HTTP/2; either engine is then given every octet from the first. So a request
+shorter than the preface is answered when it is whole, and one that stops
+partway through what could be the preface is timed as the HTTP/1.1 head it
+may be.
+
+**Requests that share a connection.** Over HTTP/2 the session holds many
+requests at once. Each has its own unread content, bounded by
+`h2_max_stream_buffered_bytes`, its own queue of writes and its own
+completions, and one that does not read or write holds no other. Requests with
+content to send take turns, one call's worth (at most 16 KiB) each, resuming
+after the last served; a write too small to be worth a turn under a nearly
+shut window goes when it fits what is left, and what carries no content, a
+finish or an empty end, takes no turn. A request the client reset is told it
+was canceled, and keeps its place in `h2_max_dispatched_streams` until the
+application lets it go.
 
 **The close states.** The engine says how the connection ends, and the
 driver carries it out:
@@ -1812,6 +1890,17 @@ plant breaks:
   the budget; the destroy refusal blind to held requests, or to open
   connections; a listener made once stopping; this library's settings not
   checked at creation.
+- **The HTTP/2 session**: the exchange table and the engine's operations; turns
+  not taken, or taken by one request forever; content queued behind a
+  completed write forgotten, or behind a held head never offered; a canceled
+  request's place given up while the application holds it.
+- **The HTTP/2 driver**: the preface awaited whole before a short request is
+  answered; its octets lost, or untimed; an HTTP/2-only listener answering
+  HTTP/1.1; `h2` chosen by ALPN and not served; a renegotiation ignored; a
+  `GOAWAY` lost to a reset; a stop with no first `GOAWAY`; a request's array
+  of fields leaked when memory runs out.
+- **HTTP/2 offered**: the default left at HTTP/1.1; an `h2c` upgrade answered
+  101.
 - **The HTTP/2 engine's cost**: every open stream looked at again for each
   frame.
 - **The HTTP/2 engine's ends**: a CONNECT answered after its head left half
