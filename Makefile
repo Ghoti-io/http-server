@@ -494,8 +494,15 @@ check-specs: ## Check $GHSRV_SPECS_FROM against tools/specs/SHA256SUMS (skipped 
 		printf 'check-specs: a copy with %s changed passed, so this check cannot fail\n' "$$victim" >&2; \
 		exit 1; \
 	fi; \
+	rm -rf $(SPECS_CHECK_DIR) && mkdir -p $(SPECS_CHECK_DIR) && \
+	cp -R "$$GHSRV_SPECS_FROM/." $(SPECS_CHECK_DIR)/ && \
+	printf 'unlisted\n' > $(SPECS_CHECK_DIR)/rfc/unlisted.txt || exit 1; \
+	if tools/specs/fetch.sh --check $(SPECS_CHECK_DIR) >/dev/null 2>&1; then \
+		printf 'check-specs: a copy with a file the pins do not list passed, so this check cannot fail\n' >&2; \
+		exit 1; \
+	fi; \
 	rm -rf $(SPECS_CHECK_DIR); \
-	printf 'check-specs: the copy hashes as pinned, and a changed byte in %s is refused\n' "$$victim"
+	printf 'check-specs: the copy hashes as pinned, a changed byte in %s is refused, and so is a file the pins do not list\n' "$$victim"
 
 ####################################################################
 # Symbols

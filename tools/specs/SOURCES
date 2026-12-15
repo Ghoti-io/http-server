@@ -50,3 +50,8 @@ cve/CVE-2026-59173.json	https://raw.githubusercontent.com/CVEProject/cvelistV5/4
 cve/CVE-2026-78669.json	https://raw.githubusercontent.com/CVEProject/cvelistV5/4a9f7e9ee4d6d6cc9b8215aa3a445e71f85216ad/cves/2026/78xxx/CVE-2026-78669.json
 cve/CVE-2026-123863.json	https://raw.githubusercontent.com/CVEProject/cvelistV5/4a9f7e9ee4d6d6cc9b8215aa3a445e71f85216ad/cves/2026/123xxx/CVE-2026-123863.json
 rfc/rfc8446.txt	https://www.rfc-editor.org/rfc/rfc8446.txt
+rfc/rfc6454.txt	https://www.rfc-editor.org/rfc/rfc6454.txt
+rfc/rfc7692.txt	https://www.rfc-editor.org/rfc/rfc7692.txt
+cve/CVE-2018-1000518.json	https://raw.githubusercontent.com/CVEProject/cvelistV5/4a9f7e9ee4d6d6cc9b8215aa3a445e71f85216ad/cves/2018/1000xxx/CVE-2018-1000518.json
+cve/CVE-2020-7662.json	https://raw.githubusercontent.com/CVEProject/cvelistV5/4a9f7e9ee4d6d6cc9b8215aa3a445e71f85216ad/cves/2020/7xxx/CVE-2020-7662.json
+cve/CVE-2024-37890.json	https://raw.githubusercontent.com/CVEProject/cvelistV5/4a9f7e9ee4d6d6cc9b8215aa3a445e71f85216ad/cves/2024/37xxx/CVE-2024-37890.json
