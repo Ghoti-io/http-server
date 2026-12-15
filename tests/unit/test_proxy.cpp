@@ -8,6 +8,7 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#include "h2_rig.h"
 #include "tls_loopback.h"
 
 #include <atomic>
@@ -474,6 +475,50 @@ TEST(Proxy, AProxysConnectionsAreCappedAsAProxys) {
   EXPECT_EQ(c.got, "");
   ghsrv_request_release(ra);
   ghsrv_request_release(rb);
+}
+
+// Behind a trusted gateway a request's scheme is the gateway's word, so
+// cleartext prior knowledge carries `https`; without one it is refused.
+TEST(Proxy, AGatewaysPriorKnowledgeCarriesHttps) {
+  for (bool gateway : {true, false}) {
+    SCOPED_TRACE(gateway);
+    GNIO_AddressPrefix source{};
+    ASSERT_EQ(gcu_socket_address_parse(&source.address, "127.0.0.0", 0),
+        GCU_SOCKET_OK);
+    source.bits = 8;
+    GHSRV_ListenerConfig config;
+    ghsrv_listener_config_default(&config);
+    config.trust.syntax = GHSRV_FORWARDED_FORWARDED;
+    config.trust.proxies = &source;
+    config.trust.proxy_count = 1;
+    config.trust.gateway = gateway;
+    std::atomic<bool> https{false};
+    loopback::Server srv;
+    srv.on_request = [&](GHSRV_Request * r) {
+      https = std::string(ghsrv_request_scheme(r)) == "https";
+      GHSRV_ResponseHead h{};
+      h.status = 200;
+      h.declares_length = 1;
+      (void)ghsrv_request_respond(r, &h, 1, nullptr);
+      ghsrv_request_release(r);
+    };
+    srv.Start(&config);
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(srv.port));
+    h2rig::Fields f = h2rig::Get();
+    f[1].second = "https";
+    ASSERT_TRUE(c.Send(h2rig::Preface() + h2rig::SettingsAck() +
+        h2rig::Headers(1, f)));
+    h2rig::Reader wire;
+    size_t taken = 0;
+    ASSERT_TRUE(c.ReadUntil([&](const std::string & s) {
+      wire.Add(s.substr(taken));
+      taken = s.size();
+      return !wire.Sections(1).empty();
+    }));
+    EXPECT_EQ(wire.Sections(1)[0][0].second, gateway ? "200" : "421");
+    EXPECT_EQ(https.load(), gateway);
+  }
 }
 
 } // namespace

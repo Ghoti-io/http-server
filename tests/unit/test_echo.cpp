@@ -11,6 +11,7 @@
 
 #include "loopback.h"
 #include "script_rig.h"
+#include "h2_rig.h"
 #include "sha256.h"
 
 #include "../../examples/echo.h"
@@ -420,6 +421,44 @@ TEST(EchoRoutes, CookiesAreCountedAndOwnNameAnswersInTheClear) {
   EXPECT_NE(body.find("\ncookies=3\n"), std::string::npos)
       << body << " [check: echo-cookies-miscounted]";
   EXPECT_NE(body.find("protocol=HTTP/1.1\n"), std::string::npos) << body;
+}
+
+// An HTTP/2 client that opens its windows wide and then does not read is
+// held by the connection's own output bound, not by the server's memory.
+TEST(EchoBounded, AnHttp2ReaderThatStallsIsHeldWithinTheBudget) {
+  loopback::Server srv;
+  EchoConfig echo{};
+  srv.config.net_limits.budget_bytes = 1u << 20;
+  srv.config.handler = echo_handler;
+  srv.config.handler_user = &echo;
+  srv.Start();
+  GNIO_Budget * b = gnio_server_budget(ghsrv_server_net(srv.server));
+  const uint32_t size = 32u << 20;
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(c.Send(h2rig::Preface({{4, 0x7FFFFFFF}}) +
+      h2rig::SettingsAck() + h2rig::WindowUpdate(0, 0x7FFF0000) +
+      h2rig::Headers(1,
+          h2rig::Get({}, "/large/" + std::to_string(size)))));
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  EXPECT_LT(gnio_budget_peak(b), 512u * 1024);
+  h2rig::Reader wire;
+  size_t taken = 0, at = 0, content = 0;
+  bool ended = false;
+  EXPECT_TRUE(c.ReadUntil([&](const std::string & s) {
+    wire.Add(s.substr(taken));
+    taken = s.size();
+    for (; at < wire.frames.size(); at++) {
+      if (wire.frames[at].type == GHTTP_H2_DATA) {
+        content += wire.frames[at].payload.size();
+        ended = (wire.frames[at].flags & GHTTP_H2_FLAG_END_STREAM) != 0;
+      }
+    }
+    return ended;
+  }, 60000));
+  EXPECT_EQ(content, size);
+  EXPECT_EQ(gnio_budget_refused(b), 0u);
+  EXPECT_LT(gnio_budget_peak(b), 512u * 1024);
 }
 
 } // namespace

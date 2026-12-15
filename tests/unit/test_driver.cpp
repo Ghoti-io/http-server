@@ -1356,3 +1356,72 @@ TEST(H2Socket, AStopIsTwoGoawaysAndTheAcceptedAnswered) {
   EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
   EXPECT_FALSE(gnio_script_closed_abortively(rig.script));
 }
+
+// Every allocation of an HTTP/2 connection with three streams at once,
+// refused in turn: nothing leaks, the connection ends, nothing is answered
+// 500, and a stream that is not answered whole was told, by a reset or a
+// GOAWAY, unless the connection was given up for want of memory.
+TEST(H2Socket, EveryAllocationRefusedInTurnLeaksNothing) {
+  bool complete = false;
+  int answered = 0;
+  long n = 0;
+  for (; n < 3000 && !complete; n++) {
+    counting_allocator::Counting counting;
+    {
+      Clear rig;
+      rig.allocator = &counting.allocator;
+      counting.fail_at = n;
+      rig.on_request = [&](GHSRV_Request * r) {
+        GHSRV_ResponseHead h = Sized(200, 2);
+        if (ghsrv_request_respond(r, &h, 0, nullptr) == GHSRV_OK) {
+          (void)ghsrv_request_write(r, "ok", 2, 1, nullptr);
+        }
+        ghsrv_request_release(r);
+      };
+      rig.Start(true);
+      if (rig.d != nullptr) {
+        h2rig::Fields post = h2rig::Post();
+        rig.Send(Preface() + SettingsAck() + Headers(1, post, false) +
+            h2rig::Data(1, "ab", true) + Headers(3, h2rig::Get()) +
+            Headers(5, h2rig::Get()));
+        rig.Run();
+        (void)gnio_script_fin(rig.script);
+        rig.Run();
+        rig.Advance(rig.timeouts.linger_ms + 10000);
+        rig.Run();
+        h2rig::Reader wire;
+        wire.Add(rig.Received());
+        int whole = 0;
+        for (uint32_t stream : {1u, 3u, 5u}) {
+          const std::vector<h2rig::Fields> s = wire.Sections(stream);
+          if (!s.empty() && !s[0].empty()) {
+            EXPECT_NE(s[0][0].second, "500")
+                << "refusing allocation " << n << ", stream " << stream;
+          }
+          std::string body;
+          bool ended = false;
+          for (const h2rig::Frame & f : wire.Of(GHTTP_H2_DATA, stream)) {
+            body += f.payload;
+            ended = ended || (f.flags & GHTTP_H2_FLAG_END_STREAM) != 0;
+          }
+          if (!s.empty() && ended && body == "ok") {
+            whole++;
+            continue;
+          }
+          EXPECT_TRUE(wire.reset(stream) >= 0 || wire.goaway() >= 0 ||
+              rig.end_reason == GNIO_END_OOM)
+              << "refusing allocation " << n << ": stream " << stream
+              << " was left unsaid, end " << rig.end_reason;
+        }
+        answered += whole == 3;
+        EXPECT_TRUE(rig.Ended()) << "refusing allocation " << n;
+      }
+      complete = counting.fail_at.load() >= 0;
+      counting.fail_at = -1;
+    }
+    EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+        << "refusing allocation " << n << " [check: h2-sweep-balance]";
+  }
+  EXPECT_TRUE(complete) << "stopped at " << n;
+  EXPECT_GE(answered, 1) << "no run answered every request";
+}

@@ -2004,9 +2004,13 @@ struct H2Tls {
 
   bool Connect(uint16_t port, unsigned versions) {
     Offer offer;
-    offer.alpn = {"h2"};
     offer.versions = versions;
     offer.name = "rsa.test";
+    return Connect(port, offer);
+  }
+
+  bool Connect(uint16_t port, Offer offer) {
+    offer.alpn = {"h2"};
     return c.Connect(port, offer) && c.Alpn() == "h2" &&
         c.Send(h2rig::Preface() + h2rig::SettingsAck());
   }
@@ -2076,4 +2080,245 @@ TEST(TlsH2, NoNegotiableSuiteIsOneHttp2Forbids) {
         << std::hex << suite;
   }
   EXPECT_GT(negotiable, 0u);
+}
+
+namespace {
+
+// The HEADERS of a GET for @p name on @p port.
+std::string H2Get(uint32_t stream, const std::string & name, uint16_t port,
+    bool end = true) {
+  return h2rig::Headers(stream,
+      {{":method", "GET"}, {":scheme", "https"},
+          {":authority", name + ":" + std::to_string(port)}, {":path", "/"}},
+      end);
+}
+
+// The status on @p stream once one has arrived; empty if none does.
+std::string H2Status(H2Tls & t, uint32_t stream) {
+  if (!t.Until([&] { return !t.wire.Sections(stream).empty(); })) {
+    return std::string();
+  }
+  return t.wire.Sections(stream)[0][0].second;
+}
+
+}  // namespace
+
+// An open connection goes on answering for the names of the certificate it
+// was shown, after a reload that takes the name away; a new one does not.
+TEST(TlsH2, AReloadThatDropsANameLeavesOpenConnectionsTheirs) {
+  ServerTls next;
+  next.Only(2);
+  TlsServer s;
+  s.Start();
+  H2Tls old;
+  ASSERT_TRUE(old.Connect(s.srv.port, Offer{}));
+  ASSERT_TRUE(old.c.Send(H2Get(1, "toy.test", s.srv.port)));
+  EXPECT_EQ(H2Status(old, 1), "200");
+  ASSERT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &next.settings),
+      GHSRV_OK);
+  ASSERT_TRUE(old.c.Send(H2Get(3, "toy.test", s.srv.port)));
+  EXPECT_EQ(H2Status(old, 3), "200");
+  H2Tls fresh;
+  Offer offer;
+  offer.name = "other.test";
+  ASSERT_TRUE(fresh.Connect(s.srv.port, offer));
+  ASSERT_TRUE(fresh.c.Send(H2Get(1, "toy.test", s.srv.port)));
+  EXPECT_EQ(H2Status(fresh, 1), "421");
+}
+
+// A resumed connection is held to the names of the certificate it was
+// resumed under, one stream at a time.
+TEST(TlsH2, AResumedSessionIsAnswered421ForANameItsCertificateLacks) {
+  TlsServer s;
+  s.Start();
+  GTLS_TicketKey key{};
+  std::memset(key.name, 1, sizeof key.name);
+  std::memset(key.key, 2, sizeof key.key);
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  key.not_before = now - 10;
+  key.not_after = now + 3600;
+  ASSERT_EQ(ghsrv_server_rotate_ticket_key(
+                s.srv.server, s.srv.listener, &key, now),
+      GHSRV_OK);
+  GTLS_Session * session = nullptr;
+  {
+    H2Tls t;
+    ASSERT_TRUE(t.Connect(s.srv.port, Offer{}));
+    ASSERT_TRUE(t.c.Send(H2Get(1, "toy.test", s.srv.port)));
+    ASSERT_EQ(H2Status(t, 1), "200");
+    ASSERT_GE(gtls_conn_session_count(t.c.conn), 1u);
+    ASSERT_EQ(gtls_conn_session(t.c.conn, 0, &session), GTLS_OK);
+  }
+  Offer offer;
+  offer.session = session;
+  H2Tls t;
+  ASSERT_TRUE(t.Connect(s.srv.port, offer));
+  ASSERT_TRUE(gtls_conn_resumed(t.c.conn));
+  ASSERT_TRUE(t.c.Send(H2Get(1, "other.test", s.srv.port) +
+      H2Get(3, "toy.test", s.srv.port)));
+  EXPECT_EQ(H2Status(t, 1), "421");
+  EXPECT_EQ(H2Status(t, 3), "200");
+  gtls_session_free(session);
+}
+
+// A PROXY header, then TLS, then HTTP/2: each request has the client the
+// header names, and the connection's TLS.
+TEST(TlsH2, BehindAProxyHeaderARequestHasItsClient) {
+  TlsServer s;
+  GNIO_AddressPrefix source{};
+  ASSERT_EQ(gcu_socket_address_parse(&source.address, "127.0.0.0", 0),
+      GCU_SOCKET_OK);
+  source.bits = 8;
+  s.config.net.proxy_protocol = true;
+  s.config.net.proxy_sources = &source;
+  s.config.net.proxy_source_count = 1;
+  std::mutex lock;
+  std::string address, version;
+  bool tls = false;
+  s.handle = [&](GHSRV_Request * r) {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      GHSRV_ClientInfo client{};
+      char text[GCU_SOCKET_ADDRESS_STRING_MAX];
+      if (ghsrv_request_client(r, &client) == GHSRV_OK && client.has_address &&
+          gcu_socket_address_format(&client.address, text, sizeof text) ==
+              GCU_SOCKET_OK) {
+        address = text;
+      }
+      version = ghsrv_request_protocol(r);
+      tls = ghsrv_request_tls(r) != nullptr;
+    }
+    TlsServer::Ok(r);
+    ghsrv_request_release(r);
+  };
+  s.Start();
+  H2Tls t;
+  t.c.preamble = "PROXY TCP4 198.51.100.7 198.51.100.9 5555 443\r\n";
+  Offer offer;
+  offer.alpn = {"h2"};
+  ASSERT_TRUE(t.c.Connect(s.srv.port, offer));
+  ASSERT_EQ(t.c.Alpn(), "h2");
+  ASSERT_TRUE(t.c.Send(h2rig::Preface() + h2rig::SettingsAck() +
+      H2Get(1, "toy.test", 443)));
+  EXPECT_EQ(H2Status(t, 1), "200");
+  std::lock_guard<std::mutex> g(lock);
+  EXPECT_EQ(address, "198.51.100.7:5555");
+  EXPECT_EQ(version, "HTTP/2");
+  EXPECT_TRUE(tls);
+}
+
+// The client's certificate is each request's, over HTTP/2 as over HTTP/1.1.
+TEST(TlsH2, ARequestCarriesTheClientsCertificate) {
+  TlsServer s;
+  GNIO_TlsRef * trust = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(nullptr, tls_files::pki().trust,
+                [](void *, void *) {}, nullptr, &trust),
+      GNIO_OK);
+  s.tls.config.client_auth = GTLS_CLIENT_AUTH_REQUEST;
+  s.tls.settings.trust = trust;
+  std::atomic<int> auth{-1};
+  s.handle = [&](GHSRV_Request * r) {
+    const GHSRV_TlsInfo * info = ghsrv_request_tls(r);
+    auth = info == nullptr ? -2 : static_cast<int>(info->client_auth);
+    TlsServer::Ok(r);
+    ghsrv_request_release(r);
+  };
+  s.Start();
+  H2Tls t;
+  Offer offer;
+  offer.certificate = true;
+  ASSERT_TRUE(t.Connect(s.srv.port, offer));
+  ASSERT_TRUE(t.c.Send(H2Get(1, "toy.test", s.srv.port)));
+  EXPECT_EQ(H2Status(t, 1), "200");
+  EXPECT_EQ(auth.load(), static_cast<int>(GTLS_CLIENT_AUTH_AUTHENTICATED));
+}
+
+// The client resets a stream whose handler is answering from another thread:
+// the answer is refused as canceled. Trailers sent on the reset stream then
+// end the connection (RFC 9113 section 5.1).
+TEST(TlsH2, AResponseAfterTheStreamWasResetIsCanceled) {
+  TlsServer s;
+  loopback::Inbox inbox;
+  s.handle = [&](GHSRV_Request * r) {
+    if (std::string(ghsrv_request_head(r)->method,
+            ghsrv_request_head(r)->method_len) == "POST") {
+      inbox.Put(r);
+      return;
+    }
+    TlsServer::Ok(r);
+    ghsrv_request_release(r);
+  };
+  s.Start();
+  H2Tls t;
+  ASSERT_TRUE(t.Connect(s.srv.port, Offer{}));
+  const std::string authority = "toy.test:" + std::to_string(s.srv.port);
+  ASSERT_TRUE(t.c.Send(h2rig::Headers(1,
+      {{":method", "POST"}, {":scheme", "https"}, {":authority", authority},
+          {":path", "/"}},
+      false)));
+  GHSRV_Request * r = inbox.Take();
+  ASSERT_NE(r, nullptr);
+  // The answer to a later stream says the reset before it has been read.
+  ASSERT_TRUE(t.c.Send(h2rig::Rst(1, GHTTP_H2_CANCEL) +
+      H2Get(3, "toy.test", s.srv.port)));
+  ASSERT_EQ(H2Status(t, 3), "200");
+  // From another thread the answer is carried to the connection's, and its
+  // completion says what became of it.
+  GHSRV_ResponseHead h{};
+  h.status = 200;
+  h.declares_length = 1;
+  std::atomic<int> became{-1};
+  GHSRV_Completion done{};
+  done.fn = [](GHSRV_Request *, GHSRV_Result result, void * user) {
+    static_cast<std::atomic<int> *>(user)->store(static_cast<int>(result));
+  };
+  done.user_data = &became;
+  const GHSRV_Result said = ghsrv_request_respond(r, &h, 1, &done);
+  if (said == GHSRV_OK) {
+    for (int i = 0; i < 5000 && became.load() < 0; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_EQ(became.load(), static_cast<int>(GHSRV_ERR_CANCELLED));
+  } else {
+    EXPECT_EQ(said, GHSRV_ERR_CANCELLED);
+  }
+  ghsrv_request_release(r);
+  EXPECT_TRUE(t.wire.Sections(1).empty());
+  ASSERT_TRUE(t.c.Send(h2rig::Headers(1, {{"x-sum", "1"}})));
+  ASSERT_TRUE(t.Until([&] { return t.wire.goaway() >= 0; }));
+  EXPECT_EQ(t.wire.goaway(), GHTTP_H2_STREAM_CLOSED);
+}
+
+// A stop with a request in flight over HTTP/2: the request is answered, and
+// the server is not destroyed while the application holds one.
+TEST(TlsH2, AStopAnswersWhatIsInFlightAndDestroyCountsIt) {
+  TlsServer s;
+  loopback::Inbox inbox;
+  s.handle = [&](GHSRV_Request * r) { inbox.Put(r); };
+  s.Start();
+  H2Tls t;
+  ASSERT_TRUE(t.Connect(s.srv.port, Offer{}));
+  ASSERT_TRUE(t.c.Send(H2Get(1, "toy.test", s.srv.port)));
+  GHSRV_Request * r = inbox.Take();
+  ASSERT_NE(r, nullptr);
+  ASSERT_EQ(ghsrv_server_stop(s.srv.server, 10000), GHSRV_OK);
+  ASSERT_TRUE(t.Until(
+      [&] { return !t.wire.Of(GHTTP_H2_PING).empty(); }));
+  EXPECT_EQ(t.wire.goaway_last(), 0x7FFFFFFF);
+  ASSERT_TRUE(t.c.Send(
+      h2rig::Ping(t.wire.Of(GHTTP_H2_PING)[0].payload, true)));
+  ASSERT_TRUE(t.Until([&] { return t.wire.goaway_last() == 1; }));
+  TlsServer::Ok(r, "whole");
+  ASSERT_TRUE(t.Until([&] { return !t.wire.Of(GHTTP_H2_DATA, 1).empty(); }));
+  EXPECT_EQ(t.wire.Of(GHTTP_H2_DATA, 1)[0].payload, "whole");
+  EXPECT_TRUE(t.c.ReadToEnd());
+  s.srv.StopAndJoin();
+  size_t outstanding = 0;
+  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding),
+      GHSRV_ERR_REFUSED);
+  EXPECT_EQ(outstanding, 1u);
+  ghsrv_request_release(r);
+  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding), GHSRV_OK);
+  s.srv.server = nullptr;
 }

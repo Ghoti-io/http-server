@@ -1718,6 +1718,11 @@ plant h2-default-left-http1 src/server/server.c testListener \
   'ListenerConfig.ADefaultListenerServesBothProtocols @ h2-on-by-default' \
     '  config->protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;' \
     '  config->protocols = GHSRV_PROTOCOL_HTTP1;'
+plant h2-request-fields-leaked src/engine/h2.c testDriver \
+  'H2Socket.EveryAllocationRefusedInTurnLeaksNothing @ h2-sweep-balance' \
+    '  gcu_allocator_free(e->allocator, h->fields);
+' \
+    ''
 plant h2c-upgrade-answered-101 src/engine/h1.c testDriver \
   'H2Socket.AnUpgradeToH2cIsIgnored @ h2c-upgrade-ignored' \
     '  // section 10.1.1).
