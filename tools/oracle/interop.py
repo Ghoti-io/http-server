@@ -461,8 +461,9 @@ PLANTS = [
     ("interop-gnutls-any-name", "examples/echo_server.c", "gnutls-unknown-sni",
      [("  t->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;",
        "  t->settings.strict_server_name = GNIO_SNI_STRICT_OFF;")]),
-    ("interop-testssl-hsts-missing", "src/engine/h1.c", "testssl",
-     [("  return !sts || sent || put_sts(h);", "  return 1;")]),
+    ("interop-testssl-hsts-missing", "src/engine/policy.c", "testssl",
+     [("  if (!sts_allowed(https, status) || engine->hsts == NULL) {",
+       "  if (!sts_allowed(https, status) || engine != NULL) {")]),
     ("interop-haproxy-forged-believed", "src/forwarded/forwarded.c",
      "haproxy-forwarded-gateway",
      [("return GHSRV_ERR_INVALID;\n      }\n      going = take_node(trust, "
