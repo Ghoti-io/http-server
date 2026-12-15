@@ -335,9 +335,13 @@ in 64 bits, where 32-bit fields cannot overflow.
 | --- | --- | --- | --- |
 | `body_max_bytes` | 8 MiB | the content of one message from the peer, in either protocol, read whole or as it arrives (over it: 413 as soon as known, from `Content-Length` or by count; then close in HTTP/1.1, `RST_STREAM NO_ERROR` in HTTP/2, RFC 9113 section 8.1) | no RFC gives a number. It must sit below the codec's own cap (16 MiB) so that the server's 413 is what a client sees rather than the codec's bare stream error; half of it leaves that margin and still takes form posts and ordinary uploads. An application that takes large uploads raises it |
 | `h2_max_dispatched_streams` | 100 | HTTP/2 streams whose handler has not finished, a stream the peer reset included (past it: `REFUSED_STREAM`, which the client's own resets of such streams have already spent budget on; the server's refusals are bounded apart) | RFC 9113 section 6.5.2 recommends advertising at least 100 concurrent streams, and the engine advertises 100, so a well-behaved client never meets this bound; one that resets streams to open new ones while their handlers still run (CVE-2023-44487) meets it at the same number |
-| `ws_max_message_bytes` | 1 MiB | one WebSocket message, held whole before delivery (over it: Close 1009) | the codec delivers a message whole, so this is memory per connection; 1 MiB holds any ordinary text or JSON message |
-| `ws_max_frame_payload` | 1 MiB | one WebSocket frame's payload | equal to the message cap: the codec refuses a frame cap above the message cap, and an unfragmented message is one frame |
+| `ws_max_message_bytes` | 1 MiB | one WebSocket message after reassembly and decompression, exact (over it: Close 1009); held whole before delivery unless the application asks for parts, in which case it bounds the work one message may cost and not the memory | 1 MiB holds any ordinary text or JSON message. An uncapped message would be an uncapped bill of CPU and bandwidth for one connection, so streaming keeps the cap: a deployment that takes large uploads raises it and reads in parts |
+| `ws_max_frame_payload` | 1 MiB | one WebSocket frame's payload, refused at its header before any of it is read (over it: Close 1009) | equal to the message cap by default; the codec refuses a frame cap above the message cap, since a frame is never larger than its message. A compressed frame is allowed the extension's own overhead, one sixty-fourth and 16 octets, before it is refused |
 | `ws_max_upgrade_body_bytes` | 4 KiB | the content of an HTTP/1.1 request asking to upgrade to WebSocket, read in full before the 101 (over it: 413 and close) | the opening handshake is a GET (RFC 6455 section 4.1), content in a GET has no defined meaning (RFC 9110 section 9.3.1), and the handshake puts nothing in it; the bound exists only so that a client that sends a few bytes anyway is still answered, and 4 KiB is ample for that while holding almost nothing per connection |
+| `ws_stream_chunk_bytes` | 64 KiB | the most octets one read delivers when a message is read in parts; text parts end on a code point | not above `ws_max_frame_payload` and at least 4, a code point's longest form. Memory held for receiving is then one part plus at most three octets, not one message |
+| `ws_max_fragments` | 1,024 | frames in one WebSocket message (the 1,025th: Close 1009) | the cheapest way to make a server do work is a long stream of tiny frames (RFC 6455 section 10.4); 1,024 frames is far more than a sender that splits a message into frames of useful size ever makes |
+| `ws_max_control_per_interval` | 128 | Ping, Pong and Close frames from the peer in ten seconds (the 129th: Close 1008) | an honest peer pings every half minute and a flood is the usual attack; the count is renewed only by the engine's clock |
+| `ws_max_expansion_ratio` | 1,032 | output octets per input octet of one permessage-deflate message, with a slack of 256 octets (over it: Close 1009) | 1,032 is the compressed format's own ceiling (a 258-octet match in two bits), so no valid stream is refused; a lower value refuses a decompression bomb sooner |
 | `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler; a hard cap from the client's acknowledgment of the SETTINGS, because the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE` no larger than it, so a peer within flow control cannot pass it; until then the protocol's 65,535 applies (RFC 9113 sections 6.5.3, 6.9.2), so a cap under it is overrun at most to that, once | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes. Any size is a valid window (RFC 9113 section 6.9.2), so the only floor is that no cap is zero |
 | `h2_max_connection_buffered_bytes` | 4 MiB | HTTP/2 request content buffered for all of a connection's streams and not yet read; at it, connection-level credit is held back until the total falls, so the connection window bounds what arrives past it | sixteen streams filled to their own cap; not below `h2_max_stream_buffered_bytes`, nor 65,535, the window a connection starts with (RFC 9113 section 6.9.2) |
 | `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer | four TLS records of the largest size (16 KiB of plaintext each) |
@@ -353,9 +357,11 @@ in 64 bits, where 32-bit fields cannot overflow.
 streams a connection can name, RFC 9113 section 5.1.1);
 `h2_max_connection_buffered_bytes` not below `h2_max_stream_buffered_bytes`
 nor 65,535; `ws_max_frame_payload` not above
-`ws_max_message_bytes` and `revocation_max_crl_bytes` not above
-`revocation_max_bytes_in_flight` (a CRL larger than everything allowed in
-flight could never be held).
+`ws_max_message_bytes`; `ws_stream_chunk_bytes` at least 4 and not above
+`ws_max_frame_payload`; `ws_max_fragments` and `ws_max_control_per_interval`
+at most 2^32-1 (the codec counts them in 32 bits); and
+`revocation_max_crl_bytes` not above `revocation_max_bytes_in_flight` (a CRL
+larger than everything allowed in flight could never be held).
 
 **What one HTTP/2 connection can hold**, with the defaults, when its peer does
 its worst:
@@ -1872,6 +1878,9 @@ plant breaks:
   the shared table; and in the engine's mapping of the codec's caps, 413,
   431 and 501 each mapped to 400, and a chunk size too long to read mapped
   to 413.
+- **WebSocket limits**: a part of streamed text allowed above the frame cap
+  or below a code point; a fragment or control cap allowed past the 32 bits
+  the codec counts in.
 - **The engines' roles**: the HTTP/1.1 client given the server's table.
 - **The HTTP/1.1 engine**: a pipelined request read before the one ahead is
   answered; content written to HEAD; chunked to HTTP/1.0; an HTTP/1.0

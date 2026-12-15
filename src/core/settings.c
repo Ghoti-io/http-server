@@ -62,7 +62,12 @@
       GHSRV_DEFAULT_REVOCATION_MAX_FETCHES_PER_LOOP)                         \
   X(12, h1_max_unread_body_bytes, GHSRV_DEFAULT_H1_MAX_UNREAD_BODY_BYTES)    \
   X(13, h1_max_drain_bytes, GHSRV_DEFAULT_H1_MAX_DRAIN_BYTES)                \
-  X(14, output_max_bytes, GHSRV_DEFAULT_OUTPUT_MAX_BYTES)
+  X(14, output_max_bytes, GHSRV_DEFAULT_OUTPUT_MAX_BYTES)                    \
+  X(15, ws_stream_chunk_bytes, GHSRV_DEFAULT_WS_STREAM_CHUNK_BYTES)          \
+  X(16, ws_max_fragments, GHSRV_DEFAULT_WS_MAX_FRAGMENTS)                    \
+  X(17, ws_max_control_per_interval,                                         \
+      GHSRV_DEFAULT_WS_MAX_CONTROL_PER_INTERVAL)                             \
+  X(18, ws_max_expansion_ratio, GHSRV_DEFAULT_WS_MAX_EXPANSION_RATIO)
 
 #define GHSRV_TIMEOUTS_FIELDS(X)                                             \
   X(0, h1_head_ms, GHSRV_DEFAULT_H1_HEAD_MS)                                 \
@@ -140,6 +145,17 @@ GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits) {
   // unfragmented message is one frame, so the larger frame cap could never be
   // reached anyway.
   if (limits->ws_max_frame_payload > limits->ws_max_message_bytes) {
+    return GHSRV_ERR_INVALID;
+  }
+  // The engine hands the codec the fragment and control caps as 32-bit
+  // counts; a part of text has to hold a code point, and no part is larger
+  // than the frame it is cut from.
+  if (limits->ws_max_fragments > UINT32_MAX ||
+      limits->ws_max_control_per_interval > UINT32_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (limits->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN ||
+      limits->ws_stream_chunk_bytes > limits->ws_max_frame_payload) {
     return GHSRV_ERR_INVALID;
   }
   // A CRL larger than everything the server lets be in flight could never be

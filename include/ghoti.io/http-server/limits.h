@@ -85,15 +85,18 @@ typedef struct GHSRV_Limits {
    */
   size_t h2_max_dispatched_streams;
   /**
-   * The largest WebSocket message, in bytes, after reassembly. A message is
-   * held whole before it is delivered, so this is memory per connection. Over
-   * it the connection is closed with status 1009.
+   * The largest WebSocket message, in bytes, after reassembly and
+   * decompression. Over it the connection is closed with status 1009. A
+   * message is held whole before it is delivered unless the application asks
+   * for it in parts, so this is memory per connection in the first case and
+   * only a cap on the work one message may cost in the second.
    */
   size_t ws_max_message_bytes;
   /**
-   * The largest payload of one WebSocket frame, in bytes. Not above
+   * The largest payload of one WebSocket frame, in bytes; a frame whose
+   * header declares more is refused before any of it is read. Not above
    * ::GHSRV_Limits::ws_max_message_bytes, which ::ghsrv_limits_validate
-   * checks: an unfragmented message is one frame.
+   * checks: a frame is never larger than the message it belongs to.
    */
   size_t ws_max_frame_payload;
   /**
@@ -186,6 +189,34 @@ typedef struct GHSRV_Limits {
    * all), so that one never waits on an allocation.
    */
   size_t output_max_bytes;
+  /**
+   * WebSocket: the most octets of a message one read delivers when the
+   * application asks for a message in parts. At least 4, so that a part of
+   * text can end on a code point, and not above
+   * ::GHSRV_Limits::ws_max_frame_payload; both are checked by
+   * ::ghsrv_limits_validate. Memory held for receiving is one part, plus
+   * at most three octets that complete its last code point.
+   */
+  size_t ws_stream_chunk_bytes;
+  /**
+   * WebSocket: the frames one message may arrive in. The 1,025th frame of a
+   * message is refused with status 1009. At most 2^32-1.
+   */
+  size_t ws_max_fragments;
+  /**
+   * WebSocket: the Ping, Pong and Close frames a peer may send in an interval
+   * of ten seconds. The next is refused with status 1008. At most 2^32-1.
+   */
+  size_t ws_max_control_per_interval;
+  /**
+   * WebSocket with permessage-deflate: the most octets a message may inflate
+   * to for each octet of it that arrived (RFC 7692), counted with a slack of
+   * 256 octets so a short message may still be a sentence. Over it the
+   * connection is closed with status 1009. The default is the compressed
+   * format's own ceiling, which refuses no valid stream; a lower one refuses
+   * a decompression bomb sooner.
+   */
+  size_t ws_max_expansion_ratio;
 } GHSRV_Limits;
 
 /** Default for GHSRV_Limits::body_max_bytes: 8 MiB. */
@@ -198,6 +229,16 @@ typedef struct GHSRV_Limits {
 #define GHSRV_DEFAULT_WS_MAX_FRAME_PAYLOAD ((size_t)1 << 20)
 /** Default for GHSRV_Limits::ws_max_upgrade_body_bytes: 4 KiB. */
 #define GHSRV_DEFAULT_WS_MAX_UPGRADE_BODY_BYTES ((size_t)4 << 10)
+/** Default for GHSRV_Limits::ws_stream_chunk_bytes: 64 KiB. */
+#define GHSRV_DEFAULT_WS_STREAM_CHUNK_BYTES ((size_t)64 << 10)
+/** Default for GHSRV_Limits::ws_max_fragments: 1,024. */
+#define GHSRV_DEFAULT_WS_MAX_FRAGMENTS ((size_t)1024)
+/** Default for GHSRV_Limits::ws_max_control_per_interval: 128. */
+#define GHSRV_DEFAULT_WS_MAX_CONTROL_PER_INTERVAL ((size_t)128)
+/** Default for GHSRV_Limits::ws_max_expansion_ratio: 1,032. */
+#define GHSRV_DEFAULT_WS_MAX_EXPANSION_RATIO ((size_t)1032)
+/** The least GHSRV_Limits::ws_stream_chunk_bytes: a code point is up to four octets. */
+#define GHSRV_WS_STREAM_CHUNK_MIN ((size_t)4)
 /** Default for GHSRV_Limits::h2_max_stream_buffered_bytes: 256 KiB. */
 #define GHSRV_DEFAULT_H2_MAX_STREAM_BUFFERED_BYTES ((size_t)256 << 10)
 /** Default for GHSRV_Limits::h2_max_connection_buffered_bytes: 4 MiB. */

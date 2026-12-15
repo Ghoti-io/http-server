@@ -29,7 +29,7 @@ struct Field {
 // added to it fails the size assertion until it is listed here with its
 // default, and the distinctness assertion catches a field listed twice in
 // place of one left out.
-constexpr std::array<Field, 15> kFields = {{
+constexpr std::array<Field, 19> kFields = {{
     {&GHSRV_Limits::body_max_bytes, "body_max_bytes", size_t{8} << 20},
     {&GHSRV_Limits::h2_max_dispatched_streams, "h2_max_dispatched_streams",
         100},
@@ -58,6 +58,12 @@ constexpr std::array<Field, 15> kFields = {{
     {&GHSRV_Limits::h1_max_drain_bytes, "h1_max_drain_bytes",
         size_t{64} << 10},
     {&GHSRV_Limits::output_max_bytes, "output_max_bytes", size_t{64} << 10},
+    {&GHSRV_Limits::ws_stream_chunk_bytes, "ws_stream_chunk_bytes",
+        size_t{64} << 10},
+    {&GHSRV_Limits::ws_max_fragments, "ws_max_fragments", 1024},
+    {&GHSRV_Limits::ws_max_control_per_interval,
+        "ws_max_control_per_interval", 128},
+    {&GHSRV_Limits::ws_max_expansion_ratio, "ws_max_expansion_ratio", 1032},
 }};
 static_assert(kFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
     "GHSRV_Limits changed: list every field in kFields with its default");
@@ -140,6 +146,11 @@ TEST(Limits, ValidateAcceptsEveryFieldAtItsSmallest) {
     l.*f.member = 1;
   }
   l.h2_max_connection_buffered_bytes = 65535;
+  // A streamed part is at least four octets, so the frame and message caps
+  // that bound it are at least four as well.
+  l.ws_stream_chunk_bytes = 4;
+  l.ws_max_frame_payload = 4;
+  l.ws_max_message_bytes = 4;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
 }
 
@@ -150,6 +161,8 @@ TEST(Limits, ValidateAcceptsEveryFieldAtTheMaximum) {
     l.*f.member = SIZE_MAX;
   }
   l.h2_max_dispatched_streams = INT32_MAX;
+  l.ws_max_fragments = UINT32_MAX;
+  l.ws_max_control_per_interval = UINT32_MAX;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
 }
 
@@ -160,6 +173,33 @@ TEST(Limits, ValidateRefusesAFrameCapAboveTheMessageCap) {
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID);
   l.ws_max_frame_payload = l.ws_max_message_bytes;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+}
+
+// A part of text has to hold a code point, and no part is larger than a frame.
+TEST(Limits, ValidateRefusesAStreamingChunkOutsideItsBounds) {
+  GHSRV_Limits l = Defaults();
+  l.ws_stream_chunk_bytes = l.ws_max_frame_payload + 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
+      << "[check: ws-chunk-above-frame-cap]";
+  l.ws_stream_chunk_bytes = l.ws_max_frame_payload;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+  l.ws_stream_chunk_bytes = 3;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
+      << "[check: ws-chunk-below-a-code-point]";
+  l.ws_stream_chunk_bytes = 4;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+}
+
+// The codec counts frames and control frames in 32 bits.
+TEST(Limits, ValidateRefusesFragmentAndControlCapsPast32Bits) {
+  GHSRV_Limits l = Defaults();
+  l.ws_max_fragments = static_cast<size_t>(UINT32_MAX) + 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
+      << "[check: ws-fragments-past-32-bits]";
+  l = Defaults();
+  l.ws_max_control_per_interval = static_cast<size_t>(UINT32_MAX) + 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
+      << "[check: ws-control-past-32-bits]";
 }
 
 TEST(Limits, ValidateRefusesACrlCapAboveTheBytesInFlight) {

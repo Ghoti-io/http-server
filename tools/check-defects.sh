@@ -2830,6 +2830,31 @@ plant h2-connection-cap-below-stream src/core/settings.c testLimits \
       limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {' \
     '  if (limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {'
 
+# ---- WebSocket: the limits -----------------------------------------------------
+
+# A streaming part larger than the frame it is cut from.
+plant ws-chunk-above-frame-cap src/core/settings.c testLimits \
+  'Limits.ValidateRefusesAStreamingChunkOutsideItsBounds @ ws-chunk-above-frame-cap' \
+    '      limits->ws_stream_chunk_bytes > limits->ws_max_frame_payload) {' \
+    '      0) {'
+
+# A part too small to hold one code point of text.
+plant ws-chunk-below-a-code-point src/core/settings.c testLimits \
+  'Limits.ValidateRefusesAStreamingChunkOutsideItsBounds @ ws-chunk-below-a-code-point' \
+    '  if (limits->ws_stream_chunk_bytes < GHSRV_WS_STREAM_CHUNK_MIN ||' \
+    '  if (limits->ws_stream_chunk_bytes < 1 ||'
+
+# A fragment cap the codec's 32-bit count would wrap.
+plant ws-fragments-past-32-bits src/core/settings.c testLimits \
+  'Limits.ValidateRefusesFragmentAndControlCapsPast32Bits @ ws-fragments-past-32-bits' \
+    '  if (limits->ws_max_fragments > UINT32_MAX ||' \
+    '  if (0 ||'
+
+plant ws-control-past-32-bits src/core/settings.c testLimits \
+  'Limits.ValidateRefusesFragmentAndControlCapsPast32Bits @ ws-control-past-32-bits' \
+    '      limits->ws_max_control_per_interval > UINT32_MAX) {' \
+    '      0) {'
+
 # ---- A failed request's answer ------------------------------------------------
 
 # The exchange forgotten before the 500 is written, so the 500 takes the

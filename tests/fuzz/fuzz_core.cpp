@@ -45,7 +45,7 @@ namespace {
 // The fields of each struct in declaration order, so that the decoding below
 // and the rules check every field. The size assertions fail when a field is
 // added to a struct and not here.
-constexpr std::array<size_t GHSRV_Limits::*, 15> kLimitFields = {
+constexpr std::array<size_t GHSRV_Limits::*, 19> kLimitFields = {
     &GHSRV_Limits::body_max_bytes,
     &GHSRV_Limits::h2_max_dispatched_streams,
     &GHSRV_Limits::ws_max_message_bytes,
@@ -61,6 +61,10 @@ constexpr std::array<size_t GHSRV_Limits::*, 15> kLimitFields = {
     &GHSRV_Limits::h1_max_unread_body_bytes,
     &GHSRV_Limits::h1_max_drain_bytes,
     &GHSRV_Limits::output_max_bytes,
+    &GHSRV_Limits::ws_stream_chunk_bytes,
+    &GHSRV_Limits::ws_max_fragments,
+    &GHSRV_Limits::ws_max_control_per_interval,
+    &GHSRV_Limits::ws_max_expansion_ratio,
 };
 static_assert(kLimitFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
     "a GHSRV_Limits field is missing");
@@ -120,6 +124,10 @@ bool LimitsAreValid(const GHSRV_Limits & l) {
       l.h2_max_connection_buffered_bytes >= l.h2_max_stream_buffered_bytes &&
       l.h2_max_connection_buffered_bytes >= 65535 &&
       l.ws_max_frame_payload <= l.ws_max_message_bytes &&
+      l.ws_max_fragments <= UINT32_MAX &&
+      l.ws_max_control_per_interval <= UINT32_MAX &&
+      l.ws_stream_chunk_bytes >= 4 &&
+      l.ws_stream_chunk_bytes <= l.ws_max_frame_payload &&
       l.revocation_max_crl_bytes <= l.revocation_max_bytes_in_flight;
 }
 
