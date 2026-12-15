@@ -2934,6 +2934,38 @@ plant ws-message-oom-as-invalid src/message/ws_message.c testWs_message \
     '    result = sr == GHTTP_ERR_OOM ? GHSRV_ERR_OOM : GHSRV_ERR_INVALID;' \
     '    result = GHSRV_ERR_INVALID;'
 
+# ---- The handshake's bounds, each raised in turn ------------------------------
+
+plant ws-handshake-bytes-raised src/message/ws_message.c testWs_message \
+  'WsMessage.TenThousandFieldsAreRefusedWith431AndHoldNothingUnbounded_CVE_2024_37890 @ ws-handshake-bytes-limit' \
+    '  so.limits = options->limits;
+' \
+    '  GHTTP_WsLimits widened;
+  ghttp_ws_limits_default(&widened);
+  widened.max_handshake_bytes = (size_t)1 << 30;
+  so.limits = &widened;
+'
+
+plant ws-offers-raised src/message/ws_message.c testWs_message \
+  'WsMessage.TheNinthExtensionOfferIs400AndSoAreTooManyParameters @ ws-offers-limit' \
+    '  so.limits = options->limits;
+' \
+    '  GHTTP_WsLimits widened;
+  ghttp_ws_limits_default(&widened);
+  widened.max_extension_offers = 30;
+  so.limits = &widened;
+'
+
+plant ws-params-raised src/message/ws_message.c testWs_message \
+  'WsMessage.TheNinthExtensionOfferIs400AndSoAreTooManyParameters @ ws-params-limit' \
+    '  so.limits = options->limits;
+' \
+    '  GHTTP_WsLimits widened;
+  ghttp_ws_limits_default(&widened);
+  widened.max_extension_params = 30;
+  so.limits = &widened;
+'
+
 # A hook that says no is overruled.
 plant ws-origin-hook-ignored src/message/ws_message.c testWs_message \
   'WsMessage.AHookThatSaysNoLeavesTheOriginRefusedWith403 @ ws-origin-hook-ignored' \

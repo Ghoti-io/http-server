@@ -559,8 +559,11 @@ TEST(WsMessage, TenThousandFieldsAreRefusedWith431AndHoldNothingUnbounded_CVE_20
   Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o, &alloc.allocator);
   ASSERT_EQ(a.r, GHSRV_OK);
   EXPECT_FALSE(a.a.accepted);
-  EXPECT_EQ(a.a.status, 431);
-  EXPECT_LT(alloc.peak.load(), 8u << 20);
+  EXPECT_EQ(a.a.status, 431) << "[check: ws-handshake-bytes-limit]";
+  EXPECT_LT(alloc.peak.load(), 2u << 20);
+  // The head is copied once, a field at a time: the work is linear in what the
+  // engine's own head bound already admitted, and not more.
+  EXPECT_LT(alloc.allocations.load(), 3u * 10000u + 100u);
 }
 
 TEST(WsMessage, ThirtyThreeExtensionOffersAre400) {
@@ -580,13 +583,49 @@ TEST(WsMessage, ALongUnterminatedQuotedParameterIs400WithinABoundedAllocation_CV
   counting_allocator::Counting alloc;
   Head h = Upgrade();
   h.fields.push_back({"Sec-WebSocket-Extensions",
-      "permessage-deflate; client_max_window_bits=\"" + std::string(6000, 'a')});
+      "permessage-deflate; client_max_window_bits=\"" + std::string(8000, 'a')});
   GHSRV_WsHandshakeOptions o = Opts();
   o.deflate = 1;
   Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o, &alloc.allocator);
   EXPECT_FALSE(a.a.accepted);
   EXPECT_EQ(a.a.status, 400);
-  EXPECT_LT(alloc.peak.load(), 1u << 20);
+  EXPECT_LT(alloc.peak.load(), 256u << 10);
+  // The work is the count of allocations, which does not grow with the octets of the quote.
+  size_t small = 0;
+  {
+    counting_allocator::Counting alloc2;
+    Head h2 = Upgrade();
+    h2.fields.push_back({"Sec-WebSocket-Extensions",
+        "permessage-deflate; client_max_window_bits=\"" + std::string(80, 'a')});
+    Answer b(h2, GHSRV_ENGINE_HTTP1, 1, &o, &alloc2.allocator);
+    small = alloc2.allocations.load();
+  }
+  EXPECT_LE(alloc.allocations.load(), small + 4);
+}
+
+TEST(WsMessage, TheNinthExtensionOfferIs400AndSoAreTooManyParameters) {
+  {
+    Head h = Upgrade();
+    std::string offers;
+    for (int i = 0; i < 9; i++) {
+      offers += (i ? ", x-ext-" : "x-ext-") + std::to_string(i);
+    }
+    h.fields.push_back({"Sec-WebSocket-Extensions", offers});
+    GHSRV_WsHandshakeOptions o = Opts();
+    Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+    EXPECT_EQ(a.a.status, 400) << "[check: ws-offers-limit]";
+  }
+  {
+    Head h = Upgrade();
+    std::string ext = "x-ext";
+    for (int i = 0; i < 9; i++) {
+      ext += "; p" + std::to_string(i) + "=1";
+    }
+    h.fields.push_back({"Sec-WebSocket-Extensions", ext});
+    GHSRV_WsHandshakeOptions o = Opts();
+    Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+    EXPECT_EQ(a.a.status, 400) << "[check: ws-params-limit]";
+  }
 }
 
 TEST(WsMessage, EveryAllocationOfAHandshakeFailingInTurnIsAnAnswerAndLeaksNothing) {
