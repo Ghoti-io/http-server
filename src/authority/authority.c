@@ -83,3 +83,75 @@ int ghsrv_authority_served(const GHSRV_Origin * origin, int https,
   return origin->cert != NULL &&
       gcert_x509_verify_host(origin->cert, a.host, n, NULL) == GCERT_OK;
 }
+
+// ---------------------------------------------------------------------------
+// Origin (RFC 6454)
+// ---------------------------------------------------------------------------
+
+static int ascii_lower(int c) {
+  return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+/** The host with the one trailing dot a name may have taken off. */
+static size_t host_length(const GHTTP_Authority * a) {
+  size_t n = a->host_len;
+  if (n > 0 && a->host[n - 1] == '.') {
+    n--;
+  }
+  return n;
+}
+
+int ghsrv_origin_same(const char * origin, size_t origin_len, int https,
+    const char * authority, size_t authority_len) {
+  if (!origin || !authority) {
+    return 0;
+  }
+  // The scheme: a letter, then letters, digits, "+", "-" and ".", then "://".
+  size_t s = 0;
+  while (s < origin_len && origin[s] != ':') {
+    unsigned char c = (unsigned char)origin[s];
+    int alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    int rest = alpha || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+    if (s == 0 ? !alpha : !rest) {
+      return 0;
+    }
+    s++;
+  }
+  if (s == 0 || origin_len - s < 3 || origin[s + 1] != '/' || origin[s + 2] != '/') {
+    return 0;
+  }
+  if (origin_len > 0 && origin[origin_len - 1] == ':') {
+    return 0;  // a port is digits, and a colon with none is not an origin
+  }
+  const char * want = https ? "https" : "http";
+  size_t want_len = https ? 5 : 4;
+  if (s != want_len) {
+    return 0;
+  }
+  for (size_t i = 0; i < s; i++) {
+    if (ascii_lower((unsigned char)origin[i]) != want[i]) {
+      return 0;
+    }
+  }
+  GHTTP_Authority o;
+  GHTTP_Authority r;
+  if (ghttp_authority_parse(origin + s + 3, origin_len - s - 3, &o) != GHTTP_OK
+      || ghttp_authority_parse(authority, authority_len, &r) != GHTTP_OK) {
+    return 0;
+  }
+  // An origin has a host (RFC 6454 section 6.2); the empty name is none.
+  size_t on = host_length(&o);
+  size_t rn = host_length(&r);
+  if (on == 0 || on != rn) {
+    return 0;
+  }
+  for (size_t i = 0; i < on; i++) {
+    if (ascii_lower((unsigned char)o.host[i]) != ascii_lower((unsigned char)r.host[i])) {
+      return 0;
+    }
+  }
+  unsigned dflt = https ? 443u : 80u;
+  unsigned op = o.has_port ? o.port : dflt;
+  unsigned rp = r.has_port ? r.port : dflt;
+  return op == rp;
+}

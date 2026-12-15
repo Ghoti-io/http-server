@@ -68,6 +68,34 @@ typedef struct GHSRV_Origin {
 int ghsrv_authority_served(const GHSRV_Origin * origin, int https,
     const char * authority, size_t len);
 
+/**
+ * @brief Whether an `Origin` field's value is the origin of a request
+ *        (RFC 6454 sections 4 and 6.2; RFC 6455 section 10.2).
+ *
+ * The value is a serialized origin, `scheme "://" host [ ":" port ]`, and
+ * nothing else: no path, no userinfo, no non-ASCII, no whitespace, and not
+ * `null` (an opaque origin is the origin of nothing and is the same as no
+ * other). A value that is not one is not the same origin; it is not an error,
+ * because the answer to both is the application's policy.
+ *
+ * The comparison is the scheme, the host and the port, as RFC 6454 section 5
+ * makes them: the scheme without regard to case; the host's ASCII letters
+ * without regard to case, with one trailing dot taken off, an IPv6 literal
+ * without its brackets (as ghttp_authority_parse() gives it); the port as a
+ * number, the scheme's default (80, 443) where there is none. The request's
+ * is its effective scheme and authority, the ones the proxy rules of
+ * `forwarded` reconstruct, not the listener's.
+ *
+ * @param origin The `Origin` field's value, not NUL-terminated.
+ * @param origin_len Its length in bytes.
+ * @param https The request's effective scheme is https; otherwise http.
+ * @param authority The request's effective authority.
+ * @param authority_len Its length in bytes.
+ * @return Non-zero when they are the same origin.
+ */
+int ghsrv_origin_same(const char * origin, size_t origin_len, int https,
+    const char * authority, size_t authority_len);
+
 #ifdef __cplusplus
 }
 #endif

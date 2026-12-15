@@ -2841,6 +2841,100 @@ plant h2-connection-cap-below-stream src/core/settings.c testLimits \
       limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {' \
     '  if (limits->h2_max_connection_buffered_bytes < H2_INITIAL_WINDOW) {'
 
+# ---- WebSocket: the Origin -----------------------------------------------------
+
+# Two origins that differ only in scheme read as one.
+plant ws-origin-scheme-ignored src/authority/authority.c testOrigin \
+  'Origin.ADifferentSchemeIsAnotherOrigin @ scheme-ignored' \
+    '  if (s != want_len) {
+    return 0;
+  }
+  for (size_t i = 0; i < s; i++) {
+    if (ascii_lower((unsigned char)origin[i]) != want[i]) {
+      return 0;
+    }
+  }' \
+    '  (void)want;
+  (void)want_len;'
+
+# Host compared with case.
+plant ws-origin-host-case src/authority/authority.c testOrigin \
+  'Origin.TheHostIsComparedWithoutRegardToCase @ host-case' \
+    '    if (ascii_lower((unsigned char)o.host[i]) != ascii_lower((unsigned char)r.host[i])) {' \
+    '    if (o.host[i] != ascii_lower((unsigned char)r.host[i])) {'
+
+# A trailing dot is another name.
+plant ws-origin-trailing-dot src/authority/authority.c testOrigin \
+  'Origin.OneTrailingDotIsTheSameName @ origin-trailing-dot' \
+    '  size_t n = a->host_len;
+  if (n > 0 && a->host[n - 1] == '"'"'.'"'"') {
+    n--;
+  }
+  return n;' \
+    '  return a->host_len;'
+
+# A port left out is taken to be port 0.
+plant ws-origin-default-port src/authority/authority.c testOrigin \
+  'Origin.ADefaultPortMayBeLeftOutOrWrittenOnEitherSide @ default-port' \
+    '  unsigned dflt = https ? 443u : 80u;' \
+    '  unsigned dflt = 0u;'
+
+# An origin that carries a path is read as its origin.
+plant ws-origin-path-accepted src/authority/authority.c testOrigin \
+  'Origin.WhatIsNotASerializedOriginIsNotTheSameAsAnything @ path' \
+    '  if (ghttp_authority_parse(origin + s + 3, origin_len - s - 3, &o) != GHTTP_OK' \
+    '  size_t olen = origin_len - s - 3;
+  for (size_t i = 0; i < olen; i++) {
+    if (origin[s + 3 + i] == '"'"'/'"'"') {
+      olen = i;
+      break;
+    }
+  }
+  if (ghttp_authority_parse(origin + s + 3, olen, &o) != GHTTP_OK'
+
+# A colon with no port in an origin is read as the default port.
+plant ws-origin-empty-port src/authority/authority.c testOrigin \
+  'Origin.WhatIsNotASerializedOriginIsNotTheSameAsAnything @ empty-port' \
+    '  if (origin_len > 0 && origin[origin_len - 1] == '"'"':'"'"') {
+    return 0;  // a port is digits, and a colon with none is not an origin
+  }' \
+    '  (void)0;'
+
+# ---- WebSocket: the message layer ---------------------------------------------
+
+# An Upgrade below HTTP/1.1 is taken for one.
+plant ws-upgrade-http10 src/message/ws_message.c testWs_message \
+  'WsMessage.AnUpgradeInHttp10IsIgnored_Rfc9110_7_8 @ upgrade-http10' \
+    '  if (kind != GHSRV_ENGINE_HTTP1 || version_minor < 1) {' \
+    '  (void)version_minor;
+  if (kind != GHSRV_ENGINE_HTTP1) {'
+
+# A method other than GET is taken for a handshake.
+plant ws-method-unchecked src/message/ws_message.c testWs_message \
+  'WsMessage.OnlyGetOpensAWebSocketInHttp11 @ method-unchecked' \
+    '  return head->method_len == 3 && memcmp(head->method, "GET", 3) == 0
+      && list_has' \
+    '  return list_has'
+
+# The handshake over HTTP/1.0 is answered, because the codec is told 1.1.
+plant ws-handshake-http10-accepted src/message/ws_message.c testWs_message \
+  'WsMessage.AnUpgradeInHttp10IsRefusedNotAnswered101 @ http10-accepted' \
+    '(int)version_minor)' \
+    '1 + 0 * (int)version_minor)'
+
+# The Origin is never judged.
+plant ws-origin-unjudged src/message/ws_message.c testWs_message \
+  'WsMessage.AnOriginThatIsNotTheRequestsOwnIsRefusedWith403UnlessAllowed @ origin-unjudged' \
+    '  if (sr.accepted && sr.has_origin' \
+    '  if (0 && sr.accepted && sr.has_origin'
+
+# The Origin is judged before the request is validated: a request with a bad
+# Origin and nothing else wrong is the same 403 as one with everything wrong.
+plant ws-origin-before-validation src/message/ws_message.c testWs_message \
+  'WsMessage.AMalformedRequestIsA400WhateverItsOriginIs @ origin-before-validation' \
+    '  if (sr.accepted && sr.has_origin' \
+    '  if (sr.has_origin'
+
 # ---- WebSocket: the limits -----------------------------------------------------
 
 # A streaming part larger than the frame it is cut from.
