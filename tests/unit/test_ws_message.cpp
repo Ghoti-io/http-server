@@ -13,6 +13,8 @@
 
 #include "../../src/message/ws_message_internal.h"
 
+#include "../counting_allocator.h"
+
 #include <ghoti.io/http/http.h>
 
 #include <cstring>
@@ -82,9 +84,9 @@ struct Answer {
   GHSRV_WsHandshake a;
   GHSRV_Result r;
   Answer(Head & h, GHSRV_EngineKind kind, unsigned minor,
-      const GHSRV_WsHandshakeOptions * o = nullptr) {
+      const GHSRV_WsHandshakeOptions * o = nullptr, const GHSRV_Allocator * alloc = nullptr) {
     std::memset(&a, 0, sizeof a);
-    r = ghsrv_message_ws_handshake(h.view(), kind, minor, o, nullptr, &a);
+    r = ghsrv_message_ws_handshake(h.view(), kind, minor, o, alloc, &a);
   }
   ~Answer() { ghsrv_message_ws_handshake_release(&a); }
   std::string Field(const char * name) {
@@ -404,6 +406,88 @@ TEST(WsMessage, TheOriginIsComparedAgainstTheEffectiveSchemeAndAuthority) {
   GHSRV_WsHandshakeOptions p = Opts(false);
   Answer b(h, GHSRV_ENGINE_HTTP1, 1, &p);
   EXPECT_TRUE(b.a.accepted);
+}
+
+// ---- permessage-deflate -------------------------------------------------------
+
+TEST(WsMessage, TheDefaultPolicyStatesNoContextTakeoverInBothDirections) {
+  Head h = Upgrade();
+  h.fields.push_back({"Sec-WebSocket-Extensions", "permessage-deflate"});
+  GHSRV_WsHandshakeOptions o = Opts();
+  ghsrv_message_ws_deflate_default(&o.deflate_params);
+  o.deflate = 1;
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+  ASSERT_TRUE(a.a.accepted);
+  ASSERT_TRUE(a.a.negotiated.deflate);
+  EXPECT_TRUE(a.a.negotiated.deflate_params.server_no_context_takeover) << "[check: deflate-takeover-default]";
+  EXPECT_TRUE(a.a.negotiated.deflate_params.client_no_context_takeover);
+  std::string ext = a.Field("Sec-WebSocket-Extensions");
+  EXPECT_NE(ext.find("server_no_context_takeover"), std::string::npos) << ext;
+  EXPECT_NE(ext.find("client_no_context_takeover"), std::string::npos) << ext;
+}
+
+TEST(WsMessage, AnApplicationMayAllowTakeover) {
+  Head h = Upgrade();
+  h.fields.push_back({"Sec-WebSocket-Extensions", "permessage-deflate"});
+  GHSRV_WsHandshakeOptions o = Opts();
+  o.deflate = 1;  // the codec's plainest agreement: takeover allowed
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+  ASSERT_TRUE(a.a.negotiated.deflate);
+  EXPECT_FALSE(a.a.negotiated.deflate_params.server_no_context_takeover);
+}
+
+TEST(WsMessage, TheExtensionIsNotOfferedWhileTheBudgetIsPressed) {
+  Head h = Upgrade();
+  h.fields.push_back({"Sec-WebSocket-Extensions", "permessage-deflate"});
+  GHSRV_WsHandshakeOptions o = Opts();
+  o.deflate = 1;
+  o.pressed = 1;
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+  ASSERT_TRUE(a.a.accepted);
+  EXPECT_FALSE(a.a.negotiated.deflate) << "[check: deflate-pressed]";
+  EXPECT_EQ(a.Field("Sec-WebSocket-Extensions"), "(absent)");
+}
+
+// ---- Handshakes that are meant to hurt ------------------------------------------
+
+TEST(WsMessage, TenThousandFieldsAreRefusedWith431AndHoldNothingUnbounded_CVE_2024_37890) {
+  counting_allocator::Counting alloc;
+  Head h = Upgrade();
+  for (int i = 0; i < 10000; i++) {
+    h.fields.push_back({"X-Field-" + std::to_string(i), "value"});
+  }
+  GHSRV_WsHandshakeOptions o = Opts();
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o, &alloc.allocator);
+  ASSERT_EQ(a.r, GHSRV_OK);
+  EXPECT_FALSE(a.a.accepted);
+  EXPECT_EQ(a.a.status, 431);
+  EXPECT_LT(alloc.peak.load(), 8u << 20);
+}
+
+TEST(WsMessage, ThirtyThreeExtensionOffersAre400) {
+  Head h = Upgrade();
+  std::string offers;
+  for (int i = 0; i < 33; i++) {
+    offers += (i ? ", x-ext-" : "x-ext-") + std::to_string(i);
+  }
+  h.fields.push_back({"Sec-WebSocket-Extensions", offers});
+  GHSRV_WsHandshakeOptions o = Opts();
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o);
+  EXPECT_FALSE(a.a.accepted);
+  EXPECT_EQ(a.a.status, 400);
+}
+
+TEST(WsMessage, ALongUnterminatedQuotedParameterIs400WithinABoundedAllocation_CVE_2020_7662) {
+  counting_allocator::Counting alloc;
+  Head h = Upgrade();
+  h.fields.push_back({"Sec-WebSocket-Extensions",
+      "permessage-deflate; client_max_window_bits=\"" + std::string(6000, 'a')});
+  GHSRV_WsHandshakeOptions o = Opts();
+  o.deflate = 1;
+  Answer a(h, GHSRV_ENGINE_HTTP1, 1, &o, &alloc.allocator);
+  EXPECT_FALSE(a.a.accepted);
+  EXPECT_EQ(a.a.status, 400);
+  EXPECT_LT(alloc.peak.load(), 1u << 20);
 }
 
 int main(int argc, char ** argv) {

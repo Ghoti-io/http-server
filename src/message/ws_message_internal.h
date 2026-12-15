@@ -83,6 +83,12 @@ typedef struct GHSRV_WsHandshakeOptions {
   /** Offer permessage-deflate, with these parameters. */
   int deflate;
   GHTTP_WsDeflateParams deflate_params;
+  /**
+   * The server's memory budget is pressed: permessage-deflate is not offered
+   * (a server may decline the extension, RFC 7692 section 7, and a declined
+   * compression is the cheapest relief).
+   */
+  int pressed;
   /** The codec's limits for the connection; NULL for its defaults. */
   const GHTTP_WsLimits * limits;
   /** The request's effective scheme is https; otherwise http. */
@@ -134,6 +140,17 @@ GHSRV_Result ghsrv_message_ws_handshake(const GHSRV_RequestHead * head,
     GHSRV_EngineKind kind, unsigned version_minor,
     const GHSRV_WsHandshakeOptions * options, const GHSRV_Allocator * allocator,
     GHSRV_WsHandshake * out);
+
+/**
+ * @brief The permessage-deflate parameters offered by default: no context
+ *        takeover in either direction, and the full window.
+ *
+ * The server states both flags whether or not the client offered them
+ * (RFC 7692 sections 7.1.1.1 and 7.1.1.2 allow it), so a connection holds no
+ * compression state between messages. An application that wants the better
+ * ratio of a kept window on chatty small messages clears the flags.
+ */
+void ghsrv_message_ws_deflate_default(GHTTP_WsDeflateParams * params);
 
 /** @brief Free what ghsrv_message_ws_handshake() made. NULL is ignored. */
 void ghsrv_message_ws_handshake_release(GHSRV_WsHandshake * handshake);

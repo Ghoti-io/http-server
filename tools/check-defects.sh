@@ -2935,6 +2935,279 @@ plant ws-origin-before-validation src/message/ws_message.c testWs_message \
     '  if (sr.accepted && sr.has_origin' \
     '  if (sr.has_origin'
 
+# ---- WebSocket: the engine ----------------------------------------------------
+
+# The server role is assumed: a client is made where one was asked for.
+plant ws-role-assumed src/engine/ws.c testWs_engine \
+  'WsEngine.OnlyTheServerRoleIsBuilt @ role-assumed' \
+    '  if (p->role != GHSRV_ROLE_SERVER) {
+    return GHSRV_ERR_UNSUPPORTED;  // S7
+  }' \
+    '  (void)0;'
+
+# The codec is made in the client role: it expects unmasked frames and masks its own.
+plant ws-role-client src/engine/ws.c testWs_engine \
+  'WsEngine.MaskedTextAndBinaryMessagesAreDelivered @ role-client' \
+    'ghttp_ws_conn_create(a, GHTTP_WS_SERVER, &cl, p->negotiated, &ws->c)' \
+    'ghttp_ws_conn_create(a, GHTTP_WS_CLIENT, &cl, p->negotiated, &ws->c)'
+
+# A Ping is delivered to the application.
+plant ws-ping-delivered src/engine/ws.c testWs_engine \
+  'WsEngine.AFragmentedMessageIsOneDeliveryAndAPingInsideItIsAnswered @ ping-delivered' \
+    '    if (ev.type == GHTTP_WS_EVENT_TEXT || ev.type == GHTTP_WS_EVENT_BINARY
+        || ev.type == GHTTP_WS_EVENT_CLOSE) {' \
+    '    if (ev.type == GHTTP_WS_EVENT_TEXT || ev.type == GHTTP_WS_EVENT_BINARY
+        || ev.type == GHTTP_WS_EVENT_PING || ev.type == GHTTP_WS_EVENT_CLOSE) {'
+
+# The engine decodes past the delivery it holds.
+plant ws-read-ahead src/engine/ws.c testWs_engine \
+  'WsEngine.ItDecodesOneDeliveryAndStopsThere @ read-ahead' \
+    '  while (!ws->held_set && ws->phase < GHSRV_WS_DONE) {' \
+    '  while (ws->phase < GHSRV_WS_DONE) {'
+
+# The message cap is the codec's own 16 MiB.
+plant ws-message-default src/engine/ws.c testWs_engine \
+  'WsEngine.AMessageOfTheCapIsDeliveredAndOneOctetMoreIsNot @ message-default' \
+    '  cl.max_message_bytes = msg;' \
+    '  cl.max_message_bytes = (uint64_t)16 << 20;'
+
+# The frame cap is left at the codec's 16 MiB.
+plant ws-frame-cap-16 src/engine/ws.c testWs_engine \
+  'WsEngine.AFrameHeaderPastTheFrameCapIsRefusedBeforeItsPayload @ frame-cap-16' \
+    '  cl.max_frame_payload = frame;
+  cl.max_message_bytes = msg;' \
+    '  cl.max_frame_payload = (uint64_t)16 << 20;
+  cl.max_message_bytes = (uint64_t)16 << 20;'
+
+# A WebSocket's own lower cap is not applied.
+plant ws-per-connection-cap-ignored src/engine/ws.c testWs_engine \
+  'WsEngine.AWebSocketMayLowerTheMessageCapButNeverRaiseIt @ per-connection-cap' \
+    '  if (p->max_message_bytes != 0) {
+    msg = min_size(msg, p->max_message_bytes);
+  }' \
+    '  (void)0;'
+
+# The fragment cap is not passed to the codec.
+plant ws-fragments-unset src/engine/ws.c testWs_engine \
+  'WsEngine.TheFragmentCapIsTheServers @ fragments-unset' \
+    '  cl.max_fragments = (uint32_t)(l->ws_max_fragments > UINT32_MAX ? UINT32_MAX : l->ws_max_fragments);' \
+    '  (void)0;'
+
+# The control-frame cap is not passed to the codec.
+plant ws-control-unset src/engine/ws.c testWs_engine \
+  'WsEngine.TheControlFrameCapIsTheServersAndCountsPerInterval @ control-unset' \
+    '  cl.max_control_per_interval = (uint32_t)(l->ws_max_control_per_interval > UINT32_MAX
+          ? UINT32_MAX : l->ws_max_control_per_interval);' \
+    '  (void)0;'
+
+# The codec is never ticked: its per-interval count never renews.
+plant ws-codec-unticked src/engine/ws.c testWs_engine \
+  'WsEngine.APeerThatPingsEveryThirtySecondsLivesForHoursOfVirtualTime @ codec-unticked' \
+    '  ghttp_ws_conn_tick(ws->c, ws->now);
+}' \
+    '  (void)0;
+}'
+
+# The part size is not the server's.
+plant ws-stream-chunk-unset src/engine/ws.c testWs_engine \
+  'WsEngineStream.APartIsAtMostTheChunkAndThePartsJoinToTheMessage @ stream-chunk-unset' \
+    'ghttp_ws_conn_set_streaming(ws->c, l->ws_stream_chunk_bytes)' \
+    'ghttp_ws_conn_set_streaming(ws->c, (size_t)1 << 20)'
+
+# Streaming lifts the message cap.
+plant ws-stream-total-uncapped src/engine/ws.c testWs_engine \
+  'WsEngineStream.TheMessageCapIsTheWholeMessagesNotAParts @ stream-total-uncapped' \
+    '  cl.max_message_bytes = msg;' \
+    '  cl.max_message_bytes = p->streaming ? (uint64_t)1 << 40 : msg;'
+
+# A frame's end that no octet follows is never finished.
+plant ws-pending-end src/engine/ws.c testWs_engine \
+  'WsEngineStream.AFrameThatEndsWhereAPartDoesIsFinishedWithNoFurtherOctet @ pending-end' \
+    '  return ws && ws->pump_after && !ws->held_set && ws->phase < GHSRV_WS_DONE;' \
+    '  return (ws != NULL) && 0;'
+
+# No keepalive Ping.
+plant ws-no-ping src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.APingGoesOutAtTheIntervalAndNotAMillisecondBefore @ no-ping' \
+    '      (void)ghttp_ws_conn_send_ping(ws->c, NULL, 0);' \
+    '      (void)0;'
+
+# The ping interval is measured from the opening only.
+plant ws-ping-from-open src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.TheIntervalRunsFromTheLastFrameReceivedNotFromTheOpening @ ping-from-open' \
+    '    rearm_ping(ws, ws->now);
+    rearm_idle(ws, ws->now);
+  }
+  if (!now_in) {' \
+    '    rearm_idle(ws, ws->now);
+  }
+  if (!now_in) {'
+
+# A frame received does not restart the idle time.
+plant ws-pong-no-reset src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.AnyFrameRestartsTheIdleTimeAPongIncluded @ pong-no-reset' \
+    '    rearm_idle(ws, ws->now);
+  }
+  if (!now_in) {' \
+    '  }
+  if (!now_in) {'
+
+# The idle time never closes.
+plant ws-idle-never src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.APeerThatIsSilentForTheIdleTimeIsClosedWith1000 @ idle-never' \
+    '    if (now >= ws->idle_at) {' \
+    '    if (0 && now >= ws->idle_at) {'
+
+# The peer's clocks run while the application is not reading.
+plant ws-idle-while-paused src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.ThePeersClocksStandStillWhileTheApplicationIsNotReading @ idle-while-paused' \
+    '  return !ws->frozen && ws->phase == GHSRV_WS_OPEN;' \
+    '  return ws->phase == GHSRV_WS_OPEN;'
+
+# The frame clock is not armed for a partial header.
+plant ws-frame-clock-header src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.ThePartOfAHeaderIsAFrameInProgressToo @ frame-clock-header' \
+    '    ws->fr_on = 1;
+    ghsrv_rate_progress(&ws->fr, ws->now, n);' \
+    '    ws->fr_on = n > 1;
+    ghsrv_rate_progress(&ws->fr, ws->now, n);'
+
+# The frame clock starts once for the WebSocket, not once for each frame.
+plant ws-frame-clock-per-message src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.EachFrameOfAMessageHasAClockOfItsOwn @ frame-clock-per-message' \
+    '    ghsrv_rate_start(&ws->fr, ws->now, ws->t.body_rate_grace_ms);
+    ws->fr_on = 1;' \
+    '    if (ws->fr.last == 0) {
+      ghsrv_rate_start(&ws->fr, ws->now, ws->t.body_rate_grace_ms);
+    }
+    ws->fr_on = 1;'
+
+# The rate floor is not applied to a frame.
+plant ws-frame-rate-floor src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.OneOctetASecondInsideABigFrameIsProgressAndStillBelowTheFloor @ frame-rate-floor' \
+    '  ws->t = *p->timeouts;' \
+    '  ws->t = *p->timeouts;
+  ws->t.body_min_bytes_per_second = 0;'
+
+# The close timer starts when the Close is queued, not when it has left.
+plant ws-close-timer-from-queue src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.ThePeerOwesAnAnswerFromTheMomentOurCloseHasLeft @ close-timer-from-queue' \
+    '    ws->we_closed_first = st == GHTTP_WS_STATE_CLOSING;' \
+    '    ws->we_closed_first = st == GHTTP_WS_STATE_CLOSING;
+    ws->close_timer_on = ws->we_closed_first;
+    ws->close_at = ghsrv_rate_add_sat(ws->now, ws->t.ws_close_ms);'
+
+# The close timer is never applied.
+plant ws-close-timer-off src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.ThePeerOwesAnAnswerFromTheMomentOurCloseHasLeft @ close-timer-off' \
+    '  if (ws->close_timer_on && ws->phase == GHSRV_WS_CLOSING && now >= ws->close_at) {' \
+    '  if (0 && ws->close_timer_on && ws->phase == GHSRV_WS_CLOSING && now >= ws->close_at) {'
+
+# No write stall for a WebSocket over HTTP/1.1.
+plant ws-write-clock-h1 src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.OutputThePeerDoesNotTakeEndsTheWebSocketAfterTheStall @ write-clock-h1' \
+    '  if (ws->write_clocks && ws->wr_on && out_size(ws) > 0 && ws->phase != GHSRV_WS_ABORTED) {' \
+    '  if (0 && ws->write_clocks && ws->wr_on && out_size(ws) > 0 && ws->phase != GHSRV_WS_ABORTED) {'
+
+# No Close on a stop.
+plant ws-drain-no-1001 src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.AStopSendsCloseGoingAway @ drain-no-1001' \
+    '    close_for(ws, 1001, "going away");' \
+    '    (void)0;'
+
+# A WebSocket outlives the stop's deadline.
+plant ws-drain-past-deadline src/engine/ws.c testWs_engine_timers \
+  'WsEngineTimers.AStopEndsAWebSocketWhoseDeadlineComesBeforeTheCloseTimer @ drain-past-deadline' \
+    '  if (ws->drain_on && now >= ws->drain_at) {' \
+    '  if (0 && ws->drain_on && now >= ws->drain_at) {'
+
+# A send fails when the queue is full instead of taking what fits.
+plant ws-send-backpressure-fails src/engine/ws.c testWs_engine_send \
+  'WsEngineSend.TheQueueIsBoundedAndASendTakesWhatFitsAndSucceeds @ send-backpressure' \
+    '    if (ghttp_ws_conn_output_size(ws->c) >= ws->output_max) {
+      break;
+    }' \
+    '    if (ghttp_ws_conn_output_size(ws->c) >= ws->output_max) {
+      result = GHSRV_ERR_LIMIT;
+      break;
+    }'
+
+# The queue has no bound of the engine's.
+plant ws-send-unbounded src/engine/ws.c testWs_engine_send \
+  'WsEngineSend.TheQueueIsBoundedAndASendTakesWhatFitsAndSucceeds @ send-unbounded' \
+    '    if (ghttp_ws_conn_output_size(ws->c) >= ws->output_max) {
+      break;
+    }' \
+    '    if (0) {
+      break;
+    }'
+
+# A call over the cap is not refused before it is queued.
+plant ws-send-call-cap src/engine/ws.c testWs_engine_send \
+  'WsEngineSend.ACallOverTheMessageCapQueuesNothing @ send-call-cap' \
+    '  if (len > ws->max_message || ws->send_total > ws->max_message - len) {' \
+    '  if (ws->send_total > ws->max_message - len) {'
+
+# The total of a message is not counted across calls.
+plant ws-send-total-cap src/engine/ws.c testWs_engine_send \
+  'WsEngineSend.ACallOverTheMessageCapQueuesNothing @ send-total-cap' \
+    '  if (len > ws->max_message || ws->send_total > ws->max_message - len) {' \
+    '  if (len > ws->max_message) {'
+
+# Text is not validated before it is queued.
+plant ws-send-utf8-unchecked src/engine/ws.c testWs_engine_send \
+  'WsEngineSend.TextThatIsNotUtf8IsRefusedBeforeAnyOfItIsQueued @ send-utf8-unchecked' \
+    '    if (len > 0 && ghttp_ws_utf8_feed(&v, data, len) != GHTTP_OK) {
+      return GHSRV_ERR_INVALID;
+    }' \
+    '    (void)v;'
+
+# A send after the end is invalid, not cancelled.
+plant ws-send-after-end-invalid src/engine/ws.c testWs_engine_send \
+  'WsEngineSend.AfterOurCloseASendIsInvalidAndAfterTheEndItIsCancelled @ send-after-end' \
+    '  end = end != 0;
+  if (ws->phase == GHSRV_WS_ABORTED || ws->final_pending || ws->final_delivered) {
+    return GHSRV_ERR_CANCELLED;' \
+    '  end = end != 0;
+  if (ws->phase == GHSRV_WS_ABORTED || ws->final_pending || ws->final_delivered) {
+    return GHSRV_ERR_INVALID;'
+
+# The compression threshold is not applied.
+plant ws-deflate-min src/engine/ws.c testWs_engine_deflate \
+  'WsEngineDeflate.ShortMessagesGoOutUncompressedAndLongOnesCompressed @ deflate-min' \
+    '  ghttp_ws_conn_set_compress_min(ws->c, p->compress_min_bytes);' \
+    '  ghttp_ws_conn_set_compress_min(ws->c, 0);'
+
+# The compressor's memory comes from the process, not the connection's allocator.
+plant ws-deflate-uncounted src/engine/ws.c testWs_engine_deflate \
+  'WsEngineDeflate.ACompressionAllocationGoesThroughTheWebSocketsAllocator @ deflate-uncounted' \
+    'ghttp_ws_conn_create(a, GHTTP_WS_SERVER, &cl, p->negotiated, &ws->c)' \
+    'ghttp_ws_conn_create(NULL, GHTTP_WS_SERVER, &cl, p->negotiated, &ws->c)'
+
+# The server's limits are not given to the codec at all.
+plant ws-limits-unpassed src/engine/ws.c testWs_engine_deflate \
+  'WsEngineDeflate.AMessageThatInflatesPastTheCapIsRefusedAtTheOctetAndHeldNoLarger @ bomb-uncapped' \
+    'ghttp_ws_conn_create(a, GHTTP_WS_SERVER, &cl, p->negotiated, &ws->c)' \
+    'ghttp_ws_conn_create(a, GHTTP_WS_SERVER, NULL, p->negotiated, &ws->c)'
+
+# The expansion ratio is not passed to the codec.
+plant ws-ratio-unset src/engine/ws.c testWs_engine_deflate \
+  'WsEngineDeflate.TheExpansionRatioLimitEndsABombEarlierThanTheMessageCap @ ratio-unset' \
+    '  cl.max_expansion_ratio = l->ws_max_expansion_ratio;' \
+    '  (void)0;'
+
+# The default policy leaves context takeover on.
+plant ws-deflate-takeover-default src/message/ws_message.c testWs_message \
+  'WsMessage.TheDefaultPolicyStatesNoContextTakeoverInBothDirections @ deflate-takeover-default' \
+    '  params->server_no_context_takeover = 1;' \
+    '  params->server_no_context_takeover = 0;'
+
+# The extension is offered while the budget is pressed.
+plant ws-deflate-pressed src/message/ws_message.c testWs_message \
+  'WsMessage.TheExtensionIsNotOfferedWhileTheBudgetIsPressed @ deflate-pressed' \
+    '  so.enable_deflate = options->deflate && !options->pressed;' \
+    '  so.enable_deflate = options->deflate;'
+
 # ---- WebSocket: the limits -----------------------------------------------------
 
 # A streaming part larger than the frame it is cut from.

@@ -228,7 +228,7 @@ GHSRV_Result ghsrv_message_ws_handshake(const GHSRV_RequestHead * head,
   ghttp_ws_server_options_default(&so);
   so.subprotocols = options->subprotocols;
   so.subprotocol_count = options->subprotocol_count;
-  so.enable_deflate = options->deflate;
+  so.enable_deflate = options->deflate && !options->pressed;
   if (options->deflate) {
     so.deflate = options->deflate_params;
   }
@@ -268,6 +268,15 @@ GHSRV_Result ghsrv_message_ws_handshake(const GHSRV_RequestHead * head,
   }
   ghttp_request_destroy(request);
   return GHSRV_OK;
+}
+
+void ghsrv_message_ws_deflate_default(GHTTP_WsDeflateParams * params) {
+  if (!params) {
+    return;
+  }
+  ghttp_ws_deflate_params_default(params);
+  params->server_no_context_takeover = 1;
+  params->client_no_context_takeover = 1;
 }
 
 void ghsrv_message_ws_handshake_release(GHSRV_WsHandshake * handshake) {
