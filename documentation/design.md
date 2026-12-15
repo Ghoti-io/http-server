@@ -1475,12 +1475,13 @@ never reported ended unless its framing said so.
 `examples/echo.h` is a handler that answers every request with its own
 content, and a `GET` of `/whoami` with what the server knows of the request
 (scheme, authority, client, peer, TLS version, suite, ALPN protocol, server
-name, client certificate). Four more targets give a client something
+name, client certificate, and how many cookies came). Five more targets give a client something
 particular to test: `/large/N` (N bytes of the pattern), `/digest` (the
 content's length and FNV-1a digest), `/trailers` (the content echoed, then a
-trailer section with the same two and the request's own `x-` trailers) and
+trailer section with the same two and the request's own `x-` trailers),
 `/slow/N` (answered after N milliseconds from another thread, at most four
-seconds). `examples/echo_server.c` a program that serves
+seconds) and `/own-name` (as `/whoami` when the request is for the server name
+the TLS connection was opened with, and 421 when it is for another). `examples/echo_server.c` a program that serves
 it (`--address`, `--port`, `--threads`, `--size`, `--max-per-address`,
 `--write-stall-ms`, `--idle-ms`; it prints `listening on <address>:<port>`,
 and stops, drains for five seconds and destroys its server on SIGINT or
@@ -1595,13 +1596,14 @@ slowhttptest, which holds connections open as long as a server allows;
 `openssl s_client` and `gnutls-cli`, two other TLS implementations;
 testssl.sh, which probes what a TLS server offers; and haproxy, a proxy in
 front of one; and, over HTTP/2, curl, `nghttp` and `h2load` (nghttp2's
-clients), a client built on Go's `golang.org/x/net/http2`, Python's `h2` and
-h2spec.
+clients), a client built on Go's `golang.org/x/net/http2`, Python's `h2`,
+h2spec, and two browsers, Chromium and Firefox ESR, driven headless.
 Each is an oracle by its behavior only. curl, slowhttptest,
 testssl.sh, haproxy and nghttp2's clients run in an image built from
 `tools/oracle/containers/peers/Containerfile`, the Go client, `h2` and h2spec
-in one built from `tools/oracle/containers/h2peers/Containerfile` (`make
-interop-build` builds both); the two
+in one built from `tools/oracle/containers/h2peers/Containerfile`, the browsers
+in one built from `tools/oracle/containers/browsers/Containerfile` (`make
+interop-build` builds all three); the two
 command-line TLS clients run in the images `libs/certificate` and `libs/tls`
 build for their own oracles (`make oracle-build` in the former, `make
 oracle-build-gnutls` in the latter). The example runs in the build image, all
@@ -1697,7 +1699,16 @@ copy of the tree edited to take it, and fail if that edit no longer applies.
 
 Their plants: HTTP/2 not served, the trailer section never written, a
 stream's place kept after it ends, what arrives on one stream handed to
-another's request, and a trailer section that ends the connection.
+another's request, a trailer section that ends the connection, and a request
+allowed only one cookie field.
+
+Each browser loads a page over HTTP/2 from a server whose test root it is made
+to trust, and runs the page's own script: 100 subresources, a 1 MiB upload
+checked by its digest, and a jar of 150 cookies sent back, all on one
+connection; then a second name the certificate covers, on that same
+connection; then a third whose `/own-name` answers 421 there, which the
+browser must send again on a connection of that name's own. A browser that
+cannot be made to trust the root headless fails; nothing is skipped.
 
 h2spec 2.6.0 runs its `generic`, `http2` and `hpack` groups in strict mode,
 147 cases, over TLS and in the clear. It follows RFC 7540, which RFC 9113

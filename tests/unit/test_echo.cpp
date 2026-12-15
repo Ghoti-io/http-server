@@ -403,6 +403,25 @@ TEST(EchoRoutes, SlowAnswersAfterItsTime) {
   EXPECT_EQ(BodyOf(c.got), "slow\n");
 }
 
+TEST(EchoRoutes, CookiesAreCountedAndOwnNameAnswersInTheClear) {
+  loopback::Server srv;
+  EchoConfig echo{};
+  srv.config.handler = echo_handler;
+  srv.config.handler_user = &echo;
+  srv.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(c.Send("GET /own-name HTTP/1.1\r\nHost: x\r\n"
+                     "Cookie: a=1; b=2; c=3\r\n\r\n"));
+  ASSERT_TRUE(c.ReadUntil([](const std::string & s) {
+    return loopback::HasResponses(s, 1);
+  }));
+  const std::string body = BodyOf(c.got);
+  EXPECT_NE(body.find("\ncookies=3\n"), std::string::npos)
+      << body << " [check: echo-cookies-miscounted]";
+  EXPECT_NE(body.find("protocol=HTTP/1.1\n"), std::string::npos) << body;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

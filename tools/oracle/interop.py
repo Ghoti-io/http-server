@@ -56,6 +56,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import browser_cases  # noqa: E402
 import h2_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
 import slowhttp  # noqa: E402
@@ -410,7 +411,7 @@ def run_slow(tree, prefix, app_dir, only=None):
     return failed
 
 
-H2_CASES = h2_cases.CASES + h2spec_cases.CASES
+H2_CASES = h2_cases.CASES + h2spec_cases.CASES + browser_cases.CASES
 
 
 # A listener that takes HTTP/2 through the public entry, and by default:
@@ -529,6 +530,11 @@ PLANTS = [
      "h2spec-cleartext",
      [("    on_trailers(h, cev, ev);",
        "    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);")]),
+    # A browser sends each cookie as a field of its own.
+    ("interop-browser-crumbs-capped", "src/engine/h2.c", "h2-chromium",
+     [("  cl->max_body_bytes = UINT64_MAX;\n",
+       "  cl->max_body_bytes = UINT64_MAX;\n"
+       "  cl->max_cookie_fields = 1;\n")]),
 ]
 
 

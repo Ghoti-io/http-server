@@ -72,6 +72,7 @@
 #include <ghoti.io/cutil/socket.h>
 #include <ghoti.io/cutil/thread.h>
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -325,6 +326,19 @@ static inline void echo_whoami(GHSRV_Request * request) {
     echo_line(body, sizeof body, &n, "authority", head->authority,
         head->authority_len);
   }
+  // How many cookies came: HTTP/2 may send each in a field of its own, and
+  // the request has them joined in one.
+  for (size_t i = 0; head != NULL && i < head->field_count; i++) {
+    const GHSRV_Field * f = &head->fields[i];
+    if (echo_name_is(f, "cookie", 6) && f->value_len > 0) {
+      size_t cookies = 1;
+      for (size_t k = 0; k < f->value_len; k++) {
+        cookies += f->value[k] == ';';
+      }
+      (void)snprintf(text, sizeof text, "%zu", cookies);
+      echo_text(body, sizeof body, &n, "cookies", text);
+    }
+  }
   GHSRV_ClientInfo client;
   if (ghsrv_request_client(request, &client) == GHSRV_OK) {
     echo_text(body, sizeof body, &n, "client",
@@ -371,6 +385,38 @@ static inline void echo_whoami(GHSRV_Request * request) {
     (void)ghsrv_request_write(request, body, n, 1, NULL);
   }
   ghsrv_request_release(request);
+}
+
+/**
+ * @brief Answer `/own-name`: as `/whoami` when the request is for the name
+ *        the connection was opened with (SNI), and 421 when it is for
+ *        another, which a client that shares one connection between names
+ *        then sends again on a connection of that name's own (RFC 9110
+ *        section 15.5.20).
+ */
+static inline void echo_own_name(GHSRV_Request * request) {
+  const GHSRV_RequestHead * head = ghsrv_request_head(request);
+  const GHSRV_TlsInfo * tls = ghsrv_request_tls(request);
+  if (tls != NULL && tls->server_name_len > 0 && head != NULL &&
+      head->authority != NULL) {
+    const size_t n = tls->server_name_len;
+    int own = head->authority_len >= n &&
+        (head->authority_len == n || head->authority[n] == ':');
+    for (size_t i = 0; own && i < n; i++) {
+      own = tolower((unsigned char)head->authority[i]) ==
+          tolower((unsigned char)tls->server_name[i]);
+    }
+    if (!own) {
+      GHSRV_ResponseHead h;
+      memset(&h, 0, sizeof h);
+      h.status = 421;
+      h.declares_length = 1;
+      (void)ghsrv_request_respond(request, &h, 1, NULL);
+      ghsrv_request_release(request);
+      return;
+    }
+  }
+  echo_whoami(request);
 }
 
 // The number that follows @p prefix and ends the target; -1 when the target
@@ -456,6 +502,11 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
       memcmp(head->method, "GET", 3) == 0 && head->target_len == 7 &&
       memcmp(head->target, "/whoami", 7) == 0) {
     echo_whoami(request);
+    return;
+  }
+  if (head != NULL && head->target_len == 9 &&
+      memcmp(head->target, "/own-name", 9) == 0) {
+    echo_own_name(request);
     return;
   }
   int64_t large = -1;

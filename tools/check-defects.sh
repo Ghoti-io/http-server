@@ -1667,6 +1667,10 @@ plant echo-slow-at-once examples/echo.h testEcho \
   'EchoRoutes.SlowAnswersAfterItsTime @ echo-slow-at-once' \
     '  gcu_thread_sleep(slow->ms);' \
     '  gcu_thread_sleep(0);'
+plant echo-cookies-miscounted examples/echo.h testEcho \
+  'EchoRoutes.CookiesAreCountedAndOwnNameAnswersInTheClear @ echo-cookies-miscounted' \
+    '      size_t cookies = 1;' \
+    '      size_t cookies = 0;'
 
 # ---- TLS, proxies and HTTPS -----------------------------------------------------
 

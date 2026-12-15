@@ -427,8 +427,8 @@ check-defects: ## Fail unless the tests catch each planted defect
 
 # Interoperability (tools/oracle/interop.py): curl, slowhttptest, testssl.sh,
 # haproxy, openssl s_client and gnutls-cli over HTTP/1.1, and curl, nghttp,
-# h2load, a Go client, Python's h2 and h2spec over HTTP/2, against the echo
-# example.
+# h2load, a Go client, Python's h2, h2spec, Chromium and Firefox ESR over
+# HTTP/2, against the echo example.
 # These run on a host with a container engine, not in the build image: the
 # example runs in the build image and each peer in the image
 # tools/oracle/containers/IMAGES names, on the host's network. The openssl and
@@ -439,11 +439,13 @@ check-defects: ## Fail unless the tests catch each planted defect
 PYTHON ?= python3
 INTEROP_PEERS := $(shell awk -F'\t' '!/^\#/ && NF >= 2 {print $$2; exit}' tools/oracle/containers/IMAGES)
 INTEROP_H2 := $(shell awk -F'\t' '$$1 == "h2" {print $$2; exit}' tools/oracle/containers/IMAGES)
+INTEROP_BROWSERS := $(shell awk -F'\t' '$$1 == "chromium" {print $$2; exit}' tools/oracle/containers/IMAGES)
 INTEROP_ARGS = --tree $(CURDIR) --app-dir $(APP_DIR) $(if $(PREFIX),--prefix $(PREFIX),--prefix /usr/local)
 
 interop-build: ## Build the pinned interoperability peers' images
 	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_PEERS) tools/oracle/containers/peers
 	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_H2) tools/oracle/containers/h2peers
+	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_BROWSERS) tools/oracle/containers/browsers
 
 check-interop: ## Run the interoperability peers against the echo example (needs a container engine)
 	$(PYTHON) tools/oracle/interop.py check $(INTEROP_ARGS)
