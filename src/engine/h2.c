@@ -66,6 +66,15 @@
 /** A DATA frame below this that a window cut short costs more than it carries
  *  (CVE-2019-9511): a stream has one for nothing and the rest are counted. */
 #define H2_SHORT_DATA ((size_t)64)
+/** Requests this server refuses for its own reasons (a full dispatch bound, a
+ *  drain, memory, a fault) are not the peer's resets and spend none of its
+ *  budget of them, but a peer that keeps sending them must still end. They are
+ *  counted in the codec's interval, and past this many times the budget of
+ *  resets the connection ends ENHANCE_YOUR_CALM. HTTP/1.1 ends the connection
+ *  with the first such refusal; here one connection carries many requests, and
+ *  a client that honestly sent a burst into a full server stays well below
+ *  this. */
+#define H2_PRESSURE_REFUSAL_FACTOR 10u
 
 /** The orders the exchanges are kept in, so that what a call has to find is at
  *  the head of one: no call walks every exchange, but for the few that change
@@ -210,6 +219,12 @@ typedef struct H2 {
   /** When the last exchange ended, while there is none. */
   int idle;
   uint64_t idle_since;
+  /** Refusals for the server's own reasons in the interval that began at
+   *  pressure_start (H2_PRESSURE_REFUSAL_FACTOR), and the most allowed. */
+  uint64_t pressure_start;
+  uint64_t pressure_refused;
+  uint64_t pressure_cap;
+  uint32_t pressure_interval_ms;
   /** A name and a value, NUL-terminated, on their way into the codec. */
   char * scratch;
   size_t scratch_cap;
@@ -1370,6 +1385,21 @@ static void answer(H2 * h, uint32_t id, unsigned status, int ended, int https,
   }
 }
 
+// A refusal that is the server's own is counted apart from the peer's resets,
+// and ends the connection when there are more than a peer that is only being
+// refused for want of room has reason to send (H2_PRESSURE_REFUSAL_FACTOR).
+static void pressure_refused(H2 * h) {
+  const uint64_t now = h->e->now_ms;
+  if (now < h->pressure_start ||
+      now - h->pressure_start >= h->pressure_interval_ms) {
+    h->pressure_start = now;
+    h->pressure_refused = 0;
+  }
+  if (++h->pressure_refused > h->pressure_cap && !codec_failed(h)) {
+    end_connection(h, GHTTP_H2_ENHANCE_YOUR_CALM);
+  }
+}
+
 // What the shared table says of a request refused before it is handed on.
 // @p counted: spent from the peer's budget of resets and refusals.
 static void refuse_as(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
@@ -1386,6 +1416,9 @@ static void refuse_as(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
     answer(h, id, o.status, ended, https, counted);
   } else {
     (void)reset_unserved(h, id, o.code, counted);
+  }
+  if (!counted) {
+    pressure_refused(h);
   }
 }
 
@@ -1477,7 +1510,10 @@ static void on_request(
     // The codec decoded the whole block, so the connection's compression state
     // is exact, and kept none of it. RFC 9110 section 5.4 asks for an answer
     // to a section larger than the server will process, and RFC 9113 section
-    // 10.5.1 names it: 431.
+    // 10.5.1 names it: 431. None of the section is kept, so there is no
+    // scheme of the request's to give the connection's head check, and the
+    // answer follows the transport: as HTTP/1.1's does for a head it could
+    // not read.
     refuse(h, id, GHSRV_REFUSE_FIELDS, ended, h->e->secure);
     return;
   }
@@ -1580,10 +1616,12 @@ static void on_request(
   // the application lets the exchange go, whatever the client has reset by
   // then (CVE-2023-44487). RFC 9113 section 8.7: nothing has been done with a
   // request refused here, so the client may send it again.
-  // Reaching it takes streams the client reset while their handlers ran, which
-  // is what the budget of resets is for, so the refusal is counted with them.
+  // Streams the client reset while their handlers ran were counted when it
+  // reset them (the budget of resets is what ends that), and the others are
+  // the application's, so this refusal is not counted with the resets again;
+  // it is counted with the server's other refusals of its own (pressure_refused).
   if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
-    refuse_as(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https, 1);
+    refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);
     return;
   }
   // Content declared over the cap is refused before any of it is sent (RFC
@@ -2383,7 +2421,7 @@ static GHSRV_Result h2_fail(
   tell_time(h, now_ms);
   if (known(h, exchange, &s) == GHSRV_OK && !s->responded) {
     answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
-        h->e->secure, 0);
+        s->https, 0);
     stream_drop(h, s);
     return settled(h, exchange, GHSRV_OK);
   }
@@ -2532,6 +2570,10 @@ static GHSRV_Result h2_start(GHSRV_Engine * e) {
     return GHSRV_ERR_OOM;
   }
   ghttp_h2_conn_tick(h->codec, e->now_ms);
+  h->pressure_start = e->now_ms;
+  h->pressure_interval_ms = cl.interval_ms;
+  h->pressure_cap =
+      (uint64_t)cl.max_rst_per_interval * H2_PRESSURE_REFUSAL_FACTOR;
   h->idle = 1;
   h->idle_since = e->now_ms;
   h->drain_deadline = GHSRV_DEADLINE_NONE;

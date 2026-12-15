@@ -587,6 +587,9 @@ static int write_turn(GHSRV_Session * s, GHSRV_Request * r) {
   return moved;
 }
 
+/** How many exchanges that nothing holds one pass of write_all() puts right. */
+#define WRITE_DROPPED_MAX 16u
+
 static int write_all(GHSRV_Session * s) {
   int moved = 0;
   if (s->engine->ops->next_writer == NULL) {
@@ -597,17 +600,26 @@ static int write_all(GHSRV_Session * s) {
     return moved;
   }
   uint64_t exchange = 0;
-  uint64_t dropped = 0;
+  // The exchanges the engine named that nothing here holds, and that it was
+  // told have no content. One named again is one it will not forget, however
+  // many others it names between the two, so it ends the pass; so does the
+  // engine naming more of them than are kept, which an honest one does not,
+  // and what it still names is settled by the next pass.
+  uint64_t dropped[WRITE_DROPPED_MAX];
+  size_t ndropped = 0;
   while (s->engine->ops->next_writer(s->engine, &exchange)) {
     GHSRV_Request * r = find(s, exchange);
     if (r == NULL || r->writes == NULL) {
       // The engine thinks it has content to send that nothing here holds, so
-      // it is told it has none and the others go on. One that is named again
-      // is one the engine will not forget, and ends the pass.
-      if (exchange == dropped) {
+      // it is told it has none and the others go on.
+      int again = 0;
+      for (size_t i = 0; i < ndropped; i++) {
+        again |= dropped[i] == exchange;
+      }
+      if (again || ndropped == WRITE_DROPPED_MAX) {
         break;
       }
-      dropped = exchange;
+      dropped[ndropped++] = exchange;
       s->engine->ops->want_write(s->engine, exchange, 0);
       continue;
     }

@@ -1,9 +1,9 @@
 # Ghoti.io HTTP Server
 
-An HTTP server runtime (`GHSRV`). Its aim is that a program can listen on a
-port and serve HTTP/1.1, HTTP/2 and WebSocket, in the clear or over TLS 1.2 and
-1.3, directly or behind proxies and load balancers, without blocking a thread
-and without writing the rules in between. It joins the
+An HTTP server runtime (`GHSRV`). A program can listen on a port and serve
+HTTP/1.1 and HTTP/2, in the clear or over TLS 1.2 and 1.3, directly or behind
+proxies and load balancers, without blocking a thread and without writing the
+rules in between. WebSocket is planned and not built yet (see *Scope*). The library joins the
 [http](https://github.com/Ghoti-io/http) codec, which does no I/O, to
 [net](https://github.com/Ghoti-io/net)'s connections, and owns what neither
 has: which protocol a connection speaks, when to read and when to stop, what to

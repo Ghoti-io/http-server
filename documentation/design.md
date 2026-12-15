@@ -1,15 +1,15 @@
 # HTTP Server: design
 
-**Status:** in progress. The interfaces are in place and no protocol is
-built: *What exists* says what is implemented and what is declared, and the
-rest of this document describes what is planned.
+**Status:** in progress. HTTP/1.1 and HTTP/2 are built, in the clear and over
+TLS; WebSocket is not. *What exists* says what is implemented and what is only
+declared, and the rest of this document describes what is planned.
 
 ## Purpose
 
 An HTTP server runtime (`GHSRV`). Its aim is that a program can listen on a
 port and serve HTTP/1.1, HTTP/2 and WebSocket, in the clear or over TLS 1.2 and
 1.3, directly or behind proxies and load balancers, without blocking a thread
-and without writing the rules in between. It joins the
+and without writing the rules in between; WebSocket is not built yet. It joins the
 [http](https://github.com/Ghoti-io/http) codec, which does no I/O, to
 [net](https://github.com/Ghoti-io/net)'s connections, and owns what neither
 has: which protocol a connection speaks, when to read and when to stop, what to
@@ -334,7 +334,7 @@ in 64 bits, where 32-bit fields cannot overflow.
 | Field | Default | Bounds | Why this number |
 | --- | --- | --- | --- |
 | `body_max_bytes` | 8 MiB | the content of one message from the peer, in either protocol, read whole or as it arrives (over it: 413 as soon as known, from `Content-Length` or by count; then close in HTTP/1.1, `RST_STREAM NO_ERROR` in HTTP/2, RFC 9113 section 8.1) | no RFC gives a number. It must sit below the codec's own cap (16 MiB) so that the server's 413 is what a client sees rather than the codec's bare stream error; half of it leaves that margin and still takes form posts and ordinary uploads. An application that takes large uploads raises it |
-| `h2_max_dispatched_streams` | 100 | HTTP/2 streams whose handler has not finished, a stream the peer reset included (past it: `REFUSED_STREAM`, counted with the resets) | RFC 9113 section 6.5.2 recommends advertising at least 100 concurrent streams, and the engine advertises 100, so a well-behaved client never meets this bound; one that resets streams to open new ones while their handlers still run (CVE-2023-44487) meets it at the same number |
+| `h2_max_dispatched_streams` | 100 | HTTP/2 streams whose handler has not finished, a stream the peer reset included (past it: `REFUSED_STREAM`, which the client's own resets of such streams have already spent budget on; the server's refusals are bounded apart) | RFC 9113 section 6.5.2 recommends advertising at least 100 concurrent streams, and the engine advertises 100, so a well-behaved client never meets this bound; one that resets streams to open new ones while their handlers still run (CVE-2023-44487) meets it at the same number |
 | `ws_max_message_bytes` | 1 MiB | one WebSocket message, held whole before delivery (over it: Close 1009) | the codec delivers a message whole, so this is memory per connection; 1 MiB holds any ordinary text or JSON message |
 | `ws_max_frame_payload` | 1 MiB | one WebSocket frame's payload | equal to the message cap: the codec refuses a frame cap above the message cap, and an unfragmented message is one frame |
 | `ws_max_upgrade_body_bytes` | 4 KiB | the content of an HTTP/1.1 request asking to upgrade to WebSocket, read in full before the 101 (over it: 413 and close) | the opening handshake is a GET (RFC 6455 section 4.1), content in a GET has no defined meaning (RFC 9110 section 9.3.1), and the handshake puts nothing in it; the bound exists only so that a client that sends a few bytes anyway is still answered, and 4 KiB is ample for that while holding almost nothing per connection |
@@ -864,16 +864,28 @@ canceled, when the application lets it go: a client that resets a stream does
 not get another handler for it (CVE-2023-44487). A request past the bound, or
 past the server's memory budget, is reset `REFUSED_STREAM` before any handler
 sees it, which tells the client it may send it again (RFC 9113 section 8.7).
-Whatever the client provokes, a stream timed out, the engine's own answer to
+Whatever the client provokes, a stream timed out, and the engine's own answer to
 a request it does not hand on because it was malformed, too large or for another
-name, and a `REFUSED_STREAM` at the bound on handlers (which a client reaches by
-resetting streams their handlers still hold), is counted with the client's
-resets against the codec's limit, past which the connection ends
-`ENHANCE_YOUR_CALM` (CVE-2025-8671). What the server does to itself is not: a
-`REFUSED_STREAM` for the memory budget or a drain, an answer for want of
-memory, or an error of the library's own. A client that did nothing wrong, and
-retries as RFC 9113 section 8.7 invites while the server is pressed, is not
-ended for it, and nor are the streams it has that are being served.
+name, is counted with the client's resets against the codec's limit, past which
+the connection ends `ENHANCE_YOUR_CALM` (CVE-2025-8671). What the server does
+to itself is not: a `REFUSED_STREAM` for the bound on handlers, the memory
+budget or a drain, an answer for want of memory, or an error of the library's
+own. The bound on handlers is not counted because the streams a client resets
+while their handlers run were counted when it reset them, and the others are
+the application's own. A client that did nothing wrong, and retries as RFC 9113
+section 8.7 invites while the server is pressed, is not ended for it, and nor
+are the streams it has that are being served.
+
+Those refusals have a limit of their own, or a client that only sends requests
+would be refused without end: past ten times the codec's budget of resets in an
+interval (2000 in the default 10 seconds) the connection ends
+`ENHANCE_YOUR_CALM`, and the count renews with the interval. HTTP/1.1 answers
+such a refusal with a close, so a connection gets one; HTTP/2 carries many
+requests on a connection, which is what the constant is for, and an honest
+client's retries stay well below it. A request's header section over the
+codec's limits has no scheme or authority kept, so its 431 follows the
+connection's transport, as HTTP/1.1's does for a head it could not read; a
+failed exchange's 500 follows the request's own scheme in both versions.
 
 **A connection's orderly end** is two `GOAWAY`s (RFC 9113 section 6.8): one
 naming stream 2^31-1, a `PING` after it, and once that is answered, or
@@ -899,8 +911,8 @@ connection ends `ENHANCE_YOUR_CALM`.
 
 | Cause | What is sent | Counted |
 | --- | --- | --- |
-| more than `h2_max_dispatched_streams` exchanges before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | yes |
-| the memory budget pressed, or a drain, before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | no |
+| more than `h2_max_dispatched_streams` exchanges before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | no, but bounded (*Refusals*, above) |
+| the memory budget pressed, or a drain, before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | no, but bounded (*Refusals*, above) |
 | a request the engine answers itself (400, 413, 417, 421) | the response, then `RST_STREAM NO_ERROR` if the request is not complete | yes |
 | a malformed request | `RST_STREAM PROTOCOL_ERROR` | yes |
 | a request's header section over the codec's limits | 431, then `RST_STREAM NO_ERROR` if the request is not complete | yes |

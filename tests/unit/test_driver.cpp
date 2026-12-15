@@ -1480,12 +1480,8 @@ TEST(H2Socket, AnEndBeforeTheDecisionIsHttp1sAtEveryCut) {
 }
 
 // What arrives after the session standing by has answered 408 and ended the
-// connection is that session's, and nothing is answered to it.
-// The driver's own guard for this (a session that has ended the connection
-// is fed what follows, not sniffed) has no plant: net discards what arrives
-// after a staged close before the driver is called, so removing the guard
-// changes nothing a connection can show, with a peer that has read nothing
-// yet or without one. The test holds the behavior the guard is for.
+// connection is discarded by net, not told to the driver, so no HTTP/2 session
+// is made for it and nothing is answered to it.
 TEST(H2Socket, OctetsAfterTheHeadTimedOutAreNotSniffed) {
   // The peer reads nothing yet, so the 408 is still waiting to be written when
   // the octets that would complete the preface arrive.
@@ -1499,8 +1495,11 @@ TEST(H2Socket, OctetsAfterTheHeadTimedOutAreNotSniffed) {
   rig.Run();
   ASSERT_EQ(gnio_script_peer_read(rig.script, GNIO_SCRIPT_UNLIMITED), GNIO_OK);
   rig.Run();
-  EXPECT_EQ(rig.Received().find("HTTP/1.1 408 "), 0u);
-  EXPECT_EQ(rig.version, "") << "a session was made for what followed";
+  const std::string got = rig.Received();
+  EXPECT_EQ(got.find("HTTP/1.1 408 "), 0u);
+  EXPECT_EQ(got.rfind("HTTP/1."), 0u) << "one answer only";
+  EXPECT_EQ(got.find(std::string("\0\0", 2)), std::string::npos)
+      << "an HTTP/2 session would have written its SETTINGS frame";
   EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 0u);
 }
 

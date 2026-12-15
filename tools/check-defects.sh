@@ -1985,6 +1985,54 @@ plant echo-misdirected-unreachable examples/echo.h testEcho \
     '  if (head != NULL && head->target_len == 11 &&
       memcmp(head->target, "/misdirected", 12) == 0) {'
 
+plant h2-fail-hsts-from-the-exchange src/engine/h2.c testH2_engine \
+    'H2Parity.AFailedRequestIsAnsweredForItsSchemeNotTheTransports @ h2-fail-hsts-from-the-exchange' \
+    '    answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
+        s->https, 0);' \
+    '    answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
+        h->e->secure, 0);'
+plant h2-oversize-hsts-from-transport src/engine/h2.c testH2_engine \
+    'H2Parity.AnOversizeHeadIsAnsweredForTheTransportInBothProtocols @ h2-oversize-hsts-from-transport' \
+    '    refuse(h, id, GHSRV_REFUSE_FIELDS, ended, h->e->secure);
+    return;
+  }
+  const GHTTP_Request * req' \
+    '    refuse(h, id, GHSRV_REFUSE_FIELDS, ended, 0);
+    return;
+  }
+  const GHTTP_Request * req'
+
+plant h2-fail-held-head-answered src/engine/h2.c testH2_engine \
+    'H2Response.AFailureWhileTheHeadIsHeldCutsItOffAndWritesNoHead @ h2-fail-held-head-answered' \
+    '  if (known(h, exchange, &s) == GHSRV_OK && !s->responded) {
+    answer(h, s->id, 500,' \
+    '  if (known(h, exchange, &s) == GHSRV_OK &&
+      (!s->responded || s->held_final != NULL)) {
+    answer(h, s->id, 500,'
+
+plant h2-bound-refusal-counted-twice src/engine/h2.c testH2_engine \
+    'H2Refusals.ARefusalTheClientProvokesIsCounted @ h2-bound-refusal-counted-twice' \
+    '    refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);' \
+    '    refuse_as(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https, 1);'
+plant h2-pressure-unbounded src/engine/h2.c testH2_engine \
+    'H2Refusals.TheServersOwnRefusalsAreBoundedPerInterval @ h2-pressure-unbounded' \
+    '  if (++h->pressure_refused > h->pressure_cap && !codec_failed(h)) {' \
+    '  if (++h->pressure_refused > h->pressure_cap && 0) {'
+plant h2-pressure-interval-not-renewed src/engine/h2.c testH2_engine \
+    'H2Refusals.TheServersOwnRefusalsAreBoundedPerInterval @ h2-pressure-interval-not-renewed' \
+    '  if (now < h->pressure_start ||
+      now - h->pressure_start >= h->pressure_interval_ms) {' \
+    '  if (now < h->pressure_start) {'
+
+plant session-stale-names-alternate src/session/session.c testSession \
+    'H2Session.AnEngineThatKeepsNamingTwoStaleExchangesDoesNotHangThePass @ session-stale-names-alternate' \
+    '        again |= dropped[i] == exchange;' \
+    '        again |= dropped[i] == exchange && 0;'
+plant session-stale-names-all-told src/session/session.c testSession \
+    'H2Session.EveryStaleExchangeTheEngineNamesOnceIsToldItHasNoContent @ session-stale-names-all-told' \
+    '#define WRITE_DROPPED_MAX 16u' \
+    '#define WRITE_DROPPED_MAX 2u'
+
 plant h2-request-fields-leaked src/engine/h2.c testDriver \
   'H2Socket.EveryAllocationRefusedInTurnLeaksNothing @ h2-sweep-balance' \
     '  gcu_allocator_free(e->allocator, h->fields);

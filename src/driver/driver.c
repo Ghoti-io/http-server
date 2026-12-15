@@ -539,13 +539,10 @@ static int catch_up(GHSRV_Driver * d, GNIO_Conn * conn) {
 // Compares what arrives with the preface until it differs or is all there.
 static void sniff(
     GHSRV_Driver * d, GNIO_Conn * conn, const uint8_t * data, size_t len) {
-  if (d->session != NULL &&
-      ghsrv_session_close_state(d->session) != GHSRV_ENGINE_OPEN) {
-    // The standing session has ended the connection: its bytes are its own.
-    d->sniffing = 0;
-    (void)feed(d, conn, data, len);
-    return;
-  }
+  // A standing session that has ended the connection needs no case here: the
+  // close is staged, and a staged close reads on and discards what the peer
+  // still sends without telling the protocol (gnio_conn_close_staged()), so no
+  // octet reaches this function after it.
   const size_t left = GHTTP_H2_PREFACE_SIZE - d->prefaced;
   const size_t n = len < left ? len : left;
   size_t same = 0;

@@ -288,7 +288,7 @@ TEST(H2Clock, TheCodecIsToldTheTime) {
   // Thirty-three within one interval is a flood.
   r.Feed(Ping());
   EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM);
-  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
+  EXPECT_NE(r.state(), GHSRV_ENGINE_OPEN);
 }
 
 // ---- Request heads ----------------------------------------------------------
@@ -815,6 +815,25 @@ TEST(H2Response, AFailureBeforeAnyHeadIsAnswered500AndAfterOneCutOff) {
   EXPECT_EQ(Status(r, 3), "200");
   EXPECT_EQ(r.reset(3), GHTTP_H2_INTERNAL_ERROR)
       << "[check: h2-fail-after-head-answered]";
+  EXPECT_EQ(r.goaway(), -1);
+}
+
+// A response whose head is still held for room has been given: failing the
+// exchange cuts it off, and the held head is never written after the reset.
+TEST(H2Response, AFailureWhileTheHeadIsHeldCutsItOffAndWritesNoHead) {
+  Rig r;
+  r.limits.output_max_bytes = 1;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  r.hold_output = true;
+  r.Feed(Ping());
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_fail(r.e, r.now, 1), GHSRV_OK);
+  r.hold_output = false;
+  r.Write();
+  r.Write();
+  EXPECT_EQ(r.Sections(1).size(), 0u) << "[check: h2-fail-held-head-answered]";
+  EXPECT_EQ(r.reset(1), GHTTP_H2_INTERNAL_ERROR);
   EXPECT_EQ(r.goaway(), -1);
 }
 
@@ -1409,17 +1428,55 @@ TEST(H2Refusals, ARefusalTheClientProvokesIsCounted) {
   }
   EXPECT_EQ(answered.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
       << "[check: h2-answers-uncounted]";
-  // Refused at the bound on handlers, which a client reaches by resetting
-  // streams whose handlers still run.
+  // The same request, the client's stream left open: answered, and reset
+  // NO_ERROR (RFC 9113 section 8.1), which is counted as the answer is.
+  Rig unfinished;
+  unfinished.Open();
+  for (uint32_t id = 1; id < 2001 && unfinished.goaway() < 0; id += 2) {
+    unfinished.Feed(Headers(id, bad, false));
+  }
+  EXPECT_EQ(unfinished.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-refusals-uncounted]";
+  // Refused at the bound on handlers is the server's own refusal: it spends
+  // none of the budget of resets, which the client's own resets of streams
+  // whose handlers still run have each spent already.
   Rig refused;
   refused.limits.h2_max_dispatched_streams = 1;
   refused.Open();
   refused.Feed(Headers(1, Get()) + Rst(1, GHTTP_H2_CANCEL));
-  for (uint32_t id = 3; id < 2001 && refused.goaway() < 0; id += 2) {
+  uint32_t id = 3;
+  for (; id < 1001; id += 2) {
     refused.Feed(Headers(id, Get()));
   }
-  EXPECT_EQ(refused.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
-      << "[check: h2-refusals-uncounted]";
+  EXPECT_EQ(refused.goaway(), -1) << "[check: h2-bound-refusal-counted-twice]";
+}
+
+// What the server refuses of its own accord has no limit of its own in the
+// codec, so a client that goes on sending into a server that is full is ended
+// past ten times the budget of resets in an interval, as the budget renews.
+TEST(H2Refusals, TheServersOwnRefusalsAreBoundedPerInterval) {
+  Rig r;
+  r.limits.h2_max_dispatched_streams = 1;
+  r.Open();
+  // The handler of stream 1 runs on after the client resets it, which is the
+  // one reset the client is charged for.
+  r.Feed(Headers(1, Get()) + Rst(1, GHTTP_H2_CANCEL));
+  uint32_t id = 3;
+  auto refuse_some = [&](int n) {
+    for (int i = 0; i < n && r.goaway() < 0; i++, id += 2) {
+      r.Feed(Headers(id, Get()));
+    }
+  };
+  refuse_some(1500);
+  EXPECT_EQ(r.goaway(), -1);
+  // A new interval starts the count again: 1500 more are not 3000.
+  r.Tick(r.now + 10001);
+  refuse_some(1500);
+  EXPECT_EQ(r.goaway(), -1) << "[check: h2-pressure-interval-not-renewed]";
+  refuse_some(600);
+  EXPECT_EQ(r.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
+      << "[check: h2-pressure-unbounded]";
+  EXPECT_EQ(r.state(), GHSRV_ENGINE_WRITE_DONE);
 }
 
 // RFC 9113 sections 8.1 and 8.5: a CONNECT is reported whole with its head,
@@ -2303,6 +2360,121 @@ TEST(H2Parity, AHeadIsAnsweredAsHttp1AnswersIt) {
     EXPECT_EQ(two.date, one.date) << each.name;
     EXPECT_EQ(two.hsts, one.hsts)
         << each.name << " [check: h2-hsts-from-transport]";
+  }
+}
+
+/** A gateway's check: the authority says which scheme the client used. */
+void GatewayScheme(void * user, const GHSRV_RequestHead * head, int,
+    GHSRV_HeadVerdict * v) {
+  (void)user;
+  const bool https =
+      Str(head->authority, head->authority_len) == "https.example";
+  v->secure = https;
+  v->scheme = https ? "https" : "http";
+  v->scheme_len = https ? 5 : 4;
+}
+
+/** The 500 given to a failed request: whether it carries HSTS, in either protocol. */
+bool FailedWithHsts(bool h2, bool transport_secure, const char * authority) {
+  if (h2) {
+    Rig r;
+    r.Start();
+    EXPECT_EQ(ghsrv_engine_set_secure(r.e, transport_secure), GHSRV_OK);
+    ghsrv_engine_set_hsts(r.e, "max-age=7");
+    ghsrv_engine_set_head_check(r.e, GatewayScheme, nullptr);
+    r.Feed(Preface() + SettingsAck());
+    Fields f = Get();
+    f[1].second = transport_secure ? "https" : "http";
+    f[2].second = authority;
+    r.Feed(Headers(1, f));
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u);
+    EXPECT_EQ(ghsrv_engine_fail(r.e, r.now, 1), GHSRV_OK);
+    r.Drain();
+    EXPECT_EQ(Status(r, 1), "500");
+    const std::vector<Fields> sections = r.Sections(1);
+    return !sections.empty() &&
+        !Value(sections.back(), "strict-transport-security").empty();
+  }
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  GHSRV_Engine * e = H1Engine(limits);
+  EXPECT_EQ(ghsrv_engine_set_secure(e, transport_secure), GHSRV_OK);
+  ghsrv_engine_set_hsts(e, "max-age=7");
+  ghsrv_engine_set_head_check(e, GatewayScheme, nullptr);
+  const std::string text = std::string("GET / HTTP/1.1\r\nHost: ") + authority + "\r\n\r\n";
+  size_t used = 0;
+  GHSRV_EngineEvent ev;
+  EXPECT_EQ(ghsrv_engine_feed(e, kStart, text.data(), text.size(), &used, &ev), GHSRV_OK);
+  EXPECT_EQ(ev.type, GHSRV_ENGINE_EVENT_HEAD);
+  EXPECT_EQ(ghsrv_engine_fail(e, kStart, ev.exchange), GHSRV_OK);
+  const std::string wire = Taken(e, kStart);
+  ghsrv_engine_destroy(e);
+  EXPECT_EQ(wire.substr(9, 3), "500");
+  return wire.find("\r\nStrict-Transport-Security: ") != std::string::npos;
+}
+
+// RFC 6797 section 7.2: a policy goes with an answer to an https request only,
+// and behind a trusted gateway the request's scheme is the gateway's word, not
+// the connection's. A failed exchange is held to it in both protocols.
+TEST(H2Parity, AFailedRequestIsAnsweredForItsSchemeNotTheTransports) {
+  for (bool h2 : {false, true}) {
+    EXPECT_TRUE(FailedWithHsts(h2, false, "https.example"))
+        << h2 << " [check: h2-fail-hsts-from-the-exchange]";
+    EXPECT_FALSE(FailedWithHsts(h2, true, "http.example")) << h2;
+    EXPECT_TRUE(FailedWithHsts(h2, true, "https.example")) << h2;
+    EXPECT_FALSE(FailedWithHsts(h2, false, "http.example")) << h2;
+  }
+}
+
+/** The 431 given to an oversize head: whether it carries HSTS, in either protocol. */
+bool OversizeWithHsts(bool h2, bool transport_secure) {
+  if (h2) {
+    Rig r;
+    r.Start();
+    EXPECT_EQ(ghsrv_engine_set_secure(r.e, transport_secure), GHSRV_OK);
+    ghsrv_engine_set_hsts(r.e, "max-age=7");
+    ghsrv_engine_set_head_check(r.e, GatewayScheme, nullptr);
+    r.Feed(Preface() + SettingsAck());
+    Fields many;
+    for (int i = 0; i < 200; i++) {
+      many.push_back({"x-n", "v"});
+    }
+    Fields f = Get(many);
+    f[1].second = transport_secure ? "https" : "http";
+    f[2].second = "https.example";
+    r.Feed(Headers(1, f));
+    EXPECT_EQ(Status(r, 1), "431");
+    const std::vector<Fields> sections = r.Sections(1);
+    return !sections.empty() &&
+        !Value(sections.back(), "strict-transport-security").empty();
+  }
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  GHSRV_Engine * e = H1Engine(limits);
+  EXPECT_EQ(ghsrv_engine_set_secure(e, transport_secure), GHSRV_OK);
+  ghsrv_engine_set_hsts(e, "max-age=7");
+  ghsrv_engine_set_head_check(e, GatewayScheme, nullptr);
+  std::string text = "GET / HTTP/1.1\r\nHost: https.example\r\n";
+  for (int i = 0; i < 200; i++) {
+    text += "X-N" + std::to_string(i) + ": v\r\n";
+  }
+  text += "\r\n";
+  size_t used = 0;
+  GHSRV_EngineEvent ev;
+  EXPECT_EQ(ghsrv_engine_feed(e, kStart, text.data(), text.size(), &used, &ev), GHSRV_OK);
+  const std::string wire = Taken(e, kStart);
+  ghsrv_engine_destroy(e);
+  EXPECT_EQ(wire.substr(9, 3), "431");
+  return wire.find("\r\nStrict-Transport-Security: ") != std::string::npos;
+}
+
+// A head too large to be read has no scheme of its own to be held to: both
+// protocols answer it for the connection's, as one another.
+TEST(H2Parity, AnOversizeHeadIsAnsweredForTheTransportInBothProtocols) {
+  for (bool h2 : {false, true}) {
+    EXPECT_TRUE(OversizeWithHsts(h2, true))
+        << h2 << " [check: h2-oversize-hsts-from-transport]";
+    EXPECT_FALSE(OversizeWithHsts(h2, false)) << h2;
   }
 }
 

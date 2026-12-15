@@ -1515,6 +1515,69 @@ TEST(H2Session, RefusalsTheClientProvokesStillEndTheConnection) {
   EXPECT_GE(srv.wire.goaway(), 0) << "[check: h2-provoked-uncounted]";
 }
 
+// ---- An engine that names exchanges the session does not hold ---------------
+
+namespace {
+
+GHSRV_EngineOps g_stale_ops;
+std::vector<uint64_t> g_stale_names; ///< What the engine names, in turn.
+bool g_stale_cycle = false;          ///< Over and over, not once.
+unsigned g_stale_named = 0;
+unsigned g_stale_told = 0;
+
+// The names given, with a bound of its own so that a session that never gives
+// up still ends the test.
+int NameStale(const GHSRV_Engine *, uint64_t * out) {
+  if (g_stale_named >= 1000 ||
+      (!g_stale_cycle && g_stale_named >= g_stale_names.size())) {
+    return 0;
+  }
+  *out = g_stale_names[g_stale_named++ % g_stale_names.size()];
+  return 1;
+}
+
+void NeverForgets(GHSRV_Engine *, uint64_t, size_t) {
+  g_stale_told++;
+}
+
+// One pass with an engine that names @p names, held to the session.
+void StalePass(const std::vector<uint64_t> & names, bool cycle) {
+  H2Server srv;
+  srv.Open();
+  g_stale_ops = *srv.s->engine->ops;
+  g_stale_ops.next_writer = NameStale;
+  g_stale_ops.want_write = NeverForgets;
+  g_stale_names = names;
+  g_stale_cycle = cycle;
+  g_stale_named = 0;
+  g_stale_told = 0;
+  const GHSRV_EngineOps * real = srv.s->engine->ops;
+  srv.s->engine->ops = &g_stale_ops;
+  // The bytes alone: reading the output would settle the session again.
+  srv.In(h2rig::Ping());
+  srv.s->engine->ops = real;
+}
+
+}  // namespace
+
+// An engine may name an exchange that content waits for and that the session
+// no longer holds. The session tells it there is none and goes on, but one
+// that is named again is one the engine will not forget, and ends the pass,
+// whatever others the engine names between the two.
+TEST(H2Session, AnEngineThatKeepsNamingTwoStaleExchangesDoesNotHangThePass) {
+  StalePass({1001, 1003}, true);
+  // Each pass tells the engine of each once and ends at the repeat; the
+  // session makes a few passes for the one input.
+  EXPECT_GE(g_stale_told, 2u);
+  EXPECT_LE(g_stale_told, 8u) << "[check: session-stale-names-alternate]";
+}
+
+// Each of the exchanges named once is told so in the one pass.
+TEST(H2Session, EveryStaleExchangeTheEngineNamesOnceIsToldItHasNoContent) {
+  StalePass({1001, 1003, 1005, 1007}, false);
+  EXPECT_EQ(g_stale_told, 4u) << "[check: session-stale-names-all-told]";
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
