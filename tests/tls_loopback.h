@@ -62,6 +62,7 @@ struct Offer {
   unsigned versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   bool certificate = false;      ///< Present client.der when asked.
   const GTLS_Session * session = nullptr; ///< Offered to resume.
+  std::vector<GTLS_Tls12Suite> suites; ///< TLS 1.2 suites offered; none: the default list.
 };
 
 // A TLS client over a loopback socket.
@@ -71,6 +72,7 @@ struct Client {
   GTLS_Context * context = nullptr;
   GTLS_Conn * conn = nullptr;
   std::vector<const char *> alpn;
+  std::vector<GTLS_Tls12Suite> suites;
   std::string got;          ///< The plaintext received.
   size_t fed = 0;           ///< Of the socket's bytes.
   bool eof = false;         ///< The socket ended.
@@ -92,6 +94,11 @@ struct Client {
     config.role = GTLS_ROLE_CLIENT;
     config.versions = offer.versions;
     config.trust = p.trust;
+    suites = offer.suites;
+    if (!suites.empty()) {
+      config.tls12_suites = suites.data();
+      config.tls12_suite_count = suites.size();
+    }
     for (const std::string & a : offer.alpn) {
       alpn.push_back(a.c_str());
     }

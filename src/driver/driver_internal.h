@@ -148,6 +148,8 @@ typedef struct GHSRV_Driver {
   int read_eof;               ///< The peer's end of stream was delivered.
   int sniffing;               ///< Not yet known to be HTTP/2 or HTTP/1.1.
   size_t prefaced;            ///< Octets so far that are the preface's.
+  int stopping;               ///< The server's stop has reached this connection.
+  uint64_t stop_deadline_ms;  ///< The drain deadline it was given.
   uint64_t ticks;             ///< Session ticks, for the tests.
 } GHSRV_Driver;
 

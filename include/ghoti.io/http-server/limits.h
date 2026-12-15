@@ -104,13 +104,17 @@ typedef struct GHSRV_Limits {
   size_t ws_max_upgrade_body_bytes;
   /**
    * HTTP/2: request content buffered for one stream that its handler has not
-   * read, in bytes. A hard cap: the engine advertises a
-   * `SETTINGS_INITIAL_WINDOW_SIZE` no larger than this (nor than 2^31-1, the
-   * protocol's own maximum), so a peer that keeps to flow control can never
-   * fill a stream past it, and one that does not is in error. Up to it,
-   * connection-level credit is returned as bytes are buffered, so one unread
-   * body cannot stall the other streams. Any value is a valid window, so there
-   * is no floor beyond the rule that no cap is zero.
+   * read, in bytes. A hard cap from the moment the client acknowledges the
+   * server's SETTINGS: the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE`
+   * no larger than this (nor than 2^31-1, the protocol's own maximum), so a
+   * peer that keeps to flow control can never fill a stream past it, and one
+   * that does not is in error. Until the acknowledgment the client may use the
+   * protocol's own initial window of 65,535 octets (RFC 9113 sections 6.5.3
+   * and 6.9.2), so a cap under it can be passed, to 65,535, by what a client
+   * sends first. Up to it, connection-level credit is returned as bytes are
+   * buffered, so one unread body cannot stall the other streams. Any value is
+   * a valid window, so there is no floor beyond the rule that no cap is
+   * zero.
    */
   size_t h2_max_stream_buffered_bytes;
   /**

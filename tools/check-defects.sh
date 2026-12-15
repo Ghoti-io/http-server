@@ -1581,12 +1581,12 @@ plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
     return 0;
   }
-  flush(d);' \
+  if (d->stopping) {' \
     '    (void)conn;
     d->sniffing = 0;
     return 0;
   }
-  flush(d);'
+  if (d->stopping) {'
 
 # ---- Budget pressure ----------------------------------------------------------
 
@@ -1680,7 +1680,7 @@ plant echo-cookies-miscounted examples/echo.h testEcho \
 # `h2` advertised by a listener of HTTP/1.1 alone.
 plant alpn-h2-offered src/server/listener.c testTls \
   'TlsAlpn.AnH1ListenerDoesNotOfferH2 @ h2-not-offered-by-h1' \
-    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
+    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && over != H2_NOT_SERVED) {
     b->alpn[n++] = "h2";' \
     '  {
     b->alpn[n++] = "h2";'
@@ -1736,6 +1736,255 @@ plant h2-session-write-per-frame src/session/session.c testSession \
   }
   leave(s);'
 
+# A write the engine refused still named as one waiting for a window.
+plant h2-refused-write-pending src/engine/h2.c testH2_engine \
+  'H2Writers.ARefusedWriteIsNotWaitedFor @ h2-refused-write-pending' \
+    '    if ((uint64_t)len > left) {
+      return write_refused(h, s, GHSRV_ERR_INVALID);' \
+    '    if ((uint64_t)len > left) {
+      return GHSRV_ERR_INVALID;'
+plant h2-want-zero-kept src/engine/h2.c testH2_engine \
+  'H2Writers.NothingQueuedClearsTheWait @ h2-want-zero-kept' \
+    '    if (s->write_pending) {
+      (void)write_refused(h, s, GHSRV_OK);
+    }' \
+    '    (void)h;'
+# The engine and the session both keeping a stale name, so that the other
+# streams on the connection are never served.
+plant h2-stale-writer-starves src/engine/h2.c testSession \
+  'H2Session.ARefusedWriteDoesNotStarveTheOthers @ h2-stale-writer-starves' \
+    '    if ((uint64_t)len > left) {
+      return write_refused(h, s, GHSRV_ERR_INVALID);' \
+    '    if ((uint64_t)len > left) {
+      return GHSRV_ERR_INVALID;' \
+    '    if (s->write_pending) {
+      (void)write_refused(h, s, GHSRV_OK);
+    }' \
+    '    (void)h;'
+
+# The server's own refusals counted against the client's budget of resets.
+plant h2-pressure-counted src/engine/h2.c testSession \
+  'H2Session.RefusalsForPressureDoNotEndAnHonestClient @ h2-pressure-counted' \
+    '  return cause != GHSRV_REFUSE_OUT_OF_MEMORY &&
+      cause != GHSRV_REFUSE_OVER_BUDGET && cause != GHSRV_REFUSE_INTERNAL &&
+      cause != GHSRV_REFUSE_DRAINING;' \
+    '  return cause != GHSRV_REFUSE_OUT_OF_MEMORY &&
+      cause != GHSRV_REFUSE_INTERNAL &&
+      cause != GHSRV_REFUSE_DRAINING;'
+plant h2-provoked-uncounted src/engine/h2.c testSession \
+  'H2Session.RefusalsTheClientProvokesStillEndTheConnection @ h2-provoked-uncounted' \
+    '  return cause != GHSRV_REFUSE_OUT_OF_MEMORY &&
+      cause != GHSRV_REFUSE_OVER_BUDGET && cause != GHSRV_REFUSE_INTERNAL &&
+      cause != GHSRV_REFUSE_DRAINING;' \
+    '  return cause == GHSRV_REFUSE_VERSION;'
+
+# HTTP/2 that TLS cannot carry: refused beside HTTP/1.1, or offered anyway.
+plant h2-unservable-refused-beside-h1 src/server/listener.c testListener \
+  'ListenerConfig.Http2OverTls12NeedsItsSuiteAndGroup @ h2-unservable-refused-beside-h1' \
+    '  if (protocols == GHSRV_PROTOCOL_HTTP2 && hook_count == 0 &&
+      h2_over_tls(c) == H2_NOT_SERVED) {' \
+    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && hook_count == 0 &&
+      h2_over_tls(c) == H2_NOT_SERVED) {'
+plant h2-adopt-refused-beside-h1 src/server/listener.c testTls \
+  'TlsAlpn.AnAdoptedListenerLeavesH2OutWhereItCannotBeCarried @ h2-adopt-refused-beside-h1' \
+    '  if (protocols == GHSRV_PROTOCOL_HTTP2 && hook_count == 0 &&
+      h2_over_tls(c) == H2_NOT_SERVED) {' \
+    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && hook_count == 0 &&
+      h2_over_tls(c) == H2_NOT_SERVED) {'
+plant h2-reload-refused-beside-h1 src/server/listener.c testTls \
+  'TlsAlpn.AReloadOntoSettingsH2CannotUseKeepsServing @ h2-reload-refused-beside-h1' \
+    '  if (protocols == GHSRV_PROTOCOL_HTTP2 && hook_count == 0 &&
+      h2_over_tls(c) == H2_NOT_SERVED) {' \
+    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && hook_count == 0 &&
+      h2_over_tls(c) == H2_NOT_SERVED) {'
+plant h2-offered-where-unservable src/server/listener.c testTls \
+  'TlsAlpn.ADefaultListenerWithoutTheH2SuiteServesHttp1 @ h2-offered-where-unservable' \
+    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && over != H2_NOT_SERVED) {' \
+    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0) {'
+plant h2-on-tls12-without-suite src/server/listener.c testTls \
+  'TlsAlpn.WithTls13AllowedAnH2SuiteLessListenerServesH2OnIt @ h2-on-tls12-without-suite' \
+    '    if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && over == H2_TLS13_ONLY) {' \
+    '    if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && over == H2_NOT_SERVED) {'
+plant h2-reload-unchecked src/server/listener.c testTls \
+  'TlsAlpn.AnH2OnlyListenerIsNotReloadedOntoSettingsItCannotServe @ h2-reload-unchecked' \
+    '  GHSRV_Result result =
+      check_tls(settings, record->protocols, record->hook_count, &why);
+  if (result != GHSRV_OK) {
+    return result;
+  }' \
+    '  GHSRV_Result result = GHSRV_OK;
+  (void)why;'
+plant h2-reload-key-unchecked src/server/listener.c testTls \
+  'TlsAlpn.AnH2OnlyListenerIsNotReloadedOntoSettingsItCannotServe @ h2-reload-key-unchecked' \
+    '      (has_h2_suite(c) && has_h2_group(c) && !h2_needs_narrowing(c))) {' \
+    '      (has_h2_suite(c) && has_h2_group(c))) {'
+
+plant h2-cancel-keeps-content src/session/session.c testSession \
+  'H2Session.ACanceledRequestFreesWhatWasNeverRead @ h2-cancel-keeps-content' \
+    '  r->cancelled = 1;
+  drop_unread(s, r);
+  delivered(s, r);' \
+    '  r->cancelled = 1;
+  delivered(s, r);'
+
+plant h2-stop-lost-while-sniffing src/driver/driver.c testDriver \
+  'H2Socket.AStopWhileTheDecisionIsPendingIsHeld @ h2-stop-lost-while-sniffing' \
+    '  if (d->stopping) {' \
+    '  if (d->stopping && 0) {'
+plant h2-stop-outlived src/driver/driver.c testDriver \
+  'H2Socket.AStopWhileTheDecisionIsPendingIsHeld @ h2-stop-outlived' \
+    '  if (d->session == NULL) {
+    if (d->sniffing) {' \
+    '  if (d->session == NULL) {
+    if (d->sniffing && 0) {'
+
+plant h2-oversize-answered src/engine/h2.c testH2_engine \
+    'H2Abuse.ManySmallFieldsAreRefused @ h2-oversize-answered' \
+    '    refuse(h, id, GHSRV_REFUSE_FIELDS, ended, h->e->secure);
+    return;
+  }
+  const GHTTP_Request * req' \
+    '    (void)reset_unserved(h, id, GHTTP_H2_ENHANCE_YOUR_CALM, 1);
+    return;
+  }
+  const GHTTP_Request * req'
+
+plant h2-stream-cap-advertised src/engine/h2.c testH2_engine \
+    'H2Start.AStreamCapUnderTheDefaultWindowHoldsFromTheAcknowledgment @ h2-stream-cap-advertised' \
+    '  cl->initial_window_size = l->h2_max_stream_buffered_bytes > INT32_MAX
+      ? INT32_MAX
+      : (uint32_t)l->h2_max_stream_buffered_bytes;' \
+    '  cl->initial_window_size = 70000;'
+
+plant h2-required-suite-negotiated src/server/listener.c testTls \
+    'TlsH2.TheRequiredSuiteIsTheOneNegotiated @ h2-required-suite-negotiated' \
+    '  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && over != H2_NOT_SERVED) {' \
+    '  if (0) {'
+
+plant h2-fail-answered src/engine/h2.c testH2_engine \
+    'H2Response.AFailureBeforeAnyHeadIsAnswered500AndAfterOneCutOff @ h2-fail-answered' \
+    '  if (known(h, exchange, &s) == GHSRV_OK && !s->responded) {' \
+    '  if (known(h, exchange, &s) == GHSRV_OK && !s->responded && 0) {'
+plant h2-fail-after-head-answered src/engine/h2.c testH2_engine \
+    'H2Response.AFailureBeforeAnyHeadIsAnswered500AndAfterOneCutOff @ h2-fail-after-head-answered' \
+    '  return end_short(e, now_ms, exchange, GHTTP_H2_INTERNAL_ERROR);
+}
+
+static GHSRV_Result h2_shutdown(' \
+    '  return end_short(e, now_ms, exchange, GHTTP_H2_NO_ERROR);
+}
+
+static GHSRV_Result h2_shutdown('
+
+# The combinations of HTTP/2 with TLS, a proxy, a stop and a stalled reader, each seen to fail at its own seam.
+plant h2-reload-name-dropped src/driver/driver.c testTls \
+    'TlsH2.AReloadThatDropsANameLeavesOpenConnectionsTheirs @ h2-reload-name-dropped' \
+    '    v->refuse = GHSRV_REFUSE_MISDIRECTED;' \
+    '    v->refuse = 0;'
+plant h2-resumed-name-checked src/authority/authority.c testTls \
+    'TlsH2.AResumedSessionIsAnswered421ForANameItsCertificateLacks @ h2-resumed-name-checked' \
+    '  return origin->cert != NULL &&
+      gcert_x509_verify_host(origin->cert, a.host, n, NULL) == GCERT_OK;' \
+    '  return 1;'
+plant h2-late-response-canceled src/session/session.c testTls \
+    'TlsH2.AResponseAfterTheStreamWasResetIsCanceled @ h2-late-response-canceled' \
+    '  if (r->cancelled) {
+    // Kept for its place in the engine only.
+    return GHSRV_ERR_CANCELLED;
+  }' \
+    '  if (0) {
+    return GHSRV_ERR_CANCELLED;
+  }' \
+    '    result = ghsrv_engine_respond(s->engine, now(s), r->exchange, &c->head,
+        c->end);
+    if (result != GHSRV_OK) {
+      return result;' \
+    '    result = ghsrv_engine_respond(s->engine, now(s), r->exchange, &c->head,
+        c->end);
+    if (result != GHSRV_OK && result != GHSRV_ERR_CANCELLED) {
+      return result;'
+
+plant h2-proxy-peer src/driver/driver.c testTls \
+    'TlsH2.BehindAProxyHeaderARequestHasItsClient @ h2-proxy-peer' \
+    '    sc.peer = &d->info.peer;' \
+    '    sc.peer = &d->info.socket_peer;'
+plant h2-client-cert src/driver/driver.c testTls \
+    'TlsH2.ARequestCarriesTheClientsCertificate @ h2-client-cert' \
+    '  case GHSRV_DISPATCH_H2:
+    if (read_tls(d, conn)) {' \
+    '  case GHSRV_DISPATCH_H2:
+    if (1) {'
+plant h2-tls-stop-told src/driver/driver.c testTls \
+    'TlsH2.AStopAnswersWhatIsInFlightAndDestroyCountsIt @ h2-tls-stop-told' \
+    '  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {' \
+    '  if (d->tls == NULL && ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {'
+plant h2-gateway-prior-knowledge src/driver/driver.c testProxy \
+    'Proxy.AGatewaysPriorKnowledgeCarriesHttps @ h2-gateway-prior-knowledge' \
+    '  origin.gateway = d->from_proxy && l->trust.gateway;' \
+    '  origin.gateway = 0;'
+plant echo-h2-stall-budget examples/echo.h testEcho \
+    'EchoBounded.AnHttp2ReaderThatStallsIsHeldWithinTheBudget @ echo-h2-stall-budget' \
+    '  if (ghsrv_request_write(request, x->chunk, n, x->left == 0, &done) !=
+      GHSRV_OK) {
+    echo_done(x);
+  }' \
+    '  (void)done;
+  if (ghsrv_request_write(request, x->chunk, n, x->left == 0, NULL) !=
+      GHSRV_OK) {
+    echo_done(x);
+  } else if (x->left != 0) {
+    echo_generate(request, GHSRV_OK, x);
+  } else {
+    echo_done(x);
+  }'
+
+plant h2-cancel-frees-view src/session/session.c testSession \
+  'H2Session.ACanceledRequestKeepsTheViewItWasGiven @ h2-cancel-frees-view' \
+    '  gcu_allocator_free(s->allocator, r->body);
+  r->body = NULL;' \
+    '  gcu_allocator_free(s->allocator, r->body);
+  memset((void *)r->slice, 0, r->slice_len);
+  r->body = NULL;'
+
+# HTTP/2 under pressure and over its bounds, against the real budget.
+plant h2-pressure-refused-stream src/driver/driver.c testBudget_pressure \
+    'Budget.PressedServerRefusesAnHttp2StreamAndKeepsTheConnection @ h2-pressure-refused-stream' \
+    '  sc.pressed = d->config.hooks.pressed;' \
+    '  sc.pressed = kind == GHSRV_ENGINE_HTTP2 ? NULL : d->config.hooks.pressed;'
+plant h2-pressure-sibling-refused src/session/session.c testBudget_pressure \
+    'Budget.AnHttp2UploadUnderWayFinishesWhileASiblingIsRefused @ h2-pressure-sibling-refused' \
+    '  if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {' \
+    '  if (s->config.pressed != NULL && s->engine->ops->major == 1 &&
+      s->config.pressed(s->config.pressed_user)) {'
+plant h2-unread-bound-held src/engine/h2.c testBudget_pressure \
+    'BudgetBounds.UnreadHttp2ContentIsHeldToTheConnectionsBound @ h2-unread-bound-held' \
+    '    if (h->unread < h->e->limits.h2_max_connection_buffered_bytes) {
+      (void)ghttp_h2_conn_consume_connection(h->codec, s->id, len);' \
+    '    if (1) {
+      (void)ghttp_h2_conn_consume_connection(h->codec, s->id, len);'
+
+plant h2-sniff-replay-table src/driver/driver.c testDriver \
+    'H2Socket.EveryPlaceTheOctetsLeaveThePrefaceAtIsReplayedWhole @ h2-sniff-replay-table' \
+    '      feed(d, conn, preface() + 1, d->prefaced - 1);' \
+    '      feed(d, conn, preface() + 1, d->prefaced);'
+plant h2-hundred-streams-composed src/engine/h2.c testDriver \
+    'H2Socket.AHundredStreamsWithAnUnreadUploadAndAZeroWindowAreServed @ h2-hundred-streams-composed' \
+    '  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {' \
+    '  if (h->stream_count + 1 >= h->e->limits.h2_max_dispatched_streams) {'
+
+plant h2-sniff-eof-uncaught src/driver/driver.c testDriver \
+    'H2Socket.AnEndBeforeTheDecisionIsHttp1sAtEveryCut @ h2-sniff-eof-uncaught' \
+    '  } else if (!d->sniffing || catch_up(d, conn)) {
+    (void)ghsrv_session_input_end(d->session);' \
+    '  } else if (!d->sniffing) {
+    (void)ghsrv_session_input_end(d->session);'
+plant echo-misdirected-unreachable examples/echo.h testEcho \
+  'EchoRoutes.MisdirectedSaysHowManyTimesAnOwnNameWasRefused @ echo-misdirected-unreachable' \
+    '  if (head != NULL && head->target_len == 12 &&
+      memcmp(head->target, "/misdirected", 12) == 0) {' \
+    '  if (head != NULL && head->target_len == 11 &&
+      memcmp(head->target, "/misdirected", 12) == 0) {'
+
 plant h2-request-fields-leaked src/engine/h2.c testDriver \
   'H2Socket.EveryAllocationRefusedInTurnLeaksNothing @ h2-sweep-balance' \
     '  gcu_allocator_free(e->allocator, h->fields);
@@ -1762,20 +2011,20 @@ plant h2c-upgrade-answered-101 src/engine/h1.c testDriver \
 # RFC 9113 section 9.2.2's suite not asked for.
 plant h2-suite-unchecked src/server/listener.c testListener \
   'ListenerConfig.Http2OverTls12NeedsItsSuiteAndGroup @ h2-suite-required' \
-    '    if (!has_h2_suite(c)) {' \
-    '    if (!has_h2_suite(c) && 0) {'
+    '(has_h2_suite(c) && has_h2_group(c) && !h2_needs_narrowing(c))' \
+    '(1 && has_h2_group(c) && !h2_needs_narrowing(c))'
 
 # RFC 9113 section 9.2.2's group not asked for.
 plant h2-group-unchecked src/server/listener.c testListener \
   'ListenerConfig.Http2OverTls12NeedsItsSuiteAndGroup @ h2-group-required' \
-    '    if (!has_h2_group(c)) {' \
-    '    if (!has_h2_group(c) && 0) {'
+    '(has_h2_suite(c) && has_h2_group(c) && !h2_needs_narrowing(c))' \
+    '(has_h2_suite(c) && 1 && !h2_needs_narrowing(c))'
 
 # A listener that can serve nothing accepted.
 plant h2-rsa-unchecked src/server/listener.c testListener \
   'ListenerConfig.AnH2ListenerThatCouldServeNothingIsRefused @ h2-rsa-required' \
-    '(c->versions & GTLS_VERSION_TLS13) == 0 && h2_needs_narrowing(c)) {' \
-    '(c->versions & GTLS_VERSION_TLS13) == 0 && 0 && h2_needs_narrowing(c)) {'
+    '(has_h2_suite(c) && has_h2_group(c) && !h2_needs_narrowing(c))' \
+    '(has_h2_suite(c) && has_h2_group(c) && 1)'
 
 # `h2` selected on TLS 1.2 by a server with no RSA key.
 plant h2-narrowing-dropped src/server/listener.c testTls \
@@ -2737,9 +2986,10 @@ plant h2-answers-uncounted src/engine/h2.c testH2_engine \
 }'
 plant h2-refusals-uncounted src/engine/h2.c testH2_engine \
     'H2Refusals.ARefusalTheClientProvokesIsCounted @ h2-refusals-uncounted' \
-    '    (void)ghttp_h2_conn_refuse_stream(h->codec, id, o.code);
-  }' '    (void)ghttp_h2_conn_reset_stream(h->codec, id, o.code);
-  }'
+    '  return counted ? ghttp_h2_conn_refuse_stream(h->codec, id, code)
+                 : ghttp_h2_conn_reset_stream(h->codec, id, code);' \
+    '  (void)counted;
+  return ghttp_h2_conn_reset_stream(h->codec, id, code);'
 plant h2-refused-after-response src/engine/h2.c testH2_engine \
     'H2Refusals.ARequestThatCannotBeCarriedIsRefused @ h2-refused-after-response' \
     '  if (s == NULL || s->cancelled || s->responded) {' \
@@ -2751,8 +3001,17 @@ plant h2-refused-connect-left-open src/engine/h2.c testH2_engine \
     'cause, s->st.content_complete,'
 plant h2-ended-connect-uncounted src/engine/h2.c testH2_engine \
     'H2Refusals.AConnectAnsweredAfterItsHeadIsNotLeftOpen @ h2-ended-connect-uncounted' \
-    '  } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {' \
-    '  } else if (!ended) {'
+    '    (void)ghttp_h2_conn_count_refusal(h->codec);
+  }
+}' '  }
+}'
+plant h2-server-refusals-counted src/engine/h2.c testH2_engine \
+    'H2Refusals.AConnectAnsweredAfterItsHeadIsNotLeftOpen @ h2-server-refusals-counted' \
+    '  return cause != GHSRV_REFUSE_OUT_OF_MEMORY &&
+      cause != GHSRV_REFUSE_OVER_BUDGET && cause != GHSRV_REFUSE_INTERNAL &&
+      cause != GHSRV_REFUSE_DRAINING;' \
+    '  return cause != GHSRV_REFUSE_INTERNAL &&
+      cause != GHSRV_REFUSE_DRAINING;'
 
 plant h2-finish-repeated src/engine/h2.c testH2_engine \
     'H2End.TheCloseIsActedOnOnceHoweverManyEventsWait @ h2-finish-repeated' \
@@ -3140,14 +3399,14 @@ plant h2-stream-error-ignored src/engine/h2.c testH2_engine \
 
 plant h2-unfinished-refusal-uncounted src/engine/h2.c testH2_engine \
   'H2Abuse.RefusalsOfEveryShapeAreCounted_CVE_2025_8671 @ h2-unfinished-refusal-uncounted' \
-    '(void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_NO_ERROR);' \
-    '(void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_NO_ERROR);'
+    '(void)reset_unserved(h, id, GHTTP_H2_NO_ERROR, counted);' \
+    '(void)reset_unserved(h, id, GHTTP_H2_NO_ERROR, 0);'
 
 plant h2-unsent-refusal-uncounted src/engine/h2.c testH2_engine \
   'H2Abuse.RefusalsOfEveryShapeAreCounted_CVE_2025_8671 @ h2-unsent-refusal-uncounted' \
-    '    (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
+    '    (void)reset_unserved(h, id, GHTTP_H2_INTERNAL_ERROR, counted);
   } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {' \
-    '    (void)ghttp_h2_conn_reset_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
+    '    (void)reset_unserved(h, id, GHTTP_H2_INTERNAL_ERROR, 0);
   } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {'
 
 plant h2-part-counted-twice src/engine/h2.c testH2_engine \

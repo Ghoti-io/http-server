@@ -164,6 +164,10 @@ TEST(ListenerConfig, EarlyDataAndPostHandshakeAuthAreNotBuilt) {
   EXPECT_EQ(Listen(d.c), GHSRV_ERR_UNSUPPORTED) << "[check: pha-refused]";
 }
 
+// HTTP/2 over TLS 1.2 needs its suite and its group (RFC 9113 section 9.2.2).
+// Where they are missing it is refused only for a listener that serves
+// nothing else and could be reached by nothing but TLS 1.2; beside HTTP/1.1,
+// or with TLS 1.3 allowed, the listener is served as it can be.
 TEST(ListenerConfig, Http2OverTls12NeedsItsSuiteAndGroup) {
   const GTLS_Tls12Suite other[1] = {
       static_cast<GTLS_Tls12Suite>(0xC02B)};
@@ -171,26 +175,37 @@ TEST(ListenerConfig, Http2OverTls12NeedsItsSuiteAndGroup) {
   std::string why;
   Config c;
   c.c.protocols = GHSRV_PROTOCOL_HTTP2;
-  c.tls.config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
+  c.tls.config.versions = GTLS_VERSION_TLS12;
   EXPECT_EQ(c.Checked(&why), GHSRV_OK) << why;
   c.tls.config.tls12_suites = other;
   c.tls.config.tls12_suite_count = 1;
   EXPECT_EQ(c.Checked(&why), GHSRV_ERR_INVALID)
       << "[check: h2-suite-required]";
   EXPECT_NE(why.find("AES128"), std::string::npos) << why;
-  // With HTTP/1.1 alone the suite is the application's choice.
+  // With HTTP/1.1 beside it, which is what a default listener has, h2 is left
+  // out and the listener serves; so it is with HTTP/1.1 alone.
+  c.c.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+  EXPECT_EQ(c.Checked(&why), GHSRV_OK)
+      << "[check: h2-unservable-refused-beside-h1] " << why;
   c.c.protocols = GHSRV_PROTOCOL_HTTP1;
+  EXPECT_EQ(c.Checked(&why), GHSRV_OK) << why;
+  // With TLS 1.3 allowed, h2 is served on it.
+  c.c.protocols = GHSRV_PROTOCOL_HTTP2;
+  c.tls.config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
   EXPECT_EQ(c.Checked(&why), GHSRV_OK) << why;
 
   Config g;
   g.c.protocols = GHSRV_PROTOCOL_HTTP2;
-  g.tls.config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
+  g.tls.config.versions = GTLS_VERSION_TLS12;
   g.tls.config.groups = x25519;
   g.tls.config.group_count = 1;
   EXPECT_EQ(g.Checked(&why), GHSRV_ERR_INVALID)
       << "[check: h2-group-required]";
   EXPECT_NE(why.find("secp256r1"), std::string::npos) << why;
+  g.c.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+  EXPECT_EQ(g.Checked(&why), GHSRV_OK) << why;
   // Under TLS 1.3 alone neither is asked.
+  g.c.protocols = GHSRV_PROTOCOL_HTTP2;
   g.tls.config.versions = GTLS_VERSION_TLS13;
   EXPECT_EQ(g.Checked(&why), GHSRV_OK) << why;
 }

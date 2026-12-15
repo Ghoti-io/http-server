@@ -1330,11 +1330,28 @@ static GHSRV_Result send_interim(
 
 // ---- Requests the application does not get ----------------------------------
 
+// Resets a stream the application did not get, on the peer's account or not.
+static GHTTP_Result reset_unserved(H2 * h, uint32_t id, uint32_t code, int counted) {
+  return counted ? ghttp_h2_conn_refuse_stream(h->codec, id, code)
+                 : ghttp_h2_conn_reset_stream(h->codec, id, code);
+}
+
+// Whether a refusal is the peer's doing: a request it made wrong, too large
+// or for a name that is not ours. A refusal for want of memory, or because
+// the server is draining, or for an error of this library's own, is not.
+static int provoked(GHSRV_RefusalCause cause) {
+  return cause != GHSRV_REFUSE_OUT_OF_MEMORY &&
+      cause != GHSRV_REFUSE_OVER_BUDGET && cause != GHSRV_REFUSE_INTERNAL &&
+      cause != GHSRV_REFUSE_DRAINING;
+}
+
 // Answers a request on its own stream and never hands it on (RFC 9113 section
 // 8.1): the status, then RST_STREAM NO_ERROR if the client has not finished.
-// The peer provoked it, so it is counted with the resets (CVE-2025-8671).
-static void answer(
-    H2 * h, uint32_t id, unsigned status, int ended, int https) {
+// What the peer provoked is counted with the resets (CVE-2025-8671); what the
+// server did to itself is not, or a client that does nothing wrong would be
+// ended for it, and with it every stream it has that is being served.
+static void answer(H2 * h, uint32_t id, unsigned status, int ended, int https,
+    int counted) {
   GHTTP_Response * r = build_response(h, https, status, NULL, 0, NULL);
   GHTTP_Result sent = GHTTP_ERR_OOM;
   if (r != NULL) {
@@ -1345,17 +1362,18 @@ static void answer(
   h->idle_since = h->e->now_ms;
   // A failure past a limit is the codec's, and seen by the caller.
   if (sent != GHTTP_OK) {
-    (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
+    (void)reset_unserved(h, id, GHTTP_H2_INTERNAL_ERROR, counted);
   } else if (!ended && ghttp_h2_conn_stream_is_active(h->codec, id)) {
-    (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_NO_ERROR);
-  } else {
+    (void)reset_unserved(h, id, GHTTP_H2_NO_ERROR, counted);
+  } else if (counted) {
     (void)ghttp_h2_conn_count_refusal(h->codec);
   }
 }
 
 // What the shared table says of a request refused before it is handed on.
-static void refuse(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
-    int https) {
+// @p counted: spent from the peer's budget of resets and refusals.
+static void refuse_as(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
+    int https, int counted) {
   h->idle_since = h->e->now_ms;
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);
@@ -1363,12 +1381,17 @@ static void refuse(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
   if (ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
           cause, &state, &o) != GHSRV_OK) {
     h->e->internal_errors++;
-    (void)ghttp_h2_conn_refuse_stream(h->codec, id, GHTTP_H2_INTERNAL_ERROR);
+    (void)reset_unserved(h, id, GHTTP_H2_INTERNAL_ERROR, 0);
   } else if (o.action == GHSRV_OUTCOME_RESPOND_AND_RESET) {
-    answer(h, id, o.status, ended, https);
+    answer(h, id, o.status, ended, https, counted);
   } else {
-    (void)ghttp_h2_conn_refuse_stream(h->codec, id, o.code);
+    (void)reset_unserved(h, id, o.code, counted);
   }
+}
+
+static void refuse(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
+    int https) {
+  refuse_as(h, id, cause, ended, https, provoked(cause));
 }
 
 // ---- What the peer sends ----------------------------------------------------
@@ -1450,6 +1473,14 @@ static void on_request(
     H2 * h, const GHTTP_H2Event * cev, GHSRV_EngineEvent * ev) {
   const uint32_t id = cev->stream_id;
   const int ended = cev->end_stream != 0;
+  if (cev->header_list_too_large) {
+    // The codec decoded the whole block, so the connection's compression state
+    // is exact, and kept none of it. RFC 9110 section 5.4 asks for an answer
+    // to a section larger than the server will process, and RFC 9113 section
+    // 10.5.1 names it: 431.
+    refuse(h, id, GHSRV_REFUSE_FIELDS, ended, h->e->secure);
+    return;
+  }
   const GHTTP_Request * req = ghttp_h2_conn_request(h->codec);
   GHSRV_RequestHead * head = &h->head;
   memset(head, 0, sizeof *head);
@@ -1549,8 +1580,10 @@ static void on_request(
   // the application lets the exchange go, whatever the client has reset by
   // then (CVE-2023-44487). RFC 9113 section 8.7: nothing has been done with a
   // request refused here, so the client may send it again.
+  // Reaching it takes streams the client reset while their handlers ran, which
+  // is what the budget of resets is for, so the refusal is counted with them.
   if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
-    refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);
+    refuse_as(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https, 1);
     return;
   }
   // Content declared over the cap is refused before any of it is sent (RFC
@@ -1565,7 +1598,7 @@ static void on_request(
   // An expectation other than 100-continue cannot be met (RFC 9110 section
   // 10.1.1).
   if (at_head == GHSRV_EXPECT_FAILED) {
-    answer(h, id, 417, ended, https);
+    answer(h, id, 417, ended, https, 1);
     return;
   }
   H2Stream * s = stream_add(h, id);
@@ -2102,6 +2135,15 @@ static size_t content_take(const H2 * h, const H2Stream * s, size_t len) {
   return min_size(take, room > H2_MIN_DATA ? room : H2_MIN_DATA);
 }
 
+// A write the engine refused is over: nothing of it waits for a window, so
+// the stream is not named again as one that wants to send.
+static GHSRV_Result write_refused(H2 * h, H2Stream * s, GHSRV_Result why) {
+  s->write_pending = 0;
+  s->write_left = 0;
+  restate(h, s);
+  return why;
+}
+
 static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
     uint64_t exchange, const uint8_t * data, size_t len, int end,
     size_t * out_accepted) {
@@ -2116,7 +2158,7 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
     // A response to HEAD carries no content (RFC 9110 section 9.3.2), which
     // is dropped; any other given content is a mistake.
     if (len > 0 && !s->is_head) {
-      return GHSRV_ERR_INVALID;
+      return write_refused(h, s, GHSRV_ERR_INVALID);
     }
     *out_accepted = len;
     if (end && s->held_final != NULL) {
@@ -2129,7 +2171,7 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
   if (s->sent.declared) {
     const uint64_t left = s->sent.length - s->sent.sent;
     if ((uint64_t)len > left) {
-      return GHSRV_ERR_INVALID;
+      return write_refused(h, s, GHSRV_ERR_INVALID);
     }
     // Ended short, the response is cut off so that the client sees it is
     // incomplete (RFC 9113 section 8.1.1).
@@ -2207,7 +2249,7 @@ static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
   info.fields = fields;
   info.field_count = field_count;
   if (ghsrv_message_check_trailers(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
-    return GHSRV_ERR_INVALID;
+    return write_refused(h, s, GHSRV_ERR_INVALID);
   }
   if (ghsrv_message_length_end(&s->sent) != GHSRV_OK) {
     abandon(h, s);
@@ -2218,13 +2260,13 @@ static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
   GHTTP_Headers * trailers = NULL;
   if (!s->no_data && field_count > 0) {
     if (ghttp_headers_create(e->allocator, &trailers) != GHTTP_OK) {
-      return GHSRV_ERR_OOM;
+      return write_refused(h, s, GHSRV_ERR_OOM);
     }
     H2Head to = {h, trailers};
     for (size_t i = 0; i < field_count; i++) {
       if (!put_field(&to, &fields[i])) {
         ghttp_headers_destroy(trailers);
-        return GHSRV_ERR_OOM;
+        return write_refused(h, s, GHSRV_ERR_OOM);
       }
     }
   }
@@ -2329,8 +2371,22 @@ static GHSRV_Result h2_abort(
   return end_short(e, now_ms, exchange, GHTTP_H2_CANCEL);
 }
 
+// The application failed the exchange. With no response head given the peer is
+// told as HTTP/1.1's is (RFC 9110 section 15.6.1): 500, on this stream alone,
+// and the stream reset NO_ERROR if its request is not complete (RFC 9113
+// section 8.1). With a head given the response is cut off, which only a reset
+// says (RFC 9113 section 8.1). Neither is counted against the peer.
 static GHSRV_Result h2_fail(
     GHSRV_Engine * e, uint64_t now_ms, uint64_t exchange) {
+  H2 * h = state_of(e);
+  H2Stream * s = NULL;
+  tell_time(h, now_ms);
+  if (known(h, exchange, &s) == GHSRV_OK && !s->responded) {
+    answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
+        h->e->secure, 0);
+    stream_drop(h, s);
+    return settled(h, exchange, GHSRV_OK);
+  }
   return end_short(e, now_ms, exchange, GHTTP_H2_INTERNAL_ERROR);
 }
 
@@ -2528,7 +2584,15 @@ static int h2_next_writer(const GHSRV_Engine * e, uint64_t * out_exchange) {
 static void h2_want_write(GHSRV_Engine * e, uint64_t exchange, size_t left) {
   H2 * h = state_of(e);
   H2Stream * s = stream_find(h, exchange);
-  if (s == NULL || s->cancelled || left == 0) {
+  if (s == NULL || s->cancelled) {
+    return;
+  }
+  if (left == 0) {
+    // Nothing is queued for it after all.
+    s->waits_on_head = 0;
+    if (s->write_pending) {
+      (void)write_refused(h, s, GHSRV_OK);
+    }
     return;
   }
   if (s->held_final != NULL) {

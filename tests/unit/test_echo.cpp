@@ -423,6 +423,25 @@ TEST(EchoRoutes, CookiesAreCountedAndOwnNameAnswersInTheClear) {
   EXPECT_NE(body.find("protocol=HTTP/1.1\n"), std::string::npos) << body;
 }
 
+// What a client that shares a connection between names was told is counted,
+// and `/misdirected` says how many times.
+TEST(EchoRoutes, MisdirectedSaysHowManyTimesAnOwnNameWasRefused) {
+  loopback::Server srv;
+  EchoConfig echo{};
+  srv.config.handler = echo_handler;
+  srv.config.handler_user = &echo;
+  srv.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(c.Send("GET /misdirected HTTP/1.1\r\nHost: x\r\n\r\n"));
+  ASSERT_TRUE(c.ReadUntil([](const std::string & s) {
+    return loopback::HasResponses(s, 1);
+  }));
+  EXPECT_NE(c.got.find("HTTP/1.1 200"), std::string::npos) << c.got;
+  EXPECT_NE(BodyOf(c.got).find("misdirected=0\n"), std::string::npos)
+      << BodyOf(c.got) << " [check: echo-misdirected-unreachable]";
+}
+
 // An HTTP/2 client that opens its windows wide and then does not read is
 // held by the connection's own output bound, not by the server's memory.
 TEST(EchoBounded, AnHttp2ReaderThatStallsIsHeldWithinTheBudget) {
@@ -441,7 +460,7 @@ TEST(EchoBounded, AnHttp2ReaderThatStallsIsHeldWithinTheBudget) {
       h2rig::Headers(1,
           h2rig::Get({}, "/large/" + std::to_string(size)))));
   std::this_thread::sleep_for(std::chrono::seconds(1));
-  EXPECT_LT(gnio_budget_peak(b), 512u * 1024);
+  EXPECT_LT(gnio_budget_peak(b), 512u * 1024) << "[check: echo-h2-stall-budget]";
   h2rig::Reader wire;
   size_t taken = 0, at = 0, content = 0;
   bool ended = false;

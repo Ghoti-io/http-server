@@ -174,6 +174,20 @@ inline std::string Data(
       GHTTP_H2_DATA, end ? GHTTP_H2_FLAG_END_STREAM : 0, stream, data);
 }
 
+/** @p data as DATA frames of at most 16,384 octets, the size every peer may
+ *  send without asking (RFC 9113 section 4.2). */
+inline std::string DataFrames(uint32_t stream, const std::string & data,
+    bool end = false) {
+  std::string out;
+  size_t at = 0;
+  do {
+    const size_t n = std::min<size_t>(16384, data.size() - at);
+    at += n;
+    out += Data(stream, data.substr(at - n, n), end && at == data.size());
+  } while (at < data.size());
+  return out;
+}
+
 // HPACK, without Huffman or the dynamic table: every field a literal (RFC
 // 7541 section 6.2.2), which any decoder reads.
 inline void HpackInt(std::string & out, size_t value) {

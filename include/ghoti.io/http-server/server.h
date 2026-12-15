@@ -21,12 +21,14 @@
 /**
  * @file server.h
  *
- * The server: HTTP/1.1, in the clear or over TLS, on the listeners,
- * connections and memory budget of a `net` server.
+ * The server: HTTP/1.1 and HTTP/2, in the clear or over TLS, on the
+ * listeners, connections and memory budget of a `net` server.
  *
  * **What it is.** A ::GHSRV_Server owns a `net` server. Its listeners take
- * each connection they accept as HTTP/1.1, and every request on it is handed
- * to the server's handler on the connection's loop thread. Everything a
+ * each connection they accept as HTTP/1.1 or HTTP/2, as the listener's
+ * protocols and, over TLS, ALPN decide (cleartext HTTP/2 is by prior
+ * knowledge), and every request on it is handed to the server's handler on
+ * the connection's loop thread. Everything a
  * connection or a request holds is allocated from the `net` server's budget,
  * so one limit bounds the memory of the whole server.
  *

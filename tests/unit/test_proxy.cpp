@@ -517,7 +517,8 @@ TEST(Proxy, AGatewaysPriorKnowledgeCarriesHttps) {
       taken = s.size();
       return !wire.Sections(1).empty();
     }));
-    EXPECT_EQ(wire.Sections(1)[0][0].second, gateway ? "200" : "421");
+    EXPECT_EQ(wire.Sections(1)[0][0].second, gateway ? "200" : "421")
+        << "[check: h2-gateway-prior-knowledge]";
     EXPECT_EQ(https.load(), gateway);
   }
 }

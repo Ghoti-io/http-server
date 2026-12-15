@@ -32,10 +32,9 @@
  *
  * Every entry point is declared here with what it decides, and every rule
  * that does not depend on the version is built for both. The two outcome
- * tables (a refusal's and a timeout's) are built for the HTTP/1.1 server,
- * whose engine exists; for HTTP/2, and for the client role, they return
- * ::GHSRV_ERR_UNSUPPORTED and write nothing until the engine that first needs
- * them is built.
+ * tables (a refusal's and a timeout's) are built for the HTTP/1.1 and the
+ * HTTP/2 server; for the client role they return ::GHSRV_ERR_UNSUPPORTED and
+ * write nothing until the engine that first needs them is built.
  *
  * References: RFC 9110 sections 5.6.7 (dates), 6.4.1 and 6.6.1 (content and
  * `Date`), 8.6 (`Content-Length`), 10.1.1 (`Expect`), 15 (status codes);

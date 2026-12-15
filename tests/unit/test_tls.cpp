@@ -1985,6 +1985,149 @@ TEST(TlsDestroy, TheServerDestroysItsEndpoints) {
   }
 }
 
+// ---- HTTP/2 that a TLS configuration cannot carry ---------------------------
+
+// A deployment that served HTTP/1.1 over TLS 1.2 with its own suite does not
+// stop serving because HTTP/2 is now offered too: h2 is left out where TLS 1.2
+// cannot carry it (RFC 9113 section 9.2.2), and offered on TLS 1.3 where that
+// is allowed.
+namespace h2less {
+
+const GTLS_Tls12Suite kOther[1] = {static_cast<GTLS_Tls12Suite>(0xC02B)};
+
+// The ALPN a client that offers h2 and http/1.1 is given, "" for none; and
+// whether it was then served a request.
+std::string Negotiated(uint16_t port, unsigned versions, bool * served,
+    const std::string & name = "toy.test") {
+  tls_loopback::Client c;
+  Offer offer;
+  offer.name = name;
+  offer.alpn = {"h2", "http/1.1"};
+  offer.versions = versions;
+  if (!c.Connect(port, offer)) {
+    return "(no connection)";
+  }
+  const std::string alpn = c.Alpn();
+  if (served != nullptr && alpn == "http/1.1") {
+    const std::string get = "GET / HTTP/1.1\r\nHost: " + name + ":" +
+        std::to_string(port) + "\r\n\r\n";
+    *served = c.Send(get) && c.ReadResponses(1) &&
+        c.got.compare(0, 15, "HTTP/1.1 200 OK") == 0;
+  }
+  return alpn;
+}
+
+}  // namespace h2less
+
+TEST(TlsAlpn, ADefaultListenerWithoutTheH2SuiteServesHttp1) {
+  TlsServer s;
+  s.tls.config.tls12_suites = h2less::kOther;
+  s.tls.config.tls12_suite_count = 1;
+  s.tls.config.versions = GTLS_VERSION_TLS12;
+  s.Start();
+  bool served = false;
+  EXPECT_EQ(h2less::Negotiated(s.srv.port, GTLS_VERSION_TLS12, &served),
+      "http/1.1") << "[check: h2-offered-where-unservable]";
+  EXPECT_TRUE(served);
+}
+
+TEST(TlsAlpn, WithTls13AllowedAnH2SuiteLessListenerServesH2OnIt) {
+  TlsServer s;
+  s.tls.config.tls12_suites = h2less::kOther;
+  s.tls.config.tls12_suite_count = 1;
+  s.tls.config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
+  s.Start();
+  EXPECT_EQ(h2less::Negotiated(s.srv.port, GTLS_VERSION_TLS12, nullptr),
+      "http/1.1") << "[check: h2-on-tls12-without-suite]";
+  EXPECT_EQ(h2less::Negotiated(s.srv.port, GTLS_VERSION_TLS13, nullptr), "h2");
+}
+
+TEST(TlsAlpn, AReloadOntoSettingsH2CannotUseKeepsServing) {
+  TlsServer s;
+  s.tls.config.versions = GTLS_VERSION_TLS12;
+  s.tls.Only(1);
+  s.Start();
+  EXPECT_EQ(h2less::Negotiated(s.srv.port, GTLS_VERSION_TLS12, nullptr,
+                "rsa.test"), "h2");
+  ServerTls trimmed;
+  trimmed.config.tls12_suites = h2less::kOther;
+  trimmed.config.tls12_suite_count = 1;
+  trimmed.config.versions = GTLS_VERSION_TLS12;
+  ASSERT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &trimmed.settings),
+      GHSRV_OK) << "[check: h2-reload-refused-beside-h1]";
+  // The new settings serve the ECDSA names, with the suite they allow.
+  bool served = false;
+  EXPECT_EQ(h2less::Negotiated(s.srv.port, GTLS_VERSION_TLS12, &served),
+      "http/1.1");
+  EXPECT_TRUE(served);
+}
+
+TEST(TlsAlpn, AnH2OnlyListenerIsNotReloadedOntoSettingsItCannotServe) {
+  TlsServer s;
+  s.config.protocols = GHSRV_PROTOCOL_HTTP2;
+  s.tls.config.versions = GTLS_VERSION_TLS12;
+  s.tls.Only(1);
+  s.Start();
+  ASSERT_EQ(h2less::Negotiated(s.srv.port, GTLS_VERSION_TLS12, nullptr,
+                "rsa.test"), "h2");
+  ServerTls trimmed;
+  trimmed.config.tls12_suites = h2less::kOther;
+  trimmed.config.tls12_suite_count = 1;
+  trimmed.config.versions = GTLS_VERSION_TLS12;
+  EXPECT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &trimmed.settings),
+      GHSRV_ERR_INVALID) << "[check: h2-reload-unchecked]";
+  // What was served is served still.
+  EXPECT_EQ(h2less::Negotiated(s.srv.port, GTLS_VERSION_TLS12, nullptr,
+                "rsa.test"), "h2");
+  // And an ECDSA key alone, which signs none of what HTTP/2 over TLS 1.2
+  // needs.
+  ServerTls ecdsa;
+  ecdsa.config.versions = GTLS_VERSION_TLS12;
+  ecdsa.Only(0);
+  EXPECT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &ecdsa.settings),
+      GHSRV_ERR_INVALID) << "[check: h2-reload-key-unchecked]";
+}
+
+// A socket adopted with the default protocols is served as a listened one is.
+TEST(TlsAlpn, AnAdoptedListenerLeavesH2OutWhereItCannotBeCarried) {
+  loopback::Server srv;
+  ASSERT_EQ(ghsrv_server_create(&srv.config, &srv.server), GHSRV_OK);
+  ASSERT_EQ(ghsrv_server_run_threads(srv.server, 1), GHSRV_OK);
+  loopback::Fd fd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_NE(fd, loopback::kNoFd);
+  struct sockaddr_in sin;
+  std::memset(&sin, 0, sizeof sin);
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(bind(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin), 0);
+  ASSERT_EQ(listen(fd, 16), 0);
+  socklen_t len = sizeof sin;
+  ASSERT_EQ(getsockname(fd, reinterpret_cast<struct sockaddr *>(&sin), &len), 0);
+  const uint16_t port = ntohs(sin.sin_port);
+  ServerTls tls;
+  tls.config.tls12_suites = h2less::kOther;
+  tls.config.tls12_suite_count = 1;
+  tls.config.versions = GTLS_VERSION_TLS12;
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  srv.on_request = [](GHSRV_Request * r) {
+    TlsServer::Ok(r);
+    ghsrv_request_release(r);
+  };
+  ASSERT_EQ(ghsrv_server_adopt_listener(srv.server,
+                static_cast<GCU_Socket_Native>(fd), GCU_SOCKET_IPV4, &config,
+                &srv.listener),
+      GHSRV_OK) << "[check: h2-adopt-refused-beside-h1]";
+  bool served = false;
+  EXPECT_EQ(h2less::Negotiated(port, GTLS_VERSION_TLS12, &served), "http/1.1");
+  EXPECT_TRUE(served);
+  srv.StopAndJoin();
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -2059,13 +2202,17 @@ TEST(TlsH2, ARequestIsServedOnItsStream) {
 
 // RFC 9113 section 9.2.2 lets an HTTP/2 connection over TLS 1.2 use none of
 // the suites of its appendix A: those without an ephemeral key exchange or
-// without an AEAD. A renegotiation or a suite of that list would have to end
-// the connection, so what `tls` can negotiate is checked against the list's
-// complement, every value of the two octets, rather than at each connection.
-TEST(TlsH2, NoNegotiableSuiteIsOneHttp2Forbids) {
-  // The IANA code points with an ephemeral exchange and an AEAD.
+// without an AEAD. A suite of that list would have to end the connection, so
+// the suites for which `tls` has a TLS 1.2 key schedule at all are checked
+// against the list's complement, every value of the two octets, rather than at
+// each connection. This is about the key schedule; what a handshake does with
+// the lists of suites is the next two tests.
+TEST(TlsH2, NoSuiteWithAKeyScheduleIsOneHttp2Forbids) {
+  // The IANA code points with an ephemeral exchange and an AEAD (GCM,
+  // ChaCha20-Poly1305, and the CCM suites of RFC 6655 and RFC 7251).
   const uint32_t allowed[] = {0x009E, 0x009F, 0x00A2, 0x00A3, 0xC02B, 0xC02C,
-      0xC02F, 0xC030, 0xCCA8, 0xCCA9, 0xCCAA};
+      0xC02F, 0xC030, 0xCCA8, 0xCCA9, 0xCCAA, 0xC09E, 0xC09F, 0xC0A2, 0xC0A3,
+      0xC0AC, 0xC0AD, 0xC0AE, 0xC0AF};
   const uint8_t zeros[64] = {0};
   unsigned negotiable = 0;
   for (uint32_t suite = 0; suite <= 0xFFFF; suite++) {
@@ -2080,6 +2227,44 @@ TEST(TlsH2, NoNegotiableSuiteIsOneHttp2Forbids) {
         << std::hex << suite;
   }
   EXPECT_GT(negotiable, 0u);
+}
+
+// Appendix A's suites cannot be named by a context at all, as a server's or as
+// a client's: no handshake can select one.
+TEST(TlsH2, AppendixASuitesCannotBeConfigured) {
+  const uint16_t denied[] = {0x0001, 0x0002, 0x0004, 0x0005, 0x000A, 0x002F,
+      0x0035, 0x003C, 0x003D, 0x009C, 0x009D, 0xC008, 0xC009, 0xC00A,
+      0xC012, 0xC013, 0xC014, 0xC027, 0xC028};
+  for (uint16_t suite : denied) {
+    SCOPED_TRACE(suite);
+    const GTLS_Tls12Suite one[1] = {static_cast<GTLS_Tls12Suite>(suite)};
+    ServerTls server;
+    server.config.tls12_suites = one;
+    server.config.tls12_suite_count = 1;
+    GTLS_Context * context = nullptr;
+    EXPECT_NE(gtls_context_new(nullptr, &server.config, &context), GTLS_OK);
+    gtls_context_free(context);
+  }
+}
+
+// What a handshake of HTTP/2 over TLS 1.2 settles is a suite of the RFC's own
+// choosing: offered alone, the one that RFC 9113 section 9.2.2 requires is
+// the one selected, and h2 is served on it.
+TEST(TlsH2, TheRequiredSuiteIsTheOneNegotiated) {
+  TlsServer s;
+  s.tls.config.versions = GTLS_VERSION_TLS12;
+  s.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+  s.Start();
+  tls_loopback::Client c;
+  Offer offer;
+  offer.name = "rsa.test";
+  offer.alpn = {"h2"};
+  offer.versions = GTLS_VERSION_TLS12;
+  offer.suites = {static_cast<GTLS_Tls12Suite>(0xC02F)};
+  ASSERT_TRUE(c.Connect(s.srv.port, offer))
+      << "[check: h2-required-suite-negotiated]";
+  EXPECT_EQ(gtls_conn_suite(c.conn), 0xC02Fu);
+  EXPECT_EQ(c.Alpn(), "h2");
 }
 
 namespace {
@@ -2124,7 +2309,7 @@ TEST(TlsH2, AReloadThatDropsANameLeavesOpenConnectionsTheirs) {
   offer.name = "other.test";
   ASSERT_TRUE(fresh.Connect(s.srv.port, offer));
   ASSERT_TRUE(fresh.c.Send(H2Get(1, "toy.test", s.srv.port)));
-  EXPECT_EQ(H2Status(fresh, 1), "421");
+  EXPECT_EQ(H2Status(fresh, 1), "421") << "[check: h2-reload-name-dropped]";
 }
 
 // A resumed connection is held to the names of the certificate it was
@@ -2157,7 +2342,7 @@ TEST(TlsH2, AResumedSessionIsAnswered421ForANameItsCertificateLacks) {
   ASSERT_TRUE(gtls_conn_resumed(t.c.conn));
   ASSERT_TRUE(t.c.Send(H2Get(1, "other.test", s.srv.port) +
       H2Get(3, "toy.test", s.srv.port)));
-  EXPECT_EQ(H2Status(t, 1), "421");
+  EXPECT_EQ(H2Status(t, 1), "421") << "[check: h2-resumed-name-checked]";
   EXPECT_EQ(H2Status(t, 3), "200");
   gtls_session_free(session);
 }
@@ -2203,7 +2388,7 @@ TEST(TlsH2, BehindAProxyHeaderARequestHasItsClient) {
       H2Get(1, "toy.test", 443)));
   EXPECT_EQ(H2Status(t, 1), "200");
   std::lock_guard<std::mutex> g(lock);
-  EXPECT_EQ(address, "198.51.100.7:5555");
+  EXPECT_EQ(address, "198.51.100.7:5555") << "[check: h2-proxy-peer]";
   EXPECT_EQ(version, "HTTP/2");
   EXPECT_TRUE(tls);
 }
@@ -2231,7 +2416,8 @@ TEST(TlsH2, ARequestCarriesTheClientsCertificate) {
   ASSERT_TRUE(t.Connect(s.srv.port, offer));
   ASSERT_TRUE(t.c.Send(H2Get(1, "toy.test", s.srv.port)));
   EXPECT_EQ(H2Status(t, 1), "200");
-  EXPECT_EQ(auth.load(), static_cast<int>(GTLS_CLIENT_AUTH_AUTHENTICATED));
+  EXPECT_EQ(auth.load(), static_cast<int>(GTLS_CLIENT_AUTH_AUTHENTICATED))
+      << "[check: h2-client-cert]";
 }
 
 // The client resets a stream whose handler is answering from another thread:
@@ -2274,15 +2460,14 @@ TEST(TlsH2, AResponseAfterTheStreamWasResetIsCanceled) {
     static_cast<std::atomic<int> *>(user)->store(static_cast<int>(result));
   };
   done.user_data = &became;
-  const GHSRV_Result said = ghsrv_request_respond(r, &h, 1, &done);
-  if (said == GHSRV_OK) {
+  GHSRV_Result final = ghsrv_request_respond(r, &h, 1, &done);
+  if (final == GHSRV_OK) {
     for (int i = 0; i < 5000 && became.load() < 0; i++) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    EXPECT_EQ(became.load(), static_cast<int>(GHSRV_ERR_CANCELLED));
-  } else {
-    EXPECT_EQ(said, GHSRV_ERR_CANCELLED);
+    final = static_cast<GHSRV_Result>(became.load());
   }
+  EXPECT_EQ(final, GHSRV_ERR_CANCELLED) << "[check: h2-late-response-canceled]";
   ghsrv_request_release(r);
   EXPECT_TRUE(t.wire.Sections(1).empty());
   ASSERT_TRUE(t.c.Send(h2rig::Headers(1, {{"x-sum", "1"}})));
@@ -2304,7 +2489,8 @@ TEST(TlsH2, AStopAnswersWhatIsInFlightAndDestroyCountsIt) {
   ASSERT_NE(r, nullptr);
   ASSERT_EQ(ghsrv_server_stop(s.srv.server, 10000), GHSRV_OK);
   ASSERT_TRUE(t.Until(
-      [&] { return !t.wire.Of(GHTTP_H2_PING).empty(); }));
+      [&] { return !t.wire.Of(GHTTP_H2_PING).empty(); }))
+      << "[check: h2-tls-stop-told]";
   EXPECT_EQ(t.wire.goaway_last(), 0x7FFFFFFF);
   ASSERT_TRUE(t.c.Send(
       h2rig::Ping(t.wire.Of(GHTTP_H2_PING)[0].payload, true)));

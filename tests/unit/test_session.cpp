@@ -1228,16 +1228,10 @@ TEST(Session, ContentThatCannotBeKeptIs503AndTheReadIsTold) {
   }
 }
 
-int main(int argc, char ** argv) {
-  ::testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
-}
-
-// ---- HTTP/2 -----------------------------------------------------------------
-
 namespace {
 
 using h2rig::Data;
+using h2rig::DataFrames;
 using h2rig::Fields;
 using h2rig::Get;
 using h2rig::Headers;
@@ -1418,6 +1412,116 @@ struct Turns : H2Server {
 
 }  // namespace
 
+// ---- A write the engine refused ---------------------------------------------
+
+namespace {
+
+struct Starved {
+  size_t content3 = 0;
+  int b_result = -99;
+};
+
+// Stream 1 declares 100 octets and has a window of 10: call A (50) goes in
+// part and call B (@p b_size) waits behind it. With 80, B cannot fit. Stream
+// 3 then has 100000 octets to send on the same connection.
+Starved WriteBehindARefusedWrite(size_t b_size) {
+  Starved out;
+  Turns srv;
+  srv.Take();
+  srv.Send(Preface({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 10}}) +
+      SettingsAck() + WindowUpdate(0, 1 << 24));
+  srv.Send(Headers(1, Get()));
+  srv.Send(Headers(3, Get()));
+  EXPECT_EQ(srv.got.size(), 2u);
+  const GHSRV_ResponseHead h1 = Sized(200, 100);
+  const GHSRV_ResponseHead h3 = Head(200);
+  EXPECT_EQ(ghsrv_request_respond(srv.got[0], &h1, 0, nullptr), GHSRV_OK);
+  EXPECT_EQ(ghsrv_request_respond(srv.got[1], &h3, 0, nullptr), GHSRV_OK);
+  srv.Take();
+  srv.Send(WindowUpdate(3, 1 << 20));
+  const std::string a(50, 'a');
+  const std::string b(b_size, 'b');
+  Outcome ao;
+  Outcome bo;
+  const GHSRV_Completion ac = Report(&ao);
+  const GHSRV_Completion bc = Report(&bo);
+  EXPECT_EQ(ghsrv_request_write(srv.got[0], a.data(), a.size(), 0, &ac),
+      GHSRV_OK);
+  EXPECT_EQ(ghsrv_request_write(srv.got[0], b.data(), b.size(), 0, &bc),
+      GHSRV_OK);
+  srv.TakeAll();
+  srv.Send(WindowUpdate(1, 1000));
+  srv.TakeAll();
+  srv.Spin();
+  const std::string c(100000, 'c');
+  Outcome co;
+  const GHSRV_Completion cc = Report(&co);
+  EXPECT_EQ(ghsrv_request_write(srv.got[1], c.data(), c.size(), 1, &cc),
+      GHSRV_OK);
+  srv.TakeAll();
+  srv.Spin();
+  srv.TakeAll();
+  out.content3 = srv.Content(3).size();
+  out.b_result = bo.result;
+  return out;
+}
+
+}  // namespace
+
+TEST(H2Session, AWriteThatFitsLeavesTheOtherStreamItsTurns) {
+  const Starved w = WriteBehindARefusedWrite(50);
+  EXPECT_EQ(w.content3, 100000u);
+}
+
+// A write that went past the length it declared is refused, and the stream
+// that made it does not keep the others from sending.
+TEST(H2Session, ARefusedWriteDoesNotStarveTheOthers) {
+  const Starved w = WriteBehindARefusedWrite(80);
+  EXPECT_NE(w.b_result, GHSRV_OK);
+  EXPECT_EQ(w.content3, 100000u) << "[check: h2-stale-writer-starves]";
+}
+
+// ---- What the server refuses is not the client's doing -----------------------
+
+// A client that does nothing wrong, and is refused because the server's memory
+// is pressed, is not ended for being refused however many times it asks: the
+// refusal is the server's, and the streams it has that are being served go on.
+TEST(H2Session, RefusalsForPressureDoNotEndAnHonestClient) {
+  H2Server srv;
+  srv.Open();
+  srv.pressed = true;
+  for (int i = 0; i < 260; i++) {
+    srv.Send(Headers(1 + 2 * i, Get()));
+  }
+  EXPECT_TRUE(srv.got.empty());
+  EXPECT_LT(srv.wire.goaway(), 0) << "[check: h2-pressure-counted]";
+  // Refused each time with the code that says it may be sent again.
+  EXPECT_EQ(srv.wire.reset(1), GHTTP_H2_REFUSED_STREAM);
+  srv.pressed = false;
+  srv.Send(Headers(1 + 2 * 260, Get()));
+  EXPECT_EQ(srv.got.size(), 1u);
+}
+
+// What the client provokes is still counted: it cannot make the server reset
+// streams without limit by sending requests it will not serve.
+TEST(H2Session, RefusalsTheClientProvokesStillEndTheConnection) {
+  H2Server srv;
+  srv.Open();
+  Fields bad = Get();
+  bad.push_back({"content-length", "99999999999"});
+  for (int i = 0; i < 260 && srv.wire.goaway() < 0; i++) {
+    srv.Send(Headers(1 + 2 * i, bad, false));
+  }
+  EXPECT_GE(srv.wire.goaway(), 0) << "[check: h2-provoked-uncounted]";
+}
+
+int main(int argc, char ** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}
+
+// ---- HTTP/2 -----------------------------------------------------------------
+
 // Two responses written whole share the connection a frame at a time: neither
 // waits for the other to end.
 TEST(H2Session, ResponsesTakeTurns) {
@@ -1560,6 +1664,43 @@ TEST(H2Session, ASmallWriteFitsWhatIsLeftOfTheConnectionsWindow) {
 // running than the bound allows: each keeps its place until its request is
 // let go of (CVE-2023-44487). Every call on one reports it canceled, from
 // any thread.
+// A request canceled with content that nobody read does not hold that content
+// for as long as the application keeps the request.
+TEST(H2Session, ACanceledRequestFreesWhatWasNeverRead) {
+  H2Server srv;
+  srv.Open();
+  srv.Send(Headers(1, Post(), false));
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  srv.Send(DataFrames(1, std::string(60000, 'b')));
+  EXPECT_EQ(r->body_len, size_t{60000});
+  srv.Send(Rst(1, GHTTP_H2_CANCEL));
+  srv.Spin();
+  EXPECT_EQ(r->body_len, size_t{0});
+  EXPECT_EQ(r->body_cap, size_t{0}) << "[check: h2-cancel-keeps-content]";
+  EXPECT_EQ(r->body, nullptr);
+}
+
+// What the application was last given to read is its own until it lets the
+// request go, canceled or not.
+TEST(H2Session, ACanceledRequestKeepsTheViewItWasGiven) {
+  H2Server srv;
+  srv.Open();
+  srv.Send(Headers(1, Post(), false));
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  Reads reads;
+  srv.Send(Data(1, std::string(1000, 'a')));
+  ASSERT_EQ(Read(r, &reads), GHSRV_OK);
+  srv.Spin();
+  ASSERT_EQ(reads.calls, 1);
+  srv.Send(Rst(1, GHTTP_H2_CANCEL));
+  srv.Spin();
+  ASSERT_EQ(r->slice_len, size_t{1000});
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(r->slice), r->slice_len),
+      std::string(1000, 'a')) << "[check: h2-cancel-frees-view]";
+}
+
 TEST(H2Session, ACanceledRequestKeepsItsPlaceUntilReleased) {
   GHSRV_Limits limits;
   ghsrv_limits_default(&limits);

@@ -444,6 +444,13 @@ static int start_session(
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
     return 0;
   }
+  if (d->stopping) {
+    // The stop came before this session was made, while the connection was
+    // being sniffed: the session that ends up owning the connection hears it.
+    if (ghsrv_session_shutdown(d->session, d->stop_deadline_ms) != GHSRV_OK) {
+      internal_error(d);
+    }
+  }
   flush(d);
   return !d->ended;
 }
@@ -761,6 +768,8 @@ static void on_stop(GNIO_Conn * conn, void * ctx) {
   uint64_t deadline = d->config.hooks.drain_deadline != NULL
       ? d->config.hooks.drain_deadline(d->config.hooks.user)
       : clock_ms(d);
+  d->stopping = 1;
+  d->stop_deadline_ms = deadline;
   if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {
     internal_error(d);
   }

@@ -1124,7 +1124,9 @@ using h2rig::SettingsAck;
 struct Clear : Rig {
   GHSRV_ListenerRecord record{};
   explicit Clear(
-      unsigned protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2) {
+      unsigned protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2,
+      size_t window = GNIO_SCRIPT_UNLIMITED)
+      : Rig(window) {
     record.protocols = protocols;
     listener = &record;
     on_request = [this](GHSRV_Request * r) {
@@ -1355,6 +1357,193 @@ TEST(H2Socket, AStopIsTwoGoawaysAndTheAcceptedAnswered) {
   EXPECT_EQ(content, "whole");
   EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
   EXPECT_FALSE(gnio_script_closed_abortively(rig.script));
+}
+
+// The bounds together on one connection (RFC 9113 sections 5.2 and 6.9): a
+// hundred streams, the first an upload nobody reads, the second a response
+// held by a window of zero, and the other ninety-eight complete.
+TEST(H2Socket, AHundredStreamsWithAnUnreadUploadAndAZeroWindowAreServed) {
+  Clear rig;
+  // Every one of the hundred is open at once before any is answered.
+  std::vector<GHSRV_Request *> open;
+  rig.on_request = [&](GHSRV_Request * r) { open.push_back(r); };
+  rig.Start();
+  std::string out = h2rig::Preface({{GHTTP_H2_SETTINGS_INITIAL_WINDOW_SIZE, 0}}) +
+      SettingsAck() + h2rig::WindowUpdate(0, 1u << 24) +
+      Headers(1, h2rig::Post(), false) +
+      h2rig::DataFrames(1, std::string(30000, 'u'));
+  for (uint32_t id = 3; id <= 199; id += 2) {
+    out += h2rig::Headers(id, h2rig::Get());
+    if (id != 3) {
+      out += h2rig::WindowUpdate(id, 100);
+    }
+  }
+  rig.Send(out);
+  rig.Run();
+  ASSERT_EQ(open.size(), size_t{100}) << "[check: h2-hundred-streams-composed]";
+  // The first, the upload, is never read nor answered.
+  for (size_t i = 1; i < open.size(); i++) {
+    rig.Answer(open[i], "ok");
+    ghsrv_request_release(open[i]);
+  }
+  rig.Run();
+  h2rig::Reader wire;
+  wire.Add(rig.Received());
+  EXPECT_LT(wire.goaway(), 0);
+  EXPECT_TRUE(wire.Sections(1).empty()) << "the upload is not answered";
+  ASSERT_FALSE(wire.Sections(3).empty()) << "the held stream's head is sent";
+  EXPECT_TRUE(wire.Of(GHTTP_H2_DATA, 3).empty()) << "its window is zero";
+  for (uint32_t id = 5; id <= 199; id += 2) {
+    ASSERT_FALSE(wire.Sections(id).empty()) << id;
+    EXPECT_EQ(wire.Sections(id)[0][0].second, "200") << id;
+    std::string content;
+    bool ended = false;
+    for (const h2rig::Frame & f : wire.Of(GHTTP_H2_DATA, id)) {
+      content += f.payload;
+      ended = (f.flags & GHTTP_H2_FLAG_END_STREAM) != 0;
+    }
+    EXPECT_EQ(content, "ok") << id;
+    EXPECT_TRUE(ended) << id;
+  }
+  ghsrv_request_release(open[0]);
+}
+
+// Every position the octets can leave the preface at, and every way they can
+// arrive: what the HTTP/1.1 session is handed is the request, every octet of
+// it once, so its answer is the one the whole request gets. On a listener of
+// HTTP/2 alone, none of them is answered at all.
+TEST(H2Socket, EveryPlaceTheOctetsLeaveThePrefaceAtIsReplayedWhole) {
+  const std::string tail = "Host: h\r\n\r\n";
+  const std::vector<std::string> requests = {
+      "GET / HTTP/1.1\r\n" + tail,          // differs at octet 0
+      "POST / HTTP/1.1\r\nContent-Length: 0\r\n" + tail,  // 1
+      "PUT / HTTP/1.1\r\nContent-Length: 0\r\n" + tail,   // 1
+      "PRIORITY / HTTP/1.1\r\n" + tail,     // 3
+      "PRI / HTTP/1.1\r\n" + tail,          // 4
+      "PRI * HTTP/1.1\r\n" + tail,          // 11
+      "PRI * HTTP/2.1\r\n" + tail,          // 13
+      "PRI * HTTP/2.0\r\n" + tail,          // 16
+      "PRI * HTTP/2.0\r\n\r\nSX\r\n\r\n",   // 18
+      "PRI * HTTP/2.0\r\n\r\nSM\r\n\rX",     // 23
+  };
+  int answered = 0;
+  for (const std::string & request : requests) {
+    Clear whole;
+    whole.Start();
+    whole.Send(request);
+    whole.Run();
+    const std::string expected = whole.Received();
+    answered += !expected.empty();
+    for (size_t size : {size_t{1}, size_t{2}, size_t{7}, size_t{24},
+             request.size()}) {
+      SCOPED_TRACE(request.substr(0, 20) + " pieces of " +
+          std::to_string(size));
+      Clear rig;
+      rig.Start();
+      rig.Pieces(request, size);
+      EXPECT_EQ(rig.Received(), expected) << "[check: h2-sniff-replay-table]";
+      EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 0u);
+    }
+    Clear h2only(GHSRV_PROTOCOL_HTTP2);
+    h2only.Start();
+    h2only.Pieces(request, 7);
+    EXPECT_EQ(h2only.Received(), "") << request;
+  }
+  EXPECT_GE(answered, 5) << "the table compares answers, not silences";
+}
+
+// The peer's end of stream before the decision is made: what has come of the
+// preface is HTTP/1.1's to answer for, at every cut, exactly as a listener
+// that takes HTTP/1.1 alone answers the same octets.
+TEST(H2Socket, AnEndBeforeTheDecisionIsHttp1sAtEveryCut) {
+  int answered = 0;
+  for (size_t cut : {size_t{1}, size_t{2}, size_t{12}, size_t{23}}) {
+    SCOPED_TRACE(cut);
+    Clear plain(GHSRV_PROTOCOL_HTTP1);
+    plain.Start();
+    plain.Send(kPriorKnowledge.substr(0, cut));
+    plain.Run();
+    ASSERT_EQ(gnio_script_fin(plain.script), GNIO_OK);
+    plain.Run();
+    Clear rig;
+    rig.Start();
+    rig.Send(kPriorKnowledge.substr(0, cut));
+    rig.Run();
+    ASSERT_EQ(gnio_script_fin(rig.script), GNIO_OK);
+    rig.Run();
+    EXPECT_EQ(rig.Received(), plain.Received())
+        << "[check: h2-sniff-eof-uncaught]";
+    answered += !plain.Received().empty();
+    EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 0u);
+  }
+  EXPECT_GE(answered, 1) << "the comparison is of answers, not silences";
+}
+
+// What arrives after the session standing by has answered 408 and ended the
+// connection is that session's, and nothing is answered to it.
+// The driver's own guard for this (a session that has ended the connection
+// is fed what follows, not sniffed) has no plant: net discards what arrives
+// after a staged close before the driver is called, so removing the guard
+// changes nothing a connection can show, with a peer that has read nothing
+// yet or without one. The test holds the behavior the guard is for.
+TEST(H2Socket, OctetsAfterTheHeadTimedOutAreNotSniffed) {
+  // The peer reads nothing yet, so the 408 is still waiting to be written when
+  // the octets that would complete the preface arrive.
+  Clear rig(GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2, 0);
+  rig.Start();
+  rig.Send("PRI * ");
+  rig.Run();
+  rig.Advance(rig.timeouts.h1_head_ms);
+  rig.Run();
+  rig.Send(kPriorKnowledge.substr(6));
+  rig.Run();
+  ASSERT_EQ(gnio_script_peer_read(rig.script, GNIO_SCRIPT_UNLIMITED), GNIO_OK);
+  rig.Run();
+  EXPECT_EQ(rig.Received().find("HTTP/1.1 408 "), 0u);
+  EXPECT_EQ(rig.version, "") << "a session was made for what followed";
+  EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 0u);
+}
+
+// A stop that arrives while the protocol is still being decided is heard by
+// whichever session ends up owning the connection, at every point the preface
+// can be cut, on a listener of both protocols and on one of HTTP/2 alone: the
+// connection is told, or closed, and does not outlive the drain.
+TEST(H2Socket, AStopWhileTheDecisionIsPendingIsHeld) {
+  for (unsigned protocols :
+      {GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2, GHSRV_PROTOCOL_HTTP2}) {
+    for (size_t cut : {size_t{0}, size_t{1}, size_t{12}, size_t{23}}) {
+      SCOPED_TRACE(std::to_string(protocols) + " cut " + std::to_string(cut));
+      Clear rig(protocols);
+      rig.drain_at = kStart + 5000;
+      rig.Start();
+      if (cut > 0) {
+        rig.Send(kPriorKnowledge.substr(0, cut));
+        rig.Run();
+      }
+      rig.Call([&] { rig.wrapped.on_stop(rig.conn, rig.d); });
+      rig.Run();
+      // Closed by this end: an idle connection, or one with no protocol yet
+      // that nothing was said on, is closed at once; the close is staged, so
+      // the peer sees the end and the connection ends after it answers.
+      auto closed = [&] {
+        return rig.Ended() || gnio_script_peer_saw_fin(rig.script);
+      };
+      if (!closed()) {
+        rig.Send(kPriorKnowledge.substr(cut));
+        rig.Run();
+      }
+      if (!closed()) {
+        h2rig::Reader wire;
+        wire.Add(rig.Received());
+        EXPECT_EQ(wire.goaway(), GHTTP_H2_NO_ERROR)
+            << "[check: h2-stop-lost-while-sniffing]";
+        rig.Advance(6000);
+        rig.Run();
+      }
+      EXPECT_TRUE(closed()) << "[check: h2-stop-outlived]";
+      EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 0u);
+    }
+  }
 }
 
 // Every allocation of an HTTP/2 connection with three streams at once,

@@ -13,8 +13,9 @@ suite](https://github.com/Ghoti-io/suite).
 
 ## Status
 
-**HTTP/1.1, in the clear or over TLS 1.2 and 1.3.** A server listens through
-`net`, serves HTTP/1.1 by RFC 9112 and RFC 9110 on each connection it accepts
+**HTTP/1.1 and HTTP/2, in the clear or over TLS 1.2 and 1.3.** A server listens
+through `net`, serves HTTP/1.1 by RFC 9112 and RFC 9110 and HTTP/2 by RFC 9113
+on each connection it accepts
 (its timeouts, its limits, pipelining in order, the staged close), hands each
 request to the application's handler, and stops by draining to a deadline. TLS
 listeners choose the protocol by ALPN, answer only for the names of their

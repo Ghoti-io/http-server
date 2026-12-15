@@ -35,8 +35,9 @@
  *
  * **Released without a response.** When the application's last reference is
  * released and the response has not ended, the handler has failed, and the
- * peer is told so. With no response head sent: HTTP/1.1 answers 500 with
- * `Connection: close`, and HTTP/2 resets the stream with `INTERNAL_ERROR`.
+ * peer is told so. With no response head sent, both versions answer 500: HTTP/1.1
+ * with `Connection: close`, and HTTP/2 on that stream alone, with a reset
+ * `NO_ERROR` after it when the request was not complete.
  * With a head sent: the message is left incomplete, as for any failure in the
  * middle of the content (HTTP/1.1 closes the connection without the final
  * chunk or short of the declared length; HTTP/2 resets the stream with
@@ -216,8 +217,8 @@ GHSRV_API GHSRV_Result ghsrv_request_version(const GHSRV_Request * request,
  * @brief The version the request arrived with, as its protocol name.
  *
  * @param request The request.
- * @return "HTTP/1.1" or "HTTP/1.0", static; NULL for NULL and for a request
- *         no connection made.
+ * @return "HTTP/1.1", "HTTP/1.0" or "HTTP/2", static; NULL for NULL and for a
+ *         request no connection made.
  */
 GHSRV_API const char * ghsrv_request_protocol(const GHSRV_Request * request);
 

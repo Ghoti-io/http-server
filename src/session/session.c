@@ -199,8 +199,20 @@ static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
   ghsrv_request_library_release(r);
 }
 
+// A canceled request is never read again, and the application may hold it for
+// as long as it likes: what arrived and was not delivered is freed now, so that
+// the memory a stalled upload held does not outlive the exchange. The view
+// last delivered is the application's until it lets the request go.
+static void drop_unread(GHSRV_Session * s, GHSRV_Request * r) {
+  gcu_allocator_free(s->allocator, r->body);
+  r->body = NULL;
+  r->body_len = 0;
+  r->body_cap = 0;
+}
+
 static void cancel(GHSRV_Session * s, GHSRV_Request * r) {
   r->cancelled = 1;
+  drop_unread(s, r);
   let_go(s, r);
 }
 
@@ -208,6 +220,7 @@ static void cancel(GHSRV_Session * s, GHSRV_Request * r) {
 // is done with the request: the waiting calls are told now.
 static void cancel_and_keep(GHSRV_Session * s, GHSRV_Request * r) {
   r->cancelled = 1;
+  drop_unread(s, r);
   delivered(s, r);
   fail_waiting(r, GHSRV_ERR_CANCELLED);
 }
@@ -584,11 +597,22 @@ static int write_all(GHSRV_Session * s) {
     return moved;
   }
   uint64_t exchange = 0;
+  uint64_t dropped = 0;
   while (s->engine->ops->next_writer(s->engine, &exchange)) {
     GHSRV_Request * r = find(s, exchange);
-    if (r == NULL || r->writes == NULL || !write_turn(s, r)) {
-      // Nothing to give it, or the engine took nothing: asking again now
-      // would name it again.
+    if (r == NULL || r->writes == NULL) {
+      // The engine thinks it has content to send that nothing here holds, so
+      // it is told it has none and the others go on. One that is named again
+      // is one the engine will not forget, and ends the pass.
+      if (exchange == dropped) {
+        break;
+      }
+      dropped = exchange;
+      s->engine->ops->want_write(s->engine, exchange, 0);
+      continue;
+    }
+    if (!write_turn(s, r)) {
+      // The engine took nothing: asking again now would name it again.
       break;
     }
     moved = 1;

@@ -99,6 +99,36 @@ static int has_h2_group(const GTLS_ContextConfig * c) {
   return 0;
 }
 
+// What a context can carry of HTTP/2 (RFC 9113 section 9.2). Over TLS 1.3 all
+// of it. Over TLS 1.2 only where the suite and the group it requires are in
+// the lists and a key can sign it; where TLS 1.2 is allowed and cannot, h2 is
+// offered to TLS 1.3 connections alone, and where TLS 1.3 is not allowed
+// either, it is not served.
+typedef enum {
+  H2_EVERYWHERE,
+  H2_TLS13_ONLY,
+  H2_NOT_SERVED
+} H2Over;
+
+static H2Over h2_over_tls(const GTLS_ContextConfig * c) {
+  if ((c->versions & GTLS_VERSION_TLS12) == 0 ||
+      (has_h2_suite(c) && has_h2_group(c) && !h2_needs_narrowing(c))) {
+    return H2_EVERYWHERE;
+  }
+  return (c->versions & GTLS_VERSION_TLS13) != 0 ? H2_TLS13_ONLY
+                                                 : H2_NOT_SERVED;
+}
+
+static const char * h2_why_not(const GTLS_ContextConfig * c) {
+  if (!has_h2_suite(c)) {
+    return "HTTP/2 over TLS 1.2 needs ECDHE-RSA-AES128-GCM-SHA256";
+  }
+  if (!has_h2_group(c)) {
+    return "HTTP/2 over TLS 1.2 needs the group secp256r1";
+  }
+  return "HTTP/2 over TLS 1.2 needs an RSA key, and nothing else is served";
+}
+
 // The settings' own problems, before `net` and `tls` are asked.
 static GHSRV_Result check_tls(const GNIO_TlsSettings * s, unsigned protocols,
     size_t hook_count, const char ** why) {
@@ -121,22 +151,12 @@ static GHSRV_Result check_tls(const GNIO_TlsSettings * s, unsigned protocols,
     *why = "post-handshake authentication is not built yet";
     return GHSRV_ERR_UNSUPPORTED;
   }
-  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 &&
-      (c->versions & GTLS_VERSION_TLS12) != 0) {
-    if (!has_h2_suite(c)) {
-      *why = "HTTP/2 over TLS 1.2 needs ECDHE-RSA-AES128-GCM-SHA256";
-      return GHSRV_ERR_INVALID;
-    }
-    if (!has_h2_group(c)) {
-      *why = "HTTP/2 over TLS 1.2 needs the group secp256r1";
-      return GHSRV_ERR_INVALID;
-    }
-    if (protocols == GHSRV_PROTOCOL_HTTP2 && hook_count == 0 &&
-        (c->versions & GTLS_VERSION_TLS13) == 0 && h2_needs_narrowing(c)) {
-      *why = "HTTP/2 over TLS 1.2 needs an RSA key, and nothing else is "
-             "served";
-      return GHSRV_ERR_INVALID;
-    }
+  // HTTP/2 that cannot be served is refused only where it is all that is
+  // served; beside HTTP/1.1, or a hook, it is left out of what is offered.
+  if (protocols == GHSRV_PROTOCOL_HTTP2 && hook_count == 0 &&
+      h2_over_tls(c) == H2_NOT_SERVED) {
+    *why = h2_why_not(c);
+    return GHSRV_ERR_INVALID;
   }
   return GHSRV_OK;
 }
@@ -156,7 +176,8 @@ static GHSRV_TlsBlock * block_create(const GNIO_TlsSettings * s,
   }
   b->settings = *s;
   size_t n = 0;
-  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
+  const H2Over over = s->config != NULL ? h2_over_tls(s->config) : H2_EVERYWHERE;
+  if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && over != H2_NOT_SERVED) {
     b->alpn[n++] = "h2";
   }
   if ((protocols & GHSRV_PROTOCOL_HTTP1) != 0) {
@@ -170,8 +191,7 @@ static GHSRV_TlsBlock * block_create(const GNIO_TlsSettings * s,
   b->settings.alpn_count = n;
   if (s->config != NULL) {
     b->config = *s->config;
-    if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 &&
-        h2_needs_narrowing(s->config)) {
+    if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && over == H2_TLS13_ONLY) {
       b->tls13_only[0] = "h2";
       b->config.alpn_tls13_only = b->tls13_only;
       b->config.alpn_tls13_only_count = 1;

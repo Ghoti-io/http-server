@@ -303,7 +303,8 @@ and a planted defect, added when its protocol is built.
 | --- | --- | --- | --- | --- |
 | `h1_head_ms` | 10 s | an HTTP/1.1 request head, from its first byte to its end, however slowly it arrives | 408 and close | a real client sends its head in one round trip, so 10 s covers the slowest links many times over, while a client that drips a head a byte at a time is closed after 10 s however it paces the bytes |
 | `h1_idle_ms` | 15 s | waiting for a request's first byte: from the connection's opening, and from the end of each response | the connection is closed with no response (over TLS, `close_notify` first), since no request has begun | a page's follow-up requests come within seconds, and reopening an HTTP/1.1 connection is cheap; an idle connection holds memory and a connection slot for nothing |
-| `h2_header_block_ms` | 10 s | the first byte of a HEADERS frame to the end of its field block; also the engine's start to the peer's preface and first SETTINGS | GOAWAY `ENHANCE_YOUR_CALM`, because no other frame may be sent on the connection until the block ends (RFC 9113, section 6.10) | the same as a request head |
+| `h2_header_block_ms` | 10 s | the first byte of a HEADERS frame to the end of its field block | GOAWAY `ENHANCE_YOUR_CALM`, because no other frame may be sent on the connection until the block ends (RFC 9113, section 6.10) | the same as a request head |
+| `h2_header_block_ms` | 10 s | also the engine's start to the peer's preface and first SETTINGS | GOAWAY `PROTOCOL_ERROR`, a missing or invalid preface being a connection error of that type (RFC 9113, section 3.4) | the same as a request head |
 | `h2_idle_ms` | 120 s | an HTTP/2 connection with no open stream | two-step GOAWAY `NO_ERROR`, then close | one HTTP/2 connection carries all of a client's requests and reopening it costs a TLS handshake, so it is kept through the pauses of a browsing session |
 | `h2_settings_ack_ms` | 10 s | the server's SETTINGS to their acknowledgment | GOAWAY `SETTINGS_TIMEOUT` (RFC 9113, section 6.5.3) | an acknowledgment is one round trip |
 | `body_stall_ms` | 30 s | request content: no byte at all | the handler is canceled; HTTP/1.1: 408 and close if no response has started, else close; HTTP/2: `RST_STREAM CANCEL` | longer than a head's bound, because an upload may pause for a reason of the client's (reading a file, a network handover) |
@@ -337,7 +338,7 @@ in 64 bits, where 32-bit fields cannot overflow.
 | `ws_max_message_bytes` | 1 MiB | one WebSocket message, held whole before delivery (over it: Close 1009) | the codec delivers a message whole, so this is memory per connection; 1 MiB holds any ordinary text or JSON message |
 | `ws_max_frame_payload` | 1 MiB | one WebSocket frame's payload | equal to the message cap: the codec refuses a frame cap above the message cap, and an unfragmented message is one frame |
 | `ws_max_upgrade_body_bytes` | 4 KiB | the content of an HTTP/1.1 request asking to upgrade to WebSocket, read in full before the 101 (over it: 413 and close) | the opening handshake is a GET (RFC 6455 section 4.1), content in a GET has no defined meaning (RFC 9110 section 9.3.1), and the handshake puts nothing in it; the bound exists only so that a client that sends a few bytes anyway is still answered, and 4 KiB is ample for that while holding almost nothing per connection |
-| `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler; a hard cap, because the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE` no larger than it, so a peer within flow control cannot pass it | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes. Any size is a valid window (RFC 9113 section 6.9.2), so the only floor is that no cap is zero |
+| `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler; a hard cap from the client's acknowledgment of the SETTINGS, because the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE` no larger than it, so a peer within flow control cannot pass it; until then the protocol's 65,535 applies (RFC 9113 sections 6.5.3, 6.9.2), so a cap under it is overrun at most to that, once | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes. Any size is a valid window (RFC 9113 section 6.9.2), so the only floor is that no cap is zero |
 | `h2_max_connection_buffered_bytes` | 4 MiB | HTTP/2 request content buffered for all of a connection's streams and not yet read; at it, connection-level credit is held back until the total falls, so the connection window bounds what arrives past it | sixteen streams filled to their own cap; not below `h2_max_stream_buffered_bytes`, nor 65,535, the window a connection starts with (RFC 9113 section 6.9.2) |
 | `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer | four TLS records of the largest size (16 KiB of plaintext each) |
 | `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards (RFC 9112 section 9.6) | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read. So a client still uploading more than this after a refusal is closed while it sends, and may see a reset before it reads the refusal; that is the price of the bound, and the first real-socket gate measures what such a client sees |
@@ -743,11 +744,17 @@ against `:authority`, the content length) and resets the stream with
 `PROTOCOL_ERROR` for a breach: among them a control character in a field value
 (RFC 9110 section 5.5, which HTTP/1.1's parser refuses with 400) and a `Host`
 that is not the `:authority` after scheme-based normalization (RFC 9113 section
-8.3.1). A header section past the codec's limit on its decoded size, its field
-count or its cookie fields is a reset of the stream with `ENHANCE_YOUR_CALM`,
-the block decoded to its end so that the compression state is kept; one field
-over 16 KiB, a block over 64 KiB or one in too many `CONTINUATION` frames ends
-the connection. No 431 is sent over HTTP/2. Then, per stream, in HTTP/1.1's order and by the same
+8.3.1). A request's header section past the codec's limit on its decoded size, its
+field count or its cookie fields is answered 431 on its stream and the stream
+reset `NO_ERROR` when the request is not complete: RFC 9110 section 5.4 asks
+for an answer to a section larger than the server will process, and RFC 9113
+section 10.5.1 names 431 for it. The codec decodes the block to its end, so
+that the compression state is kept, and keeps none of it; the answer is counted
+with the resets. One field over 16 KiB, a block over 64 KiB or one in too
+many `CONTINUATION` frames ends the connection, as the same section allows,
+since the block cannot then be kept in step. A trailer section over the
+limit is reset `ENHANCE_YOUR_CALM`, since the request may be under way and no
+status can follow it. Then, per stream, in HTTP/1.1's order and by the same
 code:
 
 1. the authority (`:authority`, else the one `Host`) and `Host` must be
@@ -857,10 +864,16 @@ canceled, when the application lets it go: a client that resets a stream does
 not get another handler for it (CVE-2023-44487). A request past the bound, or
 past the server's memory budget, is reset `REFUSED_STREAM` before any handler
 sees it, which tells the client it may send it again (RFC 9113 section 8.7).
-Whatever the client provokes, a `REFUSED_STREAM`, a stream timed out, or the
-engine's own answer to a request it does not hand on, is counted with the
-client's resets against the codec's limit, past which the connection ends
-`ENHANCE_YOUR_CALM` (CVE-2025-8671).
+Whatever the client provokes, a stream timed out, the engine's own answer to
+a request it does not hand on because it was malformed, too large or for another
+name, and a `REFUSED_STREAM` at the bound on handlers (which a client reaches by
+resetting streams their handlers still hold), is counted with the client's
+resets against the codec's limit, past which the connection ends
+`ENHANCE_YOUR_CALM` (CVE-2025-8671). What the server does to itself is not: a
+`REFUSED_STREAM` for the memory budget or a drain, an answer for want of
+memory, or an error of the library's own. A client that did nothing wrong, and
+retries as RFC 9113 section 8.7 invites while the server is pressed, is not
+ended for it, and nor are the streams it has that are being served.
 
 **A connection's orderly end** is two `GOAWAY`s (RFC 9113 section 6.8): one
 naming stream 2^31-1, a `PING` after it, and once that is answered, or
@@ -886,10 +899,12 @@ connection ends `ENHANCE_YOUR_CALM`.
 
 | Cause | What is sent | Counted |
 | --- | --- | --- |
-| more than `h2_max_dispatched_streams` exchanges, or the memory budget pressed, before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | yes |
+| more than `h2_max_dispatched_streams` exchanges before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | yes |
+| the memory budget pressed, or a drain, before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | no |
 | a request the engine answers itself (400, 413, 417, 421) | the response, then `RST_STREAM NO_ERROR` if the request is not complete | yes |
 | a malformed request | `RST_STREAM PROTOCOL_ERROR` | yes |
-| a header section over the codec's limits | `RST_STREAM ENHANCE_YOUR_CALM` | yes |
+| a request's header section over the codec's limits | 431, then `RST_STREAM NO_ERROR` if the request is not complete | yes |
+| a trailer section over the codec's limits | `RST_STREAM ENHANCE_YOUR_CALM` | yes |
 | content passing `body_max_bytes` by count | 413 and `RST_STREAM NO_ERROR`, or `RST_STREAM CANCEL` when a response is under way | no |
 | content stalled or too slow; a response a client's window holds too long | `RST_STREAM CANCEL` | yes |
 | the application ends the response before the request is over | `RST_STREAM NO_ERROR` | no |
@@ -902,8 +917,6 @@ connection ends `ENHANCE_YOUR_CALM`.
 
 **What HTTP/2 does not do here**, each for a reason:
 
-- **No 431.** Over-limit header sections are reset, as above: the codec
-  refuses them as it decodes, before there is an exchange to answer.
 - **No priorities.** RFC 7540's are deprecated and refused by setting; RFC
   9218's `priority` field reaches the application and a `PRIORITY_UPDATE` is
   checked, and neither orders anything: requests with content to send take
@@ -936,6 +949,7 @@ version and drift in the other:
 | `Date` as an IMF-fixdate (RFC 9110, 5.6.7 and 6.6.1), whose year has four digits, so a time outside years 1 to 9999 is refused | `ghsrv_message_date` | | |
 | Content sent is checked against the length the head declared, under the content rule: framed content must meet the length exactly; a head with no content (HEAD, 304) may declare the length of content it does not carry, so its end is never a shortfall and any content after it is refused; a tunnel declares none. A mismatch aborts the exchange so the peer sees an incomplete message, never a complete wrong one | `ghsrv_message_length_start`, `_add`, `_end` | no terminating chunk, or the length unmet | RST_STREAM |
 | A refused request gets the status for its cause (400 malformed, 505 version, 501 transfer coding or method, 414 target, 431 fields or trailers, 413 content, 400 chunk line, 503 out of memory, 500 internal), unless its response has started; and two causes that arise only before dispatch, over the memory budget and draining, are 503 and close in HTTP/1.1 and `REFUSED_STREAM` in HTTP/2, which RFC 9113 section 8.7 allows only for a stream no handler has seen (so the exchange state says whether it was dispatched). A client engine asked to start an exchange in either state returns `GHSRV_ERR_REFUSED` | `ghsrv_message_refusal_outcome` | status and close | status where RFC 9113 allows one, then a reset; `REFUSED_STREAM` before dispatch |
+| An application that releases a request, or fails an exchange, with no response head given (RFC 9110, 15.6.1) | `ghsrv_engine_fail` | 500 and close | 500 on the stream, then `RST_STREAM NO_ERROR` if the request is not complete |
 | What each timeout does when it fires (*Limits and timeouts*); the timeout kinds are tied to the fields of `GHSRV_Timeouts` by a test whose table must grow with the struct | `ghsrv_message_timeout_outcome` | | |
 
 Each rule takes the role, because the same rule binds the server sending a
@@ -946,9 +960,9 @@ application, which sees its effects through the engines. Every rule that does
 not depend on the version is built for both versions and both roles: `Expect`,
 the content rule, the fields the library owns, the date and the content-length
 count. The two outcome tables, a refusal's and a timeout's, are built for the
-HTTP/1.1 server, whose engine exists; for HTTP/2 and for the client role they
-return `GHSRV_ERR_UNSUPPORTED` and write nothing until the engine that first
-needs them is built, which a unit test requires for every cause and timeout.
+HTTP/1.1 server and the HTTP/2 server; for the client role they return
+`GHSRV_ERR_UNSUPPORTED` and write nothing until the engine that first needs
+them is built, which a unit test requires for every cause and timeout.
 
 How each rule reads its RFC, where the text leaves a choice:
 
@@ -1004,8 +1018,10 @@ everything that serves one depends on it:
   and not detected, because detecting it would need the freed object.
 - **Released without a response.** When the application's last reference is
   released and the response has not ended, the handler has failed and the
-  peer is told so: with no response head sent, HTTP/1.1 answers 500 with
-  `Connection: close` and HTTP/2 resets the stream with `INTERNAL_ERROR`; with
+  peer is told so: with no response head sent, both answer 500, HTTP/1.1 with
+  `Connection: close` and HTTP/2 on that stream alone (RFC 9110 section
+  15.6.1), reset `NO_ERROR` after it when the request was not complete (RFC
+  9113 section 8.1); with
   a head sent, the mid-body failure rule applies (HTTP/1.1 closes without the
   final chunk or short of the declared length, HTTP/2 resets the stream with
   `INTERNAL_ERROR`), so the peer never takes a cut-short response for a whole
@@ -1359,12 +1375,10 @@ refused, and listening refuses the same ones:
 | Refused | Why |
 | --- | --- |
 | no protocol, or an unknown one | there would be nothing to serve |
-| `GHSRV_PROTOCOL_HTTP2`, as `GHSRV_ERR_UNSUPPORTED` | the HTTP/2 engine is not built; a listener that negotiated `h2` and then closed would be a trap |
 | `net`'s `on_accept`, `on_closed`, `ctx`, `tls` or `forwarding_proxies` set | the server sets them |
 | an ALPN list in the TLS settings or the context config | the list is built from the protocols and hooks, so that it cannot offer what nothing serves |
 | early data or post-handshake authentication, as `GHSRV_ERR_UNSUPPORTED` | nothing here answers for them yet (RFC 8470; RFC 8446 section 4.6.2) |
-| `h2` over TLS 1.2 without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` or without secp256r1 | RFC 9113 section 9.2.2 |
-| `h2` alone, over TLS 1.2 alone, with no RSA key | the listener could serve nothing |
+| `h2` alone, with TLS 1.2 and not TLS 1.3, and without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, without secp256r1, or with no RSA key | RFC 9113 section 9.2.2: the listener could serve nothing. With HTTP/1.1 or a hook beside it, or with TLS 1.3 allowed, it is not refused (below) |
 | a hook without TLS, or named `h2`, `h2c`, `http/1.1`, `http/1.0`, empty, over 255 bytes or twice | a hook is chosen by ALPN alone |
 | proxies listed and believed about nothing, forwarding or a gateway with no proxy listed, a prefix that is none | each says something the listener would not do |
 | `authority_ports` without TLS, or naming 0 | ports are checked over TLS only |
@@ -1411,9 +1425,23 @@ What a client that offers one then gets is `tls`'s answer:
 Listens, reloads and rotations may run on any thread. A destroy is refused
 while one is running, and refuses any that would begin.
 
-A server with no RSA key is not refused `h2`: RFC 9113 section 9.2.2 binds
-TLS 1.2 deployments of HTTP/2, so such a listener does not select `h2` on a
-TLS 1.2 connection (the client gets `http/1.1`) and does on TLS 1.3.
+RFC 9113 section 9.2.2 binds TLS 1.2 deployments of HTTP/2 to
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` and the group secp256r1, which asks a
+key that signs with RSA. Where a TLS configuration allows TLS 1.2 and cannot
+meet that (the suite or the group is left out of its lists, or every key is
+ECDSA), the server leaves `h2` out of what it offers rather than refuse the
+listener, so that turning HTTP/2 on, which is the default, does not stop a
+deployment that served HTTP/1.1 over TLS 1.2 from listening or from reloading:
+
+- with TLS 1.3 allowed too, `h2` is offered to TLS 1.3 connections alone, and
+  a TLS 1.2 connection gets `http/1.1`;
+- with TLS 1.2 alone and HTTP/1.1 or a hook beside HTTP/2, `h2` is not offered
+  at all;
+- with TLS 1.2 alone and HTTP/2 the only protocol, the listener could serve
+  nothing, and listening, adopting and reloading refuse it.
+
+The same rule applies when the settings are reloaded: they are checked as a
+listen checks them, and a refused reload changes nothing.
 
 ### Choosing the protocol
 
@@ -1776,21 +1804,30 @@ listener serves both unless told otherwise.
 | Go `golang.org/x/net/http2` | one connection, 100 streams at a time of differing sizes, some canceled, at three stream windows: every response is its own request's bytes |
 | `h2` (Python) | 421 on the one stream whose authority is not covered, the others served; a trailer section; a response held by a zero window and released; streams over the limit refused with REFUSED_STREAM; the two GOAWAY of a stop, with the request under way answered |
 
-Their plants: HTTP/2 not served, the trailer section never written, a
-stream's place kept after it ends, what arrives on one stream handed to
-another's request, a trailer section that ends the connection, and a request
-allowed only one cookie field.
+Every case has a plant of its own, which its peer alone must catch: HTTP/2
+not served over TLS and in the clear, the trailer section never written or
+never read, a stream's place kept after it ends, what arrives on one stream
+handed to another's request, a trailer section that ends the connection, a
+request allowed only one cookie field (in each browser), an `Upgrade: h2c`
+accepted, no 100 for a request that expects one, an authority the certificate
+does not cover served, more streams advertised than are served, a stop
+announced once and a stop's second GOAWAY sent before the PING is answered,
+a window the peer opens that wakes no writer, credit given back short, and one
+stream at a time.
 
 Each browser loads a page over HTTP/2 from a server whose test root it is made
 to trust, and runs the page's own script: 100 subresources, a 1 MiB upload
 checked by its digest, and a jar of 150 cookies sent back, all on one
 connection; then a second name the certificate covers, on that same
 connection; then a third whose `/own-name` answers 421 there, which the
-browser must send again on a connection of that name's own. A browser that
+browser must send again on a connection of that name's own, and the server
+reports (`/misdirected`) that it did send at least one. A browser that
 cannot be made to trust the root headless fails; nothing is skipped.
 
 h2spec 2.6.0 runs its `generic`, `http2` and `hpack` groups in strict mode,
-147 cases, over TLS and in the clear. It follows RFC 7540, which RFC 9113
+147 cases, over TLS and in the clear (the count is pinned, so that a group
+that stops running fails the gate; a case name that appears twice fails it
+too). It follows RFC 7540, which RFC 9113
 replaced, so a few cases fail against a server that is right:
 `tools/oracle/h2spec-known-differences.tsv` names each with its reason. A
 failing case the file does not name fails the gate, and so does a case it

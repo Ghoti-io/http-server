@@ -16,6 +16,7 @@
  */
 
 #include "counting_allocator.h"
+#include "h2_rig.h"
 #include "loopback.h"
 
 #include "../../examples/echo.h"
@@ -163,6 +164,163 @@ TEST_F(Budget, AnUploadUnderWayFinishesWhilePressed) {
   EXPECT_NE(c.got.find("\r\nConnection: close\r\n", got), std::string::npos);
   ASSERT_EQ(gnio_budget_set_pressure(budget, GNIO_BUDGET_PRESSURE_DEFAULT),
       GNIO_OK);
+}
+
+// ---- HTTP/2 under pressure, over the real budget -----------------------------
+
+// Reads frames from @p c into @p wire until @p done holds.
+template <typename Done>
+bool UntilWire(Client & c, h2rig::Reader & wire, size_t * taken, Done done,
+    int ms = 10000) {
+  return c.ReadUntil([&](const std::string & s) {
+    wire.Add(s.substr(*taken));
+    *taken = s.size();
+    return done();
+  }, ms);
+}
+
+// A stream opened while the budget is pressed is refused on its stream with
+// REFUSED_STREAM, which says it may be sent again (RFC 9113 section 8.7); the
+// handler never sees it, the connection stays, and the budget refused no
+// allocation. With the pressure gone the next stream is served.
+TEST_F(Budget, PressedServerRefusesAnHttp2StreamAndKeepsTheConnection) {
+  StartPressedAt(1);
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(OpenConnections(srv, 1));
+  ASSERT_TRUE(gnio_budget_pressed(BudgetOf(srv)));
+  const size_t refused = gnio_budget_refused(BudgetOf(srv));
+  h2rig::Reader wire;
+  size_t taken = 0;
+  ASSERT_TRUE(c.Send(h2rig::Preface() + h2rig::SettingsAck() +
+      h2rig::Headers(1, h2rig::Get())));
+  ASSERT_TRUE(UntilWire(c, wire, &taken,
+      [&] { return wire.reset(1) >= 0; }))
+      << "the stream was not refused [check: h2-pressure-refused-stream]";
+  EXPECT_EQ(wire.reset(1), GHTTP_H2_REFUSED_STREAM);
+  EXPECT_TRUE(wire.Sections(1).empty()) << "the handler answered it";
+  EXPECT_LT(wire.goaway(), 0) << "the connection was ended";
+  EXPECT_EQ(gnio_budget_refused(BudgetOf(srv)), refused)
+      << "an allocation failed: this was not pressure";
+  ASSERT_EQ(gnio_budget_set_pressure(BudgetOf(srv), 1000), GNIO_OK);
+  ASSERT_TRUE(c.Send(h2rig::Headers(3, h2rig::Get())));
+  ASSERT_TRUE(UntilWire(c, wire, &taken,
+      [&] { return !wire.Sections(3).empty(); }));
+  EXPECT_EQ(wire.Sections(3)[0][0].second, "200");
+}
+
+// An upload under way when the budget becomes pressed finishes whole, and a
+// stream opened beside it is refused without disturbing it: its place among
+// the handlers is not taken.
+TEST_F(Budget, AnHttp2UploadUnderWayFinishesWhileASiblingIsRefused) {
+  StartPressedAt(1000);
+  GNIO_Budget * budget = BudgetOf(srv);
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  h2rig::Reader wire;
+  size_t taken = 0;
+  const std::string first(1000, 'u');
+  const std::string rest(5000, 'v');
+  ASSERT_TRUE(c.Send(h2rig::Preface() + h2rig::SettingsAck() +
+      h2rig::Headers(1, h2rig::Post({{"content-length", "6000"}}), false) +
+      h2rig::Data(1, first)));
+  ASSERT_TRUE(UntilWire(c, wire, &taken,
+      [&] { return !wire.Sections(1).empty(); }));
+  ASSERT_EQ(gnio_budget_set_pressure(budget, 1), GNIO_OK);
+  ASSERT_TRUE(gnio_budget_pressed(budget));
+  ASSERT_TRUE(c.Send(h2rig::Headers(3, h2rig::Get())));
+  ASSERT_TRUE(UntilWire(c, wire, &taken,
+      [&] { return wire.reset(3) >= 0; }))
+      << "the sibling was not refused [check: h2-pressure-sibling-refused]";
+  EXPECT_EQ(wire.reset(3), GHTTP_H2_REFUSED_STREAM);
+  EXPECT_EQ(wire.reset(1), -1) << "the upload under way was reset";
+  ASSERT_TRUE(c.Send(h2rig::DataFrames(1, rest, true)));
+  size_t content = 0;
+  bool ended = false;
+  ASSERT_TRUE(UntilWire(c, wire, &taken, [&] {
+    content = 0;
+    for (const h2rig::Frame & f : wire.Of(GHTTP_H2_DATA, 1)) {
+      content += f.payload.size();
+      ended = (f.flags & GHTTP_H2_FLAG_END_STREAM) != 0;
+    }
+    return ended;
+  }, 30000));
+  EXPECT_EQ(content, first.size() + rest.size());
+  EXPECT_LT(wire.goaway(), 0);
+  ASSERT_EQ(gnio_budget_set_pressure(budget, GNIO_BUDGET_PRESSURE_DEFAULT),
+      GNIO_OK);
+}
+
+// Request content nobody reads is held to the connection's bound against a
+// real budget: a client keeping to its windows can send 5 MiB (the 4 MiB
+// past which credit is held back and the connection window behind it) and one
+// octet more is a flow-control error.
+TEST(BudgetBounds, UnreadHttp2ContentIsHeldToTheConnectionsBound) {
+  loopback::Server srv;
+  srv.config.net_limits.budget_bytes = 64u << 20;
+  srv.on_request = [&](GHSRV_Request * r) { srv.inbox.Put(r); };
+  srv.Start();
+  GNIO_Budget * budget = gnio_server_budget(ghsrv_server_net(srv.server));
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  h2rig::Reader wire;
+  size_t taken = 0;
+  ASSERT_TRUE(c.Send(h2rig::Preface() + h2rig::SettingsAck()));
+  // The windows the server has given: the connection's is 65,535 until its
+  // WINDOW_UPDATE, and a stream's the 256 KiB of its SETTINGS.
+  ASSERT_TRUE(UntilWire(c, wire, &taken, [&] {
+    return !wire.Of(GHTTP_H2_WINDOW_UPDATE, 0).empty();
+  }));
+  auto credit = [&] {
+    int64_t total = 65535;
+    for (const h2rig::Frame & f : wire.Of(GHTTP_H2_WINDOW_UPDATE, 0)) {
+      total += h2rig::Read32(f.payload, 0);
+    }
+    return total;
+  };
+  const size_t stream_window = 256 << 10;
+  int64_t sent = 0;
+  uint32_t id = 1;
+  size_t on_stream = stream_window; // forces the first stream open
+  const std::string piece(16384, 'x');
+  for (;;) {
+    if (on_stream >= stream_window) {
+      id += id == 1 && sent == 0 ? 0 : 2;
+      ASSERT_TRUE(c.Send(h2rig::Headers(id, h2rig::Post(), false)));
+      on_stream = 0;
+    }
+    (void)UntilWire(c, wire, &taken, [] { return false; }, 20);
+    if (credit() - sent < static_cast<int64_t>(piece.size())) {
+      // Nothing more is coming, or it is late.
+      (void)UntilWire(c, wire, &taken, [&] {
+        return credit() - sent >= static_cast<int64_t>(piece.size());
+      }, 500);
+      if (credit() - sent < static_cast<int64_t>(piece.size())) {
+        break;
+      }
+    }
+    ASSERT_TRUE(c.Send(h2rig::Data(id, piece)));
+    sent += static_cast<int64_t>(piece.size());
+    on_stream += piece.size();
+    ASSERT_LT(sent, int64_t{8} << 20)
+        << "credit is never held back [check: h2-unread-bound-held]";
+  }
+  EXPECT_LT(wire.goaway(), 0) << "what the windows allowed was sent";
+  // Four MiB unread is where credit is held back, and the window of 1 MiB
+  // behind it is what a client may still send (less one frame it could not).
+  EXPECT_GE(sent, int64_t{4} << 20);
+  EXPECT_LE(sent, (int64_t{5} << 20) + 65535);
+  EXPECT_LT(gnio_budget_peak(budget), 8u << 20);
+  // One octet past what is left is the client's error.
+  const int64_t left = credit() - sent;
+  ASSERT_GE(left, 0);
+  ASSERT_TRUE(c.Send(h2rig::Headers(id + 2, h2rig::Post(), false) +
+      h2rig::DataFrames(id + 2, std::string(static_cast<size_t>(left) + 1, 'x'))));
+  EXPECT_TRUE(UntilWire(c, wire, &taken, [&] { return wire.goaway() >= 0; }));
+  EXPECT_EQ(wire.goaway(), GHTTP_H2_FLOW_CONTROL_ERROR);
+  while (GHSRV_Request * r = srv.inbox.Take(200)) {
+    ghsrv_request_release(r);
+  }
 }
 
 // A response that is whole: one that declares its length, read to its
@@ -313,7 +471,6 @@ void Arm(loopback::Server & one, const Shape & shape, long n, Tally & tally,
   } else {
     *silent = true;
   }
-  c.Close();
 }
 
 // Every allocation of one connection's life refused in turn, for each shape

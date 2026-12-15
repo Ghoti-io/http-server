@@ -88,6 +88,30 @@ TEST(H2Start, TheWindowsFollowTheBufferCaps) {
   EXPECT_TRUE(r.Of(GHTTP_H2_WINDOW_UPDATE).empty());
 }
 
+// RFC 9113 sections 6.5.3 and 6.9.2: a cap under the protocol's initial window
+// holds from the client's acknowledgment of the SETTINGS that advertised it;
+// until then the client may use the 65,535 octets of the default.
+TEST(H2Start, AStreamCapUnderTheDefaultWindowHoldsFromTheAcknowledgment) {
+  const std::string data(65535, 'x');
+  {
+    Rig r;
+    r.limits.h2_max_stream_buffered_bytes = 1000;
+    r.Start();
+    r.Feed(Preface());
+    r.Feed(Headers(1, Post(), false) + DataFrames(1, data, false));
+    EXPECT_EQ(r.goaway(), -1);
+    EXPECT_EQ(r.reset(1), -1) << "before the acknowledgment the window is 65,535";
+  }
+  {
+    Rig r;
+    r.limits.h2_max_stream_buffered_bytes = 1000;
+    r.Open();
+    r.Feed(Headers(1, Post(), false) + Data(1, std::string(1001, 'x'), false));
+    EXPECT_TRUE(r.reset(1) != -1 || r.goaway() != -1)
+        << "[check: h2-stream-cap-advertised]";
+  }
+}
+
 // RFC 9113 section 3.4: the preface is the magic and a SETTINGS frame, and
 // both are waited for no longer than a header block is.
 TEST(H2Start, ThePrefaceIsTimed) {
@@ -765,10 +789,33 @@ TEST(H2Response, AnExchangeEndedShortIsResetByWhatTheApplicationSaid) {
   EXPECT_EQ(ghsrv_engine_fail(r.e, r.now, 3), GHSRV_OK);
   r.Drain();
   EXPECT_EQ(r.reset(1), GHTTP_H2_CANCEL);
-  EXPECT_EQ(r.reset(3), GHTTP_H2_INTERNAL_ERROR);
+  // A failure before any head is answered 500, as HTTP/1.1's is, and a request
+  // that was complete needs no reset.
+  EXPECT_EQ(Status(r, 3), "500");
+  EXPECT_EQ(r.reset(3), -1);
   EXPECT_EQ(Respond(r, 5, Response(200), 1), GHSRV_ERR_UNSUPPORTED);
   EXPECT_EQ(Respond(r, 5, Response(403), 1), GHSRV_OK);
   EXPECT_EQ(Value(r.Sections(5).at(0), ":status"), "403");
+}
+
+// An application that fails an exchange is answered as HTTP/1.1's is, 500,
+// while no head has been given; with a head given the response is cut off by
+// a reset, and neither counts against the peer.
+TEST(H2Response, AFailureBeforeAnyHeadIsAnswered500AndAfterOneCutOff) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Post(), false) + Headers(3, Get()));
+  ASSERT_EQ(ghsrv_engine_fail(r.e, r.now, 1), GHSRV_OK);
+  r.Drain();
+  EXPECT_EQ(Status(r, 1), "500") << "[check: h2-fail-answered]";
+  EXPECT_EQ(r.reset(1), GHTTP_H2_NO_ERROR) << "its request was not complete";
+  ASSERT_EQ(Respond(r, 3, Response(200, {}, 4), 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_engine_fail(r.e, r.now, 3), GHSRV_OK);
+  r.Drain();
+  EXPECT_EQ(Status(r, 3), "200");
+  EXPECT_EQ(r.reset(3), GHTTP_H2_INTERNAL_ERROR)
+      << "[check: h2-fail-after-head-answered]";
+  EXPECT_EQ(r.goaway(), -1);
 }
 
 // ---- Request content --------------------------------------------------------
@@ -1362,7 +1409,8 @@ TEST(H2Refusals, ARefusalTheClientProvokesIsCounted) {
   }
   EXPECT_EQ(answered.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
       << "[check: h2-answers-uncounted]";
-  // Refused at the bound on handlers.
+  // Refused at the bound on handlers, which a client reaches by resetting
+  // streams whose handlers still run.
   Rig refused;
   refused.limits.h2_max_dispatched_streams = 1;
   refused.Open();
@@ -1390,17 +1438,29 @@ TEST(H2Refusals, AConnectAnsweredAfterItsHeadIsNotLeftOpen) {
   EXPECT_EQ(r.reset(1), GHTTP_H2_NO_ERROR)
       << "[check: h2-refused-connect-left-open]";
 
+  // One the client had ended is answered at its head, and counted, when what
+  // is wrong with it is the client's: a CONNECT names a port.
+  const Fields portless = {
+      {":method", "CONNECT"}, {":authority", "example.org"}};
   Rig ended;
   ended.Open();
   for (uint32_t id = 1; id < 1001 && ended.goaway() < 0; id += 2) {
-    ended.Feed(Headers(id, connect, true));
-    (void)ghsrv_h2_out_of_memory(ended.e, ended.now, id);
-    ended.Drain();
-    (void)ghsrv_engine_abort(ended.e, ended.now, id);
-    ended.Settle();
+    ended.Feed(Headers(id, portless, true));
   }
   EXPECT_EQ(ended.goaway(), GHTTP_H2_ENHANCE_YOUR_CALM)
       << "[check: h2-ended-connect-uncounted]";
+  // And one the server could not carry is not counted against the client.
+  Rig server_side;
+  server_side.Open();
+  for (uint32_t id = 1; id < 1001; id += 2) {
+    server_side.Feed(Headers(id, connect, true));
+    (void)ghsrv_h2_out_of_memory(server_side.e, server_side.now, id);
+    server_side.Drain();
+    (void)ghsrv_engine_abort(server_side.e, server_side.now, id);
+    server_side.Settle();
+  }
+  EXPECT_EQ(server_side.goaway(), -1)
+      << "[check: h2-server-refusals-counted]";
 }
 
 // The server's owner refuses a request it cannot carry, before any handler
@@ -1881,6 +1941,13 @@ TEST(H2Abuse, ManySmallFieldsAreRefused) {
     r.Feed(Headers(3, Get(many)));
     EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 0u)
         << "[check: h2-field-count]";
+    // Each is answered, 431, and the connection goes on (RFC 9110 section
+    // 5.4; RFC 9113 section 10.5.1).
+    EXPECT_EQ(Status(r, 1), "431") << "[check: h2-oversize-answered]";
+    EXPECT_EQ(Status(r, 3), "431");
+    EXPECT_EQ(r.goaway(), -1);
+    r.Feed(Headers(5, Get()));
+    EXPECT_EQ(r.Count(GHSRV_ENGINE_EVENT_HEAD), 1u);
   }
 }
 
@@ -4223,6 +4290,41 @@ TEST(H2Response, TheApplicationsStrictTransportSecurityIsTheOnlyOne) {
 }
 
 } // namespace
+
+// ---- Writers ----------------------------------------------------------------
+
+// A write the engine refused is not waited for: a stream that had asked for a
+// window for it is not named again, which would hold up every other stream.
+TEST(H2Writers, ARefusedWriteIsNotWaitedFor) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200, {}, 100), 0), GHSRV_OK);
+  EXPECT_EQ(Send(r, 1, std::string(50, 'a'), 0), 50);
+  r.e->ops->want_write(r.e, 1, 80);
+  uint64_t named = 0;
+  ASSERT_TRUE(r.e->ops->next_writer(r.e, &named));
+  EXPECT_EQ(named, 1u);
+  // 50 and 80 are more than the 100 declared.
+  EXPECT_EQ(Send(r, 1, std::string(80, 'b'), 0),
+      -1 - static_cast<long long>(GHSRV_ERR_INVALID));
+  EXPECT_FALSE(r.e->ops->next_writer(r.e, &named))
+      << "[check: h2-refused-write-pending]";
+}
+
+// The application can tell the engine that nothing waits after all.
+TEST(H2Writers, NothingQueuedClearsTheWait) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()));
+  ASSERT_EQ(Respond(r, 1, Response(200), 0), GHSRV_OK);
+  r.e->ops->want_write(r.e, 1, 80);
+  uint64_t named = 0;
+  ASSERT_TRUE(r.e->ops->next_writer(r.e, &named));
+  r.e->ops->want_write(r.e, 1, 0);
+  EXPECT_FALSE(r.e->ops->next_writer(r.e, &named))
+      << "[check: h2-want-zero-kept]";
+}
 
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);

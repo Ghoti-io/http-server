@@ -43,7 +43,7 @@
  *   where the client is named from and, over TLS, what the handshake settled
  *   (::echo_whoami).
  *
- * Four more targets give a client something particular to test:
+ * More targets give a client something particular to test:
  *
  * - `/large/N`: N bytes of the pattern (at most ::ECHO_LARGE_MAX).
  * - `/digest`: the content's length and FNV-1a digest, one `name=value` line
@@ -387,6 +387,32 @@ static inline void echo_whoami(GHSRV_Request * request) {
   ghsrv_request_release(request);
 }
 
+/** How many requests `/own-name` has answered 421. */
+static inline GCU_Atomic_Size * echo_misdirected(void) {
+  static GCU_Atomic_Size count;
+  return &count;
+}
+
+/**
+ * @brief Answer `/misdirected` with how many `/own-name` requests were
+ *        answered 421, which shows that a client did share a connection
+ *        between names before it was told not to.
+ */
+static inline void echo_misdirected_count(GHSRV_Request * request) {
+  char body[64];
+  const int n = snprintf(body, sizeof body, "misdirected=%zu\n",
+      gcu_atomic_size_load(echo_misdirected()));
+  GHSRV_ResponseHead h;
+  memset(&h, 0, sizeof h);
+  h.status = 200;
+  h.declares_length = 1;
+  h.content_length = (uint64_t)n;
+  if (ghsrv_request_respond(request, &h, 0, NULL) == GHSRV_OK) {
+    (void)ghsrv_request_write(request, body, (size_t)n, 1, NULL);
+  }
+  ghsrv_request_release(request);
+}
+
 /**
  * @brief Answer `/own-name`: as `/whoami` when the request is for the name
  *        the connection was opened with (SNI), and 421 when it is for
@@ -407,6 +433,7 @@ static inline void echo_own_name(GHSRV_Request * request) {
           tolower((unsigned char)tls->server_name[i]);
     }
     if (!own) {
+      (void)gcu_atomic_size_fetch_add(echo_misdirected(), 1);
       GHSRV_ResponseHead h;
       memset(&h, 0, sizeof h);
       h.status = 421;
@@ -507,6 +534,11 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
   if (head != NULL && head->target_len == 9 &&
       memcmp(head->target, "/own-name", 9) == 0) {
     echo_own_name(request);
+    return;
+  }
+  if (head != NULL && head->target_len == 12 &&
+      memcmp(head->target, "/misdirected", 12) == 0) {
+    echo_misdirected_count(request);
     return;
   }
   int64_t large = -1;
