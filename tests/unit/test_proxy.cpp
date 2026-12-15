@@ -466,7 +466,8 @@ TEST(Proxy, AProxysConnectionsAreCappedAsAProxys) {
   GHSRV_Request * ra = p.srv.inbox.Take();
   ASSERT_NE(ra, nullptr);
   ASSERT_TRUE(b.Connect(p.srv.port));
-  ASSERT_TRUE(b.Send(get));
+  // Under the client's cap the server closes it, at times before the send.
+  (void)b.Send(get);
   GHSRV_Request * rb = p.srv.inbox.Take(5000);
   EXPECT_NE(rb, nullptr) << "[check: proxy-cap-not-client-cap]";
   ASSERT_TRUE(c.Connect(p.srv.port));
