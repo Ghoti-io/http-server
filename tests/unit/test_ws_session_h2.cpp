@@ -24,6 +24,7 @@
 
 #include <deque>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -804,6 +805,50 @@ TEST(WsSessionH2Ends, AReleaseWhoseNoticeIsLostStillClosesTheWebSocket) {
   auto frames = wsrig::frames_of(t.Data(1));
   ASSERT_EQ(frames.size(), 1u) << "[check: lost-release-fails-the-tunnel]";
   EXPECT_EQ(frames[0].code(), 1011);
+}
+
+// ---- A call nobody asks to hear of --------------------------------------------
+
+// Every WebSocket call with no completion, on the loop's thread or posted
+// from another: such a call is freed as soon as it is done. In a child, so
+// that a read of it afterwards fails one assertion and not the program.
+void CallsWithNoCompletion(bool from_another_thread) {
+  counting_allocator::Counting memory;
+  {
+    Rig t;
+    t.memory = &memory;
+    t.Make();
+    t.Connect();
+    t.Open(1);
+    t.Accept(0);
+    auto call = [&](auto && f) {
+      if (from_another_thread) {
+        std::thread other([&] { EXPECT_EQ(f(), GHSRV_OK); });
+        other.join();
+      } else {
+        EXPECT_EQ(f(), GHSRV_OK);
+      }
+      t.Spin();
+    };
+    GHSRV_Request * r = t.hooked.at(0);
+    static char text[] = "x";
+    call([&] { return ghsrv_ws_ping(r, text, 1, nullptr); });
+    call([&] { return ghsrv_ws_send(r, false, text, 1, true, nullptr); });
+    call([&] {
+      return ghsrv_ws_send_handover(
+          r, false, text, 1, true, [](void *, void *) {}, nullptr, nullptr);
+    });
+    call([&] { return ghsrv_ws_close(r, 1000, nullptr, 0, nullptr); });
+  }
+  EXPECT_EQ(memory.in_use.load(), 0u);
+  std::_Exit(testing::Test::HasFailure() ? 1 : 0);
+}
+
+TEST(WsSessionH2Calls, ACallWithNoCompletionIsNotReadAfterItIsDone) {
+  EXPECT_EXIT(CallsWithNoCompletion(false), testing::ExitedWithCode(0), "")
+      << "[check: h2-null-done-loop]";
+  EXPECT_EXIT(CallsWithNoCompletion(true), testing::ExitedWithCode(0), "")
+      << "[check: h2-null-done-posted]";
 }
 
 } // namespace

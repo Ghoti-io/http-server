@@ -1097,20 +1097,29 @@ int ghsrv_sessws_http_refused(const GHSRV_Request * r, GHSRV_CallKind kind) {
       kind == GHSRV_CALL_FINISH || kind == GHSRV_CALL_READ;
 }
 
-static GHSRV_Result perform_inner(GHSRV_Session * s, GHSRV_Call * c);
+static GHSRV_Result perform_inner(
+    GHSRV_Session * s, GHSRV_Call * c, int * complete);
 
 GHSRV_Result ghsrv_sessws_perform(GHSRV_Session * s, GHSRV_Call * c) {
-  GHSRV_WsConn * wc = c->request->ws;
-  GHSRV_Result res = perform_inner(s, c);
-  // A call on a tunnel is something that happened to it; the call may have
-  // ended it, and it is looked at through the request's own record.
-  if (wc != NULL && c->request->ws == wc) {
+  GHSRV_Request * r = c->request;
+  GHSRV_WsConn * wc = r->ws;
+  int complete = 0;
+  GHSRV_Result res = perform_inner(s, c, &complete);
+  // A call on a tunnel is something that happened to it; an accept may have
+  // refused, and so freed, its record.
+  if (wc != NULL && r->ws == wc) {
     mark_dirty(wc);
+  }
+  // Reported last: a completion nobody asked for frees the call at once, and
+  // nothing may read it after.
+  if (complete) {
+    ghsrv_call_complete(c, GHSRV_OK);
   }
   return res;
 }
 
-static GHSRV_Result perform_inner(GHSRV_Session * s, GHSRV_Call * c) {
+static GHSRV_Result perform_inner(
+    GHSRV_Session * s, GHSRV_Call * c, int * complete) {
   GHSRV_Request * r = c->request;
   GHSRV_WsConn * wc = r->ws;
   if (wc == NULL) {
@@ -1158,7 +1167,7 @@ static GHSRV_Result perform_inner(GHSRV_Session * s, GHSRV_Call * c) {
   if (res != GHSRV_OK) {
     return res;
   }
-  ghsrv_call_complete(c, GHSRV_OK);
+  *complete = 1;
   return GHSRV_OK;
 }
 

@@ -5366,6 +5366,19 @@ plant ws-lost-release-fails-tunnel src/session/session.c testWs_session_h2 \
     'if (1) {
           fail_exchange(s, r);'
 
+plant ws-call-read-after-done src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Calls.ACallWithNoCompletionIsNotReadAfterItIsDone @ h2-null-done-loop' \
+    '  *complete = 1;
+  return GHSRV_OK;' \
+    '  (void)complete;
+  ghsrv_call_complete(c, GHSRV_OK);
+  return GHSRV_OK;' \
+    '  GHSRV_Result res = perform_inner(s, c, &complete);' \
+    '  GHSRV_Result res = perform_inner(s, c, &complete);
+  if (c->request->ws == NULL) {
+    return res;
+  }'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
