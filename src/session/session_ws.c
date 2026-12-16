@@ -1126,7 +1126,10 @@ static GHSRV_Result perform_inner(
     return GHSRV_ERR_INVALID;
   }
   if (c->kind == GHSRV_CALL_WS_ACCEPT) {
-    if (wc->state != WSC_CANDIDATE || r->head_sent || wc->accept != NULL) {
+    // A read of the content in progress: the switch would take that content
+    // from under it, so the accept waits for the read's answer.
+    if (wc->state != WSC_CANDIDATE || r->head_sent || wc->accept != NULL ||
+        r->read != NULL) {
       return GHSRV_ERR_INVALID;
     }
     return accept_call(s, r, wc, c);

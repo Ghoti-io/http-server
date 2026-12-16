@@ -300,8 +300,8 @@ GHSRV_API void ghsrv_ws_options_default(GHSRV_WsOptions * options);
  * @param loop The loop whose thread runs @p done; NULL for the connection's.
  * @return ::GHSRV_OK, and @p done will run; ::GHSRV_ERR_INVALID for NULL, a
  *         request that is not a handshake or has been answered or is being
- *         accepted, fields that are refused, a NULL subprotocol, or a window
- *         size out of range; ::GHSRV_ERR_CANCELLED for a canceled request;
+ *         accepted, or has a read of its content waiting, fields that are
+ *         refused, a NULL subprotocol, or a window size out of range; ::GHSRV_ERR_CANCELLED for a canceled request;
  *         ::GHSRV_ERR_OOM; ::GHSRV_ERR_LIMIT when the request has too many
  *         references; ::GHSRV_ERR_IO when the call could not be queued. When
  *         it fails, @p done does not run.

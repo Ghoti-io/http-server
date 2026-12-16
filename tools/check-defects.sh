@@ -5379,6 +5379,12 @@ plant ws-call-read-after-done src/session/session_ws.c testWs_session_h2 \
     return res;
   }'
 
+plant ws-accept-over-a-read src/session/session_ws.c testWs_session \
+  'WsSessionContent.AnAcceptWithAReadWaitingIsRefusedAndTheReadStillAnswers @ h1-accept-over-read' \
+    ' ||
+        r->read != NULL) {' \
+    ') {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

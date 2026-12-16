@@ -635,6 +635,43 @@ TEST(WsSessionCalls, ACallWithNoCompletionIsNotReadAfterItIsDone) {
       << "[check: h1-null-done-posted]";
 }
 
+// ---- The content, before the accept --------------------------------------------
+
+struct Content {
+  int calls = 0;
+  GHSRV_Result result = GHSRV_ERR_INTERNAL;
+  std::string data;
+  bool end = false;
+};
+
+GHSRV_Result ReadContent(GHSRV_Request * r, Content * c) {
+  return ghsrv_request_read(r,
+      [](GHSRV_Request *, GHSRV_Result res, const uint8_t * data, size_t len,
+          int end, void * u) {
+        Content * got = static_cast<Content *>(u);
+        got->calls++;
+        got->result = res;
+        got->data.assign(reinterpret_cast<const char *>(data), len);
+        got->end = end != 0;
+      },
+      c, nullptr);
+}
+
+TEST(WsSessionContent, AnAcceptWithAReadWaitingIsRefusedAndTheReadStillAnswers) {
+  Rig t;
+  t.Make();
+  t.In(Handshake("Content-Length: 4\r\n"));
+  ASSERT_EQ(t.hooked.size(), 1u);
+  Content c;
+  ASSERT_EQ(ReadContent(t.hooked[0], &c), GHSRV_OK);
+  EXPECT_EQ(t.Accept(), GHSRV_ERR_INVALID) << "[check: h1-accept-over-read]";
+  t.In("abcd");
+  EXPECT_EQ(c.calls, 1);
+  EXPECT_EQ(c.data, "abcd");
+  EXPECT_EQ(t.Accept(), GHSRV_OK);
+  EXPECT_EQ(t.Out().rfind("HTTP/1.1 101", 0), 0u);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
