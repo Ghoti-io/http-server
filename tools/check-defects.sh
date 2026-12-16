@@ -4825,6 +4825,360 @@ plant ws-visits-per-frame src/session/session_ws.c testWs_session_h2 \
       mark_dirty(s->wtun[i]);
     }'
 
+
+
+
+# S6b part 2: the carriers and the server over real sockets.
+
+plant ws-sock-h2-setting-withheld src/engine/h2.c testWs_server_h2 \
+  'WsH2.ATunnelEchoes @ h2-sock-setting-present' \
+    'cl->enable_connect_protocol = e->ws_enabled != 0;' \
+    'cl->enable_connect_protocol = 0;'
+
+plant ws-sock-h2-setting-no-handler src/engine/h2.c testWs_server_h2 \
+  'WsH2.TheSettingIsAdvertisedOnlyWhereAHandlerIsRegistered @ h2-sock-setting-absent' \
+    'cl->enable_connect_protocol = e->ws_enabled != 0;' \
+    'cl->enable_connect_protocol = 1;'
+
+plant ws-sock-h2-200-ends src/engine/h2.c testWs_server_h2 \
+  'WsH2.ATunnelEchoes @ h2-sock-200-open' \
+    'h->codec, s->id, r, !accept));' \
+    'h->codec, s->id, r, 1));'
+
+plant ws-sock-h2-echo-lost src/session/session_ws.c testWs_server_h2 \
+  'WsH2.ATunnelEchoes @ h2-sock-echo' \
+    '    wc->in_len += ev->len;
+    mark_dirty(wc);' \
+    '    mark_dirty(wc);'
+
+plant ws-sock-h2-end-stream-unsent src/session/session_ws.c testWs_server_h2 \
+  'WsH2.ATunnelEchoes @ h2-sock-end-stream' \
+    '    (void)ghsrv_engine_send_body(
+        s->engine, t, wc->exchange, &kNone, 0, 1, &took);' \
+    '    (void)took;'
+
+plant ws-sock-h2-tunnel-tcp-closed src/session/session_ws.c testWs_server_h2 \
+  'WsH2.ATunnelEchoes @ h2-sock-connection-kept' \
+    '    (void)ghsrv_engine_send_body(
+        s->engine, t, wc->exchange, &kNone, 0, 1, &took);' \
+    '    (void)ghsrv_engine_send_body(
+        s->engine, t, wc->exchange, &kNone, 0, 1, &took);
+    (void)ghsrv_engine_shutdown(s->engine, t, t + 60000);'
+
+plant ws-sock-h2-tunnels-cross src/session/session_ws.c testWs_server_h2 \
+  'WsH2.ATunnelServesItsOwnOctets @ h2-sock-tunnels-isolated' \
+    '  GHSRV_WsConn * wc = find_tunnel(s, exchange);
+  if (wc == NULL) {
+    return 1;
+  }
+  uint64_t t = ghsrv_sess_now(s);
+  size_t n = 0;' \
+    '  GHSRV_WsConn * wc = s->wtun_n > 0 ? s->wtun[0] : NULL;
+  if (wc == NULL) {
+    return 1;
+  }
+  uint64_t t = ghsrv_sess_now(s);
+  size_t n = 0;'
+
+plant ws-sock-h2-end-wait-reset-missing src/engine/h2.c testWs_server_h2 \
+  'WsH2.ThePeersEndIsWaitedFor @ h2-sock-end-wait-reset' \
+    '      (void)ghttp_h2_conn_reset_stream(h->codec, w->id, GHTTP_H2_CANCEL);
+      stream_drop(h, w);' \
+    '      stream_drop(h, w);'
+
+plant ws-sock-h2-peer-end-ignored src/session/session_ws.c testWs_server_h2 \
+  'WsH2.AClientThatEndsItsHalfFirst @ h2-sock-peer-end-first' \
+    'if (wc->peer_ended && wc->in_len == 0 && !wc->input_end_sent &&' \
+    'if (0 && wc->in_len == 0 && !wc->input_end_sent &&'
+
+plant ws-sock-h2-goaway-no-1001 src/session/session_ws.c testWs_server_h2 \
+  'WsH2.AGoawayFromTheClient @ h2-sock-goaway-1001' \
+    'if (s->wtun_n == 0 || s->wgoaway || !ghsrv_h2_peer_goaway(s->engine)) {' \
+    'if (1) {'
+
+plant ws-sock-h2-drain-no-1001 src/session/session.c testWs_server_h2 \
+  'WsH2.AStopTellsEveryTunnel @ h2-sock-stop-1001' \
+    '  ghsrv_sessws_shutdown_tunnels(s, deadline_ms);
+' \
+    ''
+
+plant ws-sock-h2-credit-never-returned src/session/session_ws.c testWs_server_h2 \
+  'WsH2.AMessageLargerThanTheWindows @ h2-sock-credit-returned' \
+    '        (void)ghsrv_engine_consume(s->engine, t, wc->exchange, used);' \
+    ''
+
+plant ws-sock-h2-credit-before-consume src/session/session_ws.c testWs_server_h2 \
+  'WsH2.AnApplicationThatDoesNotRead @ h2-sock-credit-held-back' \
+    '    wc->in_len += ev->len;
+    mark_dirty(wc);' \
+    '    wc->in_len += ev->len;
+    (void)ghsrv_engine_consume(
+        s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
+    mark_dirty(wc);'
+
+plant ws-sock-h2-output-over-consumed src/session/session_ws.c testWs_server_h2 \
+  'WsH2.AMessageLargerThanTheWindows @ h2-sock-small-window-intact' \
+    '    (void)ghsrv_ws_output_consume(wc->ws, t, took);
+    mark_dirty(wc);' \
+    '    (void)ghsrv_ws_output_consume(wc->ws, t, took > 1 ? took - 1 : took);
+    mark_dirty(wc);'
+
+plant ws-sock-h2-write-clock-off src/engine/h2.c testWs_server_h2 \
+  'WsH2.ATunnelHeldByItsWindow @ h2-sock-tunnel-write-clock' \
+    '  const int held = open && h->out_total >= s->sent_end && blocked;' \
+    '  const int held = open && h->out_total >= s->sent_end && blocked && !s->is_ws;'
+
+plant ws-sock-h2-body-clock src/engine/h2.c testWs_server_h2 \
+  'WsH2.NoRequestClock @ h2-sock-tunnel-no-body-clock' \
+    '      s->st.content_complete || s->is_ws) {' \
+    '      s->st.content_complete) {'
+
+plant ws-sock-h2-idle-timer src/engine/h2.c testWs_server_h2 \
+  'WsH2.NoRequestClock @ h2-sock-tunnel-idle-timer' \
+    '  const int busy = h->live > 0;
+  if (!busy && !h->idle) {' \
+    '  const int busy = 0;
+  if (!busy && !h->idle) {'
+
+plant ws-sock-h2-upgrade-pressed src/session/session_ws.c testWs_server_h2 \
+  'WsH2.AnUpgradeThatTheBudget @ h2-sock-upgrade-pressed' \
+    '  if (s->shutting || (s->config.pressed != NULL &&
+                         s->config.pressed(s->config.pressed_user))) {' \
+    '  if (s->shutting) {'
+
+plant ws-sock-origin-absent-refused src/message/ws_message.c testWs_combos \
+  'WsOrigin.AnAbsentOriginIsAccepted @ ws-sock-origin-absent' \
+    '  if (sr.accepted && sr.has_origin
+' \
+    '  if (sr.accepted
+'
+
+plant ws-sock-origin-hook-for-same src/message/ws_message.c testWs_combos \
+  'WsOrigin.ASameOriginIsAcceptedAndTheHookIsNotAsked @ ws-sock-origin-hook-for-same' \
+    '      && !ghsrv_origin_same(sr.origin, sr.origin_len, options->https,
+          options->authority ? options->authority : "",
+          options->authority ? options->authority_len : 0)
+' \
+    '      && 1
+'
+
+plant ws-sock-origin-open src/message/ws_message.c testWs_combos \
+  'WsOrigin.ACrossOriginIsRefused403 @ ws-sock-origin-cross-403' \
+    '      && !(options->origin_allowed
+           && options->origin_allowed(options->origin_ctx, sr.origin, sr.origin_len))) {' \
+    '      && 0) {'
+
+plant ws-sock-origin-hook-ignored-yes src/session/session_ws.c testWs_combos \
+  'WsOrigin.TheHooksAnswerDecides @ ws-sock-origin-hook-yes' \
+    '          o->r, origin, len, o->s->config.ws_user) != 0;' \
+    '          o->r, origin, len, o->s->config.ws_user) != 0 && 0;'
+
+plant ws-sock-origin-hook-ignored-no src/session/session_ws.c testWs_combos \
+  'WsOrigin.TheHooksAnswerDecides @ ws-sock-origin-hook-no' \
+    '      o->s->config.ws_origin_allowed(
+          o->r, origin, len, o->s->config.ws_user) != 0;' \
+    '      (o->s->config.ws_origin_allowed(
+          o->r, origin, len, o->s->config.ws_user) != 0 || 1);'
+
+plant ws-sock-origin-listener-scheme src/session/session_ws.c testWs_combos \
+  'WsOrigin.BehindATrustedTlsProxy @ ws-sock-origin-forwarded-scheme' \
+    '  ho.https = r->scheme != NULL && strcmp(r->scheme, "https") == 0;' \
+    '  ho.https = s->config.scheme != NULL && strcmp(s->config.scheme, "https") == 0;'
+
+plant ws-sock-origin-forwarded-unlisted src/driver/driver.c testWs_combos \
+  'WsOrigin.AnUnlistedPeers @ ws-sock-origin-forwarded-unlisted' \
+    '    d->from_proxy = l != NULL &&
+        gnio_prefix_match(
+            l->trust.proxies, l->trust.proxy_count, &d->info.socket_peer);' \
+    '    d->from_proxy = l != NULL;'
+
+plant ws-sock-proxy-peer src/driver/driver.c testWs_combos \
+  'WsCombos.BehindAProxyHeader @ ws-sock-proxy-client' \
+    '    sc.peer = &d->info.peer;' \
+    '    sc.peer = &d->info.socket_peer;'
+
+plant ws-sock-wss-scheme src/session/session_ws.c testWs_combos \
+  'WsCombos.ProxyTlsAndAWebSocket @ ws-sock-wss-origin-https' \
+    '  ho.https = r->scheme != NULL && strcmp(r->scheme, "https") == 0;' \
+    '  ho.https = 0;'
+
+plant ws-sock-upgrade-pressed-h1 src/session/session_ws.c testWs_combos \
+  'WsCombos.AnUpgradePressed @ ws-sock-upgrade-pressed-h1' \
+    '  if (s->shutting || (s->config.pressed != NULL &&
+                         s->config.pressed(s->config.pressed_user))) {' \
+    '  if (s->shutting) {'
+
+plant ws-sock-h1-request-clocks-run src/engine/h1.c testWs_combos \
+  'WsCombos.NoRequestClockRuns @ ws-sock-h1-no-request-clocks' \
+    '    h->rd = H1_READ_STOPPED;
+    h->body_on = 0;
+    h->upgraded = 1;' \
+    '    h->rd = H1_READ_IDLE;
+    h->body_on = 0;
+    h->upgraded = 1;'
+
+plant ws-sock-h1-write-clock-off src/engine/ws.c testWs_combos \
+  'WsCombos.AClientThatDoesNotRead @ ws-sock-h1-write-stall' \
+    '    ghsrv_rate_open_window(&ws->wr, ws->now);
+    ws->wr_on = 1;' \
+    '    ghsrv_rate_open_window(&ws->wr, ws->now);'
+
+plant ws-sock-h1-rate-floor-off src/engine/ws.c testWs_combos \
+  'WsCombos.AClientThatReadsBelow @ ws-sock-h1-rate-floor' \
+    '    ghsrv_rate_roll(&ws->wr, now, ws->t.write_rate_window_ms,
+        ws->t.write_min_bytes_per_second);' \
+    '    ghsrv_rate_roll(&ws->wr, now, ws->t.write_rate_window_ms, 0);'
+
+plant ws-sock-h2-misdirected src/driver/driver.c testWs_combos \
+  'WsCombos.AReloadThatDropsAName @ ws-sock-h2-reload-421' \
+    '  if (!ghsrv_authority_served(
+          &origin,' \
+    '  if (0 && !ghsrv_authority_served(
+          &origin,'
+
+plant ws-sock-stop-h1-no-1001 src/session/session_ws.c testWs_combos \
+  'WsCombos.AStopWithARequest @ ws-sock-stop-mixed-h1' \
+    '  if (wc != NULL && wc->ws != NULL) {
+    ghsrv_ws_shutdown(wc->ws, ghsrv_sess_now(s), deadline_ms);
+  }' \
+    '  (void)wc;
+  (void)deadline_ms;'
+
+plant ws-sock-stop-h2-no-1001 src/session/session.c testWs_combos \
+  'WsCombos.AStopWithARequest @ ws-sock-stop-mixed-h2' \
+    '  ghsrv_sessws_shutdown_tunnels(s, deadline_ms);
+' \
+    ''
+
+plant ws-sock-h2-tunnel-limit-off src/engine/h2.c testWs_server_h2 \
+  'WsH2.TheHundredAndFirstTunnel @ h2-sock-tunnel-limit' \
+    '  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
+    refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);' \
+    '  if (0 && h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
+    refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);' \
+    '  cl->max_concurrent_streams = (uint32_t)l->h2_max_dispatched_streams;' \
+    '  cl->max_concurrent_streams = (uint32_t)l->h2_max_dispatched_streams + 8;' \
+    '  cl->max_streams = (uint32_t)l->h2_max_dispatched_streams;' \
+    '  cl->max_streams = (uint32_t)l->h2_max_dispatched_streams + 8;'
+
+plant ws-autobahn-close-code-lost src/engine/ws.c testWs_engine_autobahn \
+  'WsEngineAutobahn.EveryRuleHolds @ autobahn-deliveries' \
+    '    event->code = ws->final_code;' \
+    '    event->code = 1006;'
+
+plant ws-autobahn-output-hidden src/engine/ws.c testWs_engine_autobahn \
+  'WsEngineAutobahn.EveryRuleHolds @ autobahn-output' \
+    '  return ghttp_ws_conn_output(ws->c, len);
+}
+
+size_t ghsrv_ws_output_size' \
+    '  *len = 0;
+  return NULL;
+}
+
+size_t ghsrv_ws_output_size'
+
+plant ws-autobahn-lone-octet-dropped src/engine/ws.c testWs_engine_autobahn \
+  'WsEngineAutobahn.EveryRuleHolds @ autobahn-pieces' \
+    '  run_timers(ws);
+  feed_inner(ws, data ? data : (const uint8_t *)"", len, consumed);' \
+    '  run_timers(ws);
+  if (len == 1) {
+    *consumed = 1;
+    return GHSRV_OK;
+  }
+  feed_inner(ws, data ? data : (const uint8_t *)"", len, consumed);'
+
+plant ws-sock-cap-raised src/engine/ws.c testWs_memory \
+  'WsMemory.AMessageOverTheCap @ ws-sock-over-cap-memory' \
+    '  cl.max_frame_payload = frame;
+  cl.max_message_bytes = msg;' \
+    '  cl.max_frame_payload = frame * 8;
+  cl.max_message_bytes = msg * 8;'
+
+plant ws-sock-deflate-takeover-default src/message/ws_message.c testWs_memory \
+  'WsMemory.ManyIdleConnections @ ws-sock-idle-state' \
+    '  params->server_no_context_takeover = 1;
+  params->client_no_context_takeover = 1;' \
+    '  params->server_no_context_takeover = 0;
+  params->client_no_context_takeover = 0;'
+
+plant echo-ws-binary-as-text examples/echo_ws.h testEcho_ws \
+  'EchoWs.EchoSends @ echo-ws-binary' \
+    '    (void)ghsrv_request_ws_send(request, event->binary, event->data,' \
+    '    (void)ghsrv_request_ws_send(request, 0, event->data,'
+
+plant echo-ws-protocol-unserved examples/echo_ws.h testEcho_ws \
+  'EchoWs.TheProtocolQuery @ echo-ws-protocol' \
+    '    options.subprotocol_count = 1;' \
+    '    options.subprotocol_count = 0;'
+
+plant echo-ws-deflate-query-ignored examples/echo_ws.h testEcho_ws \
+  'EchoWs.TheDeflateQuery @ echo-ws-deflate-off' \
+    '    options.deflate = 0;' \
+    '    options.deflate = 1;'
+
+plant echo-ws-stream-ignored examples/echo_ws.h testEcho_ws \
+  'EchoWs.TheStreamQuery @ echo-ws-stream' \
+    '    options.streaming = 1;' \
+    '    options.streaming = 0;'
+
+plant echo-ws-info-always-h1 examples/echo_ws.h testEcho_ws \
+  'EchoWs.Info @ echo-ws-info-h2' \
+    'major >= 2 ? "h2" : "h1"' \
+    '0 ? "h2" : "h1"'
+
+plant echo-ws-close-code-fixed examples/echo_ws.h testEcho_ws \
+  'EchoWs.CloseWithACode @ echo-ws-close-code' \
+    '(uint16_t)c->code, NULL, 0, NULL);' \
+    '1000, NULL, 0, NULL);'
+
+plant echo-ws-push-once examples/echo_ws.h testEcho_ws \
+  'EchoWs.Push @ echo-ws-push' \
+    '    for (unsigned i = 0; i < count; i++) {
+      char text[32];' \
+    '    for (unsigned i = 0; i < 1; i++) {
+      char text[32];'
+
+plant echo-ws-slow-whole examples/echo_ws.h testEcho_ws \
+  'EchoWs.Slow @ echo-ws-slow-fin' \
+    '&octet, 1, i + 1 == count, NULL)' \
+    '&octet, 1, 1, NULL)'
+
+plant echo-ws-hold-reads examples/echo_ws.h testEcho_ws \
+  'EchoWs.HoldNeverReads @ echo-ws-hold-reads' \
+    '    if (echo_ws_start_helper(c)) {
+      // Never reads' \
+    '    if (echo_ws_start_helper(c) && 0) {
+      // Never reads'
+
+plant echo-ws-origin-any-route examples/echo_ws.h testEcho_ws \
+  'EchoWs.OriginAllows @ echo-ws-origin-route' \
+    '      !echo_ws_path_is(head, "/ws/origin")) {
+    return 0;' \
+    '      0) {
+    return 0;'
+
+plant echo-ws-count-opened examples/echo_ws.h testEcho_ws \
+  'EchoWs.Count @ echo-ws-count' \
+    '        o - k, o, k);' \
+    '        o, o, k);'
+
+plant echo-ws-404-not examples/echo_ws.h testEcho_ws \
+  'EchoWs.ARouteThatIsNotOne @ echo-ws-404' \
+    '    h.status = 404;' \
+    '    h.status = 403;'
+
+plant echo-ws-h2-setting-withheld src/engine/h2.c testEcho_ws \
+  'EchoWs.AnHttp2Tunnel @ echo-ws-h2' \
+    'cl->enable_connect_protocol = e->ws_enabled != 0;' \
+    'cl->enable_connect_protocol = 0;'
+
+plant ws-sock-engine-bloat src/engine/ws.c testWs_memory \
+  'WsMemory.OneConnectionAtItsWorstCase @ ws-sock-worst-case' \
+    '  GHSRV_Ws * ws = gcu_allocator_malloc(a, sizeof(*ws));' \
+    '  GHSRV_Ws * ws = gcu_allocator_malloc(a, sizeof(*ws) + (2u << 20));'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

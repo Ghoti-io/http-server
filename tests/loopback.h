@@ -92,10 +92,18 @@ struct Client {
     Close();
   }
 
+  // When set before Connect, the receive buffer asked for: a small one makes
+  // a server's writes meet a full socket sooner.
+  int rcvbuf = 0;
+
   bool Connect(uint16_t port) {
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd == kNoFd) {
       return false;
+    }
+    if (rcvbuf > 0) {
+      (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF,
+          reinterpret_cast<const char *>(&rcvbuf), sizeof rcvbuf);
     }
     struct sockaddr_in sin;
     std::memset(&sin, 0, sizeof sin);

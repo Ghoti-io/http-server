@@ -11,9 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "../../src/request/request_internal.h"
-#include "../loopback.h"
-#include "../tls_loopback.h"
-#include "../ws_rig.h"
+#include "../ws_sock.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -25,138 +23,7 @@ namespace {
 
 using loopback::Client;
 using loopback::End;
-
-const char kKey[] = "dGhlIHNhbXBsZSBub25jZQ==";
-
-std::string Handshake(const std::string & extra = "",
-    const std::string & host = "example.com") {
-  return "GET /chat HTTP/1.1\r\nHost: " + host +
-      "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-      "Sec-WebSocket-Key: " + kKey +
-      "\r\nSec-WebSocket-Version: 13\r\n" + extra + "\r\n";
-}
-
-// What the application saw happen, from the connection's thread.
-struct Seen {
-  std::mutex lock;
-  std::condition_variable cv;
-  std::vector<int> closes; // the code of each CLOSE delivered
-  std::vector<std::string> messages;
-  int accepted = 0;
-  int reading = 0; // reads the application has made
-
-  bool WaitReading(int n, int ms = 10000) {
-    std::unique_lock<std::mutex> g(lock);
-    return cv.wait_for(g, std::chrono::milliseconds(ms),
-        [&] { return reading >= n; });
-  }
-
-  bool WaitCloses(size_t n, int ms = 10000) {
-    std::unique_lock<std::mutex> g(lock);
-    return cv.wait_for(g, std::chrono::milliseconds(ms),
-        [&] { return closes.size() >= n; });
-  }
-};
-
-struct Echo {
-  Seen * seen;
-};
-
-void ReadNext(GHSRV_Request * r, Echo * e);
-
-void OnRead(GHSRV_Request * r, GHSRV_Result res, const GHSRV_WsEvent * ev,
-    void * u) {
-  Echo * e = static_cast<Echo *>(u);
-  if (res != GHSRV_OK || ev == nullptr) {
-    ghsrv_request_release(r);
-    delete e;
-    return;
-  }
-  if (ev->type == GHSRV_WS_EV_MESSAGE) {
-    std::string m(reinterpret_cast<const char *>(ev->data), ev->len);
-    {
-      std::lock_guard<std::mutex> g(e->seen->lock);
-      e->seen->messages.push_back(m);
-    }
-    (void)ghsrv_request_ws_send(r, ev->binary, ev->data, ev->len, !ev->more,
-        nullptr);
-    ReadNext(r, e);
-    return;
-  }
-  if (ev->type == GHSRV_WS_EV_CLOSE) {
-    {
-      std::lock_guard<std::mutex> g(e->seen->lock);
-      e->seen->closes.push_back(ev->code);
-    }
-    e->seen->cv.notify_all();
-    ghsrv_request_release(r);
-    delete e;
-    return;
-  }
-  ReadNext(r, e);
-}
-
-void ReadNext(GHSRV_Request * r, Echo * e) {
-  Seen * seen = e->seen;
-  if (ghsrv_request_ws_read(r, OnRead, e, nullptr) != GHSRV_OK) {
-    ghsrv_request_release(r);
-    delete e;
-    return;
-  }
-  {
-    std::lock_guard<std::mutex> g(seen->lock);
-    seen->reading++;
-  }
-  seen->cv.notify_all();
-}
-
-struct WsServer {
-  loopback::Server srv;
-  Seen seen;
-
-  WsServer() {
-    srv.ws_registration.upgrade = [](GHSRV_Request * r, void * u) {
-      Seen * seen = static_cast<Seen *>(u);
-      Echo * e = new Echo{seen};
-      GHSRV_Result res = ghsrv_request_ws_accept(r, nullptr,
-          [](GHSRV_Request * rq, GHSRV_Result result, unsigned, void * eu) {
-            Echo * echo = static_cast<Echo *>(eu);
-            if (result != GHSRV_OK) {
-              ghsrv_request_release(rq);
-              delete echo;
-              return;
-            }
-            {
-              std::lock_guard<std::mutex> g(echo->seen->lock);
-              echo->seen->accepted++;
-            }
-            ReadNext(rq, echo);
-          },
-          e, nullptr);
-      if (res != GHSRV_OK) {
-        ghsrv_request_release(r);
-        delete e;
-      }
-    };
-    srv.ws_registration.user = &seen;
-  }
-};
-
-bool HeadIn(const std::string & s) {
-  return s.find("\r\n\r\n") != std::string::npos;
-}
-
-// Reads frames after the head until @p n have arrived.
-std::vector<wsrig::Frame> FramesAfterHead(Client & c, size_t n, int ms = 10000) {
-  c.ReadUntil([&](const std::string & got) {
-    size_t at = got.find("\r\n\r\n");
-    return at != std::string::npos &&
-        wsrig::frames_of(got.substr(at + 4)).size() >= n;
-  }, ms);
-  size_t at = c.got.find("\r\n\r\n");
-  return at == std::string::npos ? std::vector<wsrig::Frame>()
-                                 : wsrig::frames_of(c.got.substr(at + 4));
-}
+using namespace wssock;
 
 TEST(WsServer, AnEchoOverHttp11EndsWithTheServersFinAfterBothCloses) {
   WsServer t;
@@ -247,21 +114,6 @@ struct WsTlsServer {
     config.tls = &tls.settings;
   }
 };
-
-bool TlsHeadIn(tls_loopback::Client & c) {
-  return c.Until([&] { return c.got.find("\r\n\r\n") != std::string::npos; });
-}
-
-std::vector<wsrig::Frame> TlsFrames(tls_loopback::Client & c, size_t n) {
-  c.Until([&] {
-    size_t at = c.got.find("\r\n\r\n");
-    return at != std::string::npos &&
-        wsrig::frames_of(c.got.substr(at + 4)).size() >= n;
-  });
-  size_t at = c.got.find("\r\n\r\n");
-  return at == std::string::npos ? std::vector<wsrig::Frame>()
-                                 : wsrig::frames_of(c.got.substr(at + 4));
-}
 
 TEST(WsServer, AnEchoOverTlsEndsWithACloseNotify) {
   WsTlsServer t;

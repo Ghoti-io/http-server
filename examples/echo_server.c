@@ -31,7 +31,7 @@
  *                 [--client-ca FILE] [--hsts] [--proxy]
  *                 [--trusted-proxy ADDRESS/BITS]...
  *                 [--forwarded forwarded|x-forwarded] [--gateway]
- *                 [--authority-port N]...
+ *                 [--authority-port N]... [--ws-origin ORIGIN]
  *
  * It listens on A (127.0.0.1 unless given) at port P (0, the default, lets
  * the system choose), prints `listening on <address>:<port>` once it is
@@ -57,7 +57,9 @@
  * PROXY protocol header on every connection, from a listed proxy, or from
  * the loopback address when none is listed. `--authority-port N`
  * (repeatable) lists the ports a request over TLS may name, instead of the
- * one it connected to.
+ * one it connected to. `--ws-origin ORIGIN` is the one cross-origin
+ * WebSocket origin `/ws/origin` allows; the WebSocket routes are in
+ * echo_ws.h.
  */
 
 // sigwait and the signal sets are POSIX, outside ISO C.
@@ -72,6 +74,7 @@
 #include <ghoti.io/certificate/trust.h>
 
 #include "echo.h"
+#include "echo_ws.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -296,6 +299,8 @@ int main(int argc, char ** argv) {
   uint64_t idle_ms = 0;
   EchoConfig echo;
   echo.generate = 0;
+  EchoWsConfig ws_echo;
+  ws_echo.allowed_origin = NULL;
   for (int i = 1; i < argc; i++) {
     const char * a = argv[i];
     const char * v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -352,6 +357,8 @@ int main(int argc, char ** argv) {
       } else {
         ok = 0;
       }
+    } else if (strcmp(a, "--ws-origin") == 0 && ok) {
+      ws_echo.allowed_origin = v;
     } else if (strcmp(a, "--address") == 0 && ok) {
       address = v;
     } else if (strcmp(a, "--port") == 0 && ok) {
@@ -375,7 +382,7 @@ int main(int argc, char ** argv) {
           "[--cert FILE --key FILE [--name NAME]...]... [--client-ca FILE] "
           "[--hsts] [--proxy] [--trusted-proxy ADDRESS/BITS]... "
           "[--forwarded forwarded|x-forwarded] [--gateway] "
-          "[--authority-port N]...\n",
+          "[--authority-port N]... [--ws-origin ORIGIN]\n",
           argv[0]);
       return 2;
     }
@@ -441,7 +448,12 @@ int main(int argc, char ** argv) {
     return 2;
   }
   GHSRV_Server * server = NULL;
-  GHSRV_Result r = ghsrv_server_create(&config, &server);
+  GHSRV_WsRegistration ws;
+  memset(&ws, 0, sizeof ws);
+  ws.upgrade = echo_ws_upgrade;
+  ws.origin_allowed = echo_ws_origin;
+  ws.user = &ws_echo;
+  GHSRV_Result r = ghsrv_server_create_ws(&config, &ws, &server);
   GNIO_Listener * listener = NULL;
   if (r == GHSRV_OK) {
     r = ghsrv_server_run_threads(server, (size_t)threads);
@@ -479,6 +491,9 @@ int main(int argc, char ** argv) {
   (void)ghsrv_server_join(server);
   // A `/slow/N` thread holds its request until its time is up.
   while (gcu_atomic_size_load(echo_slow_running()) > 0) {
+    gcu_thread_sleep(10);
+  }
+  while (gcu_atomic_size_load(echo_ws_running()) > 0) {
     gcu_thread_sleep(10);
   }
   size_t held = 0;

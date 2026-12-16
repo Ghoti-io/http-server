@@ -1046,9 +1046,14 @@ extension is not offered while the memory budget is pressed. Messages under
 
 **Memory.** The engine holds, per WebSocket, the codec, its two buffers
 and the queue; a message in assembly is held whole unless streaming is on.
-Measured, the largest receive peak is about one and a half times the message
-cap (the assembly buffer growing by doubling); the stated bound is that, not
-the cap itself.
+Measured over real sockets at the defaults, one connection receiving a
+message of exactly the 1 MiB cap and echoing it holds about 1.1 MiB, so the
+stated bound is the message cap and a quarter of it, not the cap itself. A
+message over the cap holds under 64 KiB while it is refused (the codec reads
+the length from the header and refuses before reading the content), and a
+connection that has carried one compressed message and is idle holds under
+80 KiB, about 70 KiB measured, because the default policy keeps no
+compression context between messages. The tests hold each of these.
 
 **Ending.** A codec failure ends the WebSocket with one final delivery, a
 Close carrying the code the codec chose; an abort delivers 1006. Every ended
