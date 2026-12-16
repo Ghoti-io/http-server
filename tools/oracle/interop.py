@@ -460,11 +460,11 @@ PLANTS = [
       ("  if (h->rd == H1_READ_HEAD && now >= add_sat(h->head_start, t->h1_head_ms)) {",
        "  if (0) {")]),
     ("interop-body-floor-removed", "src/engine/h1.c", "slow-body",
-     [("      if (h->body_win_bytes * 1000u <\n          (uint64_t)t->body_min_bytes_per_second * t->body_rate_window_ms) {",
-       "      if (0) {")]),
+     [("    ghsrv_rate_roll(&h->body, now, t->body_rate_window_ms,\n        t->body_min_bytes_per_second);",
+       "    ghsrv_rate_roll(&h->body, now, t->body_rate_window_ms,\n        0);")]),
     ("interop-slow-read-write-timeout-removed", "src/engine/h1.c", "slow-read",
-     [("      if (h->write_win_bytes * 1000u <\n          (uint64_t)t->write_min_bytes_per_second * t->write_rate_window_ms) {",
-       "      if (0) {")]),
+     [("    ghsrv_rate_roll(&h->wr, now, t->write_rate_window_ms,\n        t->write_min_bytes_per_second);",
+       "    ghsrv_rate_roll(&h->wr, now, t->write_rate_window_ms,\n        0);")]),
     # The head timer at a quarter of its time: every connection is closed
     # well inside the upper bound, so only the lower bound can catch it.
     ("interop-head-timeout-early", "src/engine/h1.c", "slow-head",
