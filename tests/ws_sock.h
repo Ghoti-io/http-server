@@ -476,6 +476,7 @@ struct H2 {
   size_t server_window = 65535;    // the stream window the server's SETTINGS gave
   size_t pings_answered = 0;
   bool settings_seen = false;
+  uint32_t max_streams = 0; ///< SETTINGS_MAX_CONCURRENT_STREAMS.
   std::string authority_override;  // names a tunnel's :authority when not empty
 
   // Connects, sends the preface (with @p settings) and the acknowledgment of
@@ -497,6 +498,9 @@ struct H2 {
             static_cast<uint8_t>(f.payload[i + 1]);
         if (id == 8) {
           enable_connect = h2rig::Read32(f.payload, i + 2) == 1;
+        }
+        if (id == 3) {
+          max_streams = h2rig::Read32(f.payload, i + 2);
         }
         if (id == 4) {
           server_window = h2rig::Read32(f.payload, i + 2);

@@ -18,6 +18,7 @@
 #include "../../src/request/request_internal.h"
 #include "../../src/session/session_internal.h"
 #include "../../src/session/session_private.h"
+#include "../counting_allocator.h"
 #include "../h2_rig.h"
 #include "../ws_rig.h"
 
@@ -67,8 +68,14 @@ struct Rig {
   std::deque<Got> reads;
   std::deque<Accepted> accepts;
   h2rig::Reader out;
+  /** Where the session's memory comes from; NULL for the default. */
+  counting_allocator::Counting * memory = nullptr;
+  GCU_Atomic_Size ws_open;
+  GCU_Atomic_Size ws_accepted;
 
   Rig() {
+    gcu_atomic_size_init(&ws_open, 0);
+    gcu_atomic_size_init(&ws_accepted, 0);
     ghsrv_limits_default(&limits);
     ghsrv_timeouts_default(&timeouts);
   }
@@ -80,6 +87,11 @@ struct Rig {
     c.limits = &limits;
     c.timeouts = &timeouts;
     c.loop = loop;
+    if (memory != nullptr) {
+      c.allocator = &memory->allocator;
+    }
+    c.ws_open = &ws_open;
+    c.ws_accepted = &ws_accepted;
     c.pressed = [](void * u) { return static_cast<Rig *>(u)->pressed ? 1 : 0; };
     c.pressed_user = this;
     c.handler = [](GHSRV_Request * r, void * u) {
@@ -103,6 +115,7 @@ struct Rig {
     Spin();
     for (GHSRV_Request * r : hooked) {
       ghsrv_request_release(r);
+      // NULL for one a test has let go of already.
     }
     for (GHSRV_Request * r : ordinary) {
       ghsrv_request_release(r);
@@ -147,8 +160,8 @@ struct Rig {
   }
 
   // The client's preface, and the acknowledgement of the server's SETTINGS.
-  void Connect() {
-    In(h2rig::Preface());
+  void Connect(const h2rig::Settings & values = {}) {
+    In(h2rig::Preface(values));
     Take();
     In(h2rig::SettingsAck());
     Take();
@@ -160,7 +173,16 @@ struct Rig {
     Take();
   }
 
-  GHSRV_Request * Hooked(size_t i) { return hooked.at(i); }
+  // The application lets go of a request it was handed.
+  void Release(size_t i) {
+    ghsrv_request_release(hooked.at(i));
+    hooked.at(i) = nullptr;
+    Spin();
+    Take();
+  }
+
+  size_t Tunnels() const { return s->wtun_n; }
+  size_t Open_() { return gcu_atomic_size_load(&ws_open); }
 
   void Accept(size_t i, const GHSRV_WsOptions * o = nullptr) {
     accepts.emplace_back();
@@ -547,6 +569,241 @@ TEST(WsSessionH2, AHostThatIsNotTheAuthorityIsRefusedBeforeTheHook) {
   // handshake is never reached; its own plant is in the codec's tests.
   EXPECT_TRUE(t.hooked.empty());
   EXPECT_EQ(Status(t.out, 1) == "200", false);
+}
+
+// ---- A tunnel's end, by every path that can remove it ------------------------
+
+// A client that takes nothing: its stream window is zero.
+void ConnectShut(Rig & t) { t.Connect({{4, 0}}); }
+
+// A tunnel on @p stream that has read the client's Close, whose echo cannot
+// leave.
+void StuckTunnel(Rig & t, uint32_t stream) {
+  const size_t i = t.hooked.size();
+  t.Open(stream);
+  t.Accept(i);
+  t.Read(i);
+  t.In(h2rig::Data(stream, wsrig::close_frame(1000, "bye"), false));
+  ASSERT_TRUE(t.reads.back().has_event);
+  EXPECT_EQ(t.reads.back().type, GHSRV_WS_EV_CLOSE);
+  EXPECT_EQ(t.Tunnels(), 1u) << "the echo is waiting for the window";
+}
+
+TEST(WsSessionH2Ends, AClientResetFreesATunnelWhoseCloseCouldNotLeave) {
+  Rig t;
+  t.Make();
+  ConnectShut(t);
+  StuckTunnel(t, 1);
+  t.In(h2rig::Rst(1, GHTTP_H2_CANCEL));
+  EXPECT_EQ(t.Tunnels(), 0u) << "[check: reset-leaks-tunnel]";
+  EXPECT_EQ(t.Open_(), 0u) << "[check: reset-leaks-count]";
+}
+
+TEST(WsSessionH2Ends, FiftyResetsHoldNoMoreThanOne) {
+  counting_allocator::Counting memory;
+  {
+    Rig t;
+    t.memory = &memory;
+    t.Make();
+    ConnectShut(t);
+    size_t after_ten = 0;
+    for (int i = 0; i < 60; i++) {
+      const uint32_t stream = static_cast<uint32_t>(2 * i + 1);
+      StuckTunnel(t, stream);
+      t.In(h2rig::Rst(stream, GHTTP_H2_CANCEL));
+      t.Release(t.hooked.size() - 1);
+      ASSERT_EQ(t.Tunnels(), 0u);
+      if (i == 9) {
+        after_ten = memory.allocations - memory.frees;
+      }
+    }
+    EXPECT_LT(memory.allocations - memory.frees, after_ten + 25)
+        << "[check: reset-leaks-memory]";
+    EXPECT_EQ(t.Open_(), 0u);
+  }
+  EXPECT_EQ(memory.in_use.load(), 0u);
+}
+
+TEST(WsSessionH2Ends, TheWriteClocksResetFreesAStuckTunnel) {
+  Rig t;
+  t.Make();
+  ConnectShut(t);
+  StuckTunnel(t, 1);
+  t.Tick(t.now + t.timeouts.write_stall_ms + 1000);
+  EXPECT_EQ(t.out.reset(1) >= 0, true);
+  EXPECT_EQ(t.Tunnels(), 0u) << "[check: write-clock-leaks-tunnel]";
+  EXPECT_EQ(t.Open_(), 0u);
+}
+
+TEST(WsSessionH2Ends, AReleasedHandleWithAShutWindowIsFreedByTheReset) {
+  for (bool clock : {false, true}) {
+    Rig t;
+    t.Make();
+    ConnectShut(t);
+    t.Open(1);
+    t.Accept(0);
+    // Released while open: the library owes the 1011 and cannot send it.
+    t.Release(0);
+    ASSERT_EQ(t.Tunnels(), 1u);
+    if (clock) {
+      t.Tick(t.now + t.timeouts.write_stall_ms + 1000);
+    } else {
+      t.In(h2rig::Rst(1, GHTTP_H2_CANCEL));
+    }
+    EXPECT_EQ(t.Tunnels(), 0u) << "[check: orphan-leaks-tunnel] " << clock;
+    EXPECT_EQ(t.Open_(), 0u);
+  }
+}
+
+TEST(WsSessionH2Ends, AResetWithNoReadWaitingKeepsTheCloseForTheNextRead) {
+  Rig t;
+  t.limits.h2_max_dispatched_streams = 1;
+  t.Make();
+  t.Connect();
+  t.Open(1);
+  t.Accept(0);
+  t.In(h2rig::Rst(1, GHTTP_H2_CANCEL));
+  EXPECT_EQ(t.Open_(), 0u);
+  EXPECT_EQ(ghsrv_ws_send(t.hooked[0], false, "x", 1, true, nullptr),
+      GHSRV_ERR_CANCELLED);
+  ASSERT_EQ(t.Read(0), GHSRV_OK) << "[check: reset-loses-close]";
+  ASSERT_TRUE(t.reads[0].has_event);
+  EXPECT_EQ(t.reads[0].type, GHSRV_WS_EV_CLOSE);
+  EXPECT_EQ(t.reads[0].code, 1006);
+  EXPECT_EQ(t.Read(0), GHSRV_ERR_CANCELLED);
+  // A handler that still holds the request holds its place.
+  t.In(h2rig::Headers(3, h2rig::Get(), true));
+  EXPECT_EQ(t.out.reset(3), static_cast<int64_t>(GHTTP_H2_REFUSED_STREAM));
+  t.Release(0);
+  EXPECT_EQ(t.Tunnels(), 0u) << "[check: reset-release-leaks]";
+  t.In(h2rig::Headers(5, h2rig::Get(), true));
+  EXPECT_EQ(t.ordinary.size(), 1u) << "[check: reset-release-keeps-slot]";
+}
+
+TEST(WsSessionH2Ends, AResetTunnelReleasedUnreadGivesItsPlaceBack) {
+  Rig t;
+  t.limits.h2_max_dispatched_streams = 1;
+  t.Make();
+  t.Connect();
+  t.Open(1);
+  t.Accept(0);
+  t.In(h2rig::Rst(1, GHTTP_H2_CANCEL));
+  t.Release(0);
+  EXPECT_EQ(t.Tunnels(), 0u);
+  t.In(h2rig::Headers(3, h2rig::Get(), true));
+  EXPECT_EQ(t.ordinary.size(), 1u) << "[check: reset-unread-keeps-slot]";
+}
+
+TEST(WsSessionH2Ends, AResetBeforeTheAcceptFreesTheCandidate) {
+  Rig t;
+  t.Make();
+  t.Connect();
+  t.Open(1);
+  ASSERT_EQ(t.Tunnels(), 1u);
+  t.In(h2rig::Rst(1, GHTTP_H2_CANCEL));
+  EXPECT_EQ(t.Tunnels(), 0u);
+  t.Release(0);
+}
+
+TEST(WsSessionH2Ends, ACandidateReleasedIsAnsweredAndFreed) {
+  Rig t;
+  t.Make();
+  t.Connect();
+  t.Open(1);
+  t.Release(0);
+  EXPECT_EQ(Status(t.out, 1), "500");
+  EXPECT_EQ(t.Tunnels(), 0u);
+}
+
+TEST(WsSessionH2Ends, AStopsDeadlineFreesAStuckTunnel) {
+  Rig t;
+  t.Make();
+  ConnectShut(t);
+  StuckTunnel(t, 1);
+  ASSERT_EQ(ghsrv_session_shutdown(t.s, t.now + 1000), GHSRV_OK);
+  t.Tick(t.now + 1001);
+  EXPECT_EQ(t.Tunnels(), 0u) << "[check: stop-leaks-tunnel]";
+  EXPECT_EQ(t.Open_(), 0u);
+}
+
+TEST(WsSessionH2Ends, AConnectionErrorFreesEveryTunnel) {
+  Rig t;
+  t.Make();
+  ConnectShut(t);
+  StuckTunnel(t, 1);
+  t.Open(3);
+  t.Accept(1);
+  // DATA on stream 0 is a connection error.
+  t.In(h2rig::Data(0, "x", false));
+  ASSERT_GE(t.out.goaway(), 0);
+  EXPECT_EQ(t.Open_(), 0u) << "[check: goaway-leaks-count]";
+  // The stuck one is gone; the other is held for the CLOSE it has not read.
+  EXPECT_EQ(t.Tunnels(), 1u) << "[check: goaway-leaks-tunnel]";
+  EXPECT_EQ(t.Read(1), GHSRV_OK);
+  ASSERT_TRUE(t.reads.back().has_event);
+  EXPECT_EQ(t.reads.back().type, GHSRV_WS_EV_CLOSE);
+  t.Release(1);
+  EXPECT_EQ(t.Tunnels(), 0u);
+}
+
+TEST(WsSessionH2Ends, ALostConnectionLeavesNoMemory) {
+  counting_allocator::Counting memory;
+  {
+    Rig t;
+    t.memory = &memory;
+    t.Make();
+    ConnectShut(t);
+    StuckTunnel(t, 1);
+    t.Open(3);
+    t.Accept(1);
+    t.Open(5);
+    t.Open(7);
+    t.Accept(3);
+    t.In(h2rig::Rst(7, GHTTP_H2_CANCEL));
+  }
+  EXPECT_EQ(memory.in_use.load(), 0u);
+}
+
+TEST(WsSessionH2Ends, AnApplicationThatNeverReadsCannotPileUpEndedTunnels) {
+  Rig t;
+  t.limits.h2_max_dispatched_streams = 4;
+  t.Make();
+  t.Connect();
+  for (int i = 0; i < 20; i++) {
+    const uint32_t stream = static_cast<uint32_t>(2 * i + 1);
+    const size_t n = t.hooked.size();
+    t.Open(stream);
+    if (t.hooked.size() == n) {
+      EXPECT_EQ(t.out.reset(stream),
+          static_cast<int64_t>(GHTTP_H2_REFUSED_STREAM));
+      continue;
+    }
+    t.Accept(n);
+    t.In(h2rig::Data(stream, wsrig::close_frame(1000), true));
+  }
+  EXPECT_EQ(t.hooked.size(), 4u) << "[check: unread-ends-pile-up]";
+  EXPECT_EQ(t.Tunnels(), 4u);
+  for (size_t i = 0; i < 4; i++) {
+    t.Release(i);
+  }
+  EXPECT_EQ(t.Tunnels(), 0u);
+  t.Open(101);
+  EXPECT_EQ(t.hooked.size(), 5u);
+}
+
+TEST(WsSessionH2Ends, AReleaseWhoseNoticeIsLostStillClosesTheWebSocket) {
+  Rig t;
+  t.Make();
+  t.Connect();
+  t.Open(1);
+  t.Accept(0);
+  ghsrv_request_test_refuse_posts(1);
+  t.Release(0);
+  // The next activity finds it.
+  t.In(h2rig::Ping());
+  auto frames = wsrig::frames_of(t.Data(1));
+  ASSERT_EQ(frames.size(), 1u) << "[check: lost-release-fails-the-tunnel]";
+  EXPECT_EQ(frames[0].code(), 1011);
 }
 
 } // namespace

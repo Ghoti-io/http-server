@@ -1088,10 +1088,8 @@ plant h2-session-unread-bound src/session/session.c testSession \
     '  s->unread_max = s->engine->limits.h1_max_unread_body_bytes;'
 plant h2-session-pressed src/session/session.c testSession \
   'H2Session.APressedServerRefusesTheStreamAlone @ h2-session-pressed' \
-    '    if (s->engine->ops->over_budget(s->engine, now(s), ev->exchange) !=
-        GHSRV_OK) {' \
-    '    if (ghsrv_h1_over_budget(s->engine, now(s), ev->exchange) !=
-        GHSRV_OK) {'
+    '  if (s->engine->ops->over_budget(s->engine, now(s), exchange) != GHSRV_OK) {' \
+    '  if (ghsrv_h1_over_budget(s->engine, now(s), exchange) != GHSRV_OK) {'
 
 # Turns at a shared connection given by stream, so the first response holds
 # back the rest; content behind a held head forgotten; a write that would fit
@@ -4601,7 +4599,7 @@ plant ws-close-not-awaited src/session/session_ws.c testWs_session \
 
 plant ws-close-no-letgo src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.TheTunnelEndsWithEndStreamAndTheConnectionIsNeverClosed @ close-no-letgo' \
-    '    if (let_go) {
+    '    if (let_go && !wc->carrier_reset) {
       ghsrv_sess_let_go(s, r);
     }' \
     '    (void)let_go;'
@@ -5062,7 +5060,7 @@ plant ws-sock-stop-h2-no-1001 src/session/session.c testWs_combos \
     ''
 
 plant ws-sock-h2-tunnel-limit-off src/engine/h2.c testWs_server_h2 \
-  'WsH2.TheHundredAndFirstTunnel @ h2-sock-tunnel-limit' \
+  'WsH2.TheHundredAndFirstTunnel @ h2-sock-streams-advertised' \
     '  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
     refuse(h, id, GHSRV_REFUSE_OVER_BUDGET, ended, https);' \
     '  if (0 && h->stream_count >= h->e->limits.h2_max_dispatched_streams) {
@@ -5324,6 +5322,49 @@ plant echo-ws-takeover-ignored examples/echo_ws.h testEcho_ws \
   'EchoWs.TheTakeoverQuery @ echo-ws-takeover' \
     '    options.deflate.server_takeover = true;' \
     '    options.deflate.server_takeover = false;'
+
+# A tunnel's end by every path that can remove it.
+
+plant ws-reset-keeps-tunnel src/session/session.c testWs_session_h2 \
+  'WsSessionH2Ends.AClientResetFreesATunnelWhoseCloseCouldNotLeave @ reset-leaks-tunnel' \
+    '    if (ghsrv_sessws_carrier_gone(s, ev->exchange)) {
+      break;
+    }
+' \
+    ''
+
+plant ws-reset-loses-close src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Ends.AResetWithNoReadWaitingKeepsTheCloseForTheNextRead @ reset-loses-close' \
+    '  return wc->r != NULL;
+}' \
+    '  return 0;
+}'
+
+plant ws-reset-release-keeps-slot src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Ends.AResetTunnelReleasedUnreadGivesItsPlaceBack @ reset-unread-keeps-slot' \
+    '    r->cancelled = 1;
+    return 0;
+  }' \
+    '    r->cancelled = 1;
+  }'
+
+plant ws-reset-release-leaks src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Ends.AResetWithNoReadWaitingKeepsTheCloseForTheNextRead @ reset-release-leaks' \
+    '    // Ended already, its request only now let go: the next look frees it.
+    mark_dirty(wc);' \
+    '    // Ended already.'
+
+plant ws-ended-tunnels-unbounded src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Ends.AnApplicationThatNeverReadsCannotPileUpEndedTunnels @ unread-ends-pile-up' \
+    '  return !is_http1(s) &&' \
+    '  return 0 &&'
+
+plant ws-lost-release-fails-tunnel src/session/session.c testWs_session_h2 \
+  'WsSessionH2Ends.AReleaseWhoseNoticeIsLostStillClosesTheWebSocket @ lost-release-fails-the-tunnel' \
+    'if (r->ws == NULL || !ghsrv_sessws_released(s, r)) {
+          fail_exchange(s, r);' \
+    'if (1) {
+          fail_exchange(s, r);'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

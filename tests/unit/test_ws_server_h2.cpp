@@ -376,6 +376,8 @@ TYPED_TEST(WsH2, TheHundredAndFirstTunnelIsRefusedAndTheOnesOpenGoOn) {
   GHSRV_Limits limits;
   ghsrv_limits_default(&limits);
   const uint32_t most = static_cast<uint32_t>(limits.h2_max_dispatched_streams);
+  // What the client is told to hold itself to.
+  EXPECT_EQ(h.max_streams, most) << "[check: h2-sock-streams-advertised]";
   for (uint32_t i = 0; i < most; i++) {
     ASSERT_TRUE(h.Send(h2rig::Headers(1 + 2 * i, h.ConnectFields(), false)));
   }

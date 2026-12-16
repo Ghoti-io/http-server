@@ -89,6 +89,9 @@ struct GHSRV_WsConn {
   int orphan;              ///< The application let go: deliveries are discarded.
   int input_end_sent;
   int carrier_ended;
+  /** HTTP/2: the engine canceled the stream under the open WebSocket, and
+   *  keeps its place until the application lets the request go. */
+  int carrier_reset;
   int counted;             ///< Counted in the server's open WebSockets.
   GHSRV_Call * sends;      ///< Sends waiting for room in the output.
   GHSRV_Call ** sends_tail;
@@ -241,6 +244,15 @@ int ghsrv_sessws_wants(const GHSRV_Session * s, const GHSRV_RequestHead * head) 
   }
   return ghsrv_message_is_websocket_request(
       head, s->engine->kind, s->engine->ops->request_minor(s->engine));
+}
+
+int ghsrv_sessws_full(const GHSRV_Session * s) {
+  // A tunnel the application has not let go of counts against the same bound
+  // as the exchanges do, although the engine may have dropped its stream: an
+  // application that never reads a CLOSE could otherwise have a client open
+  // and close tunnels without end.
+  return !is_http1(s) &&
+      s->wtun_n >= s->engine->limits.h2_max_dispatched_streams;
 }
 
 int ghsrv_sessws_attach(GHSRV_Session * s, GHSRV_Request * r) {
@@ -806,7 +818,9 @@ static int deliver(GHSRV_WsConn * wc, int let_go) {
     // The end: the one CLOSE is delivered, and the request is let go.
     wc->state = WSC_ENDED;
     r->cancelled = 1;
-    if (let_go) {
+    // A canceled stream keeps its place in the engine while the application
+    // holds the request, so the library keeps it until that is released.
+    if (let_go && !wc->carrier_reset) {
       ghsrv_sess_let_go(s, r);
     }
   }
@@ -1122,6 +1136,9 @@ static GHSRV_Result perform_inner(GHSRV_Session * s, GHSRV_Call * c) {
     r->read = c;
     return GHSRV_OK;
   case GHSRV_CALL_WS_SEND:
+    if (wc->carrier_ended || ghsrv_ws_phase(ws) == GHSRV_WS_ABORTED) {
+      return GHSRV_ERR_CANCELLED;
+    }
     if (ghsrv_ws_phase(ws) != GHSRV_WS_OPEN) {
       return GHSRV_ERR_INVALID;
     }
@@ -1158,6 +1175,12 @@ int ghsrv_sessws_abort(GHSRV_Session * s, GHSRV_Request * r) {
 int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r) {
   GHSRV_WsConn * wc = r->ws;
   if (wc == NULL || wc->state != WSC_OPEN) {
+    return 0;
+  }
+  if (wc->carrier_reset) {
+    // Nothing to close: the exchange is ended as any canceled one is, which
+    // gives the engine its place back.
+    r->cancelled = 1;
     return 0;
   }
   // The application is gone: the closing handshake is begun for it (1011,
@@ -1203,8 +1226,28 @@ void ghsrv_sessws_gone(GHSRV_Session * s, GHSRV_Request * r) {
     break;
   }
   default:
+    // Ended already, its request only now let go: the next look frees it.
+    mark_dirty(wc);
     break;
   }
+}
+
+int ghsrv_sessws_carrier_gone(GHSRV_Session * s, uint64_t exchange) {
+  GHSRV_WsConn * wc = find_tunnel(s, exchange);
+  if (wc == NULL || wc->ws == NULL) {
+    return 0;
+  }
+  // Nothing more can be read or written, whatever the phase: what was queued
+  // for the peer is dropped, or the tunnel would wait for it for as long as
+  // the connection lasts.
+  ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
+  wc->carrier_ended = 1;
+  wc->carrier_reset = 1;
+  wc->in_len = 0;
+  uncount(wc);
+  mark_dirty(wc);
+  // The application keeps the handle until it has read the CLOSE or let go.
+  return wc->r != NULL;
 }
 
 // ---- The session's entries ----------------------------------------------------------

@@ -53,6 +53,16 @@ void ghsrv_sess_cancel(GHSRV_Session * s, GHSRV_Request * r);
 /** Whether a request head is a WebSocket handshake this session serves. */
 int ghsrv_sessws_wants(const GHSRV_Session * s, const GHSRV_RequestHead * head);
 
+/** Whether no further WebSocket may be started: the application holds as many
+ *  tunnels as the connection may have exchanges. */
+int ghsrv_sessws_full(const GHSRV_Session * s);
+
+/**
+ * The engine canceled @p exchange. An open WebSocket on it is over. Non-zero
+ * when a request still holds it, which is then left to the WebSocket.
+ */
+int ghsrv_sessws_carrier_gone(GHSRV_Session * s, uint64_t exchange);
+
 /**
  * A dispatched request that is a handshake: it gets its WebSocket record and
  * goes to the registration's hook.

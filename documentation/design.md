@@ -998,7 +998,13 @@ response content covers it. Stream credit returns as the WebSocket engine
 takes octets, so an application that does not read blocks its own tunnel and
 no other. A `:protocol` other than `websocket` is answered 501 without reaching
 a handler, and the connection goes on. A client's GOAWAY closes its tunnels
-with 1001. A tunnel never closes the connection: it ends with END_STREAM after
+with 1001. A tunnel whose stream is reset, by the client or by a clock of
+this end's, is over at once, whatever its WebSocket still had queued for the
+client; the handle stays until a read has taken the CLOSE or the application
+releases it, and its place among the dispatched streams with it. The same
+number bounds the tunnels the application holds, ended or not: an application
+that leaves a CLOSE unread is refused new ones (`REFUSED_STREAM`), never
+given more to hold. A tunnel never closes the connection: it ends with END_STREAM after
 the Close exchange, or with `RST_STREAM CANCEL` when the client does not end
 its half within `ws_close_ms`.
 
@@ -2130,7 +2136,9 @@ plant breaks:
   carriers (the order of `100`, `101` and frames, who closes first, what a
   tunnel holds and for how long), the session's handle and its one final
   delivery, each timer and bound of the engine, compression's policy and
-  memory, and the public interface (registration, the agreement, the counts).
+  memory, and the public interface (registration, the agreement, the counts);
+  a tunnel reset and left in place, ended tunnels piling up unread, and a
+  release whose notice was lost taken for a failed handler.
 - **The engines' roles**: the HTTP/1.1 client given the server's table.
 - **The HTTP/1.1 engine**: a pipelined request read before the one ahead is
   answered; content written to HEAD; chunked to HTTP/1.0; an HTTP/1.0

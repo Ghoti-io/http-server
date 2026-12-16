@@ -315,14 +315,24 @@ static void out_of_memory(GHSRV_Session * s, GHSRV_Request * r,
 
 // ---- Events ----------------------------------------------------------------
 
+// A head refused for want of room: 503 and close, or REFUSED_STREAM.
+static void refuse_over_budget(GHSRV_Session * s, uint64_t exchange) {
+  if (s->engine->ops->over_budget(s->engine, now(s), exchange) != GHSRV_OK) {
+    (void)ghsrv_engine_fail(s->engine, now(s), exchange);
+  }
+}
+
 static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   // A server whose budget is pressed starts no new exchange: the memory left
   // goes to those under way, whose finishing frees it.
   if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {
-    if (s->engine->ops->over_budget(s->engine, now(s), ev->exchange) !=
-        GHSRV_OK) {
-      (void)ghsrv_engine_fail(s->engine, now(s), ev->exchange);
-    }
+    refuse_over_budget(s, ev->exchange);
+    return;
+  }
+  // Nor a WebSocket while the application holds as many tunnels as it may
+  // have exchanges.
+  if (ghsrv_sessws_wants(s, ev->request) && ghsrv_sessws_full(s)) {
+    refuse_over_budget(s, ev->exchange);
     return;
   }
   if (!live_reserve(s)) {
@@ -463,6 +473,11 @@ static void handle(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     // where it is the only one, and where there are more, when the
     // application is done with the request.
     r = find(s, ev->exchange);
+    // An open WebSocket's tunnel ends here, whether or not a request still
+    // holds it; where one does, the request stays for its CLOSE.
+    if (ghsrv_sessws_carrier_gone(s, ev->exchange)) {
+      break;
+    }
     if (r != NULL && s->engine->ops->next_writer != NULL) {
       cancel_and_keep(s, r);
       break;
@@ -708,7 +723,10 @@ static void settle(GHSRV_Session * s) {
     for (size_t i = s->live_count; i > 0; i--) {
       GHSRV_Request * r = s->live[i - 1];
       if (!r->response_ended && ghsrv_request_released_unseen(r)) {
-        fail_exchange(s, r);
+        // As the notice would have: an open WebSocket is closed, not failed.
+        if (r->ws == NULL || !ghsrv_sessws_released(s, r)) {
+          fail_exchange(s, r);
+        }
       }
     }
   }

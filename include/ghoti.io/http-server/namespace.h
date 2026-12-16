@@ -315,6 +315,8 @@
 #define ghsrv_sessws_poll GHOTIIO_HTTP_SERVER(ghsrv_sessws_poll)
 #define ghsrv_sessws_pump GHOTIIO_HTTP_SERVER(ghsrv_sessws_pump)
 #define ghsrv_sessws_released GHOTIIO_HTTP_SERVER(ghsrv_sessws_released)
+#define ghsrv_sessws_full GHOTIIO_HTTP_SERVER(ghsrv_sessws_full)
+#define ghsrv_sessws_carrier_gone GHOTIIO_HTTP_SERVER(ghsrv_sessws_carrier_gone)
 #define ghsrv_sessws_shutdown GHOTIIO_HTTP_SERVER(ghsrv_sessws_shutdown)
 #define ghsrv_sessws_shutdown_tunnels GHOTIIO_HTTP_SERVER(ghsrv_sessws_shutdown_tunnels)
 #define ghsrv_sessws_test_visits GHOTIIO_HTTP_SERVER(ghsrv_sessws_test_visits)
