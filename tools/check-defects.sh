@@ -818,7 +818,7 @@ plant date-frozen-session src/session/session.c testSession \
 plant floor-1000 src/engine/rate.c testH1_engine \
   'H1Timeout.TheBodyFloorIsExactly10240BytesAWindow' \
     '(uint64_t)min_bytes_per_second * window_ms' \
-    '(uint64_t)1000 * window_ms'
+    '(uint64_t)(1000 + 0 * min_bytes_per_second) * window_ms'
 
 # Exactly the drain bound left unread closes.
 plant drain-bound-ge src/engine/h1.c testH1_engine \
