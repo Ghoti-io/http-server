@@ -46,6 +46,7 @@
 
 #include <ghoti.io/http-server/engine.h>
 #include <ghoti.io/http-server/request.h>
+#include <ghoti.io/http-server/websocket.h>
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/loop.h>
@@ -128,11 +129,13 @@ typedef struct GHSRV_SessionConfig {
    * `ws_upgrade` instead of `handler`, and an HTTP/2 connection advertises
    * the setting. NULL: none registered, every request is ordinary.
    */
-  void (*ws_upgrade)(GHSRV_Request * request, void * ws_user);
+  GHSRV_WsUpgradeFn ws_upgrade;
   /** Decides a request whose Origin is not its own; NULL refuses it. */
-  int (*ws_origin_allowed)(GHSRV_Request * request, const char * origin,
-      size_t origin_len, void * ws_user);
+  GHSRV_WsOriginAllowedFn ws_origin_allowed;
   void * ws_user;
+  /** The server's counts of WebSockets open and ever opened; NULL for none. */
+  GCU_Atomic_Size * ws_open;
+  GCU_Atomic_Size * ws_accepted;
 } GHSRV_SessionConfig;
 
 /** One WebSocket on a session: the request that is its handle, and its engine. */

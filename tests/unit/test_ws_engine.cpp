@@ -179,7 +179,7 @@ TEST(WsEngine, MessagesBeforeTheCloseComeFirst) {
 TEST(WsEngine, ACloseWeStartIsAnsweredByThePeersAndThenItIsOver) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, reinterpret_cast<const uint8_t *>("done"), 4), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, reinterpret_cast<const uint8_t *>("done"), 4), GHSRV_OK);
   r.Settle();
   EXPECT_EQ(ghsrv_ws_phase(r.ws), GHSRV_WS_CLOSING);
   ASSERT_EQ(r.Frames().size(), 1u);

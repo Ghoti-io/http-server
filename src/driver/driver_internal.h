@@ -56,6 +56,7 @@
 #define GHOTI_IO_GHSRV_DRIVER_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
+#include <ghoti.io/http-server/websocket.h>
 
 #include <ghoti.io/http-server/allocator.h>
 #include <ghoti.io/http-server/limits.h>
@@ -93,6 +94,9 @@ typedef struct GHSRV_DriverHooks {
   GCU_Atomic_Size * requests_live;
   /** Counts the library's own errors the driver met. */
   GCU_Atomic_Size * internal_errors;
+  /** WebSockets open now, and ever opened. */
+  GCU_Atomic_Size * ws_open;
+  GCU_Atomic_Size * ws_accepted;
   /** Whether the memory budget is pressed (see GHSRV_SessionConfig); NULL
    *  means never. Called with `user`. */
   int (*pressed)(void * user);
@@ -117,9 +121,8 @@ typedef struct GHSRV_DriverConfig {
   const struct GHSRV_ListenerRecord * listener;
   GHSRV_DriverHooks hooks;
   /** The WebSocket registration (session_internal.h); NULL: none. */
-  void (*ws_upgrade)(GHSRV_Request * request, void * ws_user);
-  int (*ws_origin_allowed)(GHSRV_Request * request, const char * origin,
-      size_t origin_len, void * ws_user);
+  GHSRV_WsUpgradeFn ws_upgrade;
+  GHSRV_WsOriginAllowedFn ws_origin_allowed;
   void * ws_user;
 } GHSRV_DriverConfig;
 

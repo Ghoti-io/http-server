@@ -422,6 +422,8 @@ static int start_session(
   sc.ws_upgrade = d->config.ws_upgrade;
   sc.ws_origin_allowed = d->config.ws_origin_allowed;
   sc.ws_user = d->config.ws_user;
+  sc.ws_open = d->config.hooks.ws_open;
+  sc.ws_accepted = d->config.hooks.ws_accepted;
   sc.scheme = d->tls != NULL ? "https" : d->config.scheme;
   sc.secure = d->tls != NULL;
   if (l != NULL) {

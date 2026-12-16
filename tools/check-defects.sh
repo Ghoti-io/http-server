@@ -1436,7 +1436,8 @@ plant config-unchecked src/server/server.c testServer \
   'Server.ConfigIsValidatedByBothLayers' \
     '  if (config == NULL || out_server == NULL || config->handler == NULL ||
       ghsrv_limits_validate(&config->limits) != GHSRV_OK ||
-      ghsrv_timeouts_validate(&config->timeouts) != GHSRV_OK) {' \
+      ghsrv_timeouts_validate(&config->timeouts) != GHSRV_OK ||
+      (config->websocket != NULL && config->websocket->upgrade == NULL)) {' \
     '  if (config == NULL || out_server == NULL || config->handler == NULL) {'
 
 # ---- Stopping ----------------------------------------------------------------------
@@ -4608,9 +4609,9 @@ plant ws-close-no-letgo src/session/session_ws.c testWs_session_h2 \
 plant ws-release-no-close src/session/session_ws.c testWs_session \
   'WsSession.ReleasingTheHandleWithoutClosingIs1011 @ release-no-close' \
     '  if (ghsrv_ws_phase(wc->ws) == GHSRV_WS_OPEN) {
-    (void)ghsrv_ws_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);' \
+    (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);' \
     '  if (0) {
-    (void)ghsrv_ws_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);'
+    (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);'
 
 plant ws-drain-no-1001-session src/session/session.c testWs_session \
   'WsSession.AStopSendsClose1001ToAnOpenWebSocket @ drain-session-1001' \
@@ -5106,17 +5107,17 @@ plant ws-sock-cap-raised src/engine/ws.c testWs_memory \
     '  cl.max_frame_payload = frame * 8;
   cl.max_message_bytes = msg * 8;'
 
-plant ws-sock-deflate-takeover-default src/message/ws_message.c testWs_memory \
+plant ws-sock-deflate-takeover-default src/request/request.c testWs_memory \
   'WsMemory.ManyIdleConnections @ ws-sock-idle-state' \
-    '  params->server_no_context_takeover = 1;
-  params->client_no_context_takeover = 1;' \
-    '  params->server_no_context_takeover = 0;
-  params->client_no_context_takeover = 0;'
+    '  options->deflate.enabled = true;' \
+    '  options->deflate.enabled = true;
+  options->deflate.server_takeover = true;
+  options->deflate.client_takeover = true;'
 
 plant echo-ws-binary-as-text examples/echo_ws.h testEcho_ws \
   'EchoWs.EchoSends @ echo-ws-binary' \
-    '    (void)ghsrv_request_ws_send(request, event->binary, event->data,' \
-    '    (void)ghsrv_request_ws_send(request, 0, event->data,'
+    '    (void)ghsrv_ws_send(request, event->binary, event->data,' \
+    '    (void)ghsrv_ws_send(request, 0, event->data,'
 
 plant echo-ws-protocol-unserved examples/echo_ws.h testEcho_ws \
   'EchoWs.TheProtocolQuery @ echo-ws-protocol' \
@@ -5125,13 +5126,13 @@ plant echo-ws-protocol-unserved examples/echo_ws.h testEcho_ws \
 
 plant echo-ws-deflate-query-ignored examples/echo_ws.h testEcho_ws \
   'EchoWs.TheDeflateQuery @ echo-ws-deflate-off' \
-    '    options.deflate = 0;' \
-    '    options.deflate = 1;'
+    '    options.deflate.enabled = false;' \
+    '    options.deflate.enabled = true;'
 
 plant echo-ws-stream-ignored examples/echo_ws.h testEcho_ws \
   'EchoWs.TheStreamQuery @ echo-ws-stream' \
-    '    options.streaming = 1;' \
-    '    options.streaming = 0;'
+    '    options.streaming = true;' \
+    '    options.streaming = false;'
 
 plant echo-ws-info-always-h1 examples/echo_ws.h testEcho_ws \
   'EchoWs.Info @ echo-ws-info-h2' \
@@ -5165,14 +5166,14 @@ plant echo-ws-hold-reads examples/echo_ws.h testEcho_ws \
 plant echo-ws-origin-any-route examples/echo_ws.h testEcho_ws \
   'EchoWs.OriginAllows @ echo-ws-origin-route' \
     '      !echo_ws_path_is(head, "/ws/origin")) {
-    return 0;' \
+    return false;' \
     '      0) {
-    return 0;'
+    return false;'
 
 plant echo-ws-count-opened examples/echo_ws.h testEcho_ws \
-  'EchoWs.Count @ echo-ws-count' \
-    '        o - k, o, k);' \
-    '        o, o, k);'
+  'EchoWs.Count @ echo-ws-count-closed' \
+    '        (unsigned long long)st.websockets,' \
+    '        (unsigned long long)st.websockets_accepted,'
 
 plant echo-ws-404-not examples/echo_ws.h testEcho_ws \
   'EchoWs.ARouteThatIsNotOne @ echo-ws-404' \
@@ -5188,6 +5189,141 @@ plant ws-sock-engine-bloat src/engine/ws.c testWs_memory \
   'WsMemory.OneConnectionAtItsWorstCase @ ws-sock-worst-case' \
     '  GHSRV_Ws * ws = gcu_allocator_malloc(a, sizeof(*ws));' \
     '  GHSRV_Ws * ws = gcu_allocator_malloc(a, sizeof(*ws) + (2u << 20));'
+
+# S6b: the public interface (websocket.h).
+plant ws-registration-ignored src/server/server.c testWs_public \
+  'WsPublic.AHandshakeReachesTheRegisteredHandler @ ws-registered' \
+    '    s->ws = *config->websocket;' \
+    '    s->ws.user = config->websocket->user;'
+
+plant ws-setting-withheld src/session/session.c testWs_public \
+  'WsPublic.TheSettingIsSent @ ws-setting-withheld' \
+    'config->ws_upgrade != NULL, &s->engine);' \
+    '0, &s->engine);'
+
+plant ws-empty-registration src/server/server.c testWs_public \
+  'WsPublic.AHandlerWithNoUpgrade @ ws-empty-registration' \
+    '      (config->websocket != NULL && config->websocket->upgrade == NULL)) {' \
+    '      0) {'
+
+plant ws-agreed-early src/request/request.c testWs_public \
+  'WsPublic.TheAgreement @ ws-agreed-early' \
+    'out == NULL || request->ws_subprotocol == NULL) {' \
+    'out == NULL) {'
+
+plant ws-agreed-subprotocol src/session/session_ws.c testWs_public \
+  'WsPublic.TheAgreement @ ws-agreed-subprotocol' \
+    '    memcpy(r->ws_subprotocol, n->subprotocol, len);' \
+    '    memset(r->ws_subprotocol, 0, len);'
+
+plant ws-agreed-deflate src/session/session_ws.c testWs_public \
+  'WsPublic.TheAgreement @ ws-agreed-deflate' \
+    'r->ws_deflate.enabled = true;' \
+    'r->ws_deflate.enabled = false;'
+
+plant ws-agreed-takeover src/session/session_ws.c testWs_public \
+  'WsPublic.TheAgreement @ ws-agreed-takeover' \
+    'r->ws_deflate.server_takeover = !d->server_no_context_takeover;' \
+    'r->ws_deflate.server_takeover = true;'
+
+plant ws-agreed-bits src/session/session_ws.c testWs_public \
+  'WsPublic.TheAgreement @ ws-agreed-bits' \
+    'd->server_max_window_bits != 0 ? d->server_max_window_bits : 15;' \
+    'd->server_max_window_bits;'
+
+plant ws-takeover-not-asked src/session/session_ws.c testWs_public \
+  'WsPublic.KeptWindows @ ws-takeover-asked' \
+    'ho.deflate_params.server_no_context_takeover = !o->deflate.server_takeover;' \
+    'ho.deflate_params.server_no_context_takeover = 1;'
+
+plant ws-server-bits-not-asked src/session/session_ws.c testWs_public \
+  'WsPublic.KeptWindows @ ws-server-bits-asked' \
+    '(uint8_t)o->deflate.server_max_window_bits;' \
+    '0;'
+
+plant ws-client-bits-not-asked src/session/session_ws.c testWs_public \
+  'WsPublic.KeptWindows @ ws-client-bits-asked' \
+    '(uint8_t)o->deflate.client_max_window_bits;' \
+    '0;'
+
+plant ws-window-range-unchecked src/session/session_ws.c testWs_public \
+  'WsPublic.AWindowOutOfRange @ ws-window-range' \
+    '  if (!window_bits_ok(o->deflate.server_max_window_bits) ||
+      !window_bits_ok(o->deflate.client_max_window_bits)) {' \
+    '  if (!window_bits_ok(0)) {'
+
+plant ws-stats-open-unreported src/server/server.c testWs_public \
+  'WsPublic.TheServerCounts @ ws-stats-open' \
+    'st.websockets = gcu_atomic_size_load(&server->ws_open);' \
+    'st.websockets = 0;'
+
+plant ws-stats-accepted-unreported src/server/server.c testWs_public \
+  'WsPublic.TheServerCounts @ ws-stats-accepted' \
+    'st.websockets_accepted = gcu_atomic_size_load(&server->ws_accepted);' \
+    'st.websockets_accepted = 0;'
+
+plant ws-stats-h1-kept src/session/session_ws.c testWs_public \
+  'WsPublic.AClosedWebSocketIsNotCounted @ ws-stats-h1-closed' \
+    '  uncount(wc);
+  // A peer' \
+    '  // A peer'
+
+plant ws-stats-h2-kept src/session/session_ws.c testWs_public \
+  'WsPublic.AClosedWebSocketIsNotCounted @ ws-stats-h2-closed' \
+    '  uncount(wc);
+  uint64_t t = ghsrv_sess_now(s);' \
+    '  uint64_t t = ghsrv_sess_now(s);'
+
+plant ws-stats-gone-kept src/session/session_ws.c testWs_session \
+  'WsSession.ADestroyedSessionLeavesNoWebSocketCounted @ ws-stats-destroyed' \
+    '  uncount(wc);
+  ghsrv_ws_destroy(wc->ws);' \
+    '  ghsrv_ws_destroy(wc->ws);'
+
+plant ws-held-tunnel-credited src/session/session_ws.c testWs_public \
+  'WsPublic.AHundredTunnels @ ws-100-held-window' \
+    '    memcpy(wc->in + wc->in_len, ev->data, ev->len);' \
+    '    (void)ghsrv_engine_consume(
+        s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
+    memcpy(wc->in + wc->in_len, ev->data, ev->len);'
+
+plant ws-handover-kept src/request/request.c testWs_public \
+  'WsPublic.ContentHandedOver @ ws-handover-released' \
+    '    c->release = release;
+    c->release_user = release_user;
+  }
+  c->len = len;
+  c->end = end;' \
+    '    c->release = len == 0 ? release : NULL;
+    c->release_user = release_user;
+  }
+  c->len = len;
+  c->end = end;'
+
+plant ws-ping-dropped src/session/session_ws.c testWs_public \
+  'WsPublic.APingAndACloseWithAReason @ ws-public-ping' \
+    'res = ghsrv_ws_engine_ping(ws, t, c->data, c->len);' \
+    'res = GHSRV_OK;'
+
+plant ws-close-reason-dropped src/session/session_ws.c testWs_public \
+  'WsPublic.APingAndACloseWithAReason @ ws-public-reason' \
+    'res = ghsrv_ws_engine_close(ws, t, c->ws_code, c->data, c->len);' \
+    'res = ghsrv_ws_engine_close(ws, t, c->ws_code, c->data, 0);'
+
+plant echo-ws-info-subprotocol examples/echo_ws.h testEcho_ws \
+  'EchoWs.InfoSaysWhatWasAgreed @ echo-ws-info-agreed' \
+    '        (int)head->authority_len, head->authority, agreed.subprotocol,' \
+    '        (int)head->authority_len, head->authority, "",'
+
+plant echo-ws-info-origin examples/echo_ws.h testEcho_ws \
+  'EchoWs.InfoSaysWhatWasAgreed @ echo-ws-info-agreed' \
+    '        echo_ws_has_origin(head) ? "same" : "none",' \
+    '        "none",'
+
+plant echo-ws-takeover-ignored examples/echo_ws.h testEcho_ws \
+  'EchoWs.TheTakeoverQuery @ echo-ws-takeover' \
+    '    options.deflate.server_takeover = true;' \
+    '    options.deflate.server_takeover = false;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

@@ -33,7 +33,6 @@
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/mutex.h>
-#include "server_internal.h"
 
 #include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/clock.h>
@@ -47,11 +46,10 @@ struct GHSRV_Server {
   GHSRV_Timeouts timeouts;
   GHSRV_Handler handler;
   void * handler_user;
-  /** The WebSocket registration, fixed at creation (server_internal.h). */
-  void (*ws_upgrade)(GHSRV_Request * request, void * ws_user);
-  int (*ws_origin_allowed)(GHSRV_Request * request, const char * origin,
-      size_t origin_len, void * ws_user);
-  void * ws_user;
+  /** The WebSocket handler, fixed at creation; all NULL for none. */
+  GHSRV_WsConfig ws;
+  GCU_Atomic_Size ws_open;
+  GCU_Atomic_Size ws_accepted;
   GCU_Atomic_Size connections;     ///< Drivers made and not yet ended.
   GCU_Atomic_Size requests;        ///< Requests made and not yet freed.
   GCU_Atomic_Size internal_errors; ///< This library's own errors.
@@ -136,9 +134,9 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.clock = gnio_clock_system();
   c.handler = s->handler;
   c.handler_user = s->handler_user;
-  c.ws_upgrade = s->ws_upgrade;
-  c.ws_origin_allowed = s->ws_origin_allowed;
-  c.ws_user = s->ws_user;
+  c.ws_upgrade = s->ws.upgrade;
+  c.ws_origin_allowed = s->ws.origin_allowed;
+  c.ws_user = s->ws.user;
   c.scheme = "http";
   c.listener = listener;
   c.info = info;
@@ -147,6 +145,8 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.hooks.user = s;
   c.hooks.requests_live = &s->requests;
   c.hooks.internal_errors = &s->internal_errors;
+  c.hooks.ws_open = &s->ws_open;
+  c.hooks.ws_accepted = &s->ws_accepted;
   c.hooks.pressed = pressed;
   GHSRV_Driver * d = NULL;
   // Counted first, so that the count is never below the drivers alive.
@@ -197,14 +197,10 @@ void ghsrv_server_config_default(GHSRV_ServerConfig * config) {
 
 GHSRV_Result ghsrv_server_create(
     const GHSRV_ServerConfig * config, GHSRV_Server ** out_server) {
-  return ghsrv_server_create_ws(config, NULL, out_server);
-}
-
-GHSRV_Result ghsrv_server_create_ws(const GHSRV_ServerConfig * config,
-    const GHSRV_WsRegistration * registration, GHSRV_Server ** out_server) {
   if (config == NULL || out_server == NULL || config->handler == NULL ||
       ghsrv_limits_validate(&config->limits) != GHSRV_OK ||
-      ghsrv_timeouts_validate(&config->timeouts) != GHSRV_OK) {
+      ghsrv_timeouts_validate(&config->timeouts) != GHSRV_OK ||
+      (config->websocket != NULL && config->websocket->upgrade == NULL)) {
     return GHSRV_ERR_INVALID;
   }
   const GHSRV_Allocator * base = config->allocator != NULL
@@ -219,14 +215,14 @@ GHSRV_Result ghsrv_server_create_ws(const GHSRV_ServerConfig * config,
   s->timeouts = config->timeouts;
   s->handler = config->handler;
   s->handler_user = config->handler_user;
-  if (registration != NULL) {
-    s->ws_upgrade = registration->upgrade;
-    s->ws_origin_allowed = registration->origin_allowed;
-    s->ws_user = registration->user;
+  if (config->websocket != NULL) {
+    s->ws = *config->websocket;
   }
   gcu_atomic_size_init(&s->connections, 0);
   gcu_atomic_size_init(&s->requests, 0);
   gcu_atomic_size_init(&s->internal_errors, 0);
+  gcu_atomic_size_init(&s->ws_open, 0);
+  gcu_atomic_size_init(&s->ws_accepted, 0);
   if (GCU_MUTEX_CREATE(s->lock) != 0) {
     gcu_allocator_free(base, s);
     return GHSRV_ERR_OOM;
@@ -583,6 +579,8 @@ GHSRV_Result ghsrv_server_stats(
   st.connections = gcu_atomic_size_load(&server->connections);
   st.requests = gcu_atomic_size_load(&server->requests);
   st.internal_errors = gcu_atomic_size_load(&server->internal_errors);
+  st.websockets = gcu_atomic_size_load(&server->ws_open);
+  st.websockets_accepted = gcu_atomic_size_load(&server->ws_accepted);
   *out = st;
   return GHSRV_OK;
 }

@@ -87,7 +87,7 @@ TYPED_TEST(WsH2, ATunnelEchoesAndEndsWithEndStreamAndTheConnectionIsKept) {
 
 TYPED_TEST(WsH2, TheSettingIsAdvertisedOnlyWhereAHandlerIsRegistered) {
   Fix<TypeParam> f;
-  f.ws.srv.ws_registration.upgrade = nullptr;
+  f.ws.srv.websocket.upgrade = nullptr;
   f.Start();
   H2<TypeParam> h;
   ASSERT_TRUE(h.Start(f.ws.srv.port));

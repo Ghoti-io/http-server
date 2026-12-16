@@ -50,6 +50,7 @@ static void request_free(GHSRV_Request * r) {
   gcu_allocator_free(a, r->body);
   gcu_allocator_free(a, r->slice);
   gcu_allocator_free(a, r->trailers);
+  gcu_allocator_free(a, r->ws_subprotocol);
   gcu_allocator_free(a, r->client_node);
   ghsrv_tls_record_release(r->tls);
   gcu_allocator_free(a, r);
@@ -772,11 +773,11 @@ void ghsrv_ws_options_default(GHSRV_WsOptions * options) {
     return;
   }
   memset(options, 0, sizeof *options);
-  options->deflate = 1;
+  options->deflate.enabled = true;
   options->compress_min_bytes = GHSRV_WS_COMPRESS_MIN_DEFAULT;
 }
 
-GHSRV_Result ghsrv_request_ws_accept(GHSRV_Request * request,
+GHSRV_Result ghsrv_ws_accept(GHSRV_Request * request,
     const GHSRV_WsOptions * options, GHSRV_WsAcceptFn done, void * user_data,
     GCU_Loop * loop) {
   if (request == NULL || request->loop == NULL || done == NULL) {
@@ -830,7 +831,17 @@ GHSRV_Result ghsrv_request_ws_accept(GHSRV_Request * request,
   return noted(request, submit(c));
 }
 
-GHSRV_Result ghsrv_request_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
+GHSRV_Result ghsrv_ws_agreed(
+    const GHSRV_Request * request, GHSRV_WsAgreed * out) {
+  if (request == NULL || out == NULL || request->ws_subprotocol == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  out->subprotocol = request->ws_subprotocol;
+  out->deflate = request->ws_deflate;
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
     void * user_data, GCU_Loop * loop) {
   if (request == NULL || request->loop == NULL || fn == NULL) {
     return GHSRV_ERR_INVALID;
@@ -846,8 +857,8 @@ GHSRV_Result ghsrv_request_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
   return noted(request, submit(c));
 }
 
-static GHSRV_Result ws_send_call(GHSRV_Request * request, int binary,
-    const void * data, size_t len, int end, int copy, GHSRV_ReleaseFn release,
+static GHSRV_Result ws_send_call(GHSRV_Request * request, bool binary,
+    const void * data, size_t len, bool end, int copy, GHSRV_ReleaseFn release,
     void * release_user, const GHSRV_Completion * done) {
   if (request == NULL || request->loop == NULL || (data == NULL && len > 0)) {
     return GHSRV_ERR_INVALID;
@@ -869,24 +880,24 @@ static GHSRV_Result ws_send_call(GHSRV_Request * request, int binary,
     c->release_user = release_user;
   }
   c->len = len;
-  c->end = end != 0;
-  c->ws_binary = binary != 0;
+  c->end = end;
+  c->ws_binary = binary;
   return noted(request, submit(c));
 }
 
-GHSRV_Result ghsrv_request_ws_send(GHSRV_Request * request, int binary,
-    const void * data, size_t len, int end, const GHSRV_Completion * done) {
+GHSRV_Result ghsrv_ws_send(GHSRV_Request * request, bool binary,
+    const void * data, size_t len, bool end, const GHSRV_Completion * done) {
   return ws_send_call(request, binary, data, len, end, 1, NULL, NULL, done);
 }
 
-GHSRV_Result ghsrv_request_ws_send_handover(GHSRV_Request * request,
-    int binary, void * data, size_t len, int end, GHSRV_ReleaseFn release,
+GHSRV_Result ghsrv_ws_send_handover(GHSRV_Request * request,
+    bool binary, void * data, size_t len, bool end, GHSRV_ReleaseFn release,
     void * release_user, const GHSRV_Completion * done) {
   return ws_send_call(
       request, binary, data, len, end, 0, release, release_user, done);
 }
 
-GHSRV_Result ghsrv_request_ws_ping(GHSRV_Request * request, const void * data,
+GHSRV_Result ghsrv_ws_ping(GHSRV_Request * request, const void * data,
     size_t len, const GHSRV_Completion * done) {
   if (request == NULL || request->loop == NULL || (data == NULL && len > 0) ||
       len > 125) {
@@ -905,7 +916,7 @@ GHSRV_Result ghsrv_request_ws_ping(GHSRV_Request * request, const void * data,
   return noted(request, submit(c));
 }
 
-GHSRV_Result ghsrv_request_ws_close(GHSRV_Request * request, uint16_t code,
+GHSRV_Result ghsrv_ws_close(GHSRV_Request * request, uint16_t code,
     const void * reason, size_t reason_len, const GHSRV_Completion * done) {
   if (request == NULL || request->loop == NULL ||
       (reason == NULL && reason_len > 0) || reason_len > 123) {

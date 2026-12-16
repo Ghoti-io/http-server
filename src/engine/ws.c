@@ -534,7 +534,7 @@ static GHSRV_Result after_send(GHSRV_Ws * ws, GHTTP_Result r) {
   return from_codec(r);
 }
 
-GHSRV_Result ghsrv_ws_send(GHSRV_Ws * ws, uint64_t now_ms, int binary,
+GHSRV_Result ghsrv_ws_engine_send(GHSRV_Ws * ws, uint64_t now_ms, int binary,
     const uint8_t * data, size_t len, int end, size_t * accepted) {
   if (accepted) {
     *accepted = 0;
@@ -621,7 +621,7 @@ static int ping_room(const GHSRV_Ws * ws, size_t len) {
   return have + 2 + len + reserve <= ws->buffered_max;
 }
 
-GHSRV_Result ghsrv_ws_ping(
+GHSRV_Result ghsrv_ws_engine_ping(
     GHSRV_Ws * ws, uint64_t now_ms, const uint8_t * data, size_t len) {
   if (!ws || (!data && len > 0)) {
     return GHSRV_ERR_INVALID;
@@ -639,7 +639,7 @@ GHSRV_Result ghsrv_ws_ping(
   return after_send(ws, ghttp_ws_conn_send_ping(ws->c, data, len));
 }
 
-GHSRV_Result ghsrv_ws_close(GHSRV_Ws * ws, uint64_t now_ms, uint16_t code,
+GHSRV_Result ghsrv_ws_engine_close(GHSRV_Ws * ws, uint64_t now_ms, uint16_t code,
     const uint8_t * reason, size_t reason_len) {
   if (!ws || (!reason && reason_len > 0)) {
     return GHSRV_ERR_INVALID;

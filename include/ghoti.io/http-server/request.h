@@ -98,8 +98,10 @@
  * response (an `end` flag, ::ghsrv_request_finish) comes last.
  *
  * **Where requests come from.** A server (`server.h`) hands each request
- * its listeners receive to its handler, and refuses its own destruction
- * while references are outstanding.
+ * its listeners receive to its handler, or, when it is a WebSocket handshake
+ * and the server has a WebSocket handler, to that (`websocket.h`, which also
+ * says what an accepted WebSocket refuses of the calls here). It refuses its
+ * own destruction while references are outstanding.
  */
 
 #ifndef GHOTI_IO_GHSRV_REQUEST_H
@@ -352,7 +354,8 @@ GHSRV_API const GHSRV_Field * ghsrv_request_trailers(
  * @brief Send the response head.
  *
  * An interim status (100 to 199, but neither 100, which the library sends
- * when the content is first read, nor 101) may come before the final one.
+ * when the content is first read, nor 101, which only an accepted WebSocket
+ * sends: `websocket.h`) may come before the final one.
  * With @p end the response ends at its head.
  *
  * @param request The request.

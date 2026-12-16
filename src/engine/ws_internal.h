@@ -60,6 +60,7 @@
 #include <ghoti.io/http-server/engine.h>
 #include <ghoti.io/http-server/limits.h>
 #include <ghoti.io/http-server/timeouts.h>
+#include <ghoti.io/http-server/websocket.h>
 
 #include <ghoti.io/http/ws_conn.h>
 #include <ghoti.io/http/ws_frame.h>
@@ -117,39 +118,6 @@ typedef struct GHSRV_WsParams {
    */
   int write_clocks;
 } GHSRV_WsParams;
-
-/** What a delivery is. */
-typedef enum GHSRV_WsEventType {
-  GHSRV_WS_EV_NONE = 0,
-  /** A message, or a part of one. */
-  GHSRV_WS_EV_MESSAGE,
-  /** The end of the WebSocket; the last delivery. */
-  GHSRV_WS_EV_CLOSE
-} GHSRV_WsEventType;
-
-/** One delivery. */
-typedef struct GHSRV_WsEvent {
-  GHSRV_WsEventType type;
-  /** MESSAGE: binary, else text (valid UTF-8). */
-  int binary;
-  /** MESSAGE: the message, or a part of it; CLOSE: the reason. Valid until the next call. */
-  const uint8_t * data;
-  size_t len;
-  /** MESSAGE: a part of a streamed message and more of it follows. */
-  int more;
-  /** MESSAGE, last or only part: the frames the message arrived in. */
-  uint32_t fragments;
-  /** MESSAGE: it arrived compressed. */
-  int compressed;
-  /**
-   * CLOSE: the peer's code (1005 when its Close carried none); the code this
-   * end failed with when the codec ended it; 1006 when nothing was said (a
-   * reset, a transport that ended, a clock).
-   */
-  uint16_t code;
-  /** CLOSE: both Closes were exchanged. */
-  int clean;
-} GHSRV_WsEvent;
 
 /** How far the WebSocket is through ending. */
 typedef enum GHSRV_WsPhase {
@@ -241,21 +209,21 @@ GHSRV_Result ghsrv_ws_output_consume(GHSRV_Ws * ws, uint64_t now_ms, size_t n);
  *         ::GHSRV_ERR_OOM, after which the WebSocket has ended unless nothing
  *         was done.
  */
-GHSRV_Result ghsrv_ws_send(GHSRV_Ws * ws, uint64_t now_ms, int binary,
+GHSRV_Result ghsrv_ws_engine_send(GHSRV_Ws * ws, uint64_t now_ms, int binary,
     const uint8_t * data, size_t len, int end, size_t * accepted);
 
 /** @brief 1 when send() would take data: the queue holds less than the output bound. */
 int ghsrv_ws_room(const GHSRV_Ws * ws);
 
 /** @brief An application Ping of up to 125 octets; its Pong is not delivered. */
-GHSRV_Result ghsrv_ws_ping(
+GHSRV_Result ghsrv_ws_engine_ping(
     GHSRV_Ws * ws, uint64_t now_ms, const uint8_t * data, size_t len);
 
 /**
  * @brief Start the closing handshake: once, by a code the codec allows or 0
  *        for none, and a UTF-8 reason of at most 123 octets.
  */
-GHSRV_Result ghsrv_ws_close(GHSRV_Ws * ws, uint64_t now_ms, uint16_t code,
+GHSRV_Result ghsrv_ws_engine_close(GHSRV_Ws * ws, uint64_t now_ms, uint16_t code,
     const uint8_t * reason, size_t reason_len);
 
 /** @brief Run every clock that has run out by @p now_ms. */

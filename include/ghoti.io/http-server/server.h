@@ -21,14 +21,15 @@
 /**
  * @file server.h
  *
- * The server: HTTP/1.1 and HTTP/2, in the clear or over TLS, on the
- * listeners, connections and memory budget of a `net` server.
+ * The server: HTTP/1.1, HTTP/2 and WebSocket, in the clear or over TLS, on
+ * the listeners, connections and memory budget of a `net` server.
  *
  * **What it is.** A ::GHSRV_Server owns a `net` server. Its listeners take
  * each connection they accept as HTTP/1.1 or HTTP/2, as the listener's
  * protocols and, over TLS, ALPN decide (cleartext HTTP/2 is by prior
  * knowledge), and every request on it is handed to the server's handler on
- * the connection's loop thread. Everything a
+ * the connection's loop thread; a WebSocket handshake goes to the server's
+ * WebSocket handler instead, when it has one (`websocket.h`). Everything a
  * connection or a request holds is allocated from the `net` server's budget,
  * so one limit bounds the memory of the whole server.
  *
@@ -70,6 +71,7 @@
 #include <ghoti.io/http-server/limits.h>
 #include <ghoti.io/http-server/request.h>
 #include <ghoti.io/http-server/timeouts.h>
+#include <ghoti.io/http-server/websocket.h>
 
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/socket.h>
@@ -113,6 +115,12 @@ typedef struct GHSRV_ServerConfig {
   GHSRV_Handler handler;
   /** Passed to the handler. */
   void * handler_user;
+  /**
+   * The WebSocket handler (`websocket.h`), copied, `upgrade` included; NULL
+   * for none, and every request is then ordinary and HTTP/2 does not offer
+   * extended CONNECT. Fixed for the life of the server.
+   */
+  const GHSRV_WsConfig * websocket;
   /**
    * The allocator the budget forwards to; NULL for
    * ::ghsrv_allocator_default. It must be safe to use from every loop's
@@ -255,6 +263,10 @@ typedef struct GHSRV_ServerStats {
    * while their responses are written.
    */
   uint64_t requests;
+  /** WebSockets open now: accepted, and whose closing has not finished. */
+  uint64_t websockets;
+  /** WebSockets accepted since the server was made. */
+  uint64_t websockets_accepted;
   /**
    * Errors of this library's own, each answered as such (500, or the
    * connection closed): a nonzero count is a defect to report.
@@ -265,8 +277,8 @@ typedef struct GHSRV_ServerStats {
 /**
  * @brief Set every field of @p config to its default: the defaults of
  *        ::ghsrv_limits_default, ::ghsrv_timeouts_default,
- *        gnio_limits_default() and gnio_timeouts_default(), no handler, and
- *        the default allocator.
+ *        gnio_limits_default() and gnio_timeouts_default(), no handler, no
+ *        WebSocket handler, and the default allocator.
  *
  * @param config The struct to fill; NULL does nothing.
  */
@@ -278,7 +290,7 @@ GHSRV_API void ghsrv_server_config_default(GHSRV_ServerConfig * config);
  * @param config The configuration, copied.
  * @param out_server Receives the server.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, no handler,
- *         limits or timeouts that ::ghsrv_limits_validate or
+ *         a WebSocket handler with no `upgrade`, limits or timeouts that ::ghsrv_limits_validate or
  *         ::ghsrv_timeouts_validate refuses, or `net` limits that `net`
  *         refuses; ::GHSRV_ERR_OOM.
  */

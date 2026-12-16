@@ -89,6 +89,7 @@ struct GHSRV_WsConn {
   int orphan;              ///< The application let go: deliveries are discarded.
   int input_end_sent;
   int carrier_ended;
+  int counted;             ///< Counted in the server's open WebSockets.
   GHSRV_Call * sends;      ///< Sends waiting for room in the output.
   GHSRV_Call ** sends_tail;
   // HTTP/2: the tunnel's own octets, in and out, and its places in the
@@ -268,6 +269,14 @@ int ghsrv_sessws_attach(GHSRV_Session * s, GHSRV_Request * r) {
 
 // ---- Small helpers ----------------------------------------------------------------
 
+// The WebSocket has ended, or is being freed: it is open no longer. Once.
+static void uncount(GHSRV_WsConn * wc) {
+  if (wc->counted) {
+    wc->counted = 0;
+    (void)gcu_atomic_size_fetch_sub(wc->s->config.ws_open, 1);
+  }
+}
+
 static void conn_free(GHSRV_WsConn * wc) {
   GHSRV_Session * s = wc->s;
   if (s->wsc == wc) {
@@ -295,6 +304,7 @@ static void conn_free(GHSRV_WsConn * wc) {
   if (wc->r != NULL && wc->r->ws == wc) {
     wc->r->ws = NULL;
   }
+  uncount(wc);
   ghsrv_ws_destroy(wc->ws);
   if (wc->has_hs) {
     ghsrv_message_ws_handshake_release(&wc->hs);
@@ -468,7 +478,16 @@ static int build_response(GHSRV_WsConn * wc, const GHSRV_WsOptions * o) {
   return 1;
 }
 
+static int window_bits_ok(unsigned bits) {
+  return bits == 0 || (bits >= 8 && bits <= 15);
+}
+
 static int options_valid(GHSRV_WsConn * wc, const GHSRV_WsOptions * o) {
+  // Judged here, before the codec's own parameters narrow them to 8 bits.
+  if (!window_bits_ok(o->deflate.server_max_window_bits) ||
+      !window_bits_ok(o->deflate.client_max_window_bits)) {
+    return 0;
+  }
   GHSRV_MessageInfo info;
   memset(&info, 0, sizeof info);
   info.kind = wc->s->engine->kind;
@@ -481,6 +500,33 @@ static int options_valid(GHSRV_WsConn * wc, const GHSRV_WsOptions * o) {
     if (name_has_prefix(&o->fields[i], "sec-websocket-")) {
       return 0;
     }
+  }
+  return 1;
+}
+
+// What the handshake agreed, kept on the request for ghsrv_ws_agreed(); 0
+// when memory ran out.
+static int keep_agreed(GHSRV_WsConn * wc) {
+  GHSRV_Request * r = wc->r;
+  const GHTTP_WsNegotiated * n = &wc->hs.negotiated;
+  if (r->ws_subprotocol == NULL) {
+    const size_t len = strlen(n->subprotocol) + 1;
+    r->ws_subprotocol = gcu_allocator_malloc(r->allocator, len);
+    if (r->ws_subprotocol == NULL) {
+      return 0;
+    }
+    memcpy(r->ws_subprotocol, n->subprotocol, len);
+  }
+  memset(&r->ws_deflate, 0, sizeof r->ws_deflate);
+  if (n->deflate) {
+    const GHTTP_WsDeflateParams * d = &n->deflate_params;
+    r->ws_deflate.enabled = true;
+    r->ws_deflate.server_takeover = !d->server_no_context_takeover;
+    r->ws_deflate.client_takeover = !d->client_no_context_takeover;
+    r->ws_deflate.server_max_window_bits =
+        d->server_max_window_bits != 0 ? d->server_max_window_bits : 15;
+    r->ws_deflate.client_max_window_bits =
+        d->client_max_window_bits != 0 ? d->client_max_window_bits : 15;
   }
   return 1;
 }
@@ -499,6 +545,10 @@ static void progress(GHSRV_WsConn * wc) {
                          s->config.pressed(s->config.pressed_user))) {
     // A drain or the budget's pressure that began after the dispatch: the
     // switch is not made (D-S6-4).
+    refuse_plain(wc, 503);
+    return;
+  }
+  if (!keep_agreed(wc)) {
     refuse_plain(wc, 503);
     return;
   }
@@ -534,6 +584,11 @@ static void progress(GHSRV_WsConn * wc) {
   }
   wc->ws = ws;
   wc->state = WSC_OPEN;
+  if (s->config.ws_open != NULL && s->config.ws_accepted != NULL) {
+    wc->counted = 1;
+    (void)gcu_atomic_size_fetch_add(s->config.ws_accepted, 1);
+    (void)gcu_atomic_size_fetch_add(s->config.ws_open, 1);
+  }
   if (wc->h2) {
     // What the client sent before the 200 was held, and is the engine's now.
     mark_dirty(wc);
@@ -629,8 +684,14 @@ static GHSRV_Result accept_call(GHSRV_Session * s, GHSRV_Request * r,
   memset(&ho, 0, sizeof ho);
   ho.subprotocols = o->subprotocols;
   ho.subprotocol_count = o->subprotocol_count;
-  ho.deflate = o->deflate;
+  ho.deflate = o->deflate.enabled;
   ghsrv_message_ws_deflate_default(&ho.deflate_params);
+  ho.deflate_params.server_no_context_takeover = !o->deflate.server_takeover;
+  ho.deflate_params.client_no_context_takeover = !o->deflate.client_takeover;
+  ho.deflate_params.server_max_window_bits =
+      (uint8_t)o->deflate.server_max_window_bits;
+  ho.deflate_params.client_max_window_bits =
+      (uint8_t)o->deflate.client_max_window_bits;
   ho.pressed = s->config.pressed != NULL &&
       s->config.pressed(s->config.pressed_user);
   ho.https = r->scheme != NULL && strcmp(r->scheme, "https") == 0;
@@ -768,7 +829,7 @@ static int send_queue(GHSRV_WsConn * wc) {
     } else if (!ghsrv_ws_room(ws)) {
       break;
     } else {
-      res = ghsrv_ws_send(ws, ghsrv_sess_now(s), c->ws_binary,
+      res = ghsrv_ws_engine_send(ws, ghsrv_sess_now(s), c->ws_binary,
           c->data + c->taken, c->len - c->taken, c->end, &took);
       c->taken += took;
       moved |= took > 0;
@@ -799,6 +860,7 @@ static int carrier_end(GHSRV_WsConn * wc) {
     return 0;
   }
   wc->carrier_ended = 1;
+  uncount(wc);
   // A peer that has closed its side has nothing to be reset or waited for.
   ghsrv_h1_upgraded_end(s->engine, ghsrv_sess_now(s),
       phase == GHSRV_WS_ABORTED && !s->input_ended, s->input_ended);
@@ -861,6 +923,7 @@ static int carrier_end_h2(GHSRV_WsConn * wc) {
     return 0;
   }
   wc->carrier_ended = 1;
+  uncount(wc);
   uint64_t t = ghsrv_sess_now(s);
   if (phase == GHSRV_WS_ABORTED) {
     (void)ghsrv_engine_abort(s->engine, t, wc->exchange);
@@ -1067,10 +1130,10 @@ static GHSRV_Result perform_inner(GHSRV_Session * s, GHSRV_Call * c) {
     wc->sends_tail = &c->next;
     return GHSRV_OK;
   case GHSRV_CALL_WS_PING:
-    res = ghsrv_ws_ping(ws, t, c->data, c->len);
+    res = ghsrv_ws_engine_ping(ws, t, c->data, c->len);
     break;
   case GHSRV_CALL_WS_CLOSE:
-    res = ghsrv_ws_close(ws, t, c->ws_code, c->data, c->len);
+    res = ghsrv_ws_engine_close(ws, t, c->ws_code, c->data, c->len);
     break;
   default:
     return GHSRV_ERR_INVALID;
@@ -1102,7 +1165,7 @@ int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r) {
   // and dropped so that its Close can arrive.
   wc->orphan = 1;
   if (ghsrv_ws_phase(wc->ws) == GHSRV_WS_OPEN) {
-    (void)ghsrv_ws_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);
+    (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);
   }
   r->cancelled = 1;
   ghsrv_sess_let_go(s, r);

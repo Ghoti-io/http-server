@@ -303,6 +303,7 @@ int main(int argc, char ** argv) {
   echo.generate = 0;
   EchoWsConfig ws_echo;
   ws_echo.allowed_origin = NULL;
+  ws_echo.server = NULL;
   for (int i = 1; i < argc; i++) {
     const char * a = argv[i];
     const char * v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -467,14 +468,15 @@ int main(int argc, char ** argv) {
     return 2;
   }
   GHSRV_Server * server = NULL;
-  GHSRV_WsRegistration ws;
+  GHSRV_WsConfig ws;
   memset(&ws, 0, sizeof ws);
   ws.upgrade = echo_ws_upgrade;
   ws.origin_allowed = echo_ws_origin;
   ws.user = &ws_echo;
   // --no-ws registers no WebSocket handler, as a server that never heard of it.
-  GHSRV_Result r = no_ws ? ghsrv_server_create(&config, &server)
-                         : ghsrv_server_create_ws(&config, &ws, &server);
+  config.websocket = no_ws ? NULL : &ws;
+  GHSRV_Result r = ghsrv_server_create(&config, &server);
+  ws_echo.server = server;
   GNIO_Listener * listener = NULL;
   if (r == GHSRV_OK) {
     r = ghsrv_server_run_threads(server, (size_t)threads);

@@ -164,7 +164,7 @@ struct Rig {
 
   void Accept(size_t i, const GHSRV_WsOptions * o = nullptr) {
     accepts.emplace_back();
-    ASSERT_EQ(ghsrv_request_ws_accept(hooked.at(i), o,
+    ASSERT_EQ(ghsrv_ws_accept(hooked.at(i), o,
                   [](GHSRV_Request *, GHSRV_Result res, unsigned status,
                       void * u) {
                     Accepted * a = static_cast<Accepted *>(u);
@@ -180,7 +180,7 @@ struct Rig {
 
   GHSRV_Result Read(size_t i) {
     reads.emplace_back();
-    GHSRV_Result rc = ghsrv_request_ws_read(hooked.at(i),
+    GHSRV_Result rc = ghsrv_ws_read(hooked.at(i),
         [](GHSRV_Request *, GHSRV_Result res, const GHSRV_WsEvent * e, void * u) {
           Got * g = static_cast<Got *>(u);
           g->result = res;
@@ -198,7 +198,7 @@ struct Rig {
   }
 
   void Send(size_t i, const std::string & text) {
-    ASSERT_EQ(ghsrv_request_ws_send(hooked.at(i), 0, text.data(), text.size(), 1,
+    ASSERT_EQ(ghsrv_ws_send(hooked.at(i), 0, text.data(), text.size(), 1,
                   nullptr),
         GHSRV_OK);
     Spin();

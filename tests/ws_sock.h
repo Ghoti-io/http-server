@@ -215,7 +215,7 @@ inline void OnRead(GHSRV_Request * r, GHSRV_Result res, const GHSRV_WsEvent * ev
     }
     e->seen->cv.notify_all();
     if (e->seen->echo) {
-      (void)ghsrv_request_ws_send(r, ev->binary, ev->data, ev->len, !ev->more,
+      (void)ghsrv_ws_send(r, ev->binary, ev->data, ev->len, !ev->more,
           nullptr);
     }
     ReadNext(r, e);
@@ -236,7 +236,7 @@ inline void OnRead(GHSRV_Request * r, GHSRV_Result res, const GHSRV_WsEvent * ev
 
 inline void ReadNext(GHSRV_Request * r, Echo * e) {
   Seen * seen = e->seen;
-  if (ghsrv_request_ws_read(r, OnRead, e, nullptr) != GHSRV_OK) {
+  if (ghsrv_ws_read(r, OnRead, e, nullptr) != GHSRV_OK) {
     ghsrv_request_release(r);
     delete e;
     return;
@@ -321,17 +321,17 @@ inline void OnAccepted(GHSRV_Request * rq, GHSRV_Result result, unsigned,
   }
   seen->cv.notify_all();
   if (!seen->greeting.empty()) {
-    (void)ghsrv_request_ws_send(rq, 0, seen->greeting.data(),
+    (void)ghsrv_ws_send(rq, 0, seen->greeting.data(),
         seen->greeting.size(), 1, nullptr);
   }
   if (seen->push_messages > 0) {
     const std::string chunk(seen->push_size, 'p');
     for (size_t i = 0; i < seen->push_messages; i++) {
-      (void)ghsrv_request_ws_send(rq, 1, chunk.data(), chunk.size(), 1, nullptr);
+      (void)ghsrv_ws_send(rq, 1, chunk.data(), chunk.size(), 1, nullptr);
     }
   }
   if (close_code != 0) {
-    (void)ghsrv_request_ws_close(rq, static_cast<uint16_t>(close_code),
+    (void)ghsrv_ws_close(rq, static_cast<uint16_t>(close_code),
         nullptr, 0, nullptr);
   }
   if (hold) {
@@ -348,7 +348,7 @@ struct WsServer {
   Seen seen;
 
   WsServer() {
-    srv.ws_registration.upgrade = [](GHSRV_Request * r, void * u) {
+    srv.websocket.upgrade = [](GHSRV_Request * r, void * u) {
       Seen * seen = static_cast<Seen *>(u);
       {
         std::lock_guard<std::mutex> g(seen->lock);
@@ -360,22 +360,22 @@ struct WsServer {
       Echo * e = new Echo{seen};
       GHSRV_WsOptions o;
       ghsrv_ws_options_default(&o);
-      o.deflate = seen->deflate ? 1 : 0;
+      o.deflate.enabled = seen->deflate;
       o.streaming = seen->streaming ? 1 : 0;
-      GHSRV_Result res = ghsrv_request_ws_accept(r, &o, OnAccepted, e, nullptr);
+      GHSRV_Result res = ghsrv_ws_accept(r, &o, OnAccepted, e, nullptr);
       if (res != GHSRV_OK) {
         ghsrv_request_release(r);
         delete e;
       }
     };
-    srv.ws_registration.user = &seen;
+    srv.websocket.user = &seen;
   }
 
   // Makes the Origin hook decide through @p decides, then starts.
   void Start(const GHSRV_ListenerConfig * listener_config = nullptr) {
     if (seen.origin_decides) {
-      srv.ws_registration.origin_allowed = [](GHSRV_Request *,
-          const char * origin, size_t len, void * u) -> int {
+      srv.websocket.origin_allowed = [](GHSRV_Request *,
+          const char * origin, size_t len, void * u) -> bool {
         Seen * seen = static_cast<Seen *>(u);
         std::string o(origin, len);
         {
@@ -383,7 +383,7 @@ struct WsServer {
           seen->origin_asked++;
           seen->origins.push_back(o);
         }
-        return seen->origin_decides(o) ? 1 : 0;
+        return seen->origin_decides(o);
       };
     }
     srv.Start(listener_config);

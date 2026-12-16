@@ -57,8 +57,8 @@ TEST(WsEngineDeflate, ShortMessagesGoOutUncompressedAndLongOnesCompressed) {
   r.params.compress_min_bytes = GHSRV_WS_COMPRESS_MIN_DEFAULT;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U(std::string(100, 'a')), 100, 1, &accepted), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U(std::string(300, 'a')), 300, 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U(std::string(100, 'a')), 100, 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U(std::string(300, 'a')), 300, 1, &accepted), GHSRV_OK);
   r.Flush();
   std::vector<Frame> f = r.Frames();
   ASSERT_EQ(f.size(), 2u);
@@ -76,7 +76,7 @@ TEST(WsEngineDeflate, ACompressedMessageSentInPartsIsOneCompressedMessage) {
   size_t off = 0;
   while (off < m.size()) {
     size_t accepted = 0;
-    ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(m) + off, m.size() - off, 1, &accepted), GHSRV_OK);
+    ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(m) + off, m.size() - off, 1, &accepted), GHSRV_OK);
     off += accepted;
     r.Flush();
   }
@@ -103,7 +103,7 @@ TEST(WsEngineDeflate, ACompressionAllocationGoesThroughTheWebSocketsAllocator) {
   EXPECT_GT(after_receive, before + 3) << "[check: deflate-uncounted]";
   size_t accepted = 0;
   std::string m = Lorem(20000);
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U(m), m.size(), 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U(m), m.size(), 1, &accepted), GHSRV_OK);
   EXPECT_GT(alloc.peak.load(), 40000u) << "the compressor's state is counted";
 }
 
@@ -118,7 +118,7 @@ TEST(WsEngineDeflate, AnIdleConnectionAtTheDefaultPolicyHoldsNoCompressionState)
   ClientSends(r, c, Lorem(100000));
   size_t accepted = 0;
   std::string m = Lorem(30000);
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U(m), m.size(), 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U(m), m.size(), 1, &accepted), GHSRV_OK);
   r.Flush();
   // Three buffers keep up to 64 KiB each when idle; no window is kept.
   EXPECT_LT(alloc.in_use.load(), baseline + 3u * 65536u + 40000u);
@@ -135,7 +135,7 @@ TEST(WsEngineDeflate, ContextTakeoverKeepsTheWindowsAndSaysWhatItCosts) {
   ClientSends(r, c, Lorem(100000));
   size_t accepted = 0;
   std::string m = Lorem(30000);
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U(m), m.size(), 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U(m), m.size(), 1, &accepted), GHSRV_OK);
   r.Flush();
   // Fifteen bits of window in both directions: the table in design.md.
   EXPECT_GT(alloc.in_use.load(), baseline + 600000u);

@@ -62,8 +62,12 @@ struct Rig {
   std::vector<GHSRV_Request *> ordinary;
   std::deque<Got> reads;
   AcceptResult accepted;
+  GCU_Atomic_Size ws_open;
+  GCU_Atomic_Size ws_accepted;
 
   Rig() {
+    gcu_atomic_size_init(&ws_open, 0);
+    gcu_atomic_size_init(&ws_accepted, 0);
     ghsrv_limits_default(&limits);
     ghsrv_timeouts_default(&timeouts);
   }
@@ -75,6 +79,8 @@ struct Rig {
     c.limits = &limits;
     c.timeouts = &timeouts;
     c.loop = loop;
+    c.ws_open = &ws_open;
+    c.ws_accepted = &ws_accepted;
     c.pressed = [](void * u) { return static_cast<Rig *>(u)->pressed ? 1 : 0; };
     c.pressed_user = this;
     c.handler = [](GHSRV_Request * r, void * u) {
@@ -85,7 +91,7 @@ struct Rig {
       static_cast<Rig *>(u)->hooked.push_back(r);
     };
     c.ws_origin_allowed = [](GHSRV_Request *, const char *, size_t, void * u) {
-      return static_cast<Rig *>(u)->allow_origin ? 1 : 0;
+      return static_cast<bool>(static_cast<Rig *>(u)->allow_origin);
     };
     c.ws_user = this;
     c.now_ms = [](void * u) { return static_cast<Rig *>(u)->now; };
@@ -144,7 +150,7 @@ struct Rig {
   // Accepts the first hooked request.
   GHSRV_Result Accept(const GHSRV_WsOptions * o = nullptr) {
     accepted = AcceptResult();
-    GHSRV_Result r = ghsrv_request_ws_accept(hooked.at(0), o,
+    GHSRV_Result r = ghsrv_ws_accept(hooked.at(0), o,
         [](GHSRV_Request *, GHSRV_Result res, unsigned status, void * u) {
           AcceptResult * a = static_cast<AcceptResult *>(u);
           a->done = true;
@@ -160,7 +166,7 @@ struct Rig {
 
   void Read() {
     reads.emplace_back();
-    last_read_rc = ghsrv_request_ws_read(hooked.at(0),
+    last_read_rc = ghsrv_ws_read(hooked.at(0),
                   [](GHSRV_Request *, GHSRV_Result res, const GHSRV_WsEvent * e,
                       void * u) {
                     Got * g = static_cast<Got *>(u);
@@ -378,6 +384,20 @@ TEST(WsSession, AnOriginThatIsNotItsOwnIs403UnlessTheHookAllowsIt) {
   }
 }
 
+// A session torn down with its WebSocket still open, nothing pumped after.
+TEST(WsSession, ADestroyedSessionLeavesNoWebSocketCounted) {
+  Rig t;
+  t.Make();
+  t.Open();
+  ASSERT_EQ(gcu_atomic_size_load(&t.ws_open), 1u);
+  ghsrv_session_destroy(t.s);
+  t.s = nullptr;
+  t.Spin();
+  EXPECT_EQ(gcu_atomic_size_load(&t.ws_open), 0u)
+      << "[check: ws-stats-destroyed]";
+  EXPECT_EQ(gcu_atomic_size_load(&t.ws_accepted), 1u);
+}
+
 TEST(WsSession, AnAcceptedHandleIsNotAResponse) {
   Rig t;
   t.Make();
@@ -403,7 +423,7 @@ TEST(WsSession, MessagesGoBothWaysAndTheHttpTimersDoNotRunOnAnOpenWebSocket) {
   ASSERT_TRUE(t.reads[0].has_event);
   EXPECT_EQ(t.reads[0].d.data, "hello");
   EXPECT_FALSE(t.reads[0].d.binary);
-  ASSERT_EQ(ghsrv_request_ws_send(t.hooked[0], 0, "world", 5, 1, nullptr), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_send(t.hooked[0], 0, "world", 5, 1, nullptr), GHSRV_OK);
   t.Spin();
   auto frames = wsrig::frames_of(t.Out());
   ASSERT_EQ(frames.size(), 1u);

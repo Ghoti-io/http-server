@@ -239,7 +239,7 @@ TEST(WsEngineTimers, ThePeerOwesAnAnswerFromTheMomentOurCloseHasLeft) {
   Rig r;
   r.write_out = false;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_OK);
   // The transport takes the Close eight seconds later.
   r.At(r.now + 8000);
   EXPECT_EQ(ghsrv_ws_phase(r.ws), GHSRV_WS_CLOSING) << "[check: close-timer-from-queue]";
@@ -258,7 +258,7 @@ TEST(WsEngineTimers, ThePeerOwesAnAnswerFromTheMomentOurCloseHasLeft) {
 TEST(WsEngineTimers, APeerThatAnswersInTimeEndsItCleanly) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_OK);
   r.Settle();
   r.At(r.now + 4999);
   r.Feed(close_frame(1000));
@@ -277,7 +277,7 @@ TEST(WsEngineTimers, OutputThePeerDoesNotTakeEndsTheWebSocketAfterTheStall) {
   r.write_out = false;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("hello"), 5, 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("hello"), 5, 1, &accepted), GHSRV_OK);
   uint64_t t = r.now;
   r.At(t + 29999);
   EXPECT_NE(ghsrv_ws_phase(r.ws), GHSRV_WS_ABORTED);
@@ -295,7 +295,7 @@ TEST(WsEngineTimers, AFastReaderIsNotTouchedByTheWriteClocks) {
   size_t accepted = 0;
   for (int i = 0; i < 200; i++) {
     r.At(r.now + 1000);
-    ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("hello"), 5, 1, &accepted), GHSRV_OK);
+    ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("hello"), 5, 1, &accepted), GHSRV_OK);
     r.Settle();
   }
   EXPECT_NE(ghsrv_ws_phase(r.ws), GHSRV_WS_ABORTED);
@@ -309,7 +309,7 @@ TEST(WsEngineTimers, AWriteRateBelowTheFloorEndsItBeforeTheStall) {
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
   std::string big(500000, 'w');
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(big), big.size(), 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(big), big.size(), 1, &accepted), GHSRV_OK);
   uint64_t t = r.now;
   // The transport takes a hundred octets a second: progress, below the floor.
   for (int i = 1; i <= 40 && ghsrv_ws_phase(r.ws) != GHSRV_WS_ABORTED; i++) {
@@ -331,7 +331,7 @@ TEST(WsEngineTimers, OverHttp2TheCarriersClocksApplyAndTheEnginesDoNot) {
   r.write_out = false;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("hello"), 5, 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("hello"), 5, 1, &accepted), GHSRV_OK);
   r.At(r.now + 600000);
   EXPECT_EQ(ghsrv_ws_phase(r.ws), GHSRV_WS_OPEN);
 }

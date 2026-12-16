@@ -24,7 +24,7 @@ GHSRV_Result SendAll(Rig & r, bool binary, const std::string & data, bool end = 
   size_t off = 0;
   for (int guard = 0; guard < 100000; guard++) {
     size_t accepted = 0;
-    GHSRV_Result res = ghsrv_ws_send(r.ws, r.now, binary, U(data) + off, data.size() - off, end, &accepted);
+    GHSRV_Result res = ghsrv_ws_engine_send(r.ws, r.now, binary, U(data) + off, data.size() - off, end, &accepted);
     if (calls) {
       (*calls)++;
     }
@@ -46,7 +46,7 @@ TEST(WsEngineSend, AMessageThatFitsIsOneFrame) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 99;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("hello"), 5, 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("hello"), 5, 1, &accepted), GHSRV_OK);
   EXPECT_EQ(accepted, 5u);
   r.Flush();
   std::vector<Frame> f = r.Frames();
@@ -80,7 +80,7 @@ TEST(WsEngineSend, TheQueueIsBoundedAndASendTakesWhatFitsAndSucceeds) {
   ASSERT_EQ(r.Make(), GHSRV_OK);
   std::string data(100000, 'x');
   size_t accepted = 0;
-  GHSRV_Result res = ghsrv_ws_send(r.ws, r.now, 1, U(data), data.size(), 1, &accepted);
+  GHSRV_Result res = ghsrv_ws_engine_send(r.ws, r.now, 1, U(data), data.size(), 1, &accepted);
   EXPECT_EQ(res, GHSRV_OK) << "[check: send-backpressure]";
   EXPECT_LT(accepted, data.size()) << "[check: send-unbounded]";
   EXPECT_EQ(accepted, 65536u) << "one frame fills the queue to its bound";
@@ -113,14 +113,14 @@ TEST(WsEngineSend, ACallOverTheMessageCapQueuesNothing) {
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
   std::string over(150000, 'a');
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(over), over.size(), 1, &accepted), GHSRV_ERR_LIMIT);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(over), over.size(), 1, &accepted), GHSRV_ERR_LIMIT);
   EXPECT_EQ(ghsrv_ws_output_size(r.ws), 0u) << "[check: send-call-cap]";
   // Over several calls the total is the message, and the call that passes it
   // is refused before any of its frames is queued.
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("0123456789"), 10, 0, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("0123456789"), 10, 0, &accepted), GHSRV_OK);
   size_t queued = ghsrv_ws_output_size(r.ws);
   std::string most(100000, 'b');
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(most), most.size(), 1, &accepted), GHSRV_ERR_LIMIT);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(most), most.size(), 1, &accepted), GHSRV_ERR_LIMIT);
   EXPECT_EQ(ghsrv_ws_output_size(r.ws), queued) << "[check: send-total-cap]";
 }
 
@@ -131,7 +131,7 @@ TEST(WsEngineSend, TextThatIsNotUtf8IsRefusedBeforeAnyOfItIsQueued) {
   std::string bad(150000, 'a');
   bad.push_back('\xff');  // the second frame has the defect
   size_t accepted = 0;
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U(bad), bad.size(), 1, &accepted), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U(bad), bad.size(), 1, &accepted), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_ws_output_size(r.ws), 0u) << "[check: send-utf8-unchecked]";
   EXPECT_EQ(accepted, 0u);
 }
@@ -140,8 +140,8 @@ TEST(WsEngineSend, ACharacterMayBeSplitAcrossCallsButNotLeftOpenAtTheEnd) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U("a\xc3"), 2, 0, &accepted), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U("\xa9z"), 2, 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U("a\xc3"), 2, 0, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U("\xa9z"), 2, 1, &accepted), GHSRV_OK);
   r.Flush();
   std::string joined;
   for (const Frame & f : r.Frames()) {
@@ -150,7 +150,7 @@ TEST(WsEngineSend, ACharacterMayBeSplitAcrossCallsButNotLeftOpenAtTheEnd) {
   EXPECT_EQ(joined, "a\xc3\xa9z");
   Rig q;
   ASSERT_EQ(q.Make(), GHSRV_OK);
-  EXPECT_EQ(ghsrv_ws_send(q.ws, q.now, 0, U("a\xc3"), 2, 1, &accepted), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_send(q.ws, q.now, 0, U("a\xc3"), 2, 1, &accepted), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_ws_output_size(q.ws), 0u);
 }
 
@@ -158,18 +158,18 @@ TEST(WsEngineSend, TheKindIsTheSameForEveryCallOfAMessage) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("ab"), 2, 0, &accepted), GHSRV_OK);
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U("cd"), 2, 1, &accepted), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("cd"), 2, 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("ab"), 2, 0, &accepted), GHSRV_OK);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U("cd"), 2, 1, &accepted), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("cd"), 2, 1, &accepted), GHSRV_OK);
   // And the next message may be of the other kind.
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U("ef"), 2, 1, &accepted), GHSRV_OK);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U("ef"), 2, 1, &accepted), GHSRV_OK);
 }
 
 TEST(WsEngineSend, AnEmptyMessageIsAnEmptyFrame) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, nullptr, 0, 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, nullptr, 0, 1, &accepted), GHSRV_OK);
   r.Flush();
   ASSERT_EQ(r.Frames().size(), 1u);
   EXPECT_TRUE(r.Frames()[0].payload.empty());
@@ -179,16 +179,16 @@ TEST(WsEngineSend, AnEmptyMessageIsAnEmptyFrame) {
 TEST(WsEngineSend, AfterOurCloseASendIsInvalidAndAfterTheEndItIsCancelled) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_OK);
   r.Settle();
   size_t accepted = 0;
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("x"), 1, 1, &accepted), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_ws_ping(r.ws, r.now, U("p"), 1), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("x"), 1, 1, &accepted), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_ping(r.ws, r.now, U("p"), 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_ERR_INVALID);
   r.Feed(close_frame(1000));
   // The peer's Close was answered and delivered: the end.
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("x"), 1, 1, &accepted), GHSRV_ERR_CANCELLED) << "[check: send-after-end]";
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("x"), 1, 1, &accepted), GHSRV_ERR_CANCELLED) << "[check: send-after-end]";
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_ERR_CANCELLED);
 }
 
 TEST(WsEngineSend, AfterThePeersCloseIsAnsweredASendIsInvalid) {
@@ -199,33 +199,33 @@ TEST(WsEngineSend, AfterThePeersCloseIsAnsweredASendIsInvalid) {
   std::string in = close_frame(1000);
   ghsrv_ws_feed(r.ws, r.now, U(in), in.size(), &used);
   size_t accepted = 0;
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U("x"), 1, 1, &accepted), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U("x"), 1, 1, &accepted), GHSRV_ERR_INVALID);
 }
 
 TEST(WsEngineSend, AnApplicationPingIsAFrameAndItsPongIsNotDelivered) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_ping(r.ws, r.now, U("are you there"), 13), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_ping(r.ws, r.now, U("are you there"), 13), GHSRV_OK);
   r.Settle();
   ASSERT_EQ(r.Frames().size(), 1u);
   EXPECT_EQ(r.Frames()[0].opcode, 9);
   EXPECT_EQ(r.Frames()[0].payload, "are you there");
   r.Feed(pong("are you there"));
   EXPECT_TRUE(r.got.empty());
-  EXPECT_EQ(ghsrv_ws_ping(r.ws, r.now, U(std::string(126, 'p')), 126), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_ws_ping(r.ws, r.now, U(std::string(125, 'p')), 125), GHSRV_OK);
+  EXPECT_EQ(ghsrv_ws_engine_ping(r.ws, r.now, U(std::string(126, 'p')), 126), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_ping(r.ws, r.now, U(std::string(125, 'p')), 125), GHSRV_OK);
 }
 
 TEST(WsEngineSend, TheClosingCodeAndReasonAreValidatedBeforeAnythingIsQueued) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 1005, nullptr, 0), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 999, nullptr, 0), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, U(std::string(124, 'r')), 124), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, U("\xff"), 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1005, nullptr, 0), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 999, nullptr, 0), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, U(std::string(124, 'r')), 124), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, U("\xff"), 1), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_ws_output_size(r.ws), 0u);
   EXPECT_EQ(ghsrv_ws_phase(r.ws), GHSRV_WS_OPEN);
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 4000, U(std::string(123, 'r')), 123), GHSRV_OK);
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 4000, U(std::string(123, 'r')), 123), GHSRV_OK);
 }
 
 TEST(WsEngineSend, APeerThatPingsAndNeverReadsHoldsOnePong) {

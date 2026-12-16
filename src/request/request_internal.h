@@ -50,6 +50,7 @@
 #include <ghoti.io/http-server/allocator.h>
 #include <ghoti.io/http-server/engine.h>
 #include <ghoti.io/http-server/request.h>
+#include <ghoti.io/http-server/websocket.h>
 
 #include "../engine/ws_internal.h"
 
@@ -94,47 +95,6 @@ typedef enum GHSRV_CallKind {
 } GHSRV_CallKind;
 
 /**
- * @brief What `accept` is asked to do: the handshake's choices and this
- *        WebSocket's own limits. Defaults from ::ghsrv_ws_options_default.
- */
-typedef struct GHSRV_WsOptions {
-  /** The subprotocols served, in order of preference; copied. */
-  const char * const * subprotocols;
-  size_t subprotocol_count;
-  /** Offer permessage-deflate (not while the budget is pressed). */
-  int deflate;
-  /** Deliver messages in parts (W1). */
-  int streaming;
-  /** Messages shorter than this go uncompressed. */
-  size_t compress_min_bytes;
-  /** Fields added to the 101 or 200; copied. `Sec-WebSocket-*`, framing and
-   *  connection fields are refused. */
-  const GHSRV_Field * fields;
-  size_t field_count;
-  /** This WebSocket's caps; 0 for the server's. Only ever lower them. */
-  size_t max_message_bytes;
-  size_t max_frame_payload;
-} GHSRV_WsOptions;
-
-/** @brief The defaults: no subprotocol, deflate offered, whole messages. */
-void ghsrv_ws_options_default(GHSRV_WsOptions * options);
-
-/**
- * @brief The accept's outcome. @p status is the status sent: 101 or 200 for
- *        ::GHSRV_OK, and for ::GHSRV_ERR_REFUSED the refusal the library has
- *        already answered with (the application must not respond).
- */
-typedef void (*GHSRV_WsAcceptFn)(
-    GHSRV_Request * request, GHSRV_Result result, unsigned status, void * user);
-
-/**
- * @brief A delivery: a message or part, or the end. @p event is valid for the
- *        call; its data until the next read.
- */
-typedef void (*GHSRV_WsReadFn)(GHSRV_Request * request, GHSRV_Result result,
-    const GHSRV_WsEvent * event, void * user);
-
-/**
  * @brief One call on a request, from the moment it is made until its outcome
  *        has been reported.
  *
@@ -164,7 +124,7 @@ typedef struct GHSRV_Call {
   GHSRV_WsAcceptFn ws_accept_fn; ///< ws accept: the report.
   GHSRV_WsOptions ws_options;    ///< ws accept: what was asked, copied.
   GHSRV_WsEvent ws_event;        ///< ws read: what is delivered.
-  int ws_binary;                 ///< ws send: binary, else text.
+  bool ws_binary;                ///< ws send: binary, else text.
   unsigned ws_status;            ///< ws accept: the status sent.
   uint16_t ws_code;              ///< ws close: the code, 0 for none.
   void * read_user;
@@ -240,6 +200,10 @@ struct GHSRV_Request {
   GHSRV_Call * read;         ///< The read waiting for content.
   /** The WebSocket this request is, or may become; NULL for none. */
   struct GHSRV_WsConn * ws;
+  /** What an accepted WebSocket agreed (ghsrv_ws_agreed()); written before
+   *  the accept is reported, and not after. The subprotocol is allocated. */
+  char * ws_subprotocol;
+  GHSRV_WsDeflate ws_deflate;
   GHSRV_Call * writes;       ///< Content and the finish waiting to be sent.
   GHSRV_Call ** writes_tail;
   /** Its place among those with content to hand to a waiting read. */
@@ -324,37 +288,6 @@ void ghsrv_call_report_accept(
 /** @brief Deliver a WebSocket read; @p event is copied. On the connection's thread. */
 void ghsrv_call_deliver_ws_read(
     GHSRV_Call * call, GHSRV_Result result, const GHSRV_WsEvent * event);
-
-/**
- * @brief Accept the WebSocket handshake that @p request is (D-S6-3 to D-S6-6).
- *        @p done reports ::GHSRV_OK with the status sent, ::GHSRV_ERR_REFUSED
- *        with the refusal already answered, ::GHSRV_ERR_CANCELLED, or
- *        ::GHSRV_ERR_INVALID for a request that is not one or was answered.
- */
-GHSRV_Result ghsrv_request_ws_accept(GHSRV_Request * request,
-    const GHSRV_WsOptions * options, GHSRV_WsAcceptFn done, void * user_data,
-    GCU_Loop * loop);
-
-/** @brief The next delivery of an accepted WebSocket; one read waits at a time. */
-GHSRV_Result ghsrv_request_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
-    void * user_data, GCU_Loop * loop);
-
-/** @brief Send data of a message, copied. */
-GHSRV_Result ghsrv_request_ws_send(GHSRV_Request * request, int binary,
-    const void * data, size_t len, int end, const GHSRV_Completion * done);
-
-/** @brief Send data of a message, handed over until @p release. */
-GHSRV_Result ghsrv_request_ws_send_handover(GHSRV_Request * request,
-    int binary, void * data, size_t len, int end, GHSRV_ReleaseFn release,
-    void * release_user, const GHSRV_Completion * done);
-
-/** @brief An application Ping of up to 125 octets. */
-GHSRV_Result ghsrv_request_ws_ping(GHSRV_Request * request, const void * data,
-    size_t len, const GHSRV_Completion * done);
-
-/** @brief Start the closing handshake: @p code 0 for none; the reason UTF-8. */
-GHSRV_Result ghsrv_request_ws_close(GHSRV_Request * request, uint16_t code,
-    const void * reason, size_t reason_len, const GHSRV_Completion * done);
 
 /** @brief Deliver a read: post its callback. On the connection's thread. */
 void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,

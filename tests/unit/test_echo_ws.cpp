@@ -25,10 +25,12 @@ struct EchoWs {
 
   explicit EchoWs(const char * origin = nullptr) {
     config.allowed_origin = origin;
-    srv.ws_registration.upgrade = echo_ws_upgrade;
-    srv.ws_registration.origin_allowed = echo_ws_origin;
-    srv.ws_registration.user = &config;
+    srv.websocket.upgrade = echo_ws_upgrade;
+    srv.websocket.origin_allowed = echo_ws_origin;
+    srv.websocket.user = &config;
+    config.server = nullptr;
     srv.Start();
+    config.server = srv.server;
   }
   ~EchoWs() {
     srv.StopAndJoin();
@@ -118,13 +120,40 @@ TEST(EchoWs, InfoSaysWhichCarrierTheSchemeAndTheAuthority) {
   ASSERT_TRUE(Open(e, c, "/ws/info"));
   auto frames = Frames(c, 1);
   ASSERT_GE(frames.size(), 1u);
-  EXPECT_EQ(frames[0].payload, "carrier=h1 scheme=http authority=example.com");
+  EXPECT_EQ(frames[0].payload, "carrier=h1 protocol=HTTP/1.1 scheme=http authority=example.com "
+      "subprotocol= origin=none deflate=off");
   H2Plain h;
   ASSERT_TRUE(h.Start(e.srv.port));
   ASSERT_EQ(h.OpenTunnel(1, "/ws/info"), "200");
   ASSERT_TRUE(h.WaitFrames(1, 1));
-  EXPECT_EQ(h.Frames(1)[0].payload, "carrier=h2 scheme=http authority=example.com")
+  EXPECT_EQ(h.Frames(1)[0].payload, "carrier=h2 protocol=HTTP/2 scheme=http authority=example.com "
+      "subprotocol= origin=none deflate=off")
       << "[check: echo-ws-info-h2]";
+}
+
+TEST(EchoWs, InfoSaysWhatWasAgreed) {
+  EchoWs e;
+  Client c;
+  ASSERT_TRUE(Open(e, c, "/ws/info?protocol=chat",
+      "Origin: http://example.com\r\n"
+      "Sec-WebSocket-Protocol: chat\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate\r\n"));
+  auto frames = Frames(c, 1);
+  ASSERT_GE(frames.size(), 1u);
+  EXPECT_EQ(frames[0].payload,
+      "carrier=h1 protocol=HTTP/1.1 scheme=http authority=example.com "
+      "subprotocol=chat origin=same deflate=on server_takeover=0 client_takeover=0 server_bits=15 "
+      "client_bits=15")
+      << "[check: echo-ws-info-agreed]";
+}
+
+TEST(EchoWs, TheTakeoverQueryKeepsBothWindows) {
+  EchoWs e;
+  Client c;
+  ASSERT_TRUE(Open(e, c, "/ws/echo?deflate=takeover",
+      "Sec-WebSocket-Extensions: permessage-deflate\r\n"));
+  EXPECT_EQ(c.got.find("no_context_takeover"), std::string::npos)
+      << "[check: echo-ws-takeover] " << c.got;
 }
 
 TEST(EchoWs, CloseWithACodeClosesWithIt) {
@@ -188,7 +217,7 @@ TEST(EchoWs, OriginAllowsTheOneNamedCrossOriginOnItsOwnRouteOnly) {
       << "[check: echo-ws-origin-route]";
 }
 
-TEST(EchoWs, CountReportsTheExamplesOwnOpenWebSockets) {
+TEST(EchoWs, CountReportsTheServersOpenWebSockets) {
   EchoWs e;
   Client a;
   ASSERT_TRUE(Open(e, a, "/ws/echo"));
@@ -197,8 +226,17 @@ TEST(EchoWs, CountReportsTheExamplesOwnOpenWebSockets) {
   auto frames = Frames(b, 1);
   ASSERT_GE(frames.size(), 1u);
   // The one that is open now, and this one.
-  EXPECT_EQ(frames[0].payload.rfind("open=2 ", 0), 0u)
+  EXPECT_EQ(frames[0].payload, "open=2 opened=2 closed=0")
       << "[check: echo-ws-count] " << frames[0].payload;
+  ASSERT_TRUE(b.Send(wsrig::close_frame(1000, "")));
+  ASSERT_TRUE(b.ReadToEnd());
+  ASSERT_TRUE(WaitFor([&] { return e.srv.Stats().websockets == 1u; }));
+  Client c;
+  ASSERT_TRUE(Open(e, c, "/ws/count"));
+  auto later = Frames(c, 1);
+  ASSERT_GE(later.size(), 1u);
+  EXPECT_EQ(later[0].payload, "open=2 opened=3 closed=1")
+      << "[check: echo-ws-count-closed] " << later[0].payload;
 }
 
 TEST(EchoWs, ARouteThatIsNotOneIsA404FromTheApplication) {

@@ -37,5 +37,6 @@
 #include <ghoti.io/http-server/request.h>
 #include <ghoti.io/http-server/server.h>
 #include <ghoti.io/http-server/timeouts.h>
+#include <ghoti.io/http-server/websocket.h>
 
 #endif // GHOTI_IO_GHSRV_HTTP_SERVER_H

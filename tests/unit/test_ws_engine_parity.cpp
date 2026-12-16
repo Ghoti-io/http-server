@@ -249,7 +249,7 @@ void Arm(long fail_at, bool sticky, int deflate, Script script, size_t * total) 
       r.Feed(ping("p") + binary("bin") + frame(1, "he", false) + frame(0, "llo", true));
       size_t accepted = 0;
       std::string out(5000, 'o');
-      GHSRV_Result sr = ghsrv_ws_send(r.ws, r.now, 0, reinterpret_cast<const uint8_t *>(out.data()), out.size(), 1, &accepted);
+      GHSRV_Result sr = ghsrv_ws_engine_send(r.ws, r.now, 0, reinterpret_cast<const uint8_t *>(out.data()), out.size(), 1, &accepted);
       if (sr == GHSRV_OK) {
         EXPECT_EQ(accepted, out.size()) << "a send that said OK took less than it was given, fail_at " << fail_at
             << " [check: sweep-send-outcome]";
@@ -258,13 +258,13 @@ void Arm(long fail_at, bool sticky, int deflate, Script script, size_t * total) 
             << "send returned " << sr << ", fail_at " << fail_at;
       }
       r.Flush();
-      (void)ghsrv_ws_ping(r.ws, r.now, reinterpret_cast<const uint8_t *>("x"), 1);
+      (void)ghsrv_ws_engine_ping(r.ws, r.now, reinterpret_cast<const uint8_t *>("x"), 1);
       if (script == Script::Stop) {
         ghsrv_ws_shutdown(r.ws, r.now, r.now + 20000);
       } else if (script == Script::CarrierOom) {
         ghsrv_ws_out_of_memory(r.ws, r.now);
       } else {
-        (void)ghsrv_ws_close(r.ws, r.now, 1000, nullptr, 0);
+        (void)ghsrv_ws_engine_close(r.ws, r.now, 1000, nullptr, 0);
       }
       r.Settle();
       r.Feed(close_frame(1000));

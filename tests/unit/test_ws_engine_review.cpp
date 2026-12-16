@@ -72,7 +72,7 @@ TEST(WsEngineReview, ACompressedSendNeverFailsForBackpressure) {
   size_t off = 0;
   for (int guard = 0; guard < 10000 && off < m.size(); guard++) {
     size_t accepted = 0;
-    GHSRV_Result res = ghsrv_ws_send(r.ws, r.now, 1, U(m) + off, m.size() - off, 1, &accepted);
+    GHSRV_Result res = ghsrv_ws_engine_send(r.ws, r.now, 1, U(m) + off, m.size() - off, 1, &accepted);
     ASSERT_EQ(res, GHSRV_OK) << "off " << off;
     off += accepted;
     r.Flush();
@@ -95,14 +95,14 @@ TEST(WsEngineReview, ACompressedFrameIsAdmittedWhenTheQueueIsJustUnderItsBound) 
     ch = static_cast<char>(x >> 24);
   }
   size_t accepted = 0;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(a), a.size(), 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(a), a.size(), 1, &accepted), GHSRV_OK);
   ASSERT_LT(ghsrv_ws_output_size(r.ws), r.limits.output_max_bytes);
   std::string b(GHSRV_WS_SEND_QUANTUM_MAX, '\0');
   for (char & ch : b) {
     x = x * 1664525u + 1013904223u;
     ch = static_cast<char>(x >> 24);
   }
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(b), b.size(), 1, &accepted), GHSRV_OK)
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(b), b.size(), 1, &accepted), GHSRV_OK)
       << "[check: send-compressed-admit]";
   EXPECT_EQ(accepted, b.size());
 }
@@ -122,10 +122,10 @@ TEST(WsEngineReview, TheQueueStaysWithinItsStatedBoundWithTheConsumerStalled) {
       + GHSRV_WS_CONTROL_SLACK;
   size_t accepted = 0;
   for (int i = 0; i < 4; i++) {
-    ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(m), m.size(), 1, &accepted), GHSRV_OK);
+    ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(m), m.size(), 1, &accepted), GHSRV_OK);
     r.Flush();
   }
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(m), m.size(), 0, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(m), m.size(), 0, &accepted), GHSRV_OK);
   EXPECT_LE(ghsrv_ws_output_size(r.ws), bound);
 }
 
@@ -138,8 +138,8 @@ size_t FillWithPings(Rig & r, bool down_to_empty = false) {
   std::string body(125, 'p');
   size_t n = 0;
   for (bool empty = false;;) {
-    GHSRV_Result res = empty ? ghsrv_ws_ping(r.ws, r.now, nullptr, 0)
-                             : ghsrv_ws_ping(r.ws, r.now, U(body), body.size());
+    GHSRV_Result res = empty ? ghsrv_ws_engine_ping(r.ws, r.now, nullptr, 0)
+                             : ghsrv_ws_engine_ping(r.ws, r.now, U(body), body.size());
     if (res == GHSRV_ERR_LIMIT && !empty && down_to_empty) {
       empty = true;  // what is left may hold the smaller ones
       continue;
@@ -183,7 +183,7 @@ TEST(WsEngineReview, ACloseIsQueuedWithTheQueueFullOfPings) {
   r.write_out = false;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   FillWithPings(r);
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_OK);
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1000, nullptr, 0), GHSRV_OK);
   EXPECT_EQ(ghsrv_ws_phase(r.ws), GHSRV_WS_CLOSING);
 }
 
@@ -245,7 +245,7 @@ TEST(WsEngineReview, TheWriteGraceAppliesToOutputThatBeginsLongAfterTheLast) {
   r.At(r.now + 1000000);
   size_t accepted = 0;
   std::string m(4000, 'w');
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 1, U(m), m.size(), 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 1, U(m), m.size(), 1, &accepted), GHSRV_OK);
   uint64_t t = r.now;
   // One octet every half second: far below the floor, but inside the grace.
   for (int i = 1; i <= 15; i++) {
@@ -273,7 +273,7 @@ TEST(WsEngineReview, ACloseSentWhileAMessageIsHeldIsAnsweredAndTheCloseTimerDoes
   std::string in = text("one") + text("two") + close_frame(1000, "bye");
   ASSERT_EQ(ghsrv_ws_feed(r.ws, r.now, U(in), in.size(), &used), GHSRV_OK);
   ASSERT_TRUE(ghsrv_ws_has_delivery(r.ws));
-  EXPECT_EQ(ghsrv_ws_close(r.ws, r.now, 1001, nullptr, 0), GHSRV_OK);
+  EXPECT_EQ(ghsrv_ws_engine_close(r.ws, r.now, 1001, nullptr, 0), GHSRV_OK);
   r.Flush();
   // The held message is dropped with the application's word that it is done,
   // and reading goes on to the peer's Close.
@@ -317,14 +317,14 @@ TEST(WsEngineReview, TheRemainderOfATextMessageIsCheckedWhateverWasOfferedBefore
   ASSERT_EQ(r.Make(), GHSRV_OK);
   std::string big(200000, 'a');
   size_t accepted = 0;
-  ASSERT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U(big), big.size(), 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U(big), big.size(), 1, &accepted), GHSRV_OK);
   ASSERT_LT(accepted, big.size());
   r.Flush();
   // The same length again, with a byte in it that is not UTF-8: nothing of it is queued.
   std::string rest(big.size() - accepted, 'b');
   rest[rest.size() / 2] = static_cast<char>(0xff);
   size_t before = ghsrv_ws_output_size(r.ws);
-  EXPECT_EQ(ghsrv_ws_send(r.ws, r.now, 0, U(rest), rest.size(), 1, &accepted), GHSRV_ERR_INVALID)
+  EXPECT_EQ(ghsrv_ws_engine_send(r.ws, r.now, 0, U(rest), rest.size(), 1, &accepted), GHSRV_ERR_INVALID)
       << "[check: reoffer-validated]";
   EXPECT_EQ(ghsrv_ws_output_size(r.ws), before);
 }

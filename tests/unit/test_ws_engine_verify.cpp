@@ -111,7 +111,7 @@ TEST(WsEngineVerify, TheWriteDeadlineIsTheEarlierOfTheStallAndTheEndOfTheRateWin
   ASSERT_EQ(r.Make(), GHSRV_OK);
   size_t accepted = 0;
   std::string m(3000, 'w');
-  ASSERT_EQ(ghsrv_ws_send(r.ws, kStart, 0, reinterpret_cast<const uint8_t *>(m.data()), m.size(), 1, &accepted), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_send(r.ws, kStart, 0, reinterpret_cast<const uint8_t *>(m.data()), m.size(), 1, &accepted), GHSRV_OK);
   uint64_t d = ghsrv_ws_next_deadline(r.ws);
   EXPECT_GT(d, kStart);
   EXPECT_LE(d, kStart + 10000) << "[check: write-window-in-deadline]";
@@ -123,7 +123,7 @@ TEST(WsEngineVerify, TheWriteDeadlineIsTheEarlierOfTheStallAndTheEndOfTheRateWin
 TEST(WsEngineVerify, AnAllocationFailureAfterOurCloseEndsTheWebSocketAtOnce) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_close(r.ws, kStart, 1000, nullptr, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_close(r.ws, kStart, 1000, nullptr, 0), GHSRV_OK);
   ghsrv_ws_out_of_memory(r.ws, kStart);
   r.Settle();
   EXPECT_EQ(ghsrv_ws_phase(r.ws), GHSRV_WS_ABORTED) << "[check: oom-after-close]";
@@ -162,7 +162,7 @@ void SilentAfter(Cause cause) {
       r.Settle();
       break;
     case Cause::App:
-      ASSERT_EQ(ghsrv_ws_close(r.ws, kStart, 1000, nullptr, 0), GHSRV_OK);
+      ASSERT_EQ(ghsrv_ws_engine_close(r.ws, kStart, 1000, nullptr, 0), GHSRV_OK);
       r.Settle();
       break;
   }
@@ -283,7 +283,7 @@ TEST(WsEngineVerify, TheWorstCaseOfOneConnectionAtTheDefaultsIsWithinTheStatedFi
   std::string out(r.limits.output_max_bytes * 4, 'o');
   size_t accepted = 0;
   for (int i = 0; i < 8; i++) {
-    (void)ghsrv_ws_send(r.ws, r.now, 1, reinterpret_cast<const uint8_t *>(out.data()), out.size(), 1, &accepted);
+    (void)ghsrv_ws_engine_send(r.ws, r.now, 1, reinterpret_cast<const uint8_t *>(out.data()), out.size(), 1, &accepted);
   }
   size_t bound = r.limits.ws_max_message_bytes + r.limits.ws_max_message_bytes / 2
       + r.limits.output_max_bytes + GHSRV_WS_FRAME_WORST(GHSRV_WS_SEND_QUANTUM_MAX) + GHSRV_WS_CONTROL_SLACK
@@ -295,7 +295,7 @@ TEST(WsEngineVerify, OctetsHandedToOutputConsumeBeyondWhatIsQueuedAreRefused) {
   Rig r;
   r.write_out = false;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_ping(r.ws, kStart, nullptr, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_ping(r.ws, kStart, nullptr, 0), GHSRV_OK);
   size_t n = ghsrv_ws_output_size(r.ws);
   EXPECT_EQ(ghsrv_ws_output_consume(r.ws, kStart, n + 1), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_ws_output_consume(r.ws, kStart, 0), GHSRV_OK);
@@ -306,13 +306,13 @@ TEST(WsEngineVerify, NothingIsOutputAfterAnAbort) {
   Rig r;
   r.write_out = false;
   ASSERT_EQ(r.Make(), GHSRV_OK);
-  ASSERT_EQ(ghsrv_ws_ping(r.ws, kStart, nullptr, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_ws_engine_ping(r.ws, kStart, nullptr, 0), GHSRV_OK);
   ghsrv_ws_abort(r.ws, kStart);
   size_t n = 99;
   EXPECT_EQ(ghsrv_ws_output(r.ws, &n), nullptr);
   EXPECT_EQ(n, 0u);
   EXPECT_EQ(ghsrv_ws_output_size(r.ws), 0u);
-  EXPECT_EQ(ghsrv_ws_ping(r.ws, kStart, nullptr, 0), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(ghsrv_ws_engine_ping(r.ws, kStart, nullptr, 0), GHSRV_ERR_CANCELLED);
 }
 
 int main(int argc, char ** argv) {

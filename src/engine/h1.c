@@ -1792,7 +1792,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     return GHSRV_ERR_INVALID;
   }
   if (rule == GHSRV_CONTENT_TUNNEL) {
-    // A 2xx to CONNECT starts a tunnel, which is not built yet.
+    // A 2xx to CONNECT starts a tunnel, which is not supported.
     return GHSRV_ERR_UNSUPPORTED;
   }
   // No Content-Length in a 204 (RFC 9110 section 8.6), and no content in a

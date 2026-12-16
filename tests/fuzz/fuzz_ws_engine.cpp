@@ -287,7 +287,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
           body[0] = 0xc3;  // sometimes a text that is not UTF-8
         }
         size_t accepted = 0;
-        GHSRV_Result r = ghsrv_ws_send(ws, now, (p & 0x80) != 0, body.data(), body.size(), (p & 2) != 0, &accepted);
+        GHSRV_Result r = ghsrv_ws_engine_send(ws, now, (p & 0x80) != 0, body.data(), body.size(), (p & 2) != 0, &accepted);
         REQUIRE(Known(r), "send returned an unknown result");
         REQUIRE(accepted <= body.size(), "send took more than it was given");
         break;
@@ -295,12 +295,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
       case 4: {
         uint8_t p = in.Byte();
         std::vector<uint8_t> body(p % 130, 'p');
-        REQUIRE(Known(ghsrv_ws_ping(ws, now, body.data(), body.size())), "ping returned an unknown result");
+        REQUIRE(Known(ghsrv_ws_engine_ping(ws, now, body.data(), body.size())), "ping returned an unknown result");
         break;
       }
       case 5: {
         uint16_t code = kCodes[in.Byte() % (sizeof kCodes / sizeof kCodes[0])];
-        REQUIRE(Known(ghsrv_ws_close(ws, now, code, reinterpret_cast<const uint8_t *>("bye"), code ? 3 : 0)),
+        REQUIRE(Known(ghsrv_ws_engine_close(ws, now, code, reinterpret_cast<const uint8_t *>("bye"), code ? 3 : 0)),
             "close returned an unknown result");
         break;
       }

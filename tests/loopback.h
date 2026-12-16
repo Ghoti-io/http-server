@@ -28,7 +28,6 @@
 
 #include <gtest/gtest.h>
 
-#include "../src/server/server_internal.h"
 
 #include <ghoti.io/http-server/http-server.h>
 
@@ -322,8 +321,8 @@ struct Server {
   std::function<void(GHSRV_Request *)> on_request;
   bool stopped = false;
   int threads = 1; // the server's own threads, each with a loop
-  // A WebSocket registration (server_internal.h), used when it names a hook.
-  GHSRV_WsRegistration ws_registration = {nullptr, nullptr, nullptr};
+  // A WebSocket handler, used when it names a hook.
+  GHSRV_WsConfig websocket = {nullptr, nullptr, nullptr};
 
   Server() {
     ghsrv_server_config_default(&config);
@@ -340,11 +339,8 @@ struct Server {
 
   // Makes it, runs it and listens; @p listener_config may be NULL.
   void Start(const GHSRV_ListenerConfig * listener_config = nullptr) {
-    ASSERT_EQ(ghsrv_server_create_ws(&config,
-                  ws_registration.upgrade != nullptr ? &ws_registration
-                                                     : nullptr,
-                  &server),
-        GHSRV_OK);
+    config.websocket = websocket.upgrade != nullptr ? &websocket : nullptr;
+    ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
     ASSERT_EQ(ghsrv_server_run_threads(server, threads), GHSRV_OK);
     GCU_Socket_Address a;
     ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
