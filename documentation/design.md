@@ -1,7 +1,7 @@
 # HTTP Server: design
 
-**Status:** in progress. HTTP/1.1 and HTTP/2 are built, in the clear and over
-TLS; WebSocket is not. *What exists* says what is implemented and what is only
+**Status:** in progress. HTTP/1.1, HTTP/2 and WebSocket over both are built,
+in the clear and over TLS. *What exists* says what is implemented and what is only
 declared, and the rest of this document describes what is planned.
 
 ## Purpose
@@ -9,7 +9,7 @@ declared, and the rest of this document describes what is planned.
 An HTTP server runtime (`GHSRV`). Its aim is that a program can listen on a
 port and serve HTTP/1.1, HTTP/2 and WebSocket, in the clear or over TLS 1.2 and
 1.3, directly or behind proxies and load balancers, without blocking a thread
-and without writing the rules in between; WebSocket is not built yet. It joins the
+and without writing the rules in between. It joins the
 [http](https://github.com/Ghoti-io/http) codec, which does no I/O, to
 [net](https://github.com/Ghoti-io/net)'s connections, and owns what neither
 has: which protocol a connection speaks, when to read and when to stop, what to
@@ -72,8 +72,8 @@ except where its design says why.
 
 Refused, each for a reason: `Upgrade: h2c` (deprecated by RFC 9113, section
 3.1; the field is ignored and the request served as HTTP/1.1), server push, and
-acting as a proxy (a plain CONNECT goes to a tunnel hook the application
-registers, or is answered 501). Routing, cookies, content codings and static
+acting as a proxy (there are no CONNECT tunnels: a plain CONNECT reaches the
+handler, and a 2xx to it is refused). Routing, cookies, content codings and static
 files are the application's. HTTP/3 is planned once a QUIC library exists.
 
 ## Standards
@@ -174,6 +174,9 @@ build.
   its content and answer it from any thread (*The request object* below); and,
   internal to the library, the connection layer that makes requests from an
   engine's events and carries the calls into it.
+- WebSocket, `websocket.h`: the server's handler (`GHSRV_WsConfig`),
+  `ghsrv_ws_accept`, `_agreed`, `_read`, `_send`, `_send_handover`, `_ping`
+  and `_close`, with permessage-deflate (*WebSocket* below).
 - The request's connection facts: `ghsrv_request_protocol`,
   `ghsrv_request_scheme`, `ghsrv_request_peer_address`,
   `ghsrv_request_local_address`, `ghsrv_request_client` and
@@ -606,9 +609,9 @@ the reasons:
   `Content-Range`; and `Set-Cookie` (RFC 6265 section 4.1), besides the
   framing fields refused everywhere. A 1xx to an HTTP/1.0 request is
   dropped, since that client cannot read one (RFC 9110 section 15.2), and the call succeeds. The application
-  cannot send 100 or 101: the engine sends 100, and 101 comes with
-  WebSocket. A 2xx to CONNECT is refused with `GHSRV_ERR_UNSUPPORTED` until
-  tunnels are built. Content past a declared length is refused and changes
+  cannot send 100 or 101: the engine sends 100, and 101 is sent only for an
+  accepted WebSocket (`websocket.h`). A 2xx to a plain CONNECT is refused with
+  `GHSRV_ERR_UNSUPPORTED`: CONNECT tunnels are not supported. Content past a declared length is refused and changes
   nothing; a response ended short of it is cut off. Trailers go out only with
   chunked content, and are dropped otherwise.
 - **A response cut off** mid-content is never completed: no last chunk, no
@@ -711,9 +714,9 @@ same events, content, output and end as the uncut run.
 RFC 9112 section 9.8 is TLS's connection closure (`close_notify`, and an
 incomplete close); it is a row of the TLS connection, with the others below.
 
-The rows that need a connection (TLS's `close_notify`, the certificate's
-authority and 421, the upgrade to WebSocket, the CONNECT tunnel) are built
-with that connection.
+TLS's `close_notify`, the certificate's authority and 421 and the upgrade to
+WebSocket belong to a connection, and are described with it. CONNECT tunnels
+are not supported.
 
 **Output parameters** follow the suite's convention: they come last, are named
 `out_*`, and are written only on success.
@@ -942,8 +945,9 @@ connection ends `ENHANCE_YOUR_CALM`.
 - **No push.** RFC 9113 section 8.4 keeps it, and clients have dropped it.
 - **No `Upgrade: h2c`**, which RFC 9113 removed; the request is served in
   HTTP/1.1.
-- **No extended CONNECT** (RFC 8441), so no WebSocket over HTTP/2 yet, and no
-  tunnel for a CONNECT.
+- **Extended CONNECT** (RFC 8441) is offered only by a server with a
+  WebSocket handler, and only for `websocket` (*WebSocket*, below). There is
+  no tunnel for a plain CONNECT.
 
 **Ending.** An error, the engine's or the codec's, queues a `GOAWAY` and ends
 the connection in stages: the output is written, the sending side closed, and
@@ -952,15 +956,64 @@ what arrives is read and discarded, up to `linger_max_discard_bytes` and
 A client that closes its side between frames is sent `GOAWAY NO_ERROR`; one
 that closes inside a frame or a header block is cut off.
 
-### The WebSocket engine
+### WebSocket
 
-The engine in `src/engine/ws.c` is sans-I/O, like the other two: the carrier
-gives it octets and the time, takes its output and its deliveries, and asks
-for the next deadline. It is not public yet; it has no connection to a socket
-and no handshake of its own, and the message layer decides the handshake
-(`ghsrv_message_ws_handshake`, which also judges `Origin`, 403 only for a
-request that was otherwise acceptable). The server role only is built; a
-client is refused as unsupported.
+A server made with a `GHSRV_WsConfig` serves WebSocket (RFC 6455) over
+HTTP/1.1 and over HTTP/2 (RFC 8441), with permessage-deflate (RFC 7692).
+`websocket.h` states the calls, their errors, their threads and what a read
+reports at the end. The parts are these: the `http` codec has the handshake
+bytes, the frames, compression and the closing handshake; the message layer
+decides, for both versions alike, whether a request is a handshake, how it is
+answered and whether its `Origin` is allowed; a sans-I/O engine
+(`src/engine/ws.c`), like the other two, holds everything about one WebSocket,
+all its timers included; the two HTTP engines carry it; and the session holds
+the handle. The server role only is built; a client is refused as unsupported.
+
+**Registration.** The server's handler is fixed when the server is made, like
+its ordinary handler. Without one every request is ordinary, `Upgrade` is a
+field like any other, HTTP/2 does not send
+`SETTINGS_ENABLE_CONNECT_PROTOCOL`, and a `:protocol` pseudo-field is
+malformed. With one, a request that is a handshake goes to it instead of the
+ordinary handler, after everything a head already faces (the authority check
+and 421, `Expect` other than `100-continue`, the memory budget and dispatch
+bounds, a drain). `GHSRV_ServerStats` counts the WebSockets open now and those
+accepted since the server was made.
+
+**Over HTTP/1.1** nothing of the new protocol starts until the request is
+complete (RFC 9110 section 7.8): its content, if it has any, is read and
+discarded, up to `ws_max_upgrade_body_bytes` counted from the first octet
+(over it, or a `Content-Length` over it, 413); a request that expects
+`100-continue` is sent `100` first; then the `101`; and every octet after the
+request is the WebSocket's, never the HTTP parser's. A refused handshake
+closes the connection, since the bytes after its head cannot be told from a
+next request.
+
+**Over HTTP/2** a tunnel is one stream. The `200` does not end it, DATA sent
+before the `200` is held under the stream's window, and the request-content
+clocks and `body_max_bytes` do not apply. A tunnel is an exchange: it takes a
+dispatch slot until it ends (`h2_max_dispatched_streams` bounds tunnels and
+requests together), the write stall and rate floor apply to it, the
+connection's idle timer does not run while it is open, and the round robin of
+response content covers it. Stream credit returns as the WebSocket engine
+takes octets, so an application that does not read blocks its own tunnel and
+no other. A `:protocol` other than `websocket` is answered 501 without reaching
+a handler, and the connection goes on. A client's GOAWAY closes its tunnels
+with 1001. A tunnel never closes the connection: it ends with END_STREAM after
+the Close exchange, or with `RST_STREAM CANCEL` when the client does not end
+its half within `ws_close_ms`.
+
+**Refusals.** Each is the whole answer, with no content.
+
+| Status | When |
+| --- | --- |
+| 400 | a malformed handshake: no or a bad key, two `Origin` fields, malformed `Sec-WebSocket-Extensions`; over HTTP/2, a version other than 13 |
+| 403 | an `Origin` that is not allowed |
+| 405 | a method the version's handshake does not use |
+| 413 | HTTP/1.1: request content over `ws_max_upgrade_body_bytes` |
+| 426 | HTTP/1.1: a `Sec-WebSocket-Version` other than 13 |
+| 431 | the handshake's fields over the codec's bounds |
+| 501 | HTTP/2: a `:protocol` other than `websocket` |
+| 503 | a drain or the budget's pressure that began before the `101` or `200` was written, or memory ran out |
 
 **The handshake and its refusals.** Over HTTP/1.1 a 426 names what to upgrade
 to, so it carries `Upgrade: websocket` and `Connection: close, Upgrade` beside
@@ -973,8 +1026,22 @@ server's list, in the server's order, that the client offered; RFC 6455
 section 4.2.2 leaves the choice to the server, and the reference
 implementations the differential compares against choose the same way.
 
-**The `Origin` comparison** follows RFC 6454 and RFC 6455 section 10.2: the
-scheme case-insensitively, the host ASCII-folded with its IPv6 brackets
+**The `Origin` comparison** follows RFC 6454 and RFC 6455 section 10.2. It is
+made inside the accept, after the handshake has been judged, so a malformed
+request is a 400 and not a 403, and no path around it exists. It compares with
+the request's effective scheme and authority, which behind a trusted proxy are
+the ones the proxy reports, not the listener's: a cleartext listener behind a
+TLS proxy would otherwise call every honest browser cross-origin.
+
+| `Origin` | Without `origin_allowed` | With it |
+| --- | --- | --- |
+| absent | accepted (only browsers send it) | accepted, not asked |
+| the request's own scheme, host and port | accepted | accepted, not asked |
+| another scheme, host or port | 403 | as it answers |
+| `null`, or not an origin | 403 | as it answers |
+| two fields | 400 | 400, not asked |
+
+The scheme is compared case-insensitively, the host ASCII-folded with its IPv6 brackets
 removed, the port as a number with the scheme's default when absent. An empty
 value, `null`, a path, userinfo, non-ASCII octets and a trailing colon are
 never the same origin, so they go to the application's hook or are refused
@@ -1040,9 +1107,27 @@ it in the future.
 
 **Compression.** The default policy answers `permessage-deflate` with
 `server_no_context_takeover` and `client_no_context_takeover`, so an idle
-WebSocket holds no compression state; an application may allow takeover. The
-extension is not offered while the memory budget is pressed. Messages under
-`compress_min_bytes` are sent uncompressed.
+WebSocket holds no compression state; an application may let either side keep
+its window, and ask for smaller windows (`GHSRV_WsDeflate`;
+`ghsrv_ws_agreed` says what was agreed). The extension is not accepted while
+the memory budget is pressed. Messages under `compress_min_bytes` (128) are
+sent uncompressed. With a kept window a connection holds, from its first
+compressed message to its end, what the codec allocates, measured by the
+`http` library's tests:
+
+| Window bits | Compressor (server takeover), bytes | Decompressor (client takeover), bytes |
+| --- | --- | --- |
+| 8 | 166,031 | 46,496 |
+| 9 | 169,359 | 46,496 |
+| 10 | 176,015 | 46,496 |
+| 11 | 189,327 | 46,496 |
+| 12 | 215,951 | 46,496 |
+| 13 | 277,391 | 46,496 |
+| 14 | 417,225 | 46,496 |
+| 15 | 761,289 | 46,496 |
+
+The decompressor always uses a 15-bit window, so its figure does not move.
+Without takeover, neither is held after a message.
 
 **Memory.** The engine holds, per WebSocket, the codec, its two buffers
 and the queue; a message in assembly is held whole unless streaming is on.
@@ -1066,6 +1151,23 @@ wanted and no octet it holds is unfed, so a Close already in its buffer is
 never dropped for the end of the input. An
 allocation failure closes with 1011. A send after the end is
 `GHSRV_ERR_CANCELLED`; a send after our own Close is invalid.
+
+**Close order.** The engine sends 1000 for an idle WebSocket, 1001 for a stop
+and for a client's GOAWAY, 1008 for a frame too slow to arrive and for what the
+codec bounds (a flood of control frames, an unwritten queue), 1002, 1007 and
+1009 as the codec decides, and 1011 for want of memory and for a handle the
+application released while open. Over HTTP/1.1, after both Closes the server
+writes its output, half-closes first (RFC 6455 section 7.1.1), and reads and
+discards within the lingering close's bounds; it never resets a connection
+whose closing handshake completed. A stop sends every open WebSocket its Close
+before an HTTP/2 connection's GOAWAY, and at the drain deadline resets what is
+left. Over TLS the close sends `close_notify`; nothing else about `wss:`
+differs.
+
+**What is not provided:** the client role; WebSocket over HTTP/3; extensions
+other than permessage-deflate; tunnels for a plain CONNECT; and application
+heartbeats beyond Ping (the library's pings and idle timeout notice a peer
+that has gone).
 
 ## The shared message layer
 
@@ -1972,6 +2074,34 @@ names that passes, so that the file cannot outlive what it records.
 | `http2/5.3.1`, HEADERS that depends on itself | both | RFC 9113 section 5.3.2 removes RFC 7540 priority signaling |
 | `http2/5.3.1`, PRIORITY that depends on itself | both | the same |
 
+**WebSocket.** The pinned Autobahn|Testsuite `fuzzingclient` runs its 517
+cases against the echo example in five modes: over `ws:` with the default caps
+and with the message and frame caps at 32 MiB, over `wss:`, and over HTTP/2 in
+the clear and over TLS through a small bridge that opens a tunnel for each of
+the suite's connections. Every case that is not `OK` is a line of
+`tools/oracle/autobahn-known-differences.tsv` with its mode and reason: a
+message over a cap the server enforces by choice; one Pong for several Pings
+read at once (RFC 6455 section 5.5.3); a protocol error read together with the
+message ahead of it, which therefore is not echoed first (section 7.1.7); and
+informational cases. A listed case that passes fails the run, and so does an
+unlisted one that fails, and the number of `OK` cases is pinned per mode.
+
+Besides it: Python's `h2` with `websockets` and a Go `x/net/http2` client open
+tunnels (RFC 8441); `websockets` and gorilla/websocket connect over HTTP/1.1;
+Chromium and Firefox ESR connect from a page, both using HTTP/2; haproxy
+forwards a handshake and its `Origin`; curl and `openssl s_client` speak the
+handshake and the TLS close. What was observed of the peers:
+
+- Chromium 153 and Firefox ESR 140, after a closing handshake and the server's
+  END_STREAM, end neither their half of the stream nor reset it, and open
+  further streams as if it were gone. A half-closed stream counts against the
+  concurrency limit (RFC 9113 section 5.1.2), so the server holds it until
+  `ws_close_ms` and refuses a stream over the limit with `REFUSED_STREAM`.
+- Firefox ESR drops its WebSockets on reading a GOAWAY, which is why a stop
+  writes the Closes first.
+
+
+
 ## Plants
 
 The tests are a gate only once they have been seen to fail. `make
@@ -1996,6 +2126,11 @@ plant breaks:
 - **WebSocket limits**: a part of streamed text allowed above the frame cap
   or below a code point; a fragment or control cap allowed past the 32 bits
   the codec counts in.
+- **WebSocket**: each rule of the handshake, the `Origin` comparison, the two
+  carriers (the order of `100`, `101` and frames, who closes first, what a
+  tunnel holds and for how long), the session's handle and its one final
+  delivery, each timer and bound of the engine, compression's policy and
+  memory, and the public interface (registration, the agreement, the counts).
 - **The engines' roles**: the HTTP/1.1 client given the server's table.
 - **The HTTP/1.1 engine**: a pipelined request read before the one ahead is
   answered; content written to HEAD; chunked to HTTP/1.0; an HTTP/1.0

@@ -1,9 +1,9 @@
 # Ghoti.io HTTP Server
 
 An HTTP server runtime (`GHSRV`). A program can listen on a port and serve
-HTTP/1.1 and HTTP/2, in the clear or over TLS 1.2 and 1.3, directly or behind
-proxies and load balancers, without blocking a thread and without writing the
-rules in between. WebSocket is planned and not built yet (see *Scope*). The library joins the
+HTTP/1.1, HTTP/2 and WebSocket, in the clear or over TLS 1.2 and 1.3, directly
+or behind proxies and load balancers, without blocking a thread and without
+writing the rules in between. The library joins the
 [http](https://github.com/Ghoti-io/http) codec, which does no I/O, to
 [net](https://github.com/Ghoti-io/net)'s connections, and owns what neither
 has: which protocol a connection speaks, when to read and when to stop, what to
@@ -13,7 +13,7 @@ suite](https://github.com/Ghoti-io/suite).
 
 ## Status
 
-**HTTP/1.1 and HTTP/2, in the clear or over TLS 1.2 and 1.3.** A server listens
+**HTTP/1.1, HTTP/2 and WebSocket, in the clear or over TLS 1.2 and 1.3.** A server listens
 through `net`, serves HTTP/1.1 by RFC 9112 and RFC 9110 and HTTP/2 by RFC 9113
 on each connection it accepts
 (its timeouts, its limits, pipelining in order, the staged close), hands each
@@ -25,8 +25,10 @@ listed proxies only. The request object carries a request's head and content to
 the application and its response back, from the connection's thread or any
 other, and everything a connection or a request holds is charged to one memory
 budget. A listener serves HTTP/2 (RFC 9113) as well as HTTP/1.1 unless told
-otherwise. WebSocket, under *Scope*, is not built yet. No interface is
-stable until the suite's first release.
+otherwise. A server made with a WebSocket handler serves WebSocket
+(RFC 6455) over HTTP/1.1 and over HTTP/2 (RFC 8441), with permessage-deflate
+(RFC 7692) and a check of each request's `Origin`. The client role is not
+built. No interface is stable until the suite's first release.
 
 ## Scope
 
@@ -52,8 +54,8 @@ What the library is for, as planned:
 
 Refused, each for a reason: `Upgrade: h2c` (deprecated by RFC 9113, section
 3.1; the field is ignored and the request served as HTTP/1.1), server push, and
-acting as a proxy (a plain CONNECT goes to a tunnel hook the application
-registers, or is answered 501). Routing, cookies, content codings and static
+acting as a proxy (there are no CONNECT tunnels: a plain CONNECT reaches the
+handler, and a 2xx to it is refused). Routing, cookies, content codings and static
 files are the application's. HTTP/3 is planned once a QUIC library exists.
 
 ## Where it sits
@@ -115,7 +117,9 @@ request's own content, streamed back as it arrives, and with `--size N` a
 knows of the request; `/large/N`, `/digest`, `/trailers` and `/slow/N` answer
 with N bytes, with the content's length and digest, with a trailer section,
 and after N milliseconds; `/own-name` answers 421 when the request is for
-another name than the connection was opened with. With `--cert` and `--key` it serves TLS; `--client-ca`,
+another name than the connection was opened with. It serves WebSocket routes
+under `/ws/` (`examples/echo_ws.h`, written against the installed headers):
+`/ws/echo` sends each message back. With `--cert` and `--key` it serves TLS; `--client-ca`,
 `--hsts`, `--proxy`, `--trusted-proxy`, `--forwarded` and `--gateway` set the
 rest of a listener. It prints the address it listens on and stops, draining for
 five seconds, on SIGINT or SIGTERM.
@@ -165,8 +169,15 @@ curl --data-binary @file http://127.0.0.1:8080/
   `ghsrv_request_peer_address` (the PROXY header's client, on a listener
   that takes one), `ghsrv_request_local_address`, `ghsrv_request_client` (what
   a listed proxy says of the client) and `ghsrv_request_tls`.
-- `server.h`: `GHSRV_Server`, a `net` server whose listeners speak HTTP/1.1,
-  in the clear or over TLS, each configured by a `GHSRV_ListenerConfig`
+- `websocket.h`: WebSocket on a server. `GHSRV_WsConfig`, given in the
+  server's configuration, names the function that receives each handshake, and
+  optionally one that decides a cross-origin request. It accepts with
+  `ghsrv_ws_accept` (subprotocols, compression, message and frame caps,
+  streaming), after which the request is the WebSocket: `ghsrv_ws_read`,
+  `ghsrv_ws_send`, `ghsrv_ws_send_handover`, `ghsrv_ws_ping`,
+  `ghsrv_ws_close` and `ghsrv_ws_agreed`, from any thread.
+- `server.h`: `GHSRV_Server`, a `net` server whose listeners speak HTTP/1.1
+  and HTTP/2, in the clear or over TLS, each configured by a `GHSRV_ListenerConfig`
   (`ghsrv_server_create`, `_listen`, `_adopt_listener`, `_reload_tls`,
   `_rotate_ticket_key`), run on loops the
   application attaches or on threads of its own (`_attach_loop`,
