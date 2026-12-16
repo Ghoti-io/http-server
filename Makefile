@@ -428,14 +428,15 @@ check-defects: ## Fail unless the tests catch each planted defect
 # Interoperability (tools/oracle/interop.py): curl, slowhttptest, testssl.sh,
 # haproxy, openssl s_client and gnutls-cli over HTTP/1.1, and curl, nghttp,
 # h2load, a Go client, Python's h2, h2spec, Chromium and Firefox ESR over
-# HTTP/2, against the echo example.
+# HTTP/2, and the Autobahn|Testsuite over WebSocket, against the echo example.
 # These run on a host with a container engine, not in the build image: the
 # example runs in the build image and each peer in the image
 # tools/oracle/containers/IMAGES names, on the host's network. The openssl and
 # gnutls-cli images are built by libs/certificate's and libs/tls's own
 # targets. They are not part of `make test`, which needs no container engine.
 # check-interop fails, never skips, when a peer is not the pinned version;
-# interop-plants requires that each planted defect fail the case written for it.
+# interop-plants requires that each planted defect fail the case written for it;
+# the plants that edit the HTTP library need HTTP_TREE=<its source tree>.
 PYTHON ?= python3
 INTEROP_PEERS := $(shell awk -F'\t' '!/^\#/ && NF >= 2 {print $$2; exit}' tools/oracle/containers/IMAGES)
 INTEROP_H2 := $(shell awk -F'\t' '$$1 == "h2" {print $$2; exit}' tools/oracle/containers/IMAGES)
@@ -451,7 +452,7 @@ check-interop: ## Run the interoperability peers against the echo example (needs
 	$(PYTHON) tools/oracle/interop.py check $(INTEROP_ARGS)
 
 interop-plants: ## Fail unless each planted defect fails its interoperability case
-	$(PYTHON) tools/oracle/interop.py plants $(INTEROP_ARGS)
+	$(PYTHON) tools/oracle/interop.py plants $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE))
 
 # Every fuzz harness, built with the ordinary compiler and flags and no
 # libFuzzer, fed each file of its own corpus once. A harness aborts when an

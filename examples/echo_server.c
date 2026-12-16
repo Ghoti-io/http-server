@@ -292,6 +292,8 @@ int main(int argc, char ** argv) {
   GHSRV_ListenerConfig listen;
   ghsrv_listener_config_default(&listen);
   const char * address = "127.0.0.1";
+  int ws_raised = 0;
+  int no_ws = 0;
   uint64_t port = 0;
   uint64_t threads = 1;
   uint64_t per_address = 0;
@@ -316,6 +318,14 @@ int main(int argc, char ** argv) {
     }
     if (strcmp(a, "--gateway") == 0) {
       listen.trust.gateway = true;
+      continue;
+    }
+    if (strcmp(a, "--ws-raised") == 0) {
+      ws_raised = 1;
+      continue;
+    }
+    if (strcmp(a, "--no-ws") == 0) {
+      no_ws = 1;
       continue;
     }
     if (strcmp(a, "--cert") == 0 && ok) {
@@ -382,7 +392,7 @@ int main(int argc, char ** argv) {
           "[--cert FILE --key FILE [--name NAME]...]... [--client-ca FILE] "
           "[--hsts] [--proxy] [--trusted-proxy ADDRESS/BITS]... "
           "[--forwarded forwarded|x-forwarded] [--gateway] "
-          "[--authority-port N]... [--ws-origin ORIGIN]\n",
+          "[--authority-port N]... [--ws-origin ORIGIN] [--ws-raised] [--no-ws]\n",
           argv[0]);
       return 2;
     }
@@ -405,6 +415,15 @@ int main(int argc, char ** argv) {
   ghsrv_server_config_default(&config);
   config.handler = echo_handler;
   config.handler_user = &echo;
+  if (ws_raised) {
+    // The WebSocket caps lifted for the whole-message cases of a conformance
+    // suite: 32 MiB a message and a frame, and room for the fragments and
+    // control frames of a 16 MiB message cut into 64-octet frames.
+    config.limits.ws_max_message_bytes = (size_t)32 << 20;
+    config.limits.ws_max_frame_payload = (size_t)32 << 20;
+    config.limits.ws_max_fragments = (size_t)1 << 20;
+    config.limits.ws_max_control_per_interval = 65536;
+  }
   if (per_address > 0) {
     config.net_limits.max_connections_per_address = per_address;
   }
@@ -453,7 +472,9 @@ int main(int argc, char ** argv) {
   ws.upgrade = echo_ws_upgrade;
   ws.origin_allowed = echo_ws_origin;
   ws.user = &ws_echo;
-  GHSRV_Result r = ghsrv_server_create_ws(&config, &ws, &server);
+  // --no-ws registers no WebSocket handler, as a server that never heard of it.
+  GHSRV_Result r = no_ws ? ghsrv_server_create(&config, &server)
+                         : ghsrv_server_create_ws(&config, &ws, &server);
   GNIO_Listener * listener = NULL;
   if (r == GHSRV_OK) {
     r = ghsrv_server_run_threads(server, (size_t)threads);

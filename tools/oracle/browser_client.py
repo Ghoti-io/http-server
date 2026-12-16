@@ -156,7 +156,15 @@ class Chromium:
         return got["result"]["value"]
 
     def navigate(self, url):
-        said = self.p.call("Page.navigate", {"url": url})
+        # Chromium drops a navigation when the host's network interfaces change
+        # under it, as they do while containers start and stop, and when it
+        # reads the trust store again.
+        for _ in range(5):
+            said = self.p.call("Page.navigate", {"url": url})
+            if said.get("errorText") not in ("net::ERR_NETWORK_CHANGED",
+                                             "net::ERR_CERT_VERIFIER_CHANGED"):
+                break
+            time.sleep(1)
         if said.get("errorText"):
             fail("navigating to %s: %s" % (url, said["errorText"]))
         for _ in range(600):
@@ -219,6 +227,143 @@ class Firefox:
                     {"context": self.context, "url": url, "wait": "complete"})
 
 
+# Run on a page of the example: what a page's own script does with WebSocket.
+WS_HELPERS = """
+const connect = (url, protocols) => new Promise((resolve) => {
+  const ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  ws.queue = [];
+  ws.waiters = [];
+  ws.onmessage = (e) => {
+    const w = ws.waiters.shift();
+    if (w) { w(e.data); } else { ws.queue.push(e.data); }
+  };
+  ws.closePromise = new Promise((res) => {
+    ws.onclose = (e) => {
+      res({code: e.code, clean: e.wasClean});
+      if (!ws.opened) { resolve({opened: false, code: e.code}); }
+    };
+  });
+  ws.onopen = () => { ws.opened = true; resolve({opened: true, ws}); };
+});
+const next = (ws) => ws.queue.length ? Promise.resolve(ws.queue.shift()) :
+  new Promise((r) => ws.waiters.push(r));
+const same = (a, b) => {
+  if (typeof a === 'string' || typeof b === 'string') { return a === b; }
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  if (x.length !== y.length) { return false; }
+  for (let i = 0; i < x.length; i++) { if (x[i] !== y[i]) { return false; } }
+  return true;
+};
+"""
+
+WS_PAGE = """(async () => {
+%(helpers)s
+  const base = 'wss://toy.test:%(port)d';
+  const out = {};
+  const info = await connect(base + '/ws/info');
+  out.info = await next(info.ws);
+  out.info_close = await info.ws.closePromise;
+
+  out.echo = [];
+  const echo = await connect(base + '/ws/echo');
+  for (const n of [0, 1, 125, 126, 127, 65535, 65536, 1 << 20]) {
+    const text = 'a'.repeat(n);
+    echo.ws.send(text);
+    out.echo.push(same(await next(echo.ws), text) ? 0 : 1);
+    const bin = new Uint8Array(n);
+    for (let i = 0; i < n; i++) { bin[i] = (i * 31 + n) & 255; }
+    echo.ws.send(bin);
+    out.echo.push(same(await next(echo.ws), bin.buffer) ? 0 : 1);
+  }
+  echo.ws.send('\u00e9\u4e2d\ud83d\ude00');
+  out.utf8 = (await next(echo.ws)) === '\u00e9\u4e2d\ud83d\ude00';
+  out.extensions = echo.ws.extensions;
+  echo.ws.close(1000, 'bye');
+  out.client_close = await echo.ws.closePromise;
+
+  const sub = await connect(base + '/ws/echo?protocol=chat', ['other', 'chat']);
+  out.protocol = sub.ws.protocol;
+  sub.ws.close();
+  await sub.ws.closePromise;
+
+  const closer = await connect(base + '/ws/close/4003');
+  out.server_close = await closer.ws.closePromise;
+
+  // A browser does not end its half of a tunnel whose closing handshake is
+  // over (seen at the server: no END_STREAM and no RST_STREAM), yet opens
+  // streams as though the tunnel were gone, which RFC 9113 section 5.1.2
+  // does not allow. The server counts it until its close timeout resets it
+  // (5 s), and refuses the stream over the limit with REFUSED_STREAM. The
+  // count of 100 is taken after that.
+  await new Promise((r) => setTimeout(r, 6000));
+
+  const many = await Promise.all(Array.from({length: 100}, async (_, i) => {
+    const c = await connect(base + '/ws/echo');
+    if (!c.opened) { return {i, code: c.code}; }
+    c.ws.send('socket ' + i);
+    window.__many = (window.__many || []).concat([c.ws]);
+    const got = await Promise.race([next(c.ws),
+      c.ws.closePromise.then((r) => ({closed: r}))]);
+    return got === 'socket ' + i ? null : {i, got: JSON.stringify(got)};
+  }));
+  out.many_bad = many.filter((x) => x);
+  return JSON.stringify(out);
+})()"""
+
+# Run on a page of another origin of the example.
+WS_CROSS = """(async () => {
+%(helpers)s
+  const base = 'wss://toy.test:%(port)d';
+  const out = {};
+  const refused = await connect(base + '/ws/echo');
+  out.refused_opened = refused.opened;
+  out.refused_code = refused.code;
+  const allowed = await connect(base + '/ws/origin');
+  out.allowed_opened = allowed.opened;
+  if (allowed.opened) {
+    allowed.ws.send('hello from another origin');
+    out.allowed_echo = await next(allowed.ws);
+    allowed.ws.close();
+  }
+  return JSON.stringify(out);
+})()"""
+
+# After the page that held 100 sockets is left: how many does the example count.
+WS_COUNT = """(async () => {
+%(helpers)s
+  const base = 'wss://toy.test:%(port)d';
+  let last = '';
+  for (let i = 0; i < 40; i++) {
+    const c = await connect(base + '/ws/count');
+    if (!c.opened) {
+      // A connection dropped under the page, as Chromium drops them while the
+      // host's network interfaces change: asked again.
+      last = 'not opened: ' + c.code;
+      await new Promise((r) => setTimeout(r, 500));
+      continue;
+    }
+    last = await next(c.ws);
+    await c.ws.closePromise;
+    const m = /open=(\\d+)/.exec(last);
+    if (m && Number(m[1]) <= 1) { break; }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return last;
+})()"""
+
+# Left open, to be closed by the example's stop.
+WS_HOLD = """(async () => {
+%(helpers)s
+  const c = await connect('wss://toy.test:%(port)d/ws/echo');
+  window.__held = c.ws;
+  window.__heldClose = null;
+  c.ws.closePromise.then((r) => { window.__heldClose = r; });
+  c.ws.send('held');
+  return await next(c.ws);
+})()"""
+
+
 def said(text):
     return dict(line.split("=", 1) for line in text.splitlines()
                 if "=" in line)
@@ -273,13 +418,72 @@ def run(browser, port):
          count)
 
 
+def run_ws(browser, port, name):
+    """The WebSocket cases: what a page sees, from the same origin, from
+    another, with 100 sockets, and at the example's stop."""
+    sub = {"helpers": WS_HELPERS, "port": port}
+    own = "https://toy.test:%d" % port
+    browser.navigate(own + "/whoami")
+    page = json.loads(browser.evaluate(WS_PAGE % sub))
+    info = said(page["info"].replace(" ", "\n"))
+    carrier = info.get("carrier")
+    need("the carrier is HTTP/1.1 or HTTP/2", carrier in ("h1", "h2")
+         and info.get("scheme") in ("https", "wss"), page["info"])
+    print("browser_client: %s carries WebSocket over %s" % (name, carrier))
+    need("/ws/info closes 1000", page["info_close"]["code"] == 1000, page)
+    need("every message echoed whole", page["echo"] == [0] * 16, page["echo"])
+    need("UTF-8 echoed", page["utf8"], page)
+    need("a client Close is answered", page["client_close"] == {"code": 1000, "clean": True},
+         page["client_close"])
+    need("the subprotocol", page["protocol"] == "chat", page["protocol"])
+    need("the server's close code", page["server_close"] == {"code": 4003, "clean": True},
+         page["server_close"])
+    need("100 sockets", page["many_bad"] == [], page["many_bad"])
+    print("browser_client: %s extensions %r" % (name, page["extensions"]))
+
+    # Leaving the page with 100 sockets open: the example sees them go. The
+    # page is left for a blank one first: the next origin is carried on the same
+    # connection, whose 100 streams the sockets hold, and a tunnel the browser
+    # left is held until the close timeout (see WS_PAGE).
+    browser.navigate("about:blank")
+    time.sleep(6)
+    browser.navigate(own + "/whoami")
+    count = browser.evaluate(WS_COUNT % sub)
+    need("the sockets of a page that was left are gone", "open=1" in count or "open=0" in count, count)
+    # From another origin: refused unless the hook allows it.
+    browser.navigate("https://a.toy.test:%d/whoami" % port)
+    cross = json.loads(browser.evaluate(WS_CROSS % sub))
+    need("a page on another origin is refused", cross["refused_opened"] is False
+         and cross["refused_code"] == 1006, cross)
+    need("the origin the hook allows is accepted", cross["allowed_opened"] is True
+         and cross["allowed_echo"] == "hello from another origin", cross)
+
+    # The example's stop, with a socket open.
+    browser.navigate(own + "/whoami")
+    held = browser.evaluate(WS_HOLD % sub)
+    need("a held socket echoes", held == "held", held)
+    open("ready", "w").close()
+    for _ in range(300):
+        got = browser.evaluate("JSON.stringify(window.__heldClose)")
+        if got != "null":
+            break
+        time.sleep(0.1)
+    need("the stop's Close reaches the page as 1001",
+         json.loads(got) is not None and json.loads(got)["code"] == 1001, got)
+    return carrier
+
+
 def main():
     name, port, root = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+    mode = sys.argv[4] if len(sys.argv) > 4 else "h2"
     home = tempfile.mkdtemp(prefix="browser-")
     os.environ["HOME"] = home
     browser = {"chromium": Chromium, "firefox": Firefox}[name](home, root)
     try:
-        run(browser, port)
+        if mode == "ws":
+            print("browser_client: carrier=%s" % run_ws(browser, port, name))
+        else:
+            run(browser, port)
     finally:
         browser.proc.kill()
         browser.proc.wait()

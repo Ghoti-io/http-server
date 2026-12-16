@@ -1105,6 +1105,14 @@ GHSRV_Result ghsrv_session_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
     leave(s);
     return GHSRV_OK;
   }
+  // The tunnels' Closes go out ahead of the GOAWAY. A peer may take the
+  // GOAWAY for the end of the connection and drop its WebSockets on reading
+  // it (seen: Firefox, although RFC 9113 section 6.8 leaves the streams open),
+  // and one that has read its Close first closes cleanly either way.
+  enter(s);
+  (void)ghsrv_sessws_pump(s);
+  (void)write_all(s);
+  leave(s);
   GHSRV_Result r = ghsrv_engine_shutdown(s->engine, now(s), deadline_ms);
   if (r != GHSRV_OK) {
     return r;

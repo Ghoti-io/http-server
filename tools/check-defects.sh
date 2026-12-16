@@ -4804,6 +4804,16 @@ plant ws-goaway-no-1001 src/session/session_ws.c testWs_session_h2 \
     'if (s->wtun_n == 0 || s->wgoaway || !ghsrv_h2_peer_goaway(s->engine)) {' \
     'if (1) {'
 
+# The GOAWAY of a stop is written ahead of the tunnels' Closes.
+plant ws-drain-goaway-first src/session/session.c testWs_session_h2 \
+  'WsSessionH2.AStopTellsEveryOpenTunnel1001 @ drain-close-first' \
+    '  (void)ghsrv_sessws_pump(s);
+  (void)write_all(s);
+  leave(s);
+  GHSRV_Result r' \
+    '  leave(s);
+  GHSRV_Result r'
+
 plant ws-drain-no-1001-h2 src/session/session.c testWs_session_h2 \
   'WsSessionH2.AStopTellsEveryOpenTunnel1001 @ drain-h2-1001' \
     '  ghsrv_sessws_shutdown_tunnels(s, deadline_ms);

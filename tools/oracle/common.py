@@ -78,12 +78,22 @@ def peers_image():
 
 # How a peer that is not one of the peers' image's Debian packages says its
 # version: the command, and what its output must begin with.
+AUTOBAHN_PROBE = (
+    "import sys, autobahntestsuite, autobahn, twisted; "
+    "print('autobahntestsuite %s autobahn %s twisted %s pypy %s' % "
+    "(autobahntestsuite.version, autobahn.version, twisted.version.short(), "
+    "'.'.join(map(str, sys.pypy_version_info[:3]))))")
+
 ASKED = {
+    "autobahn": (["python", "-c", AUTOBAHN_PROBE], "%s\n"),
     "openssl": (["openssl", "version"], "OpenSSL %s "),
     "gnutls-cli": (["gnutls-cli", "--version"], "gnutls-cli %s\n"),
     "h2verify": (["h2verify", "-version"], "h2verify %s\n"),
     "h2": (["h2-version"], "h2 %s\n"),
     "h2spec": (["h2spec-version"], "h2spec %s\n"),
+    "websockets": (["websockets-version"], "%s\n"),
+    "gorilla": (["wsgorilla", "-version"], "%s\n"),
+    "wstunnel": (["wstunnel", "-version"], "%s\n"),
 }
 
 
@@ -112,6 +122,25 @@ def check_pins():
 
 # ---- The server ----------------------------------------------------------------
 
+# Where the prefix is mounted inside the containers, when that is not its path
+# on the host (a prefix installed from inside a container has that path in its
+# pkg-config files).
+PREFIX_AS = os.environ.get("GHSRV_PREFIX_AS")
+
+
+def pfx(prefix):
+    return PREFIX_AS or prefix
+
+
+def prefix_mount(prefix):
+    return ["-v", "%s:%s:z" % (prefix, pfx(prefix))]
+
+
+# Prefixes put ahead of the main one when a plant has rebuilt a library: the
+# example finds that copy first, and it is mounted and on the library path.
+EXTRA_PREFIXES = []
+
+
 class EchoServer:
     """The echo example, running in the build image on the host's network."""
 
@@ -119,10 +148,14 @@ class EchoServer:
         self.exe = os.path.join(tree, app_dir, "examples", "echo_server")
         if not os.path.exists(self.exe):
             raise Failure("%s is not built (make examples)" % self.exe)
+        mounts = []
+        for extra in EXTRA_PREFIXES:
+            mounts += ["-v", "%s:%s:z" % (extra, extra)]
+        libs = ":".join("%s/lib/ghoti.io" % d for d in EXTRA_PREFIXES + [pfx(prefix)])
         self.cmd = [ENGINE, "run", "--rm", "--init", "--network", "host"] + \
             engine_args() + ["-v", "%s:%s:z" % (tree, tree),
-                    "-v", "%s:%s:z" % (prefix, prefix),
-                    "-e", "LD_LIBRARY_PATH=%s/lib/ghoti.io" % prefix,
+                    ] + prefix_mount(prefix) + mounts + [
+                    "-e", "LD_LIBRARY_PATH=" + libs,
                     BUILD_IMAGE, self.exe, "--port", "0"] + list(args)
         self.proc = None
         self.port = None

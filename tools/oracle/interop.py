@@ -53,10 +53,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import browser_cases  # noqa: E402
+import common  # noqa: E402
 import h2_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
 import slowhttp  # noqa: E402
 import tls_cases  # noqa: E402
+import ws_autobahn  # noqa: E402
+import ws_peer_cases  # noqa: E402
+from ws_plants import WS_PLANTS  # noqa: E402
 from common import (ENGINE, EchoServer, Failure, check_pins,  # noqa: E402
                     engine_args, peers_image)
 
@@ -327,14 +331,29 @@ CURL_CASES = [
 ]
 
 
+# The cases a whole `check` runs, as a number that is written down: a case
+# that stops being run, or one added and never counted, fails the gate.
+EXPECTED_CASES = 87
+PASSED = []
+
+
+def passed(name):
+    PASSED.append(name)
+    print("interop: %s: ok" % name)
+
+
 def case_names():
     return ([n for n, _ in CURL_CASES] + [n for n, _ in STOP_CASES] +
             [n for n, _ in slowhttp.CASES] + [n for n, _ in tls_cases.CASES] +
-            [n for n, _ in H2_CASES])
+            [n for n, _ in H2_CASES] + [n for n, _ in WS_CASES])
 
 
 def run_h2(tree, prefix, app_dir, only=None):
     return run_tls(tree, prefix, app_dir, only, H2_CASES)
+
+
+def run_ws(tree, prefix, app_dir, only=None):
+    return run_tls(tree, prefix, app_dir, only, WS_CASES + WS_PLANT_CASES)
 
 
 def run_tls(tree, prefix, app_dir, only=None, cases=tls_cases.CASES):
@@ -344,11 +363,16 @@ def run_tls(tree, prefix, app_dir, only=None, cases=tls_cases.CASES):
             continue
         try:
             fn(tree, prefix, app_dir)
-            print("interop: %s: ok" % name)
+            passed(name)
         except Failure as why:
             print("interop: %s: FAILED: %s" % (name, why))
             failed.append(name)
     return failed
+
+
+def run_ws_checked(tree, prefix, app_dir, only):
+    """`check`'s WebSocket cases: the whole modes only, never a plant's subset."""
+    return run_tls(tree, prefix, app_dir, only, WS_CASES)
 
 
 def run_stop(tree, prefix, app_dir, only=None):
@@ -358,7 +382,7 @@ def run_stop(tree, prefix, app_dir, only=None):
             continue
         try:
             fn(tree, prefix, app_dir)
-            print("interop: %s: ok" % name)
+            passed(name)
         except Failure as why:
             print("interop: %s: FAILED: %s" % (name, why))
             failed.append(name)
@@ -375,7 +399,7 @@ def run_curl(tree, prefix, app_dir, only=None):
                     continue
                 try:
                     fn(server, work)
-                    print("interop: %s: ok" % name)
+                    passed(name)
                 except Failure as why:
                     print("interop: %s: FAILED: %s" % (name, why))
                     failed.append(name)
@@ -395,6 +419,7 @@ def run_slow(tree, prefix, app_dir, only=None):
         try:
             with EchoServer(tree, prefix, app_dir, case.server_args) as srv:
                 case.run(ENGINE, peers_image(), srv.url(), work)
+            PASSED.append(name)
             print("interop: %s: ok (first close on second %d, last on %d; "
                   "timeout %d s, bound %d s)" % (
                       name, case.first_close, case.last_close,
@@ -417,6 +442,10 @@ def edit(copy, path, old, new):
 
 
 H2_CASES = h2_cases.CASES + h2spec_cases.CASES + browser_cases.CASES
+
+# WebSocket: what `check` runs, and the narrower runs a plant is seen at.
+WS_CASES = ws_autobahn.CASES + ws_peer_cases.CASES
+WS_PLANT_CASES = ws_autobahn.PLANT_CASES
 
 
 # Each plant: (name, file, case it must fail, [(old, new), ...]). Each takes
@@ -606,7 +635,7 @@ PLANTS = [
      "h2spec-tls",
      [("    on_trailers(h, cev, ev);",
        "    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);")]),
-]
+] + WS_PLANTS
 
 
 def copy_sources(tree, copy):
@@ -622,34 +651,72 @@ def copy_sources(tree, copy):
         shutil.copy2(os.path.join(tree, rel), dest)
 
 
+def pkg_path(prefix):
+    return ":".join("%s/share/pkgconfig" % d
+                    for d in common.EXTRA_PREFIXES + [common.pfx(prefix)])
+
+
 def build_example(tree, prefix):
+    mounts = []
+    for extra in common.EXTRA_PREFIXES:
+        mounts += ["-v", "%s:%s:z" % (extra, extra)]
     cmd = [ENGINE, "run", "--rm", "--init"] + engine_args() + [
-           "-v", "%s:%s:z" % (tree, tree), "-v", "%s:%s:z" % (prefix, prefix),
-           "-w", tree, "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig" % prefix,
-           BUILD_IMAGE, "make", "-j2", "examples", "PREFIX=" + prefix]
+           "-v", "%s:%s:z" % (tree, tree)] + common.prefix_mount(prefix) + \
+           mounts + [
+           "-w", tree, "-e", "PKG_CONFIG_PATH=" + pkg_path(prefix),
+           BUILD_IMAGE, "make", "-j2", "examples", "PREFIX=" + common.pfx(prefix)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise Failure("the planted copy did not build:\n" + r.stdout[-3000:]
                       + r.stderr[-3000:])
 
 
-def run_plants(tree, prefix, app_dir, only=None):
+def build_http_copy(http_tree, scratch, prefix, path, edits):
+    """A copy of the HTTP library with @p edits applied, built and installed
+    into a prefix of its own; the example then finds it ahead of @p prefix."""
+    if http_tree is None:
+        raise Failure("this plant edits the HTTP library: --http-tree names it")
+    copy = os.path.join(scratch, "http")
+    copy_sources(http_tree, copy)
+    for old, new in edits:
+        edit(copy, path, old, new)
+    inst = os.path.join(scratch, "http-prefix")
+    os.makedirs(inst)
+    cmd = [ENGINE, "run", "--rm", "--init"] + engine_args() + [
+           "-v", "%s:%s:z" % (copy, copy), "-v", "%s:%s:z" % (inst, inst)
+           ] + common.prefix_mount(prefix) + ["-w", copy,
+           "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig" % common.pfx(prefix),
+           BUILD_IMAGE, "make", "-j4", "install", "PREFIX=" + inst]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Failure("the planted HTTP library did not build:\n"
+                      + r.stdout[-3000:] + r.stderr[-3000:])
+    return inst
+
+
+def run_plants(tree, prefix, app_dir, only=None, http_tree=None):
     bad = []
     for name, path, case, edits in PLANTS:
         if only is not None and name not in only:
             continue
         scratch = tempfile.mkdtemp(prefix="ghsrv-plant-")
         copy = os.path.join(scratch, "tree")
+        common.EXTRA_PREFIXES[:] = []
         try:
             copy_sources(tree, copy)
-            for old, new in edits:
-                edit(copy, path, old, new)
+            if path.startswith("http:"):
+                common.EXTRA_PREFIXES[:] = [build_http_copy(
+                    http_tree, scratch, prefix, path[5:], edits)]
+            else:
+                for old, new in edits:
+                    edit(copy, path, old, new)
             build_example(copy, prefix)
             runner = {n: run_curl for n, _ in CURL_CASES}
             runner.update({n: run_stop for n, _ in STOP_CASES})
             runner.update({n: run_slow for n, _ in slowhttp.CASES})
             runner.update({n: run_tls for n, _ in tls_cases.CASES})
             runner.update({n: run_h2 for n, _ in H2_CASES})
+            runner.update({n: run_ws for n, _ in WS_CASES + WS_PLANT_CASES})
             if case not in runner:
                 raise Failure("no case named %s, nothing was tested" % case)
             failed = runner[case](copy, prefix, app_dir, only=case)
@@ -663,6 +730,7 @@ def run_plants(tree, prefix, app_dir, only=None):
             print("interop-plants: %s: %s" % (name, why))
             bad.append(name)
         finally:
+            common.EXTRA_PREFIXES[:] = []
             shutil.rmtree(scratch, ignore_errors=True)
     return bad
 
@@ -673,6 +741,8 @@ def main():
     ap.add_argument("--tree", required=True)
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--app-dir", default="build/linux/release/apps")
+    ap.add_argument("--http-tree", help="the HTTP library's tree, for the "
+                    "plants that edit it")
     ap.add_argument("--only", action="append",
                     help="run only this case (check) or plant (plants); "
                          "may be repeated. A name that matches nothing is "
@@ -685,6 +755,7 @@ def main():
         ap.error("--repeat must be at least 1")
     tree = os.path.abspath(a.tree)
     prefix = os.path.abspath(a.prefix)
+    a.http_tree = os.path.abspath(a.http_tree) if a.http_tree else None
     try:
         print("interop: " + check_pins())
         known = ([n for n, _, _, _ in PLANTS] if a.mode == "plants"
@@ -704,9 +775,11 @@ def main():
             h2_names = [n for n, _ in H2_CASES]
             h2_only = [n for n in a.only or [] if n in h2_names]
             curl_only = [n for n in curl_only if n not in h2_names]
+            ws_names = [n for n, _ in WS_CASES]
+            ws_only = [n for n in a.only or [] if n in ws_names]
             slow_only = [n for n in a.only or []
                          if not n.startswith(("curl-", "stop-"))
-                         and n not in tls_names + h2_names]
+                         and n not in tls_names + h2_names + ws_names]
             for _ in range(a.repeat):
                 if a.only is None or curl_only:
                     for n in curl_only or [None]:
@@ -723,12 +796,23 @@ def main():
                 if a.only is None or h2_only:
                     for n in h2_only or [None]:
                         failed += run_h2(tree, prefix, a.app_dir, only=n)
+                if a.only is None or ws_only:
+                    for n in ws_only or [None]:
+                        failed += run_ws_checked(tree, prefix, a.app_dir, n)
             if failed:
                 print("interop: FAILED: " + ", ".join(failed))
                 return 1
+            if a.only is None and a.repeat == 1 and \
+                    (len(PASSED) != EXPECTED_CASES
+                     or len(case_names()) != EXPECTED_CASES):
+                print("interop: %d cases passed, %d are listed, and %d are "
+                      "expected: the list and the count must agree"
+                      % (len(PASSED), len(case_names()), EXPECTED_CASES))
+                return 1
             print("interop: every case passed")
             return 0
-        bad = run_plants(tree, prefix, a.app_dir, only=a.only)
+        bad = run_plants(tree, prefix, a.app_dir, only=a.only,
+                         http_tree=a.http_tree)
         if bad:
             print("interop-plants: FAILED: " + ", ".join(bad))
             return 1

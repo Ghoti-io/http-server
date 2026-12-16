@@ -36,6 +36,14 @@ RUN cd /src/verify && /usr/lib/go-1.24/bin/go mod download \
       -o /out/h2verify .
 # git is not pinned: what it fetches is named by a commit, which the checkout
 # below must find and which is recorded for h2spec-version to say.
+COPY ws/go.mod ws/go.sum /src/ws/
+COPY ws/wstunnel/main.go /src/ws/wstunnel/main.go
+COPY ws/wsgorilla/main.go /src/ws/wsgorilla/main.go
+RUN cd /src/ws && /usr/lib/go-1.24/bin/go mod download \
+    && GOFLAGS=-mod=readonly /usr/lib/go-1.24/bin/go build -trimpath \
+      -o /out/wstunnel ./wstunnel \
+    && GOFLAGS=-mod=readonly /usr/lib/go-1.24/bin/go build -trimpath \
+      -o /out/wsgorilla ./wsgorilla
 RUN git clone -q https://github.com/summerwind/h2spec /src/h2spec \
     && cd /src/h2spec \
     && git checkout -q 70ac2294010887f48b18e2d64f5cccd48421fad1 \
@@ -56,9 +64,11 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --no-compile --break-system-packages \
     --require-hashes -r /tmp/requirements.txt
-COPY --from=gobuild /out/h2verify /out/h2spec /usr/local/bin/
+COPY --from=gobuild /out/h2verify /out/h2spec /out/wstunnel /out/wsgorilla /usr/local/bin/
 COPY --from=gobuild /out/h2spec-commit /out/h2spec-tag /usr/local/share/
 COPY h2spec-version /usr/local/bin/h2spec-version
 COPY h2-version /usr/local/bin/h2-version
-RUN chmod +x /usr/local/bin/h2spec-version /usr/local/bin/h2-version
+COPY websockets-version /usr/local/bin/websockets-version
+RUN chmod +x /usr/local/bin/h2spec-version /usr/local/bin/h2-version \
+    /usr/local/bin/websockets-version
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1

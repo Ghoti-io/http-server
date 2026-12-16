@@ -1,0 +1,7 @@
+# The carrier each pinned browser was observed to use for new WebSocket('wss:...')
+# against the example, which advertises RFC 8441 (the example's /ws/info says which).
+# A browser that uses HTTP/1.1 is recorded as such: the HTTP/2 carrier is then
+# held by the other peers. A change here is read, never accepted.
+# browser	carrier	what was observed
+chromium	h2	Chromium 153 asks for wss: with Extended CONNECT on the HTTP/2 connection its page is already on
+firefox	h2	Firefox ESR 140 does the same, and ends neither half of a closed tunnel itself

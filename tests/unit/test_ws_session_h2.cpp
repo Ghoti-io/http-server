@@ -492,6 +492,19 @@ TEST(WsSessionH2, AStopTellsEveryOpenTunnel1001) {
     ASSERT_EQ(frames.size(), 1u) << "[check: drain-h2-1001]";
     EXPECT_EQ(frames[0].code(), 1001);
   }
+  // Each Close is ahead of the GOAWAY: a peer that drops its tunnels on
+  // reading a GOAWAY has read why first.
+  size_t goaway = t.out.frames.size();
+  size_t last_close = 0;
+  for (size_t i = 0; i < t.out.frames.size(); i++) {
+    if (t.out.frames[i].type == GHTTP_H2_GOAWAY && goaway == t.out.frames.size()) {
+      goaway = i;
+    } else if (t.out.frames[i].type == GHTTP_H2_DATA) {
+      last_close = i;
+    }
+  }
+  ASSERT_LT(goaway, t.out.frames.size());
+  EXPECT_LT(last_close, goaway) << "[check: drain-close-first]";
 }
 
 TEST(WsSessionH2, AnUpgradeThatTheBudgetPressedBeforeThe200IsRefused503) {
