@@ -156,13 +156,10 @@ class Chromium:
         return got["result"]["value"]
 
     def navigate(self, url):
-        # Chromium drops a navigation when the host's network interfaces change
-        # under it, as they do while containers start and stop, and when it
-        # reads the trust store again.
+        # Chromium drops a navigation when it reads the trust store again.
         for _ in range(5):
             said = self.p.call("Page.navigate", {"url": url})
-            if said.get("errorText") not in ("net::ERR_NETWORK_CHANGED",
-                                             "net::ERR_CERT_VERIFIER_CHANGED"):
+            if said.get("errorText") != "net::ERR_CERT_VERIFIER_CHANGED":
                 break
             time.sleep(1)
         if said.get("errorText"):
@@ -188,6 +185,11 @@ class Firefox:
             "network.http.http3.enable": False,
             "network.captive-portal-service.enabled": False,
             "network.connectivity-service.enabled": False,
+            # Told that an address on the host's network changed, as one does
+            # when any container starts, Firefox closes every connection it
+            # holds; what is measured here is which connection it used.
+            "network.notify.changed": False,
+            "network.notify.IPv6": False,
             "browser.shell.checkDefaultBrowser": False,
             "datareporting.policy.dataSubmissionEnabled": False,
         }
@@ -336,13 +338,7 @@ WS_COUNT = """(async () => {
   let last = '';
   for (let i = 0; i < 40; i++) {
     const c = await connect(base + '/ws/count');
-    if (!c.opened) {
-      // A connection dropped under the page, as Chromium drops them while the
-      // host's network interfaces change: asked again.
-      last = 'not opened: ' + c.code;
-      await new Promise((r) => setTimeout(r, 500));
-      continue;
-    }
+    if (!c.opened) { return 'not opened: ' + c.code; }
     last = await next(c.ws);
     await c.ws.closePromise;
     const m = /open=(\\d+)/.exec(last);

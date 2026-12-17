@@ -47,11 +47,12 @@ def tls_args(tree, *more):
             "--name", "toy.test", "--name", "*.toy.test"] + list(more)
 
 
-def peer(name, work, command, stdin=None, timeout=120, extra=()):
+def peer(name, work, command, stdin=None, timeout=120, extra=(),
+         network="host"):
     """Runs @p command in the pinned image of peer @p name, with @p work at
     /work and @p extra given to the engine; returns (exit status, stdout,
     stderr)."""
-    cmd = [ENGINE, "run", "--rm", "--init", "-i", "--network", "host"] + \
+    cmd = [ENGINE, "run", "--rm", "--init", "-i", "--network", network] + \
         engine_args(user=False) + list(extra) + \
         ["-v", "%s:/work:z" % work, "-w", "/work", images()[name]] + command
     try:
@@ -112,10 +113,12 @@ def status(headers):
     return lines[-1] if lines else ""
 
 
-def with_server(tree, prefix, app_dir, args, fn):
+def with_server(tree, prefix, app_dir, args, fn, **where):
+    """Runs @p fn with the example started with @p args, and a directory for a
+    peer; @p where goes to the example's container."""
     work = workdir(tree)
     try:
-        with EchoServer(tree, prefix, app_dir, args) as server:
+        with EchoServer(tree, prefix, app_dir, args, **where) as server:
             fn(server, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)

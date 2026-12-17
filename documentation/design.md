@@ -2089,7 +2089,16 @@ connection; then a second name the certificate covers, on that same
 connection; then a third whose `/own-name` answers 421 there, which the
 browser must send again on a connection of that name's own, and the server
 reports (`/misdirected`) that it did send at least one. A browser that
-cannot be made to trust the root headless fails; nothing is skipped.
+cannot be made to trust the root headless fails; nothing is skipped. Chromium
+closes every connection it holds, with `ERR_NETWORK_CHANGED`, when an address
+on its host's network comes or goes, as one does when a container starts, so it
+and the example run in a network of their own: what a case says about
+connections is then about the server and the browser, not about what else the
+host was doing. The HTTP/2 case's network has only the loopback. The WebSocket
+case's is a private bridge, because with only the loopback Chromium kept the
+sockets of a page it had left open, answering Pings, and its next navigation
+waited behind them for a stream. Firefox ESR closes its connections on such a
+change too, and its profile turns the watch for changes off.
 
 h2spec 2.6.0 runs its `generic`, `http2` and `hpack` groups in strict mode,
 147 cases, over TLS and in the clear (the count is pinned, so that a group

@@ -21,6 +21,7 @@ import signal
 import threading
 import time
 
+from browser_cases import with_browser
 from common import Failure, free_port
 from tls_cases import (CLIENT, LOCAL, Haproxy, peer, pem_bundle, s_client,
                        status, tls_args, with_server)
@@ -161,12 +162,7 @@ def browser_ws(name, package):
         args = tls_args(tree) + ["--port", str(port), "--ws-origin",
                                  "https://a.toy.test:%d" % port]
 
-        def run(server, work):
-            shutil.copy2(os.path.join(HERE, "browser_client.py"), work)
-            os.chmod(work, 0o777)
-            extra = ["--shm-size", "512m"]
-            for host in ("toy.test", "a.toy.test", "b.toy.test"):
-                extra += ["--add-host", "%s:127.0.0.1" % host]
+        def run(server, work, drive):
             ready = os.path.join(work, "ready")
             stopped = []
 
@@ -180,10 +176,7 @@ def browser_ws(name, package):
             watcher = threading.Thread(target=stop_when_ready)
             watcher.start()
             try:
-                rc, out, err = peer(
-                    package, work, ["python3", "-B", "browser_client.py", name,
-                                    str(server.port), "root.pem", "ws"],
-                    timeout=300, extra=tuple(extra))
+                rc, out, err = drive("ws")
             finally:
                 watcher.join()
             if rc != 0 or "every check holds" not in out:
@@ -194,7 +187,8 @@ def browser_ws(name, package):
                               % (name, want, out[-600:]))
             if not stopped or stopped[0][0] != 0:
                 raise Failure("the example did not stop cleanly: %r" % stopped)
-        with_server(tree, prefix, app_dir, args, run)
+        with_browser(tree, prefix, app_dir, name, package, args, run,
+                     network="bridge")
     return case
 
 

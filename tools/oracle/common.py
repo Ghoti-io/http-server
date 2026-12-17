@@ -158,7 +158,8 @@ EXTRA_PREFIXES = []
 class EchoServer:
     """The echo example, running in the build image on the host's network."""
 
-    def __init__(self, tree, prefix, app_dir, args=()):
+    def __init__(self, tree, prefix, app_dir, args=(), network="host",
+                 name=None, options=()):
         self.exe = os.path.join(tree, app_dir, "examples", "echo_server")
         if not os.path.exists(self.exe):
             raise Failure("%s is not built (make examples)" % self.exe)
@@ -166,8 +167,9 @@ class EchoServer:
         for extra in EXTRA_PREFIXES:
             mounts += ["-v", "%s:%s:z" % (extra, extra)]
         libs = ":".join("%s/lib/ghoti.io" % d for d in EXTRA_PREFIXES + [pfx(prefix)])
-        self.cmd = [ENGINE, "run", "--rm", "--init", "--network", "host"] + \
-            engine_args() + ["-v", "%s:%s:z" % (tree, tree),
+        self.cmd = [ENGINE, "run", "--rm", "--init", "--network", network] + \
+            engine_args() + (["--name", name] if name else []) + list(options) + [
+                    "-v", "%s:%s:z" % (tree, tree),
                     ] + prefix_mount(prefix) + mounts + [
                     "-e", "LD_LIBRARY_PATH=" + libs,
                     BUILD_IMAGE, self.exe, "--port", "0"] + list(args)
