@@ -450,6 +450,26 @@ WS_CASES = ws_autobahn.CASES + ws_peer_cases.CASES
 WS_PLANT_CASES = ws_autobahn.PLANT_CASES
 
 
+# One stream's octets answered on another: each run of content is replaced by
+# the same length of what the run before it, on another stream, carried. The
+# routing, the lengths and the flow-control credit are left alone, so that no
+# request waits for octets that went elsewhere: the client is always answered,
+# and what it is answered is wrong.
+CROSSED_STREAMS = [(
+    "  memcpy(r->body + r->body_len, ev->data, ev->len);\n",
+    "  {\n"
+    "    static _Thread_local uint8_t other[65536];\n"
+    "    static _Thread_local uint64_t whose;\n"
+    "    memcpy(r->body + r->body_len, ev->data, ev->len);\n"
+    "    if (ev->len <= sizeof other) {\n"
+    "      if (whose != 0 && whose != ev->exchange) {\n"
+    "        memcpy(r->body + r->body_len, other, ev->len);\n"
+    "      }\n"
+    "      memcpy(other, ev->data, ev->len);\n"
+    "      whose = ev->exchange;\n"
+    "    }\n"
+    "  }\n")]
+
 # Each plant: (name, file, case it must fail, [(old, new), ...]). Each takes
 # the mechanism away whole: a timer is both armed (the deadline) and run.
 PLANTS = [
@@ -526,11 +546,7 @@ PLANTS = [
     # What arrives on one stream handed to another's request.
     ("interop-h2verify-crossed-streams", "src/session/session.c",
      "h2verify-tls",
-     [("  GHSRV_Request * r = find(s, ev->exchange);\n"
-       "  if (r == NULL && ev->len > 0",
-       "  GHSRV_Request * r =\n"
-       "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
-       "  if (r == NULL && ev->len > 0")]),
+     CROSSED_STREAMS),
     # A request that ends in a trailer section costs the connection.
     ("interop-h2spec-trailers-end-the-connection", "src/engine/h2.c",
      "h2spec-cleartext",
@@ -579,7 +595,7 @@ PLANTS = [
        "origin->cert, a.host, n, NULL) == GCERT_OK;", "  return 1;")]),
     # A request's trailer section never looked at.
     ("interop-h2-request-trailers-swallowed", "src/engine/h2.c", "h2-trailers",
-     [("    on_trailers(h, cev, ev);", "    if (0) {\n      on_trailers(h, cev, ev);\n    }")]),
+     [("    ev->field_count = n;\n", "    ev->field_count = 0;\n")]),
     ("interop-firefox-crumbs-capped", "src/engine/h2.c", "h2-firefox",
      [("  cl->max_body_bytes = UINT64_MAX;\n",
        "  cl->max_body_bytes = UINT64_MAX;\n"
@@ -628,11 +644,7 @@ PLANTS = [
        "GHTTP_H2_NO_ERROR);\n  }")]),
     ("interop-h2verify-cleartext-crossed-streams", "src/session/session.c",
      "h2verify-cleartext",
-     [("  GHSRV_Request * r = find(s, ev->exchange);\n"
-       "  if (r == NULL && ev->len > 0",
-       "  GHSRV_Request * r =\n"
-       "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
-       "  if (r == NULL && ev->len > 0")]),
+     CROSSED_STREAMS),
     ("interop-h2spec-tls-trailers-end-the-connection", "src/engine/h2.c",
      "h2spec-tls",
      [("    on_trailers(h, cev, ev);",
@@ -659,7 +671,7 @@ EXPECT = {
     'interop-curl-h2-not-served': 'curl exited 16',
     'interop-nghttp-trailers-dropped': "no 'x-echo-length: 5000'",
     'interop-h2load-places-kept': 'h2load over https exited 0',
-    'interop-h2verify-crossed-streams': 'INTERNAL_ERROR; received from peer',
+    'interop-h2verify-crossed-streams': 'bytes that are not the',
     'interop-h2spec-trailers-end-the-connection': 'Sends a POST request with trailers',
     'interop-browser-crumbs-capped': "a jar of 150 cookies: '431",
     'interop-chromium-own-name-served': 'sent again on its own connection after 421',
@@ -670,7 +682,7 @@ EXPECT = {
     'interop-h2-refused-cap-too-high': 'served: 100, not 110',
     'interop-h2-misdirected-served': "'200', not '421'",
     'interop-curl-h2-421-served': '421 and then the next',
-    'interop-h2-request-trailers-swallowed': 'trailers: {}, not',
+    'interop-h2-request-trailers-swallowed': "'85944171f73967e8'}, not",
     'interop-firefox-crumbs-capped': "a jar of 150 cookies: '431",
     'interop-curl-h2-100-dropped': 'curl exited 92',
     'interop-curl-h2-prior-knowledge-unserved': 'curl exited 16',
