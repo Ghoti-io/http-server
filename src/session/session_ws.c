@@ -100,6 +100,7 @@ struct GHSRV_WsConn {
   int h2;
   uint64_t exchange;
   uint8_t * in;            ///< Octets of the tunnel the engine has not taken.
+  size_t in_at;            ///< Where in `in` those octets begin.
   size_t in_len;
   size_t in_cap;
   int peer_ended;          ///< The client ended its half of the stream.
@@ -139,9 +140,7 @@ static void mark_dirty(GHSRV_WsConn * wc) {
   if (!wc->h2 || wc->dirty) {
     return;
   }
-  if (!grow_list(s, &s->wdirty, &s->wdirty_cap, s->wdirty_n + 1)) {
-    return;
-  }
+  // Room was made for every tunnel when it was attached.
   s->wdirty[s->wdirty_n++] = wc;
   wc->dirty = 1;
 }
@@ -209,9 +208,6 @@ static void retime_conn(GHSRV_WsConn * wc) {
   }
   wc->deadline = d;
   if (wc->heap_at == 0) {
-    if (!grow_list(s, &s->wheap, &s->wheap_cap, s->wheap_n + 1)) {
-      return;
-    }
     s->wheap_n++;
     heap_put(s, s->wheap_n, wc);
   }
@@ -267,7 +263,14 @@ int ghsrv_sessws_attach(GHSRV_Session * s, GHSRV_Request * r) {
   wc->exchange = r->exchange;
   if (!is_http1(s)) {
     wc->h2 = 1;
-    if (!grow_list(s, &s->wtun, &s->wtun_cap, s->wtun_n + 1)) {
+    // A CONNECT has no content of its own (RFC 9110 section 9.3.6): a read
+    // before the accept reports the end at once.
+    r->content_end = 1;
+    // A place in each list, made now, while a failure can still be answered:
+    // later a tunnel that could not be marked or timed would be lost.
+    if (!grow_list(s, &s->wtun, &s->wtun_cap, s->wtun_n + 1) ||
+        !grow_list(s, &s->wdirty, &s->wdirty_cap, s->wtun_n + 1) ||
+        !grow_list(s, &s->wheap, &s->wheap_cap, s->wtun_n + 1)) {
       gcu_allocator_free(s->allocator, wc);
       return 0;
     }
@@ -553,10 +556,12 @@ static void progress(GHSRV_WsConn * wc) {
       (!wc->h2 && !r->content_end)) {
     return;
   }
-  if (s->shutting || (s->config.pressed != NULL &&
-                         s->config.pressed(s->config.pressed_user))) {
-    // A drain or the budget's pressure that began after the dispatch: the
-    // switch is not made (D-S6-4).
+  if (s->shutting ||
+      (wc->h2 && ghsrv_h2_peer_goaway(s->engine)) ||
+      (s->config.pressed != NULL &&
+          s->config.pressed(s->config.pressed_user))) {
+    // A drain, the client's GOAWAY or the budget's pressure that began after
+    // the dispatch: the switch is not made.
     refuse_plain(wc, 503);
     return;
   }
@@ -615,58 +620,86 @@ static void progress(GHSRV_WsConn * wc) {
   ghsrv_call_report_accept(c, GHSRV_OK, wc->h2 ? 200 : 101);
 }
 
-void ghsrv_sessws_on_end(GHSRV_Session * s, GHSRV_Request * r) {
+int ghsrv_sessws_on_end(GHSRV_Session * s, GHSRV_Request * r) {
   (void)s;
   GHSRV_WsConn * wc = r->ws;
   if (wc == NULL) {
-    return;
+    return 0;
   }
   if (wc->h2) {
     // The client ended its half of the stream, which is the end of the
     // octets as a FIN is: it is told to the engine once all it sent is in.
     wc->peer_ended = 1;
     mark_dirty(wc);
-    return;
+    return 1;
+  }
+  // Before an accept the content is the application's to read, and so is its
+  // end.
+  if (wc->state == WSC_CANDIDATE) {
+    return 0;
   }
   progress(wc);
+  return 1;
+}
+
+// The tunnel's octets are the WebSocket's from the first, and the engine gives
+// their credit back as they are used (consume), not before: those that come
+// before the 200, or while the engine does not read, are held here, as many as
+// the stream's window allows.
+static void tunnel_octets(
+    GHSRV_Session * s, GHSRV_WsConn * wc, const GHSRV_EngineEvent * ev) {
+  if (wc->carrier_ended || (wc->ws != NULL &&
+          ghsrv_ws_phase(wc->ws) >= GHSRV_WS_DONE)) {
+    (void)ghsrv_engine_consume(
+        s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
+    return;
+  }
+  ghsrv_sess_input_compact(s, wc->in, &wc->in_at, wc->in_len);
+  const size_t end = wc->in_at + wc->in_len;
+  if (end + ev->len > wc->in_cap) {
+    size_t cap = wc->in_cap == 0 ? 4096 : wc->in_cap;
+    while (cap < end + ev->len) {
+      cap *= 2;
+    }
+    uint8_t * p = gcu_allocator_realloc(s->allocator, wc->in, cap);
+    if (p == NULL) {
+      if (wc->ws != NULL) {
+        ghsrv_ws_out_of_memory(wc->ws, ghsrv_sess_now(s));
+        mark_dirty(wc);
+      } else {
+        (void)ghsrv_engine_fail(s->engine, ghsrv_sess_now(s), ev->exchange);
+        ghsrv_sess_let_go(s, wc->r);
+      }
+      return;
+    }
+    wc->in = p;
+    wc->in_cap = cap;
+  }
+  memcpy(wc->in + end, ev->data, ev->len);
+  wc->in_len += ev->len;
+  mark_dirty(wc);
+}
+
+void ghsrv_sessws_unheld(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
+  GHSRV_WsConn * wc = find_tunnel(s, ev->exchange);
+  if (wc == NULL || wc->ws == NULL) {
+    return;
+  }
+  // A tunnel outlives its request while its closing handshake runs: the
+  // peer's octets and its end are still the WebSocket's.
+  if (ev->type == GHSRV_ENGINE_EVENT_BODY) {
+    tunnel_octets(s, wc, ev);
+  } else {
+    wc->peer_ended = 1;
+    mark_dirty(wc);
+  }
 }
 
 int ghsrv_sessws_on_body(
     GHSRV_Session * s, GHSRV_Request * r, const GHSRV_EngineEvent * ev) {
   GHSRV_WsConn * wc = r->ws;
   if (wc->h2) {
-    // The tunnel's octets are the WebSocket's from the first, and the engine
-    // gives their credit back as they are used (consume), not before: those
-    // that come before the 200, or while the engine does not read, are held
-    // here, as many as the stream's window allows.
-    if (wc->carrier_ended || (wc->ws != NULL &&
-            ghsrv_ws_phase(wc->ws) >= GHSRV_WS_DONE)) {
-      (void)ghsrv_engine_consume(
-          s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
-      return 1;
-    }
-    if (wc->in_len + ev->len > wc->in_cap) {
-      size_t cap = wc->in_cap == 0 ? 4096 : wc->in_cap;
-      while (cap < wc->in_len + ev->len) {
-        cap *= 2;
-      }
-      uint8_t * p = gcu_allocator_realloc(s->allocator, wc->in, cap);
-      if (p == NULL) {
-        if (wc->ws != NULL) {
-          ghsrv_ws_out_of_memory(wc->ws, ghsrv_sess_now(s));
-          mark_dirty(wc);
-        } else {
-          (void)ghsrv_engine_fail(s->engine, ghsrv_sess_now(s), ev->exchange);
-          ghsrv_sess_let_go(s, r);
-        }
-        return 1;
-      }
-      wc->in = p;
-      wc->in_cap = cap;
-    }
-    memcpy(wc->in + wc->in_len, ev->data, ev->len);
-    wc->in_len += ev->len;
-    mark_dirty(wc);
+    tunnel_octets(s, wc, ev);
     return 1;
   }
   wc->body_seen += ev->len;
@@ -813,6 +846,10 @@ static int deliver(GHSRV_WsConn * wc, int let_go) {
     ghsrv_ws_out_of_memory(ws, ghsrv_sess_now(s));
     return 1;
   }
+  if (ev.type == GHSRV_WS_EV_MESSAGE) {
+    // Nothing further is decoded until the reader has returned.
+    ghsrv_ws_hold(ws);
+  }
   ghsrv_call_deliver_ws_read(c, GHSRV_OK, &ev);
   if (ev.type == GHSRV_WS_EV_CLOSE) {
     // The end: the one CLOSE is delivered, and the request is let go.
@@ -894,11 +931,10 @@ static int pump_conn(GHSRV_Session * s, GHSRV_WsConn * wc) {
         (s->in_len > 0 || ghsrv_ws_pending(ws))) {
       const int had = ghsrv_ws_has_delivery(ws);
       size_t used = 0;
-      (void)ghsrv_ws_feed(
-          ws, t, s->in_len > 0 ? s->in : &kNone, s->in_len, &used);
+      (void)ghsrv_ws_feed(ws, t, s->in_len > 0 ? s->in + s->in_at : &kNone,
+          s->in_len, &used);
       if (used > 0) {
-        memmove(s->in, s->in + used, s->in_len - used);
-        s->in_len -= used;
+        ghsrv_sess_input_take(&s->in_at, &s->in_len, used);
         did = 1;
       } else if (!had && ghsrv_ws_has_delivery(ws)) {
         did = 1;
@@ -967,11 +1003,10 @@ static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
     if (ghsrv_ws_wants_read(ws) && (wc->in_len > 0 || ghsrv_ws_pending(ws))) {
       const int had = ghsrv_ws_has_delivery(ws);
       size_t used = 0;
-      (void)ghsrv_ws_feed(
-          ws, t, wc->in_len > 0 ? wc->in : &kNone, wc->in_len, &used);
+      (void)ghsrv_ws_feed(ws, t,
+          wc->in_len > 0 ? wc->in + wc->in_at : &kNone, wc->in_len, &used);
       if (used > 0) {
-        memmove(wc->in, wc->in + used, wc->in_len - used);
-        wc->in_len -= used;
+        ghsrv_sess_input_take(&wc->in_at, &wc->in_len, used);
         // Credit for what the engine has used, and for no more.
         (void)ghsrv_engine_consume(s->engine, t, wc->exchange, used);
         did = 1;
@@ -986,7 +1021,7 @@ static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
     if (wc->peer_ended && wc->in_len == 0 && !wc->input_end_sent &&
         ghsrv_ws_wants_read(ws)) {
       wc->input_end_sent = 1;
-      ghsrv_ws_input_ended(ws, t);
+      ghsrv_ws_peer_half_closed(ws, t);
       did = 1;
     }
     did |= carrier_end_h2(wc);
@@ -1023,7 +1058,10 @@ int ghsrv_sessws_pump(GHSRV_Session * s) {
 }
 
 int ghsrv_sessws_owns(const GHSRV_Session * s, uint64_t exchange) {
-  return s->wtun_n > 0 && find_tunnel(s, exchange) != NULL;
+  // Only once there is a tunnel: a handshake not yet accepted is answered as
+  // any request is, and its turn to write is the request's.
+  const GHSRV_WsConn * wc = s->wtun_n > 0 ? find_tunnel(s, exchange) : NULL;
+  return wc != NULL && wc->ws != NULL;
 }
 
 int ghsrv_sessws_write(GHSRV_Session * s, uint64_t exchange) {
@@ -1058,8 +1096,10 @@ int ghsrv_sessws_poll(GHSRV_Session * s) {
   if (s->wtun_n == 0 || s->wgoaway || !ghsrv_h2_peer_goaway(s->engine)) {
     return 0;
   }
-  // The client opens no more streams and its tunnels are told to close, so
-  // that the connection can end (RFC 9113 section 6.8).
+  // The client is leaving: it opens no more streams, and the server closes
+  // its tunnels, which would otherwise keep the connection for as long as
+  // they lasted. That is this server's choice; a GOAWAY does not itself end a
+  // stream (RFC 9113 section 6.8).
   s->wgoaway = 1;
   const uint64_t t = ghsrv_sess_now(s);
   for (size_t i = 0; i < s->wtun_n; i++) {
@@ -1104,6 +1144,14 @@ GHSRV_Result ghsrv_sessws_perform(GHSRV_Session * s, GHSRV_Call * c) {
   GHSRV_Request * r = c->request;
   GHSRV_WsConn * wc = r->ws;
   int complete = 0;
+  if (c->kind == GHSRV_CALL_WS_RESUME) {
+    if (wc != NULL && wc->ws != NULL) {
+      ghsrv_ws_release(wc->ws, ghsrv_sess_now(s));
+      mark_dirty(wc);
+    }
+    ghsrv_call_complete(c, GHSRV_OK);
+    return GHSRV_OK;
+  }
   GHSRV_Result res = perform_inner(s, c, &complete);
   // A call on a tunnel is something that happened to it; an accept may have
   // refused, and so freed, its record.
@@ -1140,6 +1188,11 @@ static GHSRV_Result perform_inner(
   GHSRV_Ws * ws = wc->ws;
   uint64_t t = ghsrv_sess_now(s);
   GHSRV_Result res = GHSRV_OK;
+  // Nothing can be sent once the connection or stream under it has ended.
+  if (c->kind != GHSRV_CALL_WS_READ &&
+      (wc->carrier_ended || ghsrv_ws_phase(ws) == GHSRV_WS_ABORTED)) {
+    return GHSRV_ERR_CANCELLED;
+  }
   switch (c->kind) {
   case GHSRV_CALL_WS_READ:
     if (r->read != NULL) {
@@ -1148,9 +1201,6 @@ static GHSRV_Result perform_inner(
     r->read = c;
     return GHSRV_OK;
   case GHSRV_CALL_WS_SEND:
-    if (wc->carrier_ended || ghsrv_ws_phase(ws) == GHSRV_WS_ABORTED) {
-      return GHSRV_ERR_CANCELLED;
-    }
     if (ghsrv_ws_phase(ws) != GHSRV_WS_OPEN) {
       return GHSRV_ERR_INVALID;
     }
@@ -1182,6 +1232,20 @@ int ghsrv_sessws_abort(GHSRV_Session * s, GHSRV_Request * r) {
   ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
   mark_dirty(wc);
   return 1;
+}
+
+void ghsrv_sessws_owed(GHSRV_Session * s, GHSRV_Request * r) {
+  GHSRV_WsConn * wc = r->ws;
+  const size_t what = ghsrv_request_take_ws_owed(r);
+  if (what == 0 || wc == NULL || wc->ws == NULL) {
+    return;
+  }
+  if (what == GHSRV_WS_OWED_FAILURE) {
+    ghsrv_ws_out_of_memory(wc->ws, ghsrv_sess_now(s));
+  } else {
+    ghsrv_ws_release(wc->ws, ghsrv_sess_now(s));
+  }
+  mark_dirty(wc);
 }
 
 int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r) {
@@ -1255,6 +1319,7 @@ int ghsrv_sessws_carrier_gone(GHSRV_Session * s, uint64_t exchange) {
   ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
   wc->carrier_ended = 1;
   wc->carrier_reset = 1;
+  wc->in_at = 0;
   wc->in_len = 0;
   uncount(wc);
   mark_dirty(wc);

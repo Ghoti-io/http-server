@@ -91,6 +91,7 @@ GHSRV_Result ghsrv_request_new(
   // Before the request is shared, so the plain initialization is enough.
   gcu_atomic_size_init(&r->refs, GHSRV_REF_ONE);
   gcu_atomic_size_init(&r->memory_refused, 0);
+  gcu_atomic_size_init(&r->ws_owed, 0);
   *out_request = r;
   return GHSRV_OK;
 }
@@ -323,6 +324,7 @@ GHSRV_Result ghsrv_request_dispatched(GHSRV_Session * session,
   r->writes_tail = &r->writes;
   gcu_atomic_size_init(&r->refs, GHSRV_REF_ONE | GHSRV_REF_LIBRARY);
   gcu_atomic_size_init(&r->memory_refused, 0);
+  gcu_atomic_size_init(&r->ws_owed, 0);
   *out_request = r;
   return GHSRV_OK;
 }
@@ -465,6 +467,26 @@ static void * call_extra(GHSRV_Call * c) {
 // unreported. Only a loop being destroyed is answered here: a post refused
 // for memory on the loop's thread may come from inside an application call,
 // and a completion never runs inside the call that started it.
+static GHSRV_Result submit(GHSRV_Call * call);
+
+// The connection could not be told by a post: it looks at its next activity.
+static void owe_ws(GHSRV_Request * request, size_t what) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  if (request->attached && request->unseen != NULL) {
+    gcu_atomic_size_store(&request->ws_owed, what);
+    (void)gcu_atomic_size_fetch_add(request->unseen, 1);
+  }
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+}
+
+size_t ghsrv_request_take_ws_owed(GHSRV_Request * request) {
+  size_t what = gcu_atomic_size_load(&request->ws_owed);
+  if (what != 0) {
+    gcu_atomic_size_store(&request->ws_owed, 0);
+  }
+  return what;
+}
+
 static void report_unposted(GHSRV_Call * call, GCU_Loop * loop,
     GCU_Loop_Op * op, GCU_Loop_Result refused) {
   if (refused == GCU_LOOP_ERR_STATE && loop == call->request->loop &&
@@ -472,6 +494,11 @@ static void report_unposted(GHSRV_Call * call, GCU_Loop * loop,
     op->result.status = GCU_LOOP_CANCELLED;
     op->callback(op, op->user_data);
     return;
+  }
+  if (call->kind == GHSRV_CALL_WS_READ &&
+      call->ws_event.type == GHSRV_WS_EV_MESSAGE) {
+    // The reader will never see it, and no message is lost in silence.
+    owe_ws(call->request, GHSRV_WS_OWED_FAILURE);
   }
   call_free(call);
 }
@@ -523,8 +550,29 @@ static void on_accept_complete(GCU_Loop_Op * op, void * user_data) {
 static void on_ws_read_complete(GCU_Loop_Op * op, void * user_data) {
   (void)op;
   GHSRV_Call * c = (GHSRV_Call *)user_data;
+  // Read before the reader runs: the view is its own only until it asks for
+  // the next.
+  const int message =
+      c->result == GHSRV_OK && c->ws_event.type == GHSRV_WS_EV_MESSAGE;
   c->ws_read_fn(c->request, c->result, &c->ws_event, c->read_user);
-  call_free(c);
+  if (!message) {
+    call_free(c);
+    return;
+  }
+  // The engine decodes no further until the reader has returned, so that what
+  // it answers goes ahead of whatever the peer sent next. Tell it, the call
+  // itself carrying the news.
+  GHSRV_Request * r = c->request;
+  if (ghsrv_request_retain(r) != GHSRV_OK) {
+    call_free(c);
+    owe_ws(r, GHSRV_WS_OWED_FAILURE);
+    return;
+  }
+  c->kind = GHSRV_CALL_WS_RESUME;
+  if (submit(c) == GHSRV_ERR_IO) {
+    owe_ws(r, GHSRV_WS_OWED_RESUME);
+  }
+  ghsrv_request_release(r);
 }
 
 void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,

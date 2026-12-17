@@ -70,6 +70,8 @@ typedef struct EchoWsConfig {
   const char * allowed_origin;
   /** The server, for `/ws/count`; set once it is made. */
   GHSRV_Server * server;
+  /** Each WebSocket's end is written to standard error as `ws-close CODE`. */
+  int log_closes;
 } EchoWsConfig;
 
 typedef enum EchoWsKind {
@@ -183,6 +185,10 @@ static inline void echo_ws_next(EchoWsConn * c) {
 static void echo_ws_read(GHSRV_Request * request, GHSRV_Result result,
     const GHSRV_WsEvent * event, void * user) {
   EchoWsConn * c = (EchoWsConn *)user;
+  if (result == GHSRV_OK && event != NULL &&
+      event->type == GHSRV_WS_EV_CLOSE && c->config->log_closes) {
+    fprintf(stderr, "ws-close %u\n", event->code);
+  }
   if (result != GHSRV_OK || event == NULL ||
       event->type == GHSRV_WS_EV_CLOSE) {
     ghsrv_request_release(request);

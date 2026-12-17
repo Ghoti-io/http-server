@@ -342,6 +342,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
           ghsrv_ws_abort(ws, now);
         } else if (p % 4 == 1) {
           ghsrv_ws_input_ended(ws, now);
+        } else if (p % 4 == 2) {
+          // A reader that has not returned, and then one that has: with the
+          // feed's own check, nothing is read in between.
+          ghsrv_ws_hold(ws);
+        } else {
+          ghsrv_ws_release(ws, now);
         }
         break;
       }

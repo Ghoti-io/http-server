@@ -183,6 +183,20 @@ int ghsrv_ws_has_delivery(const GHSRV_Ws * ws);
  */
 int ghsrv_ws_take(GHSRV_Ws * ws, uint64_t now_ms, GHSRV_WsEvent * event);
 
+/**
+ * @brief The message just taken is with a reader that has not returned: decode
+ *        no further until ghsrv_ws_release().
+ *
+ * What the reader sends then goes ahead of anything the peer's next frames
+ * bring about, a failure or a Close among them. The peer's clocks wait, as
+ * while a delivery is held. Sending this end's Close lifts the hold, since
+ * the peer's answer has to be read.
+ */
+void ghsrv_ws_hold(GHSRV_Ws * ws);
+
+/** @brief The reader has returned: reading goes on. */
+void ghsrv_ws_release(GHSRV_Ws * ws, uint64_t now_ms);
+
 /** @brief The octets to write, and how many. Valid until the next call. None once aborted. */
 const uint8_t * ghsrv_ws_output(const GHSRV_Ws * ws, size_t * len);
 
@@ -252,6 +266,17 @@ void ghsrv_ws_abort(GHSRV_Ws * ws, uint64_t now_ms);
  * still delivered, ahead of the final Close.
  */
 void ghsrv_ws_input_ended(GHSRV_Ws * ws, uint64_t now_ms);
+
+/**
+ * @brief The peer ended its half of a carrier whose other half stays usable
+ *        (an HTTP/2 END_STREAM).
+ *
+ * Before the closing handshake is complete this is a 1006 end; what is queued
+ * for the peer is still written, and the carrier then ends this half (RFC
+ * 8441 section 5: the end of a stream in order is END_STREAM, a reset is for
+ * a failure).
+ */
+void ghsrv_ws_peer_half_closed(GHSRV_Ws * ws, uint64_t now_ms);
 
 /** @brief An allocation failed beyond the engine's sight: Close 1011, the end. */
 void ghsrv_ws_out_of_memory(GHSRV_Ws * ws, uint64_t now_ms);

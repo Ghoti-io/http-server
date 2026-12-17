@@ -291,6 +291,12 @@ GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
     const GHSRV_ExchangeState * state, GHSRV_ExpectAction * out_action);
 
 /**
+ * @brief Whether the request's `Expect`, read as the list it is, asks for
+ *        `100 (Continue)` and nothing else.
+ */
+int ghsrv_message_expects_continue(const GHSRV_MessageInfo * request);
+
+/**
  * @brief Whether a response carries content (RFC 9110, sections 6.4.1 and
  *        9.3.6; RFC 9112, section 6.3; RFC 9113, section 8.1).
  *

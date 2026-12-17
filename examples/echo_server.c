@@ -304,6 +304,7 @@ int main(int argc, char ** argv) {
   EchoWsConfig ws_echo;
   ws_echo.allowed_origin = NULL;
   ws_echo.server = NULL;
+  ws_echo.log_closes = 0;
   for (int i = 1; i < argc; i++) {
     const char * a = argv[i];
     const char * v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -323,6 +324,10 @@ int main(int argc, char ** argv) {
     }
     if (strcmp(a, "--ws-raised") == 0) {
       ws_raised = 1;
+      continue;
+    }
+    if (strcmp(a, "--log-closes") == 0) {
+      ws_echo.log_closes = 1;
       continue;
     }
     if (strcmp(a, "--no-ws") == 0) {
@@ -393,7 +398,7 @@ int main(int argc, char ** argv) {
           "[--cert FILE --key FILE [--name NAME]...]... [--client-ca FILE] "
           "[--hsts] [--proxy] [--trusted-proxy ADDRESS/BITS]... "
           "[--forwarded forwarded|x-forwarded] [--gateway] "
-          "[--authority-port N]... [--ws-origin ORIGIN] [--ws-raised] [--no-ws]\n",
+          "[--authority-port N]... [--ws-origin ORIGIN] [--ws-raised] [--no-ws] [--log-closes]\n",
           argv[0]);
       return 2;
     }

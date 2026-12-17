@@ -151,7 +151,7 @@ TYPED_TEST(WsH2, ThePeersEndIsWaitedForAndThenTheStreamIsResetCancel) {
   EXPECT_LT(h.wire.goaway(), 0);
 }
 
-TYPED_TEST(WsH2, AClientThatEndsItsHalfFirstIsA1006AndTheStreamIsReset) {
+TYPED_TEST(WsH2, AClientThatEndsItsHalfFirstIsA1006AndSoIsOursEnded) {
   Fix<TypeParam> f;
   f.Start();
   H2<TypeParam> h;
@@ -161,7 +161,8 @@ TYPED_TEST(WsH2, AClientThatEndsItsHalfFirstIsA1006AndTheStreamIsReset) {
   ASSERT_TRUE(h.Send(h2rig::Data(1, "", true)));
   ASSERT_TRUE(f.ws.seen.WaitCloses(1)) << "[check: h2-sock-peer-end-first]";
   EXPECT_EQ(f.ws.seen.closes[0], 1006);
-  EXPECT_TRUE(h.Pump([&] { return h.wire.reset(1) >= 0; }));
+  EXPECT_TRUE(h.Pump([&] { return h.EndedByServer(1); }));
+  EXPECT_EQ(h.wire.reset(1), -1);
   EXPECT_TRUE(h.Alive());
 }
 

@@ -39,6 +39,8 @@ never skipped.
 """
 
 import argparse
+import io
+import contextlib
 import hashlib
 import os
 import re
@@ -333,7 +335,7 @@ CURL_CASES = [
 
 # The cases a whole `check` runs, as a number that is written down: a case
 # that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 87
+EXPECTED_CASES = 90
 PASSED = []
 
 
@@ -525,10 +527,10 @@ PLANTS = [
     ("interop-h2verify-crossed-streams", "src/session/session.c",
      "h2verify-tls",
      [("  GHSRV_Request * r = find(s, ev->exchange);\n"
-       "  if (r == NULL || r->cancelled || ev->len == 0) {",
+       "  if (r == NULL && ev->len > 0",
        "  GHSRV_Request * r =\n"
        "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
-       "  if (r == NULL || r->cancelled || ev->len == 0) {")]),
+       "  if (r == NULL && ev->len > 0")]),
     # A request that ends in a trailer section costs the connection.
     ("interop-h2spec-trailers-end-the-connection", "src/engine/h2.c",
      "h2spec-cleartext",
@@ -627,15 +629,76 @@ PLANTS = [
     ("interop-h2verify-cleartext-crossed-streams", "src/session/session.c",
      "h2verify-cleartext",
      [("  GHSRV_Request * r = find(s, ev->exchange);\n"
-       "  if (r == NULL || r->cancelled || ev->len == 0) {",
+       "  if (r == NULL && ev->len > 0",
        "  GHSRV_Request * r =\n"
        "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
-       "  if (r == NULL || r->cancelled || ev->len == 0) {")]),
+       "  if (r == NULL && ev->len > 0")]),
     ("interop-h2spec-tls-trailers-end-the-connection", "src/engine/h2.c",
      "h2spec-tls",
      [("    on_trailers(h, cev, ev);",
        "    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);")]),
 ] + WS_PLANTS
+
+
+# What each plant's case says when it fails for the planted defect: without it,
+# a port in use or a peer's timeout would pass for a catch.
+EXPECT = {
+    'interop-curl-100-dropped': 'no 100 Continue before the final response',
+    'interop-head-timeout-removed': 'closed on second None, before 8 s',
+    'interop-body-floor-removed': 'closed on second None, before 16 s',
+    'interop-slow-read-write-timeout-removed': 'closed on second None, before 16 s',
+    'interop-head-timeout-early': 'closed on second 3, before 8 s',
+    'interop-stop-without-drain': 'before a download of about two seconds could finish',
+    'interop-curl-certificate-unchecked': 'a Host outside the certificate',
+    'interop-s_client-no-close-notify': 'no close_notify on the idle close',
+    'interop-gnutls-any-name': 'an unknown server name was not refused',
+    'interop-testssl-hsts-missing': 'HSTS for a year is not offered',
+    'interop-haproxy-forged-believed': "scheme is 'http', not 'https'",
+    'interop-testssl-no-tls12': 'TLS1_2 not offered',
+    'interop-haproxy-authority-unchecked': 're-encrypt: another host',
+    'interop-curl-h2-not-served': 'curl exited 16',
+    'interop-nghttp-trailers-dropped': "no 'x-echo-length: 5000'",
+    'interop-h2load-places-kept': 'h2load over https exited 0',
+    'interop-h2verify-crossed-streams': 'INTERNAL_ERROR; received from peer',
+    'interop-h2spec-trailers-end-the-connection': 'Sends a POST request with trailers',
+    'interop-browser-crumbs-capped': "a jar of 150 cookies: '431",
+    'interop-chromium-own-name-served': 'sent again on its own connection after 421',
+    'interop-firefox-own-name-served': 'sent again on its own connection after 421',
+    'interop-h2-goaway-announced-once': 'not [(2147483647, 0), (1, 0)]',
+    'interop-h2-goaway-final-unawaited': 'nothing before the PING was answered',
+    'interop-h2-window-opened-unheard': 'h2 held-window exited 1',
+    'interop-h2-refused-cap-too-high': 'served: 100, not 110',
+    'interop-h2-misdirected-served': "'200', not '421'",
+    'interop-curl-h2-421-served': '421 and then the next',
+    'interop-h2-request-trailers-swallowed': 'trailers: {}, not',
+    'interop-firefox-crumbs-capped': "a jar of 150 cookies: '431",
+    'interop-curl-h2-100-dropped': 'curl exited 92',
+    'interop-curl-h2-prior-knowledge-unserved': 'curl exited 16',
+    'interop-curl-h2-upgrade-answered': 'curl exited 56',
+    'interop-nghttp-one-stream-at-a-time': 'multiplexed: [',
+    'interop-nghttp-credit-short': 'nghttp did not finish',
+    'interop-h2load-cleartext-places-kept': 'h2load over http exited 0',
+    'interop-h2verify-cleartext-crossed-streams': 'bytes that are not the',
+    'interop-h2spec-tls-trailers-end-the-connection': 'Sends a POST request with trailers',
+    'interop-ws-message-cap-off': '9.1.4: behaviorClose OK, listed FAILED',
+    'interop-ws-utf8-off': '6.3.1: FAILED/FAILED and not listed',
+    'interop-ws-ping-unanswered': '2.1: FAILED/FAILED and not listed',
+    'interop-ws-no-fin': 'ws-default 7.1.1: OK/FAILED BY CLIENT',
+    'interop-ws-masking-ignored': '1.1.1: OK/WRONG CODE and not listed',
+    'interop-ws-tunnel-end-lost': "timed out waiting for the server's END_STREAM",
+    'interop-ws-tunnel-cross': 'is not its own',
+    'interop-ws-origin-open': "another origin: 'HTTP/1.1 101",
+    'interop-ws-origin-open-browser': "'refused_opened': True",
+    'interop-ws-close-notify-lost': "no close_notify after the WebSocket's close",
+    'interop-ws-gorilla-origin-open': 'a cross-origin handshake is &{101',
+    'interop-ws-websockets-origin-open': 'a cross-origin handshake was accepted',
+    'interop-ws-firefox-origin-open': "'refused_opened': True",
+    'interop-ws-any-method-upgrades': 'a POST with Upgrade',
+    'interop-ws-forwarded-scheme-ignored': "the page's own origin: 'HTTP/1.1 403",
+    'interop-ws-bridge-tunnel-end-lost': 'h2ws-default 7.1.1: OK/FAILED BY CLIENT',
+    'interop-ws-bridge-octet-lost': 'h2wss-default 1.1.2: FAILED/',
+    'interop-ws-http10-upgrade': '/whoami: with Upgrade',
+}
 
 
 def copy_sources(tree, copy):
@@ -694,8 +757,51 @@ def build_http_copy(http_tree, scratch, prefix, path, edits):
     return inst
 
 
+def run_case(tree, prefix, app_dir, case):
+    """Runs @p case against the built copy at @p tree: whether it failed, and
+    what it said."""
+    runner = {n: run_curl for n, _ in CURL_CASES}
+    runner.update({n: run_stop for n, _ in STOP_CASES})
+    runner.update({n: run_slow for n, _ in slowhttp.CASES})
+    runner.update({n: run_tls for n, _ in tls_cases.CASES})
+    runner.update({n: run_h2 for n, _ in H2_CASES})
+    runner.update({n: run_ws for n, _ in WS_CASES + WS_PLANT_CASES})
+    if case not in runner:
+        raise Failure("no case named %s, nothing was tested" % case)
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        failed = runner[case](tree, prefix, app_dir, only=case)
+    print(said.getvalue(), end="", flush=True)
+    return case in failed, said.getvalue()
+
+
+def controls(tree, prefix, app_dir, cases):
+    """The cases among @p cases that do not pass with nothing planted: a plant
+    caught by one of them would have been caught by anything."""
+    scratch = tempfile.mkdtemp(prefix="ghsrv-control-")
+    copy = os.path.join(scratch, "tree")
+    broken = set()
+    try:
+        common.EXTRA_PREFIXES[:] = []
+        copy_sources(tree, copy)
+        build_example(copy, prefix)
+        for case in sorted(cases):
+            failed, _ = run_case(copy, prefix, app_dir, case)
+            if failed:
+                print("interop-plants: control: %s FAILS unpatched" % case)
+                broken.add(case)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return broken
+
+
 def run_plants(tree, prefix, app_dir, only=None, http_tree=None):
     bad = []
+    selected = [p for p in PLANTS if only is None or p[0] in only]
+    broken = controls(tree, prefix, app_dir, {p[2] for p in selected})
+    for name in common.drift_is_caught():
+        print("interop-plants: interop-pin-drift-%s: a drifted pin PASSED" % name)
+        bad.append("interop-pin-drift-" + name)
     for name, path, case, edits in PLANTS:
         if only is not None and name not in only:
             continue
@@ -711,21 +817,21 @@ def run_plants(tree, prefix, app_dir, only=None, http_tree=None):
                 for old, new in edits:
                     edit(copy, path, old, new)
             build_example(copy, prefix)
-            runner = {n: run_curl for n, _ in CURL_CASES}
-            runner.update({n: run_stop for n, _ in STOP_CASES})
-            runner.update({n: run_slow for n, _ in slowhttp.CASES})
-            runner.update({n: run_tls for n, _ in tls_cases.CASES})
-            runner.update({n: run_h2 for n, _ in H2_CASES})
-            runner.update({n: run_ws for n, _ in WS_CASES + WS_PLANT_CASES})
-            if case not in runner:
-                raise Failure("no case named %s, nothing was tested" % case)
-            failed = runner[case](copy, prefix, app_dir, only=case)
-            if case in failed:
-                print("interop-plants: %s: caught by %s" % (name, case))
-            else:
+            failed, said = run_case(copy, prefix, app_dir, case)
+            want = EXPECT.get(name)
+            if case in broken:
+                print("interop-plants: %s: %s fails without it" % (name, case))
+                bad.append(name)
+            elif not failed:
                 print("interop-plants: %s: %s PASSED with the defect planted"
                       % (name, case))
                 bad.append(name)
+            elif want is None or want not in said:
+                print("interop-plants: %s: %s failed, and not with %r"
+                      % (name, case, want))
+                bad.append(name)
+            else:
+                print("interop-plants: %s: caught by %s" % (name, case))
         except Failure as why:
             print("interop-plants: %s: %s" % (name, why))
             bad.append(name)

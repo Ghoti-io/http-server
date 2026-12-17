@@ -97,10 +97,10 @@ ASKED = {
 }
 
 
-def check_pins():
-    """Fail unless every peer is the version IMAGES pins."""
+def check_pins(pinned=None):
+    """Fail unless every peer is the version IMAGES pins (or @p pinned)."""
     found = []
-    for name, (image, version) in sorted(pins().items()):
+    for name, (image, version) in sorted((pinned or pins()).items()):
         if name in ASKED:
             command, form = ASKED[name]
             r = subprocess.run([ENGINE, "run", "--rm", image] + command,
@@ -118,6 +118,20 @@ def check_pins():
                           % (name, version, image, got, r.stderr.strip()))
         found.append("%s %s" % (name, version))
     return "peers: " + ", ".join(found)
+
+
+def drift_is_caught():
+    """The peers whose drift check does not fail when the pin names another
+    version than the image holds."""
+    missed = []
+    for name, (image, version) in sorted(pins().items()):
+        try:
+            check_pins({name: (image, version + "-drifted")})
+        except Failure as why:
+            if str(why).startswith(name + ":"):
+                continue
+        missed.append(name)
+    return missed
 
 
 # ---- The server ----------------------------------------------------------------

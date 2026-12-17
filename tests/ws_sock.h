@@ -446,10 +446,14 @@ struct TlsLink {
   static constexpr const char * kScheme = "https";
   std::string name = "toy.test";
   std::string alpn_got;
+  bool certificate = false;                ///< Present a client certificate.
+  const GTLS_Session * session = nullptr;  ///< Offered to resume.
   bool Connect(uint16_t port) {
     tls_loopback::Offer o;
     o.name = name;
     o.alpn = {"h2"};
+    o.certificate = certificate;
+    o.session = session;
     bool ok = c.Connect(port, o);
     alpn_got = ok ? c.Alpn() : "";
     return ok;

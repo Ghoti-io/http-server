@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,7 +53,7 @@ AGENT = "ghoti-http-server"
 SUITE_CASES = 517
 NAME = "toy.test"
 BEHAVIORS = ("OK", "NON-STRICT", "INFORMATIONAL", "UNIMPLEMENTED", "FAILED")
-CLASSES = ("policy", "informational", "non-strict", "carrier", "lawful")
+CLASSES = ("policy", "informational", "carrier", "lawful")
 
 # Each mode: the example's flags (a function of the tree), whether the
 # connection is TLS, and the carrier.
@@ -342,7 +343,8 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200):
     full = list(patterns) == ["*"]
     work = tempfile.mkdtemp(prefix="ghsrv-autobahn-")
     try:
-        with EchoServer(tree, prefix, app_dir, flags) as server:
+        with EchoServer(tree, prefix, app_dir,
+                        list(flags) + ["--log-closes"]) as server:
             scheme = "wss" if tls else "ws"
             host = NAME if tls else "127.0.0.1"
             if carrier == "h2":
@@ -353,6 +355,10 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200):
             else:
                 url = "%s://%s:%d/ws/echo" % (scheme, host, server.port)
                 results = run_wstest(work, url, list(patterns), (), timeout)
+            rc, _ = server.stop(signal.SIGTERM)
+            if rc != 0:
+                raise Failure("the echo example exited %d" % rc)
+            ended_1009 = server.proc.stderr.read().split("\n").count("ws-close 1009")
         propose = os.environ.get("GHSRV_AUTOBAHN_PROPOSE")
         if propose:
             os.makedirs(propose, exist_ok=True)
@@ -382,6 +388,17 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200):
             return
         known, counts = load_known()
         problems = compare(mode, known, counts, suite_ids, selected, results, full)
+        # A case listed as `1009|None` also passes when the connection is lost
+        # for another reason, so the server's own account is asked: it ended
+        # at least that many WebSockets with 1009.
+        expected_1009 = sum(
+            1 for case in selected
+            if (mode, case) in known
+            and "1009" in known[(mode, case)].code.split("|"))
+        if ended_1009 < expected_1009:
+            problems.append("the server ended %d WebSockets with 1009 and %d "
+                            "cases are listed as ending so"
+                            % (ended_1009, expected_1009))
         if problems:
             raise Failure("autobahn %s: %d problem(s):\n  %s" % (
                 mode, len(problems), "\n  ".join(problems[:40])))
@@ -408,4 +425,8 @@ PLANT_CASES = [
     ("autobahn-ws-default-2", mode_case("ws-default", ["2.*"])),
     ("autobahn-ws-default-7", mode_case("ws-default", ["7.1.*", "7.3.*"])),
     ("autobahn-ws-default-1", mode_case("ws-default", ["1.*"])),
+    # Over the bridge to HTTP/2.
+    ("autobahn-h2ws-default-7",
+     mode_case("h2ws-default", ["7.1.*", "7.3.*"])),
+    ("autobahn-h2wss-default-1", mode_case("h2wss-default", ["1.*"])),
 ]

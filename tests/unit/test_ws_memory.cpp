@@ -56,6 +56,11 @@ TEST(WsMemory, OneConnectionAtItsWorstCaseHoldsNoMoreThanTheStatedBound) {
   }
   ASSERT_TRUE(c.Send(wsrig::binary(big)));
   size_t peak = 0;
+  // Until the message is in, however long the host takes, and then on.
+  ASSERT_TRUE(WaitFor([&] {
+    peak = std::max(peak, InUse(t));
+    return peak > before + big.size() / 2;
+  })) << "the message was not held";
   for (int i = 0; i < 100; i++) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     peak = std::max(peak, InUse(t));
@@ -78,14 +83,19 @@ TEST(WsMemory, AMessageOverTheCapIsRefusedAndHoldsNothingNearItsSize) {
   const std::string big(3u << 20, 'x'); // the cap is 1 MiB
   (void)c.Send(wsrig::binary(big));     // may meet the server's close
   size_t peak = 0;
-  for (int i = 0; i < 100; i++) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  // Sampled until the server has refused it, or delivered it, however long the
+  // host takes.
+  ASSERT_TRUE(WaitFor([&] {
     peak = std::max(peak, InUse(t));
-  }
+    std::lock_guard<std::mutex> g(t.seen.lock);
+    return !t.seen.closes.empty() || !t.seen.messages.empty();
+  }));
   const size_t held = peak > before ? peak - before : 0;
   std::printf("a message over the cap held: %zu bytes\n", held);
-  EXPECT_LE(held, kOverCapBytes) << "[check: ws-sock-over-cap-memory]";
-  ASSERT_TRUE(t.seen.WaitCloses(1));
+  std::lock_guard<std::mutex> g(t.seen.lock);
+  // A message that was delivered was held whole, whether or not a sample saw it.
+  ASSERT_TRUE(t.seen.messages.empty() && held <= kOverCapBytes)
+      << "[check: ws-sock-over-cap-memory]";
   EXPECT_EQ(t.seen.closes[0], 1009);
 }
 
@@ -107,8 +117,11 @@ TEST(WsMemory, ManyIdleConnectionsThatCarriedACompressedMessageHoldNoCompression
     clients.push_back(std::move(c));
   }
   ASSERT_TRUE(t.seen.WaitMessages(n));
-  // Let the echoes go out and the state settle.
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  // Every echo read, so that nothing waits to be written.
+  for (auto & c : clients) {
+    ASSERT_EQ(FramesAfterHead(*c, 1).size(), 1u);
+  }
+  (void)WaitFor([&] { return InUse(t) <= before + n * kIdleBytes; });
   const size_t after = InUse(t);
   const size_t per = (after > before ? after - before : 0) / n;
   std::printf("idle cost of one compressed connection: %zu bytes\n", per);

@@ -38,6 +38,8 @@ struct Counting {
   std::atomic<size_t> allocations{0};
   std::atomic<size_t> frees{0};
   std::atomic<long> fail_at{-1};
+  // The next allocation of exactly this many bytes is refused; 0 for none.
+  std::atomic<size_t> fail_size{0};
   // With sticky set, the refusal at `fail_at` is not the only one: every
   // allocation after it is refused too, as when memory has run out.
   std::atomic<bool> sticky{false};
@@ -117,6 +119,10 @@ struct Counting {
 private:
   void * Allocate(size_t n, bool zero) {
     if (Refuse()) {
+      return nullptr;
+    }
+    size_t wanted = n;
+    if (n != 0 && fail_size.compare_exchange_strong(wanted, 0)) {
       return nullptr;
     }
     if (n > SIZE_MAX - kHeader) {

@@ -125,6 +125,10 @@ static Expects expects_of(const GHSRV_MessageInfo * m) {
   return e;
 }
 
+int ghsrv_message_expects_continue(const GHSRV_MessageInfo * request) {
+  return expects_of(request) == EXPECTS_CONTINUE;
+}
+
 GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
     const GHSRV_MessageInfo * request, GHSRV_ExpectPoint at,
     const GHSRV_ExchangeState * state, GHSRV_ExpectAction * out_action) {

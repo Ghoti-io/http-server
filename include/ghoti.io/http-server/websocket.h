@@ -37,7 +37,11 @@
  *
  * **The handle.** `upgrade` holds one reference to the request, and may
  * answer it as any handler does (decline it with a 403 or 404, say) or call
- * ::ghsrv_ws_accept, now or later, from any thread. After a successful accept
+ * ::ghsrv_ws_accept, now or later, from any thread. Over HTTP/2 the request
+ * is a CONNECT, for which ::ghsrv_request_respond refuses a 2xx
+ * (::GHSRV_ERR_UNSUPPORTED): only an accept opens the tunnel. Releasing the
+ * last reference without answering or accepting is answered 500, as for any
+ * handler that does so. After a successful accept
  * the same ::GHSRV_Request is the WebSocket: the calls below act on it, its
  * head, version, address and TLS accessors (`request.h`) go on working, and
  * ::ghsrv_request_respond, ::ghsrv_request_write, ::ghsrv_request_finish and
@@ -65,17 +69,28 @@
  *
  *  - when the peer closed first, or answered this end's Close: the peer's
  *    code and reason (1005 when its Close carried no code);
- *  - when this end failed the connection for what the peer sent, or closed it
- *    for a limit: the code this end sent (1002, 1007, 1008, 1009, 1011 and so
- *    on);
+ *  - when this end failed the connection for what the peer sent or for a
+ *    bound on it (1002, 1007, 1008, 1009), or ran out of memory (1011): the
+ *    code this end sent;
  *  - when no Close was received from the peer and this end sent none for a
  *    failure (an abort, a transport that ended, a reset, a clock): 1006.
  *
- * ::GHSRV_WsEvent.clean is true only when both Close frames were exchanged
- * (RFC 6455 section 7.1.4). A read made after the connection has gone, with no
- * read waiting when it went, reports ::GHSRV_ERR_CANCELLED and delivers no
- * event. After the CLOSE delivery every call reports ::GHSRV_ERR_CANCELLED,
- * and calls queued before the end are reported through their completions.
+ * A Close this end sends for a timer (1000, idle; 1001, a stop or the
+ * client's GOAWAY; 1008, a frame too slow to arrive) starts an ordinary
+ * closing handshake: the delivery is the peer's answer, or 1006 if none
+ * comes.
+ *
+ * ::GHSRV_WsEvent.clean is true when the peer's Close was received and this
+ * end's was sent or queued for sending (RFC 6455 section 7.1.4). It is false
+ * when the connection or stream ended before this end's could be sent and
+ * the CLOSE had not yet been delivered.
+ *
+ * An HTTP/2 stream that is reset ends its WebSocket alone, and the CLOSE is
+ * kept for the next read. A read made after the whole connection has gone,
+ * with no read waiting when it went, reports ::GHSRV_ERR_CANCELLED and
+ * delivers no event. After the CLOSE delivery every call reports
+ * ::GHSRV_ERR_CANCELLED, and calls queued before the end are reported through
+ * their completions.
  *
  * Ping and Pong are handled by the library and never delivered.
  */
@@ -248,10 +263,12 @@ typedef struct GHSRV_WsEvent {
  *        another thread, as ::ghsrv_ws_accept would have returned them.
  * @param status With ::GHSRV_OK the status sent, 101 (HTTP/1.1) or 200
  *        (HTTP/2); with ::GHSRV_ERR_REFUSED the refusal: 400 (a malformed
- *        handshake), 403 (the `Origin`), 405, 413 (an HTTP/1.1 request whose
- *        content is over ::GHSRV_Limits.ws_max_upgrade_body_bytes), 426 (a
+ *        handshake, and over HTTP/2 a WebSocket version other than 13), 403
+ *        (the `Origin`), 405, 413 (an HTTP/1.1 request whose content is over
+ *        ::GHSRV_Limits.ws_max_upgrade_body_bytes), 426 (over HTTP/1.1 a
  *        WebSocket version other than 13), 431, or 503 (the server is
- *        stopping, its memory budget is pressed, or memory ran out);
+ *        stopping, the client has sent GOAWAY, the memory budget is pressed,
+ *        or memory ran out);
  *        otherwise 0.
  * @param user_data As given.
  */
@@ -327,6 +344,12 @@ GHSRV_API GHSRV_Result ghsrv_ws_agreed(
  * @brief Ask for the next delivery: a message (or, streaming, a part), or the
  *        end. One read waits at a time.
  *
+ * While @p fn runs for a message the library decodes nothing further from the
+ * client, so what @p fn sends goes ahead of whatever the client sent next: a
+ * message that arrived together with a Close, or with a frame that fails the
+ * connection, can still be answered. A send made after @p fn has returned has
+ * no such place.
+ *
  * The library reads at most one delivery ahead of the application: while no
  * read is made, it stops reading from the client, over HTTP/1.1 by leaving
  * the socket and over HTTP/2 by leaving the stream's window closed, and its
@@ -369,9 +392,11 @@ GHSRV_API GHSRV_Result ghsrv_ws_read(GHSRV_Request * request,
  *        over the cap (nothing of the call is sent) and ::GHSRV_ERR_INVALID
  *        for text that is not UTF-8 or a type that changed within a message.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, a request that is not an
- *         open WebSocket, or after a Close has been sent or received;
- *         ::GHSRV_ERR_CANCELLED once the WebSocket has ended;
- *         ::GHSRV_ERR_OOM; ::GHSRV_ERR_LIMIT; ::GHSRV_ERR_IO.
+ *         open WebSocket, or after a Close has been sent or received, whether
+ *         or not a read has delivered the CLOSE yet; ::GHSRV_ERR_CANCELLED
+ *         once the connection or stream under the WebSocket has ended, and
+ *         after the CLOSE delivery; ::GHSRV_ERR_OOM; ::GHSRV_ERR_LIMIT;
+ *         ::GHSRV_ERR_IO.
  */
 GHSRV_API GHSRV_Result ghsrv_ws_send(GHSRV_Request * request, bool binary,
     const void * data, size_t len, bool end, const GHSRV_Completion * done);
@@ -382,7 +407,8 @@ GHSRV_API GHSRV_Result ghsrv_ws_send(GHSRV_Request * request, bool binary,
  *
  * On a failure returned by this call the data stays the caller's and
  * @p release is not called; once it has returned ::GHSRV_OK, @p release is
- * called exactly once.
+ * called exactly once, on the connection's loop thread: when the data has
+ * been framed, or when it never will be, the WebSocket having ended first.
  */
 GHSRV_API GHSRV_Result ghsrv_ws_send_handover(GHSRV_Request * request,
     bool binary, void * data, size_t len, bool end, GHSRV_ReleaseFn release,
@@ -398,8 +424,12 @@ GHSRV_API GHSRV_Result ghsrv_ws_send_handover(GHSRV_Request * request,
  * @param done Where the outcome is reported; NULL for nowhere.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, over 125 octets, a
  *         request that is not an open WebSocket, or after a Close;
- *         ::GHSRV_ERR_CANCELLED once the WebSocket has ended;
- *         ::GHSRV_ERR_OOM; ::GHSRV_ERR_LIMIT; ::GHSRV_ERR_IO.
+ *         ::GHSRV_ERR_CANCELLED once the connection or stream under the
+ *         WebSocket has ended, and after the CLOSE delivery;
+ *         ::GHSRV_ERR_LIMIT when the output the client has not yet taken is
+ *         so near its bound (::GHSRV_Limits.output_max_bytes and the room for
+ *         a frame above it) that the Ping would crowd out the answers the
+ *         library owes; ::GHSRV_ERR_OOM; ::GHSRV_ERR_IO.
  */
 GHSRV_API GHSRV_Result ghsrv_ws_ping(GHSRV_Request * request,
     const void * data, size_t len, const GHSRV_Completion * done);
@@ -408,9 +438,11 @@ GHSRV_API GHSRV_Result ghsrv_ws_ping(GHSRV_Request * request,
  * @brief Start the closing handshake (RFC 6455 section 7.1.2). Once.
  *
  * The completion reports that the Close is in the output; the end of the
- * WebSocket is the CLOSE delivery of a read. A read is needed to take what
- * the peer sent before its Close; the server waits
- * ::GHSRV_Timeouts.ws_close_ms for the peer.
+ * WebSocket is the CLOSE delivery of a read. Once this end's Close is sent,
+ * messages from the peer that have not been delivered, and any that follow,
+ * are discarded: the next delivery is the CLOSE. Keep a read pending to
+ * receive it; the server waits ::GHSRV_Timeouts.ws_close_ms for the peer's
+ * Close.
  *
  * @param request An accepted request.
  * @param code A close code an endpoint may send (RFC 6455 section 7.4: 1000

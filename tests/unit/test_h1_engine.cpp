@@ -1344,7 +1344,7 @@ TEST(H1Framing, InterimResponses) {
   EXPECT_EQ(c.Out(), "");
 }
 
-TEST(H1Framing, ATunnelIsNotBuiltYet) {
+TEST(H1Framing, APlainConnectIsNeverGivenATunnel) {
   Conn c;
   c.Feed("CONNECT h:443 HTTP/1.1\r\nHost: h\r\n\r\n");
   EXPECT_EQ(c.Respond(1, 200, 0), GHSRV_ERR_UNSUPPORTED);

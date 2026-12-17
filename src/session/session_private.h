@@ -29,6 +29,8 @@
 #ifndef GHOTI_IO_GHSRV_SESSION_PRIVATE_H
 #define GHOTI_IO_GHSRV_SESSION_PRIVATE_H
 
+#include <string.h>
+
 #include <ghoti.io/http-server/macros.h>
 
 #include "session_internal.h"
@@ -50,6 +52,30 @@ void ghsrv_sess_cancel(GHSRV_Session * s, GHSRV_Request * r);
 
 // ---- From session_ws.c -----------------------------------------------------
 
+/**
+ * Before more input is appended to a buffer whose unread part is the @p len
+ * octets at @p *at: moves them to the front once as much has been taken from
+ * ahead of them as is left, so that an octet is moved a bounded number of
+ * times however finely its neighbours are consumed.
+ */
+static inline void ghsrv_sess_input_compact(
+    GHSRV_Session * s, uint8_t * in, size_t * at, size_t len) {
+  if (*at > 0 && *at >= len) {
+    if (len > 0) {
+      memmove(in, in + *at, len);
+      s->input_moved += len;
+    }
+    *at = 0;
+  }
+}
+
+/** Takes @p used octets from the front of the unread part. */
+static inline void ghsrv_sess_input_take(
+    size_t * at, size_t * len, size_t used) {
+  *len -= used;
+  *at = *len == 0 ? 0 : *at + used;
+}
+
 /** Whether a request head is a WebSocket handshake this session serves. */
 int ghsrv_sessws_wants(const GHSRV_Session * s, const GHSRV_RequestHead * head);
 
@@ -70,15 +96,24 @@ int ghsrv_sessws_carrier_gone(GHSRV_Session * s, uint64_t exchange);
  */
 int ghsrv_sessws_attach(GHSRV_Session * s, GHSRV_Request * r);
 
+/** An HTTP/2 stream's content or end (@p ev) for a request the library has
+ *  already let go of: it is a tunnel's, if it is anything's. */
+void ghsrv_sessws_unheld(GHSRV_Session * s, const GHSRV_EngineEvent * ev);
+
 /** Content of the request arrived; non-zero when the WebSocket took it. */
 int ghsrv_sessws_on_body(
     GHSRV_Session * s, GHSRV_Request * r, const GHSRV_EngineEvent * ev);
 
-/** The request's content is complete. */
-void ghsrv_sessws_on_end(GHSRV_Session * s, GHSRV_Request * r);
+/** The request's content is complete; non-zero when the WebSocket took note,
+ *  zero when the request is still an ordinary one to the reader. */
+int ghsrv_sessws_on_end(GHSRV_Session * s, GHSRV_Request * r);
 
 /** The request is gone (canceled, or the connection ended). */
 void ghsrv_sessws_gone(GHSRV_Session * s, GHSRV_Request * r);
+
+/** A post about the request's WebSocket that did not reach the connection is
+ *  acted on. */
+void ghsrv_sessws_owed(GHSRV_Session * s, GHSRV_Request * r);
 
 /** The application let go of the request; non-zero when the WebSocket dealt with it. */
 int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r);

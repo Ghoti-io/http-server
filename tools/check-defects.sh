@@ -1743,7 +1743,7 @@ plant h2-default-left-http1 src/server/server.c testListener \
 plant h2-session-write-per-frame src/session/session.c testSession \
   'H2Session.ABatchOfTinyWindowUpdatesCostsOneWrite @ h2-session-write-per-frame' \
   '  if (len > 0) {
-    memcpy(s->in + s->in_len, data, len);
+    memcpy(s->in + s->in_at + s->in_len, data, len);
     s->in_len += len;
   }
   enter(s);
@@ -1752,7 +1752,7 @@ plant h2-session-write-per-frame src/session/session.c testSession \
   '  enter(s);
   for (size_t at = 0; at < len; at += 13) {
     const size_t n = len - at < 13 ? len - at : 13;
-    memcpy(s->in + s->in_len, data + at, n);
+    memcpy(s->in + s->in_at + s->in_len, data + at, n);
     s->in_len += n;
     settle(s);
   }
@@ -3035,8 +3035,8 @@ plant ws-ping-delivered src/engine/ws.c testWs_engine \
 # The engine decodes past the delivery it holds.
 plant ws-read-ahead src/engine/ws.c testWs_engine \
   'WsEngine.ItDecodesOneDeliveryAndStopsThere @ read-ahead' \
-    '  while (!ws->held_set && ws->phase < GHSRV_WS_DONE) {' \
-    '  while (ws->phase < GHSRV_WS_DONE) {'
+    '  while (!ws->held_set && !ws->held_app && ws->phase < GHSRV_WS_DONE) {' \
+    '  while (!ws->held_app && ws->phase < GHSRV_WS_DONE) {'
 
 # The message cap is the codec's own 16 MiB.
 plant ws-message-default src/engine/ws.c testWs_engine \
@@ -3094,7 +3094,8 @@ plant ws-stream-total-uncapped src/engine/ws.c testWs_engine \
 # A frame's end that no octet follows is never finished.
 plant ws-pending-end src/engine/ws.c testWs_engine \
   'WsEngineStream.AFrameThatEndsWhereAPartDoesIsFinishedWithNoFurtherOctet @ pending-end' \
-    '  return ws && ws->pump_after && !ws->held_set && ws->phase < GHSRV_WS_DONE;' \
+    '  return ws && ws->pump_after && !ws->held_set && !ws->held_app &&
+      ws->phase < GHSRV_WS_DONE;' \
     '  return (ws != NULL) && 0;'
 
 # No keepalive Ping.
@@ -3292,8 +3293,8 @@ plant fuzz-ws-ping-clock src/engine/ws.c fuzz-replay \
 # Reading on while a delivery is held.
 plant fuzz-ws-read-ahead src/engine/ws.c fuzz-replay \
     'octets were read while a delivery was held' \
-    '  while (!ws->held_set && ws->phase < GHSRV_WS_DONE) {' \
-    '  while (ws->phase < GHSRV_WS_DONE) {'
+    '  while (!ws->held_set && !ws->held_app && ws->phase < GHSRV_WS_DONE) {' \
+    '  while (!ws->held_app && ws->phase < GHSRV_WS_DONE) {'
 
 # A part larger than the chunk.
 plant fuzz-ws-part-over-chunk src/engine/ws.c fuzz-replay \
@@ -3304,9 +3305,11 @@ plant fuzz-ws-part-over-chunk src/engine/ws.c fuzz-replay \
 # An abort that tells the application nothing.
 plant fuzz-ws-abort-silent src/engine/ws.c fuzz-replay \
     'an aborted WebSocket delivered no CLOSE' \
-    '  ws->drain_on = 0;
-  end_event(ws, 1006);' \
-    '  ws->drain_on = 0;'
+    '  }
+  end_event(ws, 1006);
+}' \
+    '  }
+}'
 
 # The final CLOSE delivered again.
 plant fuzz-ws-close-twice src/engine/ws.c fuzz-replay \
@@ -3550,8 +3553,8 @@ plant ws-output-wrap-unchecked src/engine/ws.c testWs_engine_review \
 
 plant ws-read-after-close src/engine/ws.c testWs_engine_review \
   'WsEngineReview.OctetsAfterThePeersCloseAreNotReadAndNotAnError @ after-close-unread' \
-    '  return ws && !ws->held_set && ws->phase < GHSRV_WS_DONE;' \
-    '  return ws && !ws->held_set && ws->phase < GHSRV_WS_ABORTED;'
+    '  return ws && !ws->held_set && !ws->held_app && ws->phase < GHSRV_WS_DONE;' \
+    '  return ws && !ws->held_set && !ws->held_app && ws->phase < GHSRV_WS_ABORTED;'
 
 # ---- WebSocket: the limits -----------------------------------------------------
 
@@ -4523,7 +4526,7 @@ plant h2-held-write-failure-unnoticed src/engine/h2.c testH2_engine \
     '    flush_held(h);
 '
 
-# S6b: the HTTP/1.1 WebSocket carrier and the session around it.
+# The HTTP/1.1 WebSocket carrier and the session around it.
 
 plant ws-postframe-parsed src/session/session_ws.c testWs_session \
   'WsSession.OctetsAfterTheRequestAreTheWebSocketsAndNeverTheParsers @ postframe-parsed' \
@@ -4546,20 +4549,20 @@ plant ws-ws-before-101 src/session/session.c testWs_session \
 
 plant ws-101-before-100 src/engine/h1.c testWs_session \
   'WsSession.The100IsWrittenBeforeThe101WithAndWithoutContent @ 101-before-100' \
-    '    if (expects_continue(h) && !h->x.st.continue_sent) {
+    '    if (ghsrv_message_expects_continue(&info) && !h->x.st.continue_sent) {
       ok = out_str(h, "HTTP/1.1 100 Continue\r\n\r\n");
     }
     ok = ok && put_status_line(h, 101) && put_fields(h, fields, count) &&
         out_str(h, "\r\n");' \
     '    ok = ok && put_status_line(h, 101) && put_fields(h, fields, count) &&
         out_str(h, "\r\n");
-    if (expects_continue(h) && !h->x.st.continue_sent) {
+    if (ghsrv_message_expects_continue(&info) && !h->x.st.continue_sent) {
       ok = ok && out_str(h, "HTTP/1.1 100 Continue\r\n\r\n");
     }'
 
 plant ws-100-omitted src/engine/h1.c testWs_session \
   'WsSession.The100IsWrittenBeforeThe101WithAndWithoutContent @ 100-omitted' \
-    '    if (expects_continue(h) && !h->x.st.continue_sent) {
+    '    if (ghsrv_message_expects_continue(&info) && !h->x.st.continue_sent) {
       ok = out_str(h, "HTTP/1.1 100' \
     '    if (0) {
       ok = out_str(h, "HTTP/1.1 100'
@@ -4576,12 +4579,10 @@ plant ws-body-count-chunked src/session/session_ws.c testWs_session \
 
 plant ws-upgrade-body-413-kept src/engine/h1.c testWs_session \
   'WsSession.ContentOverTheCapIs413AndTheConnectionCloses @ body-413-kept' \
-    'put_response_fields(h, fields, count, status) &&
-      out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n")' \
-    'put_response_fields(h, fields, count, status) &&
-      out_str(h, "Content-Length: 0\r\n\r\n")'
+    '              : "Connection: close\r\n\r\n");' \
+    '              : "\r\n");'
 
-plant ws-tcp-closed-by-peer src/session/session_ws.c testWs_session \
+plant ws-peer-fin-ignored src/session/session_ws.c testWs_session \
   'WsSession.APeerThatClosesTcpFirstEndsTheWebSocketWith1006 @ peer-eof-ignored' \
     '!wc->input_end_sent && ghsrv_ws_wants_read(ws)) {' \
     '0 && ghsrv_ws_wants_read(ws)) {'
@@ -4629,9 +4630,9 @@ plant ws-accept-after-drain src/session/session_ws.c testWs_session \
 
 plant ws-upgrade-pressed src/session/session_ws.c testWs_session \
   'WsSession.AnUpgradeThatTheBudgetPressedBeforeThe101IsRefused503 @ upgrade-pressed' \
-    '  if (s->shutting || (s->config.pressed != NULL &&
-                         s->config.pressed(s->config.pressed_user))) {' \
-    '  if (s->shutting) {'
+    '      (s->config.pressed != NULL &&
+          s->config.pressed(s->config.pressed_user))) {' \
+    '      0) {'
 
 plant ws-session-deflate-pressed src/session/session_ws.c testWs_session \
   'WsSession.ABudgetPressedAtTheAcceptOffersNoDeflate @ deflate-pressed-accept' \
@@ -4657,15 +4658,16 @@ plant ws-upgrade-http10-session src/message/ws_message.c testWs_session \
 
 plant ws-a8-fin-dropped src/session/session_ws.c testWs_session \
   'WsSession.ACloseAndTheFinTogetherInTheBufferAreNotDropped @ a8-fin-dropped' \
-    'if (s->ws_upgraded && s->input_ended && s->in_len == 0 &&' \
-    'if (s->ws_upgraded && s->input_ended &&'
+    'if (s->ws_upgraded && s->input_ended && s->in_len == 0 &&
+        !wc->input_end_sent && ghsrv_ws_wants_read(ws)) {' \
+    'if (s->ws_upgraded && s->input_ended && !wc->input_end_sent) {'
 
 plant ws-answer-incomplete src/engine/h1.c testWs_session \
   'WsSession.TheEngineWritesNoSwitchForARequestThatIsNotComplete @ answer-incomplete' \
     'if (status != 101 || !h->x.st.content_complete || h->x.version_minor < 1 ||' \
     'if (status != 101 || h->x.version_minor < 1 ||'
 
-# S6b: the same carrier over real sockets.
+# The same carrier over real sockets.
 
 plant ws-socket-echo-lost src/session/session_ws.c testWs_server \
   'WsServer.AnEchoOverHttp11EndsWithTheServersFinAfterBothCloses @ ws-socket-echo' \
@@ -4703,7 +4705,7 @@ plant ws-socket-misdirected src/driver/driver.c testWs_server \
     '  if (0 && !ghsrv_authority_served(
           &origin,'
 
-# S6b: the HTTP/2 carrier (RFC 8441) on a session.
+# The HTTP/2 carrier (RFC 8441) on a session.
 
 plant ws-setting-no-handler src/engine/h2.c testWs_session_h2 \
   'WsSessionH2.TheSettingIsSentOnlyWhereAHandlerIsRegistered @ setting-no-handler' \
@@ -4723,12 +4725,12 @@ plant ws-tunnel-ends-with-head src/engine/h2.c testWs_session_h2 \
 
 plant ws-credit-before-consume src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.OctetsBeforeThe200AreHeldAndTheirCreditComesBackAsTheyAreUsed @ credit-before-consume' \
-    '    wc->in_len += ev->len;
-    mark_dirty(wc);' \
-    '    wc->in_len += ev->len;
-    (void)ghsrv_engine_consume(
-        s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
-    mark_dirty(wc);'
+    '  wc->in_len += ev->len;
+  mark_dirty(wc);' \
+    '  wc->in_len += ev->len;
+  (void)ghsrv_engine_consume(
+      s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
+  mark_dirty(wc);'
 
 plant ws-credit-never-returned src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.OctetsBeforeThe200AreHeldAndTheirCreditComesBackAsTheyAreUsed @ credit-never-returned' \
@@ -4741,7 +4743,7 @@ plant ws-tunnel-end-stream-unsent src/session/session_ws.c testWs_session_h2 \
         s->engine, t, wc->exchange, &kNone, 0, 1, &took);' \
     '    (void)took;'
 
-plant ws-tunnel-tcp-closed src/session/session_ws.c testWs_session_h2 \
+plant ws-tunnel-connection-ended src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.TheTunnelEndsWithEndStreamAndTheConnectionIsNeverClosed @ tunnel-tcp-closed' \
     '    (void)ghsrv_engine_send_body(
         s->engine, t, wc->exchange, &kNone, 0, 1, &took);' \
@@ -4821,23 +4823,23 @@ plant ws-drain-no-1001-h2 src/session/session.c testWs_session_h2 \
 
 plant ws-h2-upgrade-pressed src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.AnUpgradeThatTheBudgetPressedBeforeThe200IsRefused503 @ h2-upgrade-pressed' \
-    '  if (s->shutting || (s->config.pressed != NULL &&
-                         s->config.pressed(s->config.pressed_user))) {' \
-    '  if (s->shutting) {'
+    '      (s->config.pressed != NULL &&
+          s->config.pressed(s->config.pressed_user))) {' \
+    '      0) {'
 
 plant ws-visits-per-frame src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.OneTunnelsFramesAreNotAVisitToTheOthers @ visits-per-frame' \
-    '    wc->in_len += ev->len;
-    mark_dirty(wc);' \
-    '    wc->in_len += ev->len;
-    for (size_t i = 0; i < s->wtun_n; i++) {
-      mark_dirty(s->wtun[i]);
-    }'
+    '  wc->in_len += ev->len;
+  mark_dirty(wc);' \
+    '  wc->in_len += ev->len;
+  for (size_t i = 0; i < s->wtun_n; i++) {
+    mark_dirty(s->wtun[i]);
+  }'
 
 
 
 
-# S6b part 2: the carriers and the server over real sockets.
+# The carriers and the server over real sockets.
 
 plant ws-sock-h2-setting-withheld src/engine/h2.c testWs_server_h2 \
   'WsH2.ATunnelEchoes @ h2-sock-setting-present' \
@@ -4856,9 +4858,9 @@ plant ws-sock-h2-200-ends src/engine/h2.c testWs_server_h2 \
 
 plant ws-sock-h2-echo-lost src/session/session_ws.c testWs_server_h2 \
   'WsH2.ATunnelEchoes @ h2-sock-echo' \
-    '    wc->in_len += ev->len;
-    mark_dirty(wc);' \
-    '    mark_dirty(wc);'
+    '  wc->in_len += ev->len;
+  mark_dirty(wc);' \
+    '  mark_dirty(wc);'
 
 plant ws-sock-h2-end-stream-unsent src/session/session_ws.c testWs_server_h2 \
   'WsH2.ATunnelEchoes @ h2-sock-end-stream' \
@@ -4866,7 +4868,7 @@ plant ws-sock-h2-end-stream-unsent src/session/session_ws.c testWs_server_h2 \
         s->engine, t, wc->exchange, &kNone, 0, 1, &took);' \
     '    (void)took;'
 
-plant ws-sock-h2-tunnel-tcp-closed src/session/session_ws.c testWs_server_h2 \
+plant ws-sock-h2-tunnel-connection-ended src/session/session_ws.c testWs_server_h2 \
   'WsH2.ATunnelEchoes @ h2-sock-connection-kept' \
     '    (void)ghsrv_engine_send_body(
         s->engine, t, wc->exchange, &kNone, 0, 1, &took);' \
@@ -4918,12 +4920,12 @@ plant ws-sock-h2-credit-never-returned src/session/session_ws.c testWs_server_h2
 
 plant ws-sock-h2-credit-before-consume src/session/session_ws.c testWs_server_h2 \
   'WsH2.AnApplicationThatDoesNotRead @ h2-sock-credit-held-back' \
-    '    wc->in_len += ev->len;
-    mark_dirty(wc);' \
-    '    wc->in_len += ev->len;
-    (void)ghsrv_engine_consume(
-        s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
-    mark_dirty(wc);'
+    '  wc->in_len += ev->len;
+  mark_dirty(wc);' \
+    '  wc->in_len += ev->len;
+  (void)ghsrv_engine_consume(
+      s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
+  mark_dirty(wc);'
 
 plant ws-sock-h2-output-over-consumed src/session/session_ws.c testWs_server_h2 \
   'WsH2.AMessageLargerThanTheWindows @ h2-sock-small-window-intact' \
@@ -4951,9 +4953,9 @@ plant ws-sock-h2-idle-timer src/engine/h2.c testWs_server_h2 \
 
 plant ws-sock-h2-upgrade-pressed src/session/session_ws.c testWs_server_h2 \
   'WsH2.AnUpgradeThatTheBudget @ h2-sock-upgrade-pressed' \
-    '  if (s->shutting || (s->config.pressed != NULL &&
-                         s->config.pressed(s->config.pressed_user))) {' \
-    '  if (s->shutting) {'
+    '      (s->config.pressed != NULL &&
+          s->config.pressed(s->config.pressed_user))) {' \
+    '      0) {'
 
 plant ws-sock-origin-absent-refused src/message/ws_message.c testWs_combos \
   'WsOrigin.AnAbsentOriginIsAccepted @ ws-sock-origin-absent' \
@@ -5013,9 +5015,9 @@ plant ws-sock-wss-scheme src/session/session_ws.c testWs_combos \
 
 plant ws-sock-upgrade-pressed-h1 src/session/session_ws.c testWs_combos \
   'WsCombos.AnUpgradePressed @ ws-sock-upgrade-pressed-h1' \
-    '  if (s->shutting || (s->config.pressed != NULL &&
-                         s->config.pressed(s->config.pressed_user))) {' \
-    '  if (s->shutting) {'
+    '      (s->config.pressed != NULL &&
+          s->config.pressed(s->config.pressed_user))) {' \
+    '      0) {'
 
 plant ws-sock-h1-request-clocks-run src/engine/h1.c testWs_combos \
   'WsCombos.NoRequestClockRuns @ ws-sock-h1-no-request-clocks' \
@@ -5188,7 +5190,7 @@ plant ws-sock-engine-bloat src/engine/ws.c testWs_memory \
     '  GHSRV_Ws * ws = gcu_allocator_malloc(a, sizeof(*ws));' \
     '  GHSRV_Ws * ws = gcu_allocator_malloc(a, sizeof(*ws) + (2u << 20));'
 
-# S6b: the public interface (websocket.h).
+# The public interface (websocket.h).
 plant ws-registration-ignored src/server/server.c testWs_public \
   'WsPublic.AHandshakeReachesTheRegisteredHandler @ ws-registered' \
     '    s->ws = *config->websocket;' \
@@ -5280,10 +5282,10 @@ plant ws-stats-gone-kept src/session/session_ws.c testWs_session \
 
 plant ws-held-tunnel-credited src/session/session_ws.c testWs_public \
   'WsPublic.AHundredTunnels @ ws-100-held-window' \
-    '    memcpy(wc->in + wc->in_len, ev->data, ev->len);' \
-    '    (void)ghsrv_engine_consume(
-        s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
-    memcpy(wc->in + wc->in_len, ev->data, ev->len);'
+    '  memcpy(wc->in + end, ev->data, ev->len);' \
+    '  (void)ghsrv_engine_consume(
+      s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
+  memcpy(wc->in + end, ev->data, ev->len);'
 
 plant ws-handover-kept src/request/request.c testWs_public \
   'WsPublic.ContentHandedOver @ ws-handover-released' \
@@ -5384,6 +5386,404 @@ plant ws-accept-over-a-read src/session/session_ws.c testWs_session \
     ' ||
         r->read != NULL) {' \
     ') {'
+
+plant ws-candidate-end-swallowed src/session/session_ws.c testWs_session \
+  'WsSessionContent.AReadBeforeTheAcceptHearsTheEndOfTheContent @ h1-candidate-read-unfinished' \
+    '  if (wc->state == WSC_CANDIDATE) {
+    return 0;
+  }
+  progress(wc);' \
+    '  progress(wc);'
+
+plant ws-h2-candidate-read-waits src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Content.AReadOfAHandshakeEndsAtOnceAndTheAcceptFollows @ h2-candidate-read-unfinished' \
+    '    r->content_end = 1;
+' \
+    ''
+
+plant ws-quiet-output-stuck src/session/session.c testWs_session_h2 \
+  'WsSessionH2Quiet.TheTimersPingIsWrittenByTheTickThatAsksIt @ quiet-timer-ping' \
+    '    moved |= ghsrv_sessws_pump(s);
+    moved |= write_all(s);' \
+    '    moved |= write_all(s);
+    moved |= ghsrv_sessws_pump(s);'
+
+plant ws-end-stream-keeps-slot src/engine/h2.c testWs_session_h2 \
+  'WsSessionH2.ThePeersEndWithinTheTimeLeavesNothingToReset @ end-stream-slot-held' \
+    '  if (s->ws_wait) {
+    // The END_STREAM' \
+    '  if (0) {
+    // The END_STREAM'
+
+plant ws-declined-body-stuck src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Decline.AStreamedRefusalIsWrittenInFull @ declined-body-stuck' \
+    '  return wc != NULL && wc->ws != NULL;' \
+    '  return wc != NULL;'
+
+plant ws-goaway-then-accept src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Decline.AnAcceptAfterTheClientsGoawayIsRefused @ goaway-then-accept' \
+    '      (wc->h2 && ghsrv_h2_peer_goaway(s->engine)) ||' \
+    '      0 ||'
+
+plant ws-no-room-for-lists src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Room.EveryTunnelHasItsPlaceFromTheStart @ dirty-room' \
+    '        !grow_list(s, &s->wdirty, &s->wdirty_cap, s->wtun_n + 1) ||' \
+    '        !grow_list(s, &s->wdirty, &s->wdirty_cap, 1) ||'
+
+plant ws-backlog-moved-per-delivery src/session/session_private.h testWs_session_h2 \
+  'WsSessionH2Cost.ManySmallMessagesAreNotMovedOncePerDelivery @ h2-backlog-moved' \
+    '  if (*at > 0 && *at >= len) {' \
+    '  if (*at > 0) {'
+
+plant ws-refusal-upgrade-unnamed src/engine/h1.c testWs_session \
+  'WsSessionWire.ARefusalThatNamesAnUpgradeSaysSoInConnection @ refusal-upgrade-unnamed' \
+    '      out_str(h, offers_upgrade(fields, count)' \
+    '      out_str(h, offers_upgrade(fields, 0)'
+
+plant ws-expect-list src/message/message.c testWs_session \
+  'WsSessionWire.AListOfExpectationsStillGetsItsHundred @ expect-list-101-alone' \
+    '  return expects_of(request) == EXPECTS_CONTINUE;' \
+    '  for (size_t i = 0; i < request->field_count; i++) {
+    const GHSRV_Field * f = &request->fields[i];
+    if (name_is(f->name, f->name_len, "expect") &&
+        name_is(f->value, f->value_len, "100-continue")) {
+      return 1;
+    }
+  }
+  return 0;'
+
+plant ws-h2-half-close-reset src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2.AClientThatEndsItsHalfFirstIsA1006AndSoIsOursEnded @ h2-half-close-reset' \
+    '      ghsrv_ws_peer_half_closed(ws, t);' \
+    '      ghsrv_ws_input_ended(ws, t);'
+
+plant ws-unsent-answer-clean src/engine/ws.c testWs_session_h2 \
+  'WsSessionH2Ends.ACloseWhoseAnswerNeverLeftIsNotClean @ unsent-answer-clean' \
+    '    ws->held.clean = 0;' \
+    '    ws->held.clean = 1;'
+
+plant ws-ended-call-invalid src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Ends.AfterACleanCloseNobodyReadTheCallsSayItIsOver @ ended-send-invalid' \
+    '      (wc->carrier_ended || ghsrv_ws_phase(ws) == GHSRV_WS_ABORTED)) {' \
+    '      ghsrv_ws_phase(ws) == GHSRV_WS_ABORTED) {'
+
+# A message's reader answers ahead of what arrived with the message.
+
+plant ws-reader-not-waited-for src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Hold.AMessageAheadOfABadFrameIsEchoedBeforeTheClose @ h2-echo-lost-to-next-frame' \
+    '    ghsrv_ws_hold(ws);
+' \
+    ''
+
+plant ws-reader-not-waited-for-h1 src/engine/ws.c testWs_session \
+  'WsSessionHold.AMessageAheadOfABadFrameOrACloseIsEchoedFirst @ h1-echo-lost' \
+    '    ws->held_app = 1;' \
+    '    ws->held_app = 0;'
+
+plant ws-lost-return-holds src/session/session.c testWs_session_h2 \
+  'WsSessionH2Hold.AReadersReturnThatCannotBePostedIsFoundLater @ h2-lost-return-holds' \
+    '        ghsrv_sessws_owed(s, r);' \
+    '        (void)0;'
+
+plant ws-lost-delivery-silent src/request/request.c testWs_session_h2 \
+  'WsSessionH2Hold.ADeliveryThatCannotBePostedFailsTheWebSocket @ h2-lost-delivery-silent' \
+    '    owe_ws(call->request, GHSRV_WS_OWED_FAILURE);
+  }
+  call_free(call);' \
+    '    owe_ws(call->request, GHSRV_WS_OWED_RESUME);
+  }
+  call_free(call);'
+
+plant ws-hold-keeps-the-peers-close src/engine/ws.c testWs_session_h2 \
+  'WsSessionH2Hold.ACloseSentWhileAReaderIsAwaySeesThePeersAnswer @ h2-hold-keeps-the-peers-close' \
+    '    if (discarding(ws) && ws->held_app) {' \
+    '    if (0) {'
+
+plant ws-session-oom-leaks-conn src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Memory.TheFirstTunnelsAllocationFailureLeavesNothing @ oom-first-tunnel-leak' \
+    '      gcu_allocator_free(s->allocator, wc);
+      return 0;' \
+    '      return 0;'
+
+plant ws-tunnel-oom-kills-connection src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Memory.ATunnelThatCannotHoldItsOctetsEndsAlone @ oom-tunnel-ends-alone-other' \
+    '        ghsrv_ws_out_of_memory(wc->ws, ghsrv_sess_now(s));
+        mark_dirty(wc);
+      } else {' \
+    '        (void)ghsrv_h2_renegotiation(s->engine, ghsrv_sess_now(s));
+      } else {'
+
+plant ws-attach-oom-keeps-request src/session/session.c testWs_session_h2 \
+  'WsSessionH2Memory.EveryAllocationOfAWebSocketsLifeFailsInTurn @ oom-leak' \
+    '      // The hook never had it: the application'"'"'s reference is dropped here.
+      ghsrv_request_release(r);' \
+    '      // The hook never had it: the application'"'"'s reference is dropped here.'
+
+plant ws-abort-noop src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Abort.AnAbortResetsItsStreamAndNoOther @ h2-abort-resets' \
+    '  ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
+  mark_dirty(wc);
+  return 1;' \
+    '  (void)s;
+  mark_dirty(wc);
+  return 1;'
+
+plant ws-abort-noop-h1 src/session/session_ws.c testWs_session \
+  'WsSessionAbort.AnAbortResetsTheConnectionAndTellsTheReader @ h1-abort-resets' \
+    '  ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
+  mark_dirty(wc);
+  return 1;' \
+    '  (void)s;
+  mark_dirty(wc);
+  return 1;'
+
+plant ws-accept-fields-dropped src/session/session_ws.c testWs_session \
+  'WsSessionOptions.TheApplicationsFieldsAreInTheSwitch @ h1-accept-fields' \
+    '    f[k++] = o->fields[i];' \
+    '    (void)o->fields;'
+
+plant ws-accept-fields-dropped-h2 src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Options.TheApplicationsFieldsAreInThe200 @ h2-accept-fields' \
+    '    f[k++] = o->fields[i];' \
+    '    (void)o->fields;'
+
+plant ws-accept-message-cap-ignored src/session/session_ws.c testWs_session \
+  'WsSessionOptions.AMessageCapOfItsOwnIsKept @ accept-message-cap' \
+    '  wc->max_message = o->max_message_bytes;' \
+    '  wc->max_message = 0;'
+
+plant ws-accept-frame-cap-ignored src/session/session_ws.c testWs_session \
+  'WsSessionOptions.AFrameCapOfItsOwnIsKept @ accept-frame-cap' \
+    '  wc->max_frame = o->max_frame_payload;' \
+    '  wc->max_frame = 0;'
+
+plant ws-accept-sec-field src/session/session_ws.c testWs_session \
+  'WsSessionOptions.AFieldTheLibraryOwnsIsRefused @ h1-accept-sec-field' \
+    '    if (name_has_prefix(&o->fields[i], "sec-websocket-")) {' \
+    '    if (0 && name_has_prefix(&o->fields[i], "sec-websocket-")) {'
+
+plant ws-accept-framing-field src/session/session_ws.c testWs_session \
+  'WsSessionOptions.AFieldTheLibraryOwnsIsRefused @ h1-accept-framing-field' \
+    '  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {' \
+    '  if (0 && ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {'
+
+plant ws-second-read-accepted src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Calls.ASecondReadIsRefusedAndTheFirstIsStillAnswered @ h2-second-read' \
+    '    if (r->read != NULL) {
+      return GHSRV_ERR_INVALID;
+    }
+    r->read = c;' \
+    '    r->read = c;'
+
+plant ws-second-read-accepted-h1 src/session/session_ws.c testWs_session \
+  'WsSessionCalls.ASecondReadIsRefusedAndTheFirstIsStillAnswered @ h1-second-read' \
+    '    if (r->read != NULL) {
+      return GHSRV_ERR_INVALID;
+    }
+    r->read = c;' \
+    '    r->read = c;'
+
+plant ws-501-counted-not src/engine/h2.c testWs_session_h2 \
+  'WsSessionH2Calls.A501ForAnotherProtocolIsCounted @ ws-501-counted-not' \
+    '      answer(h, id, 501, ended, h->e->secure, 1);' \
+    '      answer(h, id, 501, ended, h->e->secure, 0);'
+
+plant ws-refusal-fields-dropped src/session/session_ws.c testWs_session \
+  'WsSessionWire.ARefusalThatNamesAnUpgradeSaysSoInConnection @ h1-refusal-fields' \
+    '  refuse(wc, wc->hs.status, f, n);' \
+    '  (void)n;
+  refuse(wc, wc->hs.status, f, 0);'
+
+plant ws-refusal-fields-dropped-h2 src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Calls.ARefusedVersionSaysWhichIsServed @ h2-refusal-fields' \
+    '  refuse(wc, wc->hs.status, f, n);' \
+    '  (void)n;
+  refuse(wc, wc->hs.status, f, 0);'
+
+plant ws-h2-deflate-pressed src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Calls.ABudgetPressedAtTheAcceptOffersNoDeflate @ h2-pressed-deflate' \
+    '  ho.pressed = s->config.pressed != NULL &&
+      s->config.pressed(s->config.pressed_user);' \
+    '  ho.pressed = s->config.pressed != NULL &&
+      s->config.pressed(s->config.pressed_user) && !wc->h2;'
+
+plant ws-over-cap-completion-ok src/session/session_ws.c testWs_session \
+  'WsSessionCalls.AMessageOverTheCapIsReportedByTheCompletion @ h1-over-cap-completion' \
+    '    ghsrv_call_complete(c, res);
+    moved = 1;' \
+    '    ghsrv_call_complete(c, res == GHSRV_ERR_LIMIT ? GHSRV_OK : res);
+    moved = 1;'
+
+plant ws-unqueued-call-ok src/request/request.c testWs_session \
+  'WsSessionCalls.ACallThatCannotBeQueuedSaysSo @ h1-unqueued-call' \
+    '    call_free(call);
+    return GHSRV_ERR_IO;' \
+    '    call_free(call);
+    return GHSRV_OK;'
+
+plant ws-offthread-read-ignores-loop src/request/request.c testWs_session_h2 \
+  'WsSessionH2Threads.AnAcceptAndAReadMayNameALoopOfTheirOwn @ ws-offthread-read-ignores-loop' \
+    '  GCU_Loop * loop = call->read_loop != NULL ? call->read_loop : call->request->loop;
+  gcu_loop_op_init(&call->op, on_ws_read_complete, call);' \
+    '  GCU_Loop * loop = call->request->loop;
+  gcu_loop_op_init(&call->op, on_ws_read_complete, call);'
+
+plant ws-offthread-accept-ignores-loop src/request/request.c testWs_session_h2 \
+  'WsSessionH2Threads.AnAcceptAndAReadMayNameALoopOfTheirOwn @ offthread-accept-loop' \
+    '  gcu_loop_op_init(&call->op, on_accept_complete, call);
+  GCU_Loop * loop = call->read_loop != NULL ? call->read_loop : call->request->loop;' \
+    '  gcu_loop_op_init(&call->op, on_accept_complete, call);
+  GCU_Loop * loop = call->request->loop;'
+
+plant ws-send-after-end-reaches-codec src/request/request.c testWs_session_h2 \
+  'WsSessionH2Threads.EveryCallRacesTheEndInEitherOrder @ offthread-send-after-end' \
+    '    return r->cancelled ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID;
+  }
+  return ghsrv_session_perform' \
+    '    return GHSRV_ERR_INVALID;
+  }
+  return ghsrv_session_perform'
+
+plant ws-h2-released-deaf src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Ends.AReleasedTunnelStillHearsThePeersClose @ released-tunnel-deaf' \
+    '    tunnel_octets(s, wc, ev);
+  } else {
+    wc->peer_ended = 1;' \
+    '    (void)0;
+  } else {
+    wc->peer_ended = 1;'
+
+plant ws-drain-one-tunnel src/session/session_ws.c testWs_combos \
+  'WsCombos.AStopEndsTenThousandIdleWebSocketsWithinTheDrain @ stop-tells-them-all' \
+    '      ghsrv_ws_shutdown(wc->ws, t, deadline_ms);
+      mark_dirty(wc);' \
+    '      if (i == 0) {
+        ghsrv_ws_shutdown(wc->ws, t, deadline_ms);
+      }
+      mark_dirty(wc);'
+
+plant ws-destroy-under-a-websocket src/server/server.c testWs_combos \
+  'WsCombos.AServerIsNotDestroyedUnderAHeldWebSocket @ destroy-under-a-websocket' \
+    '  if (n > 0) {
+    keep(server);' \
+    '  if (n > 0 && 0) {
+    keep(server);' \
+    '  if (r == GNIO_ERR_REFUSED) {
+    // Something took' \
+    '  if (r == GNIO_ERR_REFUSED && 0) {
+    // Something took'
+
+plant ws-client-record-lost src/driver/tls_info.c testWs_combos \
+  'WsCombos.AClientCertificateIsOnAWebSocketsRecord @ websocket-client-record' \
+    '  info->client_auth = auth;' \
+    '  info->client_auth = GTLS_CLIENT_AUTH_NOT_REQUESTED;
+  (void)auth;'
+
+plant ws-resumed-tunnel-served src/driver/driver.c testWs_combos \
+  'WsCombos.ATunnelOnAResumedSessionIsHeldToItsCertificate @ resumed-tunnel-421' \
+    '  if (!ghsrv_authority_served(
+          &origin,' \
+    '  if (0 && !ghsrv_authority_served(
+          &origin,'
+
+plant ws-session-close-timer-off src/engine/ws.c testWs_session \
+  'WsSession.AClientThatNeverAnswersTheCloseIsNotWaitedFor @ h1-close-unanswered' \
+    '  if (ws->close_timer_on && ws->phase == GHSRV_WS_CLOSING && now >= ws->close_at) {' \
+    '  if (0 && ws->close_timer_on && ws->phase == GHSRV_WS_CLOSING && now >= ws->close_at) {'
+
+plant ws-session-close-timer-off-h2 src/engine/ws.c testWs_session_h2 \
+  'WsSessionH2Ends.AClientThatNeverAnswersTheCloseIsReset @ h2-close-unanswered' \
+    '  if (ws->close_timer_on && ws->phase == GHSRV_WS_CLOSING && now >= ws->close_at) {' \
+    '  if (0 && ws->close_timer_on && ws->phase == GHSRV_WS_CLOSING && now >= ws->close_at) {'
+
+plant ws-session-write-clock-h1 src/engine/ws.c testWs_session \
+  'WsSession.APingFloodFromAClientThatDoesNotReadIsEnded @ h1-flood-write-clock' \
+    '    if (ws->wr.failed || now >= ghsrv_rate_stall_at(&ws->wr, ws->t.write_stall_ms)) {' \
+    '    if (ws->wr.failed) {'
+
+plant ws-renegotiation-ignored src/session/session.c testWs_session_h2 \
+  'WsSessionH2Ends.ARenegotiationEndsEveryTunnel @ renegotiation-tunnels' \
+    '  GHSRV_Result r = ghsrv_h2_renegotiation(s->engine, now(s));' \
+    '  GHSRV_Result r = GHSRV_OK;'
+
+plant ws-accept-behind-reset-ok src/session/session.c testWs_session_h2 \
+  'WsSessionH2Threads.AnAcceptThatArrivesBehindAResetIsCanceled @ accept-behind-reset-canceled' \
+    '    // Kept for its place in the engine only.
+    return GHSRV_ERR_CANCELLED;' \
+    '    // Kept for its place in the engine only.
+    return GHSRV_ERR_INVALID;'
+
+plant ws-origin-null-allowed src/message/ws_message.c testWs_combos \
+  'WsOrigin.TheMatrixInClearText @ origin-matrix' \
+    '  if (sr.accepted && sr.has_origin
+      && !ghsrv_origin_same(' \
+    '  if (sr.accepted && sr.has_origin
+      && !(sr.origin_len == 4 && memcmp(sr.origin, "null", 4) == 0)
+      && !ghsrv_origin_same('
+
+plant ws-origin-twice src/message/ws_message.c testWs_combos \
+  'WsOrigin.TheMatrixInClearText @ origin-matrix' \
+    '  int have_host = 0;
+' \
+    '  int have_host = 0;
+  int have_origin = 0;
+' \
+    '    const GHSRV_Field * f = &head->fields[i];
+    char * name' \
+    '    const GHSRV_Field * f = &head->fields[i];
+    if (equals_ci(f->name, f->name_len, "origin") && have_origin++ > 0) {
+      continue;
+    }
+    char * name'
+
+plant ws-origin-h2-skipped src/message/ws_message.c testWs_combos \
+  'WsOrigin.TheMatrixInClearText @ origin-matrix' \
+    '  if (sr.accepted && sr.has_origin
+      && !ghsrv_origin_same(' \
+    '  if (sr.accepted && sr.has_origin && kind == GHSRV_ENGINE_HTTP1
+      && !ghsrv_origin_same('
+
+plant ws-tunnel-early-data-lost src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2.OctetsBeforeThe200AreHeldAndTheirCreditComesBackAsTheyAreUsed @ tunnel-early-data-lost' \
+    '  memcpy(wc->in + end, ev->data, ev->len);
+  wc->in_len += ev->len;
+  mark_dirty(wc);' \
+    '  memcpy(wc->in + end, ev->data, ev->len);
+  wc->in_len += wc->state == WSC_OPEN ? ev->len : 0;
+  mark_dirty(wc);'
+
+plant ws-close-twice src/engine/ws.c testWs_engine \
+  'WsEngine.ThePeersCloseIsDeliveredOnceAndAnsweredWithItsCode @ close-twice' \
+    '    if (event->type == GHSRV_WS_EV_CLOSE) {
+      ws->final_delivered = 1;
+    }
+' \
+    '    if (event->type == GHSRV_WS_EV_CLOSE) {
+      ws->held_set = !ws->final_delivered;
+      ws->final_delivered = 1;
+    }
+'
+
+plant ws-release-1000 src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Ends.AReleasedTunnelStillHearsThePeersClose @ released-says-1011' \
+    '    (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);' \
+    '    (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1000, NULL, 0);'
+
+plant ws-handover-release-twice src/request/request.c testWs_public \
+  'WsPublic.ContentHandedOverIsReleasedOnceAndARefusedCallKeepsIt @ ws-handover-released' \
+    '    release((void *)call->data, call->release_user);
+  }
+  call->result = result;' \
+    '    release((void *)call->data, call->release_user);
+    release((void *)call->data, call->release_user);
+  }
+  call->result = result;'
+
+plant ws-tcp-closed-by-peer src/engine/h1.c testWs_session \
+  'WsSession.TheCloseHandshakeEndsWithTheServersFinFirst @ waits-for-peer-close' \
+    '    // The server'"'"'s FIN first (RFC 6455 section 7.1.1), then a bounded wait.
+    staged_close(h);' \
+    '    // The server'"'"'s FIN first (RFC 6455 section 7.1.1), then a bounded wait.'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

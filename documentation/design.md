@@ -687,7 +687,7 @@ same events, content, output and end as the uncut run.
 | RFC 9110 7.6.1 | connection options are the library's | `MessageFields.TheFramingAndConnectionFieldsAreTheLibrarys`, `H1Framing.TheFramingFieldsAreTheEngines` |
 | RFC 9110 7.6.1 | over a connection: `Connection: close` on the response to an exchange under way at a stop and on every 503 that closes, and none on a kept connection | `ServerStop.ExchangeUnderWayFinishesWithConnectionClose`, `ServerStop.HeadDuringDrainGets503AndClose`, `Budget.PressedServerAnswers503WithConnectionClose`, interop `curl-get`, `curl-head`, `curl-expect-100`, `curl-one-connection` (none), `curl-http10` (close) |
 | RFC 9110 9.3.2 | HEAD: no content | `H1Framing.NoContentToHead` |
-| RFC 9110 9.3.6 | CONNECT names an authority; a 2xx is a tunnel | `H1Target.ConnectReportsTheAuthorityOnly`, `H1Framing.ATunnelIsNotBuiltYet` |
+| RFC 9110 9.3.6 | CONNECT names an authority; a 2xx is a tunnel | `H1Target.ConnectReportsTheAuthorityOnly`, `H1Framing.APlainConnectIsNeverGivenATunnel` |
 | RFC 9110 10.1.1 | `100-continue`; 417 for another expectation | `H1Continue.*`, `Session.TheFirstReadSendsHundred`, `Session.AHandlerThatReturnsSendsHundred` |
 | RFC 9110 15.2 | no 1xx to HTTP/1.0 | `H1Continue.NoHundredToHttp10`, `H1Framing.InterimResponses` |
 | RFC 9110 15.5.9 | 408 and close when the head or the content is too slow, over a connection | `H1Socket.HeadTimeoutClosesAtTenSeconds`, `H1Socket.StalledBodyIs408AndCloseAtThirtySeconds`, `H1Socket.SlowBodyClosedByTheRateFloor`, interop `slow-head`, `slow-body` |
@@ -998,7 +998,8 @@ response content covers it. Stream credit returns as the WebSocket engine
 takes octets, so an application that does not read blocks its own tunnel and
 no other. A `:protocol` other than `websocket` is answered 501 without reaching
 a handler, and the connection goes on. A client's GOAWAY closes its tunnels
-with 1001. A tunnel whose stream is reset, by the client or by a clock of
+with 1001, and a handshake accepted after it is refused with 503: the server
+keeps no connection for a tunnel once the client has said it is leaving. A tunnel whose stream is reset, by the client or by a clock of
 this end's, is over at once, whatever its WebSocket still had queued for the
 client; the handle stays until a read has taken the CLOSE or the application
 releases it, and its place among the dispatched streams with it. The same
@@ -1084,6 +1085,17 @@ reading resumes at once, so the closing handshake runs on its own timer. A frame
 octets, which `ghsrv_ws_pending` says is due. The codec's event data is valid
 only until its next feed, so the engine never decodes inside `take`.
 
+**The reader goes first.** From the moment a message is handed to a read
+until the reader returns, the engine decodes nothing further
+(`ghsrv_ws_hold`, `ghsrv_ws_release`), whichever loop the reader runs on: what
+it sends is queued ahead of anything the client's next frames bring about, so
+a message that arrived together with a Close, or with a frame that fails the
+connection, is still answered. The return is posted to the connection's loop
+when the reader ran elsewhere; a return that cannot be posted is found at the
+connection's next activity, as a release is, and a delivery that cannot be
+posted closes the WebSocket with 1011. Sending this end's Close lifts the
+hold.
+
 **Sending.** A send takes what fits under the output bound and reports how
 much; a call over the message cap, or over it with what earlier calls of the
 same message sent, is refused before anything is queued; text is validated as
@@ -1155,8 +1167,14 @@ Close discards further data), so an HTTP/1.1 connection ends in the staged
 close like any other. The carrier calls `input_ended` only when reading is
 wanted and no octet it holds is unfed, so a Close already in its buffer is
 never dropped for the end of the input. An
-allocation failure closes with 1011. A send after the end is
-`GHSRV_ERR_CANCELLED`; a send after our own Close is invalid.
+allocation failure closes with 1011. A send, Ping or Close after the
+connection or stream under the WebSocket has ended, or after the CLOSE was
+delivered, is `GHSRV_ERR_CANCELLED`; one after a Close was sent or received
+and before then is invalid. On HTTP/2 a client's END_STREAM before its Close
+is a 1006 end, and the server writes what it had queued and ends its own half:
+the stream is not reset (RFC 8441 section 5 maps an orderly end to
+END_STREAM). A stream reset with no read waiting keeps the CLOSE for the next
+one.
 
 **Close order.** The engine sends 1000 for an idle WebSocket, 1001 for a stop
 and for a client's GOAWAY, 1008 for a frame too slow to arrive and for what the
@@ -1167,7 +1185,9 @@ writes its output, half-closes first (RFC 6455 section 7.1.1), and reads and
 discards within the lingering close's bounds; it never resets a connection
 whose closing handshake completed. A stop sends every open WebSocket its Close
 before an HTTP/2 connection's GOAWAY, and at the drain deadline resets what is
-left. Over TLS the close sends `close_notify`; nothing else about `wss:`
+left. Once the server's Close is sent first, messages from the client not yet
+delivered, and any that follow, are discarded (RFC 6455 section 1.4 allows
+it): the next delivery is the CLOSE. Over TLS the close sends `close_notify`; nothing else about `wss:`
 differs.
 
 **What is not provided:** the client role; WebSocket over HTTP/3; extensions
@@ -2032,6 +2052,12 @@ authority, TLS 1.2 not offered, a proxy's forwarded authority not checked, no
 `Strict-Transport-Security` never written, and a forwarded element left of the
 listed proxies believed. The early head timer is there for the lower bound:
 every connection still closes inside the upper one.
+
+A plant is counted only when its failure is its own. Each case is first run
+with nothing planted and must pass, and each plant names what its case says
+when it fails for that defect, so that a port in use or a peer's timeout is
+not taken for a catch. The check that the peer images are the pinned versions
+is itself required to fail against a pin naming another version.
 
 The HTTP/2 cases run over TLS with ALPN `h2` and in the clear with prior
 knowledge. The HTTP/1.1 cases over TLS have curl ask for HTTP/1.1, since a

@@ -19,6 +19,8 @@ Without ROOTS the connection is cleartext HTTP/2 with prior knowledge.
 Prints `ok SCENARIO` and exits 0 when the scenario holds; otherwise prints
 `FAILED: why` and exits 1. Scenarios:
 
+  takeover               deflate with both windows kept, ten messages that
+                         are one another
   sizes, sizes-deflate   messages of every size class both ways (text and
                          binary), echoed whole; then the closing handshake
                          begun by the client, and END_STREAM both ways
@@ -336,6 +338,25 @@ def sizes(c, deflate):
     close_both(c, t)
 
 
+def takeover(c):
+    """Both ends keep their windows: each message after the first is told in
+    terms of the ones before it, both ways."""
+    t = c.open("/ws/echo?deflate=takeover", deflate=True)
+    got = t.headers.get("sec-websocket-extensions", "")
+    need("permessage-deflate" in got and "no_context_takeover" not in got,
+         "takeover was not agreed: %r" % got)
+    body = pattern(0, 65536, False)
+    for i in range(10):
+        before = len(t.messages)
+        t.send_binary(body)
+        c.wait(lambda: len(t.messages) > before or t.close is not None or t.reset is not None,
+               "the echo of message %d" % i)
+        need(len(t.messages) > before and t.messages[before][1] == body,
+             "message %d differs: close %s, the client's parser %r"
+             % (i, t.close, t.proto.parser_exc))
+    close_both(c, t)
+
+
 def subprotocol(c):
     t = c.open("/ws/echo?protocol=chat", subprotocols=["other", "chat"])
     need(t.headers.get("sec-websocket-protocol") == "chat",
@@ -437,6 +458,7 @@ def hold(c):
 SCENARIOS = {
     "sizes": lambda c: sizes(c, False),
     "sizes-deflate": lambda c: sizes(c, True),
+    "takeover": takeover,
     "subprotocol": subprotocol,
     "server-close": server_close,
     "close-timeout": close_timeout,

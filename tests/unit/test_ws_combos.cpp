@@ -15,6 +15,9 @@
 
 #include "../ws_sock.h"
 
+#include <cctype>
+#include <ctime>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -92,12 +95,12 @@ TEST(WsOrigin, TheHooksAnswerDecidesACrossOrigin) {
 
 // A listener behind a TLS-terminating proxy: its own scheme is http, and the
 // scheme of the request is the proxy's `proto`.
-struct Proxied {
+struct ProxyTrust {
   GNIO_AddressPrefix proxy;
   GHSRV_ListenerConfig config;
-  WsServer ws;
 
-  explicit Proxied(const char * address = "127.0.0.0", unsigned bits = 8) {
+  explicit ProxyTrust(
+      const char * address = "127.0.0.0", unsigned bits = 8) {
     std::memset(&proxy, 0, sizeof proxy);
     EXPECT_EQ(gcu_socket_address_parse(&proxy.address, address, 0),
         GCU_SOCKET_OK);
@@ -110,6 +113,11 @@ struct Proxied {
     // request's, whatever the listener itself speaks.
     config.trust.gateway = 1;
   }
+};
+
+struct Proxied : ProxyTrust {
+  WsServer ws;
+  using ProxyTrust::ProxyTrust;
   void Start() { ws.Start(&config); }
 };
 
@@ -142,6 +150,155 @@ TEST(WsOrigin, AnUnlistedPeersForwardedFieldsAreNotBelieved) {
       "HTTP/1.1 403 Forbidden")
       << "[check: ws-sock-origin-forwarded-unlisted]";
   EXPECT_EQ(p.ws.seen.accepted, 0);
+}
+
+// ---- The matrix, over each way a handshake can arrive --------------------------
+
+// The effective scheme and authority a request arrives with, and how it is
+// sent.
+enum class Way { H1Clear, H2Clear, H1Tls, H2Tls, H1Proxy, H2Proxy };
+
+struct Row {
+  const char * name;
+  std::vector<std::string> origins; ///< The Origin fields sent.
+  bool hook;                        ///< The hook's answer, when asked.
+  int status;                       ///< 101 for accepted (200 over h2).
+  int asked;                        ///< Times the hook is asked.
+};
+
+std::vector<Row> Rows(const std::string & scheme, const std::string & name,
+    const std::string & port) {
+  const std::string host = name + port;
+  const std::string mine = scheme + "://" + host;
+  const std::string other = scheme == "https" ? "http" : "https";
+  const std::string usual = scheme == "https" ? "443" : "80";
+  std::string upper = host;
+  for (char & c : upper) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return {
+      {"none", {}, false, 101, 0},
+      {"same", {mine}, false, 101, 0},
+      {"the port written", {port.empty() ? mine + ":" + usual : mine}, false,
+          101, 0},
+      {"the port elided", {scheme + "://" + name}, false,
+          port.empty() ? 101 : 403, port.empty() ? 0 : 1},
+      {"host in capitals", {scheme + "://" + upper}, false, 101, 0},
+      {"trailing dot", {scheme + "://" + name + "." + port}, false,
+          name.front() == '[' ? 403 : 101, name.front() == '[' ? 1 : 0},
+      {"another IPv6 literal", {scheme + "://[::2]" + port}, false, 403, 1},
+      {"another port", {scheme + "://" + name + ":81"}, false, 403, 1},
+      {"another scheme", {other + "://" + host}, false, 403, 1},
+      {"null", {"null"}, false, 403, 1},
+      {"empty", {""}, false, 403, 1},
+      {"with a path", {mine + "/x"}, false, 403, 1},
+      {"not ASCII", {scheme + "://ex\xc3\xa4mple.com"}, false, 403, 1},
+      {"two fields", {mine, mine}, false, 400, 0},
+      {"the hook allows", {"http://friend.example"}, true, 101, 1},
+      {"the hook refuses", {"http://evil.example"}, false, 403, 1},
+  };
+}
+
+// Sends one row's handshake and says what status answered it.
+int Answered(Way way, uint16_t port, const std::string & host,
+    const Row & row) {
+  const bool proxy = way == Way::H1Proxy || way == Way::H2Proxy;
+  h2rig::Fields origins;
+  const std::string forwarded = "proto=https;host=\"" + host + "\"";
+  std::string lines =
+      proxy ? "Forwarded: " + forwarded + "\r\n" : std::string();
+  for (const std::string & o : row.origins) {
+    origins.push_back({"origin", o});
+    lines += "Origin: " + o + "\r\n";
+  }
+  if (proxy) {
+    origins.push_back({"forwarded", forwarded});
+  }
+  if (way == Way::H1Clear || way == Way::H1Proxy) {
+    Client c;
+    if (!c.Connect(port) ||
+        !c.Send(Handshake(lines, proxy ? "example.com" : host)) ||
+        !c.ReadUntil(HeadIn)) {
+      return 0;
+    }
+    return std::atoi(c.got.c_str() + 9);
+  }
+  if (way == Way::H1Tls) {
+    tls_loopback::Client c;
+    tls_loopback::Offer o;
+    o.alpn = {"http/1.1"};
+    if (!c.Connect(port, o) || !c.Send(Handshake(lines, host)) ||
+        !TlsHeadIn(c)) {
+      return 0;
+    }
+    return std::atoi(c.got.c_str() + 9);
+  }
+  auto over_h2 = [&](auto & h) {
+    if (!h.Start(port)) {
+      return 0;
+    }
+    if (!proxy) {
+      h.authority_override = host;
+    }
+    const int status = std::atoi(h.OpenTunnel(1, "/chat", origins).c_str());
+    return status == 200 ? 101 : status;
+  };
+  if (way == Way::H2Tls) {
+    H2Tls h;
+    return over_h2(h);
+  }
+  H2Plain h;
+  return over_h2(h);
+}
+
+// @p with_port: the request's authority carries the port it was sent to.
+void Matrix(Way way, const std::string & scheme, const std::string & name,
+    bool with_port, const GHSRV_ListenerConfig * config) {
+  WsServer t;
+  std::atomic<bool> allow{false};
+  t.seen.origin_decides = [&](const std::string &) { return allow.load(); };
+  t.Start(config);
+  const std::string port =
+      with_port ? ":" + std::to_string(t.srv.port) : std::string();
+  int asked = 0;
+  for (const Row & row : Rows(scheme, name, port)) {
+    allow = row.hook;
+    EXPECT_EQ(Answered(way, t.srv.port, name + port, row), row.status)
+        << "way " << static_cast<int>(way) << ": " << row.name
+        << " [check: origin-matrix]";
+    int now = 0;
+    {
+      std::lock_guard<std::mutex> g(t.seen.lock);
+      now = t.seen.origin_asked;
+    }
+    EXPECT_EQ(now - asked, row.asked)
+        << "way " << static_cast<int>(way) << ": " << row.name;
+    asked = now;
+  }
+}
+
+TEST(WsOrigin, TheMatrixInClearText) {
+  for (const char * name : {"example.com", "[::1]"}) {
+    Matrix(Way::H1Clear, "http", name, false, nullptr);
+    Matrix(Way::H2Clear, "http", name, false, nullptr);
+  }
+}
+
+TEST(WsOrigin, TheMatrixOverTls) {
+  tls_loopback::ServerTls tls;
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  Matrix(Way::H1Tls, "https", "toy.test", true, &config);
+  Matrix(Way::H2Tls, "https", "toy.test", true, &config);
+}
+
+// Behind a proxy that ends the TLS, the request's own scheme and host are what
+// is compared, although the listener is in clear text.
+TEST(WsOrigin, TheMatrixBehindATlsTerminatingProxy) {
+  ProxyTrust p;
+  Matrix(Way::H1Proxy, "https", "app.example", false, &p.config);
+  Matrix(Way::H2Proxy, "https", "app.example", false, &p.config);
 }
 
 // ---- A PROXY listener and TLS ------------------------------------------------------------
@@ -392,6 +549,138 @@ TEST(WsCombos, AStopWithARequestAnH1WebSocketAndAnH2TunnelOpenAtOnce) {
   ASSERT_TRUE(r.ReadResponses(1));
   EXPECT_EQ(r.got.rfind("HTTP/1.1 200", 0), 0u);
   ASSERT_TRUE(f.ws.seen.WaitCloses(2));
+}
+
+// ---- Many at once, and what is still held -------------------------------------
+
+// Ten thousand idle WebSockets, a hundred to a connection: a stop tells every
+// one 1001, and is over within its drain.
+TEST(WsCombos, AStopEndsTenThousandIdleWebSocketsWithinTheDrain) {
+  WsServer t;
+  // Idle for as long as the test lasts.
+  t.srv.config.timeouts.ws_ping_interval_ms = 600000;
+  t.srv.config.timeouts.ws_idle_ms = 1200000;
+  t.Start();
+  std::vector<std::unique_ptr<H2Plain>> clients;
+  for (int c = 0; c < 100; c++) {
+    clients.push_back(std::make_unique<H2Plain>());
+    H2Plain & h = *clients.back();
+    ASSERT_TRUE(h.Start(t.srv.port)) << c;
+    std::string heads;
+    for (uint32_t i = 0; i < 100; i++) {
+      heads += h2rig::Headers(2 * i + 1, h.ConnectFields(), false);
+    }
+    ASSERT_TRUE(h.Send(heads));
+    ASSERT_TRUE(h.Pump([&] { return !h.wire.Sections(199).empty(); })) << c;
+  }
+  ASSERT_TRUE(t.seen.WaitAccepted(10000, 60000));
+  const uint64_t drain = 20000;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_EQ(ghsrv_server_stop(t.srv.server, drain), GHSRV_OK);
+  size_t told = 0;
+  for (auto & h : clients) {
+    (void)h->Pump([&] {
+      size_t n = 0;
+      for (uint32_t i = 0; i < 100; i++) {
+        n += h->Frames(2 * i + 1).empty() ? 0 : 1;
+      }
+      return n == 100;
+    });
+    for (uint32_t i = 0; i < 100; i++) {
+      auto frames = h->Frames(2 * i + 1);
+      told += !frames.empty() && frames[0].code() == 1001 ? 1 : 0;
+    }
+  }
+  EXPECT_EQ(told, 10000u) << "[check: stop-tells-them-all]";
+  ASSERT_EQ(ghsrv_server_join(t.srv.server), GHSRV_OK);
+  t.srv.stopped = true;
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count(),
+      static_cast<long long>(drain + 10000));
+  EXPECT_TRUE(t.seen.WaitCloses(10000));
+}
+
+TEST(WsCombos, AServerIsNotDestroyedUnderAHeldWebSocket) {
+  WsServer t;
+  t.seen.hold = true;
+  t.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(t.srv.port));
+  ASSERT_TRUE(c.Send(Handshake()));
+  ASSERT_TRUE(c.ReadUntil(HeadIn));
+  ASSERT_TRUE(WaitFor([&] { return t.seen.Held() == 1; }));
+  t.srv.StopAndJoin(100);
+  size_t outstanding = 0;
+  EXPECT_EQ(ghsrv_server_destroy(t.srv.server, &outstanding),
+      GHSRV_ERR_REFUSED)
+      << "[check: destroy-under-a-websocket]";
+  EXPECT_EQ(outstanding, 1u);
+  t.seen.ReleaseHeld();
+}
+
+TEST(WsCombos, AClientCertificateIsOnAWebSocketsRecord) {
+  TlsFix f;
+  GNIO_TlsRef * trust = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(nullptr, tls_files::pki().trust,
+                [](void *, void *) {}, nullptr, &trust),
+      GNIO_OK);
+  f.tls.config.client_auth = GTLS_CLIENT_AUTH_REQUEST;
+  f.tls.settings.trust = trust;
+  f.ws.seen.hold = true;
+  f.Start();
+  H2Tls h;
+  h.link.certificate = true;
+  ASSERT_TRUE(h.Start(f.ws.srv.port));
+  ASSERT_EQ(h.OpenTunnel(1), "200");
+  tls_loopback::Client w;
+  tls_loopback::Offer o;
+  o.alpn = {"http/1.1"};
+  o.certificate = true;
+  ASSERT_TRUE(w.Connect(f.ws.srv.port, o));
+  ASSERT_TRUE(w.Send(Handshake("", "toy.test:" + std::to_string(f.ws.srv.port))));
+  ASSERT_TRUE(TlsHeadIn(w));
+  ASSERT_TRUE(WaitFor([&] { return f.ws.seen.Held() == 2; }));
+  std::lock_guard<std::mutex> g(f.ws.seen.lock);
+  for (GHSRV_Request * r : f.ws.seen.held) {
+    const GHSRV_TlsInfo * info = ghsrv_request_tls(r);
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED)
+        << "[check: websocket-client-record]";
+    EXPECT_GE(info->client_chain.count, 1u);
+  }
+  gnio_tls_ref_release(trust);
+}
+
+TEST(WsCombos, ATunnelOnAResumedSessionIsHeldToItsCertificate) {
+  TlsFix f;
+  f.Start();
+  GTLS_TicketKey key{};
+  std::memset(key.name, 1, sizeof key.name);
+  std::memset(key.key, 2, sizeof key.key);
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  key.not_before = now - 10;
+  key.not_after = now + 3600;
+  ASSERT_EQ(ghsrv_server_rotate_ticket_key(
+                f.ws.srv.server, f.ws.srv.listener, &key, now),
+      GHSRV_OK);
+  GTLS_Session * session = nullptr;
+  {
+    H2Tls first;
+    ASSERT_TRUE(first.Start(f.ws.srv.port));
+    ASSERT_EQ(first.OpenTunnel(1), "200");
+    ASSERT_GE(gtls_conn_session_count(first.link.c.conn), 1u);
+    ASSERT_EQ(gtls_conn_session(first.link.c.conn, 0, &session), GTLS_OK);
+  }
+  H2Tls h;
+  h.link.session = session;
+  ASSERT_TRUE(h.Start(f.ws.srv.port));
+  ASSERT_TRUE(gtls_conn_resumed(h.link.c.conn));
+  h.authority_override = "other.test:" + std::to_string(f.ws.srv.port);
+  EXPECT_EQ(h.OpenTunnel(1), "421") << "[check: resumed-tunnel-421]";
+  h.authority_override.clear();
+  EXPECT_EQ(h.OpenTunnel(3), "200");
+  gtls_session_free(session);
 }
 
 } // namespace

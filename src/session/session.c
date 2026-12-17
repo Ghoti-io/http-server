@@ -377,6 +377,8 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   if (ghsrv_sessws_wants(s, ev->request)) {
     if (!ghsrv_sessws_attach(s, r)) {
       out_of_memory(s, r, exchange);
+      // The hook never had it: the application's reference is dropped here.
+      ghsrv_request_release(r);
       return;
     }
     s->config.ws_upgrade(r, s->config.ws_user);
@@ -398,6 +400,9 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
 
 static void on_body(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   GHSRV_Request * r = find(s, ev->exchange);
+  if (r == NULL && ev->len > 0 && s->engine->ops->major == 2) {
+    ghsrv_sessws_unheld(s, ev);
+  }
   if (r == NULL || r->cancelled || ev->len == 0) {
     return;
   }
@@ -459,11 +464,12 @@ static void handle(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     break;
   case GHSRV_ENGINE_EVENT_END:
     r = find(s, ev->exchange);
+    if (r == NULL && s->engine->ops->major == 2) {
+      ghsrv_sessws_unheld(s, ev);
+    }
     if (r != NULL && !r->cancelled) {
       r->content_end = 1;
-      if (r->ws != NULL) {
-        ghsrv_sessws_on_end(s, r);
-      } else {
+      if (r->ws == NULL || !ghsrv_sessws_on_end(s, r)) {
         to_deliver(s, r);
       }
     }
@@ -521,16 +527,16 @@ static void read_events(GHSRV_Session * s) {
       }
       continue;
     }
-    if (ghsrv_engine_feed(s->engine, now(s), s->in_len > 0 ? s->in : NULL,
-            s->in_len, &used, &ev) != GHSRV_OK) {
+    if (ghsrv_engine_feed(s->engine, now(s),
+            s->in_len > 0 ? s->in + s->in_at : NULL, s->in_len, &used,
+            &ev) != GHSRV_OK) {
       break;
     }
     if (used > 0) {
       // The event may point into the bytes, so they move only after it is
       // handled; nothing below reads them.
       handle(s, &ev);
-      memmove(s->in, s->in + used, s->in_len - used);
-      s->in_len -= used;
+      ghsrv_sess_input_take(&s->in_at, &s->in_len, used);
     } else {
       handle(s, &ev);
     }
@@ -712,8 +718,8 @@ static void settle(GHSRV_Session * s) {
   ghsrv_sessws_poll(s);
   if (s->reading) {
     // Inside the handler: the reading loop picks the change up.
-    write_all(s);
     (void)ghsrv_sessws_pump(s);
+    write_all(s);
     return;
   }
   // A request the application let go of without the notice reaching here
@@ -722,6 +728,9 @@ static void settle(GHSRV_Session * s) {
     gcu_atomic_size_store(&s->unseen, 0);
     for (size_t i = s->live_count; i > 0; i--) {
       GHSRV_Request * r = s->live[i - 1];
+      if (r->ws != NULL) {
+        ghsrv_sessws_owed(s, r);
+      }
       if (!r->response_ended && ghsrv_request_released_unseen(r)) {
         // As the notice would have: an open WebSocket is closed, not failed.
         if (r->ws == NULL || !ghsrv_sessws_released(s, r)) {
@@ -734,8 +743,11 @@ static void settle(GHSRV_Session * s) {
   do {
     read_events(s);
     moved = ghsrv_sessws_poll(s);
-    moved |= write_all(s);
+    // The WebSockets first: a tunnel with something new to send asks for its
+    // turn here, and the writing that follows gives it, though nothing else
+    // ever happens on the connection.
     moved |= ghsrv_sessws_pump(s);
+    moved |= write_all(s);
   } while (moved && !s->closed);
   read_events(s);
   deliver_all(s);
@@ -807,6 +819,7 @@ static GHSRV_Result perform(GHSRV_Session * s, GHSRV_Call * c) {
   case GHSRV_CALL_WS_SEND:
   case GHSRV_CALL_WS_PING:
   case GHSRV_CALL_WS_CLOSE:
+  case GHSRV_CALL_WS_RESUME:
     result = ghsrv_sessws_perform(s, c);
     if (result != GHSRV_OK) {
       return result;
@@ -971,11 +984,13 @@ GHSRV_Result ghsrv_session_input(
   if (s == NULL || (data == NULL && len > 0)) {
     return GHSRV_ERR_INVALID;
   }
-  if (!grow(s->allocator, &s->in, &s->in_cap, s->in_len + len, SIZE_MAX)) {
+  ghsrv_sess_input_compact(s, s->in, &s->in_at, s->in_len);
+  if (!grow(s->allocator, &s->in, &s->in_cap, s->in_at + s->in_len + len,
+          SIZE_MAX)) {
     return GHSRV_ERR_OOM;
   }
   if (len > 0) {
-    memcpy(s->in + s->in_len, data, len);
+    memcpy(s->in + s->in_at + s->in_len, data, len);
     s->in_len += len;
   }
   enter(s);

@@ -2144,12 +2144,11 @@ void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault) {
 
 // ---- The WebSocket carrier -------------------------------------------------------
 
-// Whether the request carried `Expect: 100-continue`.
-static int expects_continue(const H1 * h) {
-  for (size_t i = 0; i < h->x.head.field_count; i++) {
-    const GHSRV_Field * f = &h->x.head.fields[i];
-    if (name_is(f->name, f->name_len, "expect") &&
-        name_is(f->value, f->value_len, "100-continue")) {
+// Whether a refusal's fields name a protocol to upgrade to, which the
+// `Connection` field must then say (RFC 9110 section 7.8).
+static int offers_upgrade(const GHSRV_Field * fields, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    if (name_is(fields[i].name, fields[i].name_len, "upgrade")) {
       return 1;
     }
   }
@@ -2183,7 +2182,9 @@ GHSRV_Result ghsrv_h1_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
       return GHSRV_ERR_INVALID;
     }
     int ok = 1;
-    if (expects_continue(h) && !h->x.st.continue_sent) {
+    GHSRV_MessageInfo info;
+    fill_info(h, &info);
+    if (ghsrv_message_expects_continue(&info) && !h->x.st.continue_sent) {
       ok = out_str(h, "HTTP/1.1 100 Continue\r\n\r\n");
     }
     ok = ok && put_status_line(h, 101) && put_fields(h, fields, count) &&
@@ -2208,7 +2209,10 @@ GHSRV_Result ghsrv_h1_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
   }
   int ok = put_status_line(h, status) && put_date(h) &&
       put_response_fields(h, fields, count, status) &&
-      out_str(h, "Content-Length: 0\r\nConnection: close\r\n\r\n");
+      out_str(h, "Content-Length: 0\r\n") &&
+      out_str(h, offers_upgrade(fields, count)
+              ? "Connection: close, Upgrade\r\n\r\n"
+              : "Connection: close\r\n\r\n");
   if (!ok) {
     h->out_len = before;
     return GHSRV_ERR_OOM;

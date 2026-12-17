@@ -57,10 +57,10 @@ WS_PLANTS = [
     # One tunnel's octets delivered to the last one opened.
     ("interop-ws-tunnel-cross", "src/session/session.c", "ws-go-tunnels-tls",
      [("  GHSRV_Request * r = find(s, ev->exchange);\n"
-       "  if (r == NULL || r->cancelled || ev->len == 0) {",
+       "  if (r == NULL && ev->len > 0",
        "  GHSRV_Request * r =\n"
        "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
-       "  if (r == NULL || r->cancelled || ev->len == 0) {")]),
+       "  if (r == NULL && ev->len > 0")]),
     # A cross-origin handshake is never refused.
     ("interop-ws-origin-open", "src/message/ws_message.c", "ws-haproxy-origin",
      [("  if (sr.accepted && sr.has_origin\n      && !ghsrv_origin_same(",
@@ -76,6 +76,44 @@ WS_PLANTS = [
        "    (void)gone(d, d->tls != NULL ? gnio_conn_close(c, GNIO_END_LOCAL)\n"
        "        : gnio_conn_close_staged(c, d->timeouts.linger_ms,\n"
        "              d->limits.linger_max_discard_bytes));")]),
+    # The same, seen by the other peers that hold the Origin check.
+    ("interop-ws-gorilla-origin-open", "src/message/ws_message.c",
+     "ws-gorilla-ws",
+     [("  if (sr.accepted && sr.has_origin\n      && !ghsrv_origin_same(",
+       "  if (sr.accepted && sr.has_origin && 0\n      && !ghsrv_origin_same(")]),
+    ("interop-ws-websockets-origin-open", "src/message/ws_message.c",
+     "ws-websockets-ws",
+     [("  if (sr.accepted && sr.has_origin\n      && !ghsrv_origin_same(",
+       "  if (sr.accepted && sr.has_origin && 0\n      && !ghsrv_origin_same(")]),
+    ("interop-ws-firefox-origin-open", "src/message/ws_message.c",
+     "ws-firefox",
+     [("  if (sr.accepted && sr.has_origin\n      && !ghsrv_origin_same(",
+       "  if (sr.accepted && sr.has_origin && 0\n      && !ghsrv_origin_same(")]),
+    # A request of any method with Upgrade is taken for a handshake.
+    ("interop-ws-any-method-upgrades", "src/message/ws_message.c",
+     "ws-curl-not-handshake",
+     [("  return head->method_len == 3 && memcmp(head->method, \"GET\", 3) == 0\n"
+       "      && list_has(",
+       "  return head->method_len > 0\n      && list_has(")]),
+    # The forwarded scheme is not believed.
+    ("interop-ws-forwarded-scheme-ignored", "src/message/ws_message.c",
+     "ws-haproxy-x-forwarded",
+     [("  if (sr.accepted && sr.has_origin\n      && !ghsrv_origin_same("
+       "sr.origin, sr.origin_len, options->https,",
+       "  if (sr.accepted && sr.has_origin\n      && !ghsrv_origin_same("
+       "sr.origin, sr.origin_len, 0,")]),
+    # Over the bridge: a tunnel that is never ended, and one that loses an
+    # octet of each delivery.
+    ("interop-ws-bridge-tunnel-end-lost", "src/session/session_ws.c",
+     "autobahn-h2ws-default-7",
+     [("    (void)ghsrv_engine_send_body(\n"
+       "        s->engine, t, wc->exchange, &kNone, 0, 1, &took);",
+       "    (void)took;")]),
+    ("interop-ws-bridge-octet-lost", "src/session/session_ws.c",
+     "autobahn-h2wss-default-1",
+     [("  memcpy(wc->in + end, ev->data, ev->len);\n  wc->in_len += ev->len;",
+       "  memcpy(wc->in + end, ev->data, ev->len);\n"
+       "  wc->in_len += ev->len > 8 ? ev->len - 1 : ev->len;")]),
     # An Upgrade in an HTTP/1.0 request is acted on.
     ("interop-ws-http10-upgrade", "src/message/ws_message.c",
      "ws-curl-http10",

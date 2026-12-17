@@ -91,7 +91,9 @@ typedef enum GHSRV_CallKind {
   GHSRV_CALL_WS_READ,
   GHSRV_CALL_WS_SEND,
   GHSRV_CALL_WS_PING,
-  GHSRV_CALL_WS_CLOSE
+  GHSRV_CALL_WS_CLOSE,
+  /** The library's own: the reader of a message has returned. */
+  GHSRV_CALL_WS_RESUME
 } GHSRV_CallKind;
 
 /**
@@ -216,7 +218,18 @@ struct GHSRV_Request {
    * under `lock`, and only while attached.
    */
   GCU_Atomic_Size * unseen;
+  /**
+   * A message's delivery or its reader's return that could not be posted to
+   * the connection, which looks for it as it does for an unseen release: one
+   * of the GHSRV_WS_OWED values, or 0.
+   */
+  GCU_Atomic_Size ws_owed;
 };
+
+/** The reader returned and the connection was not told. */
+#define GHSRV_WS_OWED_RESUME 1
+/** A delivery was lost: the WebSocket fails, as for want of memory. */
+#define GHSRV_WS_OWED_FAILURE 2
 
 /**
  * @brief Make a request holding one reference, the caller's, that no
@@ -267,6 +280,10 @@ int ghsrv_request_released_unseen(const GHSRV_Request * request);
  *        (GHSRV_Request::memory_refused). Any thread.
  */
 int ghsrv_request_memory_refused(const GHSRV_Request * request);
+
+/** Takes what the connection is owed for this request's WebSocket; 0 for
+ *  nothing. On the connection's thread. */
+size_t ghsrv_request_take_ws_owed(GHSRV_Request * request);
 
 /**
  * @brief Make the next @p n posts to a connection's loop (calls, and the

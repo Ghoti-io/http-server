@@ -125,7 +125,7 @@ typedef struct GHSRV_SessionConfig {
   int (*prepare)(void * prepare_user, GHSRV_Request * request);
   void * prepare_user;
   /**
-   * The WebSocket registration (D-S6-2): a request that is a handshake goes to
+   * The WebSocket registration: a request that is a handshake goes to
    * `ws_upgrade` instead of `handler`, and an HTTP/2 connection advertises
    * the setting. NULL: none registered, every request is ordinary.
    */
@@ -149,8 +149,11 @@ struct GHSRV_Session {
   GHSRV_SessionConfig config;
   size_t unread_max;       ///< The engine's bound on unread content.
   uint8_t * in;            ///< Peer bytes the engine has not taken.
-  size_t in_len;
+  size_t in_at;            ///< Where in `in` they begin.
+  size_t in_len;           ///< How many there are.
   size_t in_cap;
+  /** For the tests: octets moved to the front of a buffer of unread input. */
+  uint64_t input_moved;
   /** Requests the library holds, in the order of their exchanges. */
   GHSRV_Request ** live;
   size_t live_count;

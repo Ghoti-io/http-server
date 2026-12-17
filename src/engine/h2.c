@@ -1752,6 +1752,12 @@ static void content_too_large(H2 * h, H2Stream * s) {
 }
 
 static void content_ended(H2 * h, H2Stream * s) {
+  if (s->ws_wait) {
+    // The END_STREAM a finished tunnel was waiting for: both halves are
+    // ended, and the stream's place is free.
+    stream_drop(h, s);
+    return;
+  }
   s->st.content_complete = 1;
   s->end_pending = 1;
   restate(h, s);

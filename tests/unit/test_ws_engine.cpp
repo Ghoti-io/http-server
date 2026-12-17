@@ -145,7 +145,7 @@ TEST(WsEngine, ThePeersCloseIsDeliveredOnceAndAnsweredWithItsCode) {
   Rig r;
   ASSERT_EQ(r.Make(), GHSRV_OK);
   r.Feed(close_frame(1000, "bye"));
-  ASSERT_EQ(r.got.size(), 1u);
+  ASSERT_EQ(r.got.size(), 1u) << "[check: close-twice]";
   EXPECT_EQ(r.got[0].type, GHSRV_WS_EV_CLOSE);
   EXPECT_EQ(r.got[0].code, 1000);
   EXPECT_EQ(r.got[0].data, "bye");

@@ -87,12 +87,18 @@ def go_tunnels(tls):
     def case(tree, prefix, app_dir):
         def run(server, work):
             os.chmod(work, 0o777)
-            cmd = ["wstunnel", "-addr", "%s:%d" % (LOCAL, server.port),
-                   "-tunnels", "64", "-window", "16384", "-big", str(1 << 20)]
-            cmd += ["-ca", "root.pem", "-name", NAME] if tls else ["-name", LOCAL]
-            rc, out, err = peer("wstunnel", work, cmd, timeout=300, extra=HOSTS)
-            if rc != 0 or "wstunnel: ok" not in out:
-                raise Failure("wstunnel: %s" % (out + err)[-1500:])
+            # Windows far smaller than a megabyte, and as large as one.
+            for window in (16384, 1 << 20):
+                cmd = ["wstunnel", "-addr", "%s:%d" % (LOCAL, server.port),
+                       "-tunnels", "64", "-window", str(window),
+                       "-big", str(1 << 20)]
+                cmd += ["-ca", "root.pem", "-name", NAME] if tls \
+                    else ["-name", LOCAL]
+                rc, out, err = peer("wstunnel", work, cmd, timeout=300,
+                                    extra=HOSTS)
+                if rc != 0 or "wstunnel: ok" not in out:
+                    raise Failure("wstunnel, window %d: %s"
+                                  % (window, (out + err)[-1500:]))
         with_server(tree, prefix, app_dir, tls_args(tree) if tls else [], run)
     return case
 
@@ -242,6 +248,31 @@ def haproxy_origin(tree, prefix, app_dir):
                  "--gateway"], run)
 
 
+def haproxy_x_forwarded(tree, prefix, app_dir):
+    """The same with the listener reading the X-Forwarded fields: the scheme
+    the proxy names is the request's."""
+    def run(server, work):
+        pem_bundle(tree, work)
+        port = free_port()
+        config = ("frontend f\n  mode http\n  bind %s:%d ssl crt "
+                  "/work/haproxy.pem alpn http/1.1\n  default_backend b\n"
+                  "backend b\n  mode http\n  option forwardfor\n"
+                  "  http-request set-header X-Forwarded-Proto https\n"
+                  "  server s %s:%d\n" % (LOCAL, port, LOCAL, server.port))
+        with Haproxy(work, config, [port]):
+            own = "https://%s:%d" % (NAME, port)
+            line, _ = raw(work, port, "/ws/echo", "--origin", own, tls=True)
+            if " 101 " not in line + " ":
+                raise Failure("through the proxy, the page's own origin: %r" % line)
+            line, _ = raw(work, port, "/ws/echo", "--origin",
+                          "https://elsewhere.test", tls=True)
+            if " 403" not in line:
+                raise Failure("through the proxy, another origin: %r" % line)
+    with_server(tree, prefix, app_dir,
+                ["--trusted-proxy", LOCAL + "/32", "--forwarded", "x-forwarded",
+                 "--gateway"], run)
+
+
 # ---- curl ----------------------------------------------------------------------------------
 
 def curl_plain(work, port, *args, path="/whoami"):
@@ -327,7 +358,7 @@ def s_client_close_notify(tree, prefix, app_dir):
 
 # ---- The cases ----------------------------------------------------------------------------------
 
-PY_SCENARIOS = ("sizes", "sizes-deflate", "subprotocol", "server-close",
+PY_SCENARIOS = ("sizes", "sizes-deflate", "takeover", "subprotocol", "server-close",
                 "close-timeout", "origin", "not-websocket", "goaway")
 
 CASES = []
@@ -348,6 +379,7 @@ CASES += [
     ("ws-chromium", browser_ws("chromium", "chromium")),
     ("ws-firefox", browser_ws("firefox", "firefox-esr")),
     ("ws-haproxy-origin", haproxy_origin),
+    ("ws-haproxy-x-forwarded", haproxy_x_forwarded),
     ("ws-curl-http10", curl_http10),
     ("ws-curl-not-handshake", curl_not_handshake),
     ("ws-s_client-close-notify", s_client_close_notify),

@@ -71,6 +71,7 @@ struct GHSRV_Ws {
   uint64_t drain_at;
 
   // Clocks of a peer that is being listened to.
+  int held_app;  // a message's reader has not returned: decode no further
   int frozen;             // a delivery is held: the peer's clocks stand still
   uint64_t ping_at;
   uint64_t idle_at;
@@ -231,6 +232,11 @@ static void abort_ws(GHSRV_Ws * ws) {
   ws->fr_on = 0;
   ws->wr_on = 0;
   ws->drain_on = 0;
+  // A Close held for delivery is clean only if this end's answer left.
+  if (ws->held_set && ws->held.type == GHSRV_WS_EV_CLOSE &&
+      ws->out_consumed < ws->close_off) {
+    ws->held.clean = 0;
+  }
   end_event(ws, 1006);
 }
 
@@ -285,6 +291,15 @@ static void sync(GHSRV_Ws * ws) {
       ws->fr_on = 0;
     } else if (ws->phase < GHSRV_WS_CLOSING) {
       ws->phase = GHSRV_WS_CLOSING;
+    }
+    // The close timer must not run against a hold of this end's own.
+    if (discarding(ws) && ws->held_app) {
+      ws->held_app = 0;
+      ws->frozen = 0;
+      if (ws->fr_on) {
+        ghsrv_rate_restart(&ws->fr, ws->now);
+      }
+      ws->pump_after = 1;
     }
     if (discarding(ws) && ws->held_set && ws->held.type == GHSRV_WS_EV_MESSAGE) {
       ws->held_set = 0;
@@ -379,7 +394,7 @@ static void run_timers(GHSRV_Ws * ws);
 static void feed_inner(GHSRV_Ws * ws, const uint8_t * data, size_t len, size_t * consumed) {
   *consumed = 0;
   ws->pump_after = 0;
-  while (!ws->held_set && ws->phase < GHSRV_WS_DONE) {
+  while (!ws->held_set && !ws->held_app && ws->phase < GHSRV_WS_DONE) {
     GHTTP_WsEvent ev;
     size_t used = 0;
     int was_in = ghttp_ws_conn_in_frame(ws->c);
@@ -425,11 +440,12 @@ GHSRV_Result ghsrv_ws_feed(GHSRV_Ws * ws, uint64_t now_ms, const uint8_t * data,
 }
 
 int ghsrv_ws_wants_read(const GHSRV_Ws * ws) {
-  return ws && !ws->held_set && ws->phase < GHSRV_WS_DONE;
+  return ws && !ws->held_set && !ws->held_app && ws->phase < GHSRV_WS_DONE;
 }
 
 int ghsrv_ws_pending(const GHSRV_Ws * ws) {
-  return ws && ws->pump_after && !ws->held_set && ws->phase < GHSRV_WS_DONE;
+  return ws && ws->pump_after && !ws->held_set && !ws->held_app &&
+      ws->phase < GHSRV_WS_DONE;
 }
 
 int ghsrv_ws_has_delivery(const GHSRV_Ws * ws) {
@@ -466,6 +482,22 @@ int ghsrv_ws_take(GHSRV_Ws * ws, uint64_t now_ms, GHSRV_WsEvent * event) {
     return 1;
   }
   return 0;
+}
+
+void ghsrv_ws_hold(GHSRV_Ws * ws) {
+  if (ws && ws->phase == GHSRV_WS_OPEN) {
+    ws->held_app = 1;
+    freeze(ws);
+  }
+}
+
+void ghsrv_ws_release(GHSRV_Ws * ws, uint64_t now_ms) {
+  if (ws && ws->held_app) {
+    enter(ws, now_ms);
+    ws->held_app = 0;
+    unfreeze(ws, ws->now);
+    ws->pump_after = 1;
+  }
 }
 
 // ---- Output -----------------------------------------------------------------
@@ -789,6 +821,19 @@ void ghsrv_ws_input_ended(GHSRV_Ws * ws, uint64_t now_ms) {
   enter(ws, now_ms);
   if (ws->phase != GHSRV_WS_DONE) {
     abort_ws(ws);
+  }
+}
+
+void ghsrv_ws_peer_half_closed(GHSRV_Ws * ws, uint64_t now_ms) {
+  if (!ws) {
+    return;
+  }
+  enter(ws, now_ms);
+  if (ws->phase < GHSRV_WS_DONE) {
+    ws->phase = GHSRV_WS_DONE;
+    ws->fr_on = 0;
+    ws->close_timer_on = 0;
+    end_event(ws, 1006);
   }
 }
 
