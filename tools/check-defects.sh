@@ -6491,7 +6491,8 @@ plant pha-record-stale src/session/pha.c testPha \
   'Pha.AnAnswerAuthenticatesTheClientAndTheAskingRequestReadsIt @ pha-record-stale' \
     '    r->tls = ghsrv_tls_record_retain(record);
     ghsrv_tls_record_release(old);' \
-    '    (void)old;'
+    '    (void)old;
+    (void)record;'
 
 plant pha-pipelined-old-identity src/driver/driver.c testPha \
   'Pha.ARequestPipelinedBehindIsJudgedUnderTheNewIdentity @ pha-pipelined-old-identity' \
@@ -6503,7 +6504,7 @@ plant pha-refused-served src/session/pha.c testPha \
   'Pha.ARequiredAnswerWithNoCertificateRefusesTheConnection @ pha-require-accepts-empty' \
     '  if (status == GTLS_CLIENT_AUTH_REFUSED) {
     // The connection ends' \
-    '  if (0) {
+    '  if (status == (GTLS_ClientAuthStatus)99) {
     // The connection ends'
 
 plant pha-closed-no-close-notify src/driver/driver.c testPha \
@@ -6533,3 +6534,19 @@ plant url-corpus-refused src/fetch/url.c testFetch_url_corpus \
   'FetchUrlCorpus.EveryHttpUrlACertificateCarriesIsRead @ url-corpus-refused' \
     "strchr(\"!\$&'()*+,;=\", c)" \
     "strchr(\"!\$&'*+,;=\", c)"
+
+# S7b: what `tls` says about a client that cannot be asked (it did not offer
+# it, or the connection is TLS 1.2) reaches the handler as unsupported.
+plant pha-unsupported-mapped src/driver/driver.c testPha \
+  'Pha.AClientThatDidNotOfferItCannotBeAsked @ pha-unsupported-mapped' \
+    '  case GTLS_ERR_UNSUPPORTED:
+  case GTLS_ERR_INVALID:
+    // The client did not offer it' \
+    '  case GTLS_ERR_INVALID:
+    // The client did not offer it'
+
+# S7b: a reload with a post-handshake question open.
+plant pha-reload-not-swapped src/server/listener.c testPha \
+  'Pha.AReloadWithAnAnswerPendingLeavesTheOpenConnectionAlone @ pha-reload-not-swapped' \
+    '  result = from_net(gnio_tls_endpoint_swap(record->endpoint, &b->settings));' \
+    '  result = GHSRV_OK;'

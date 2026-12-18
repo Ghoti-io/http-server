@@ -191,9 +191,10 @@ TEST(Pha, ARequiredAnswerWithNoCertificateRefusesTheConnection) {
   tls_loopback::Client c;
   ASSERT_TRUE(c.Connect(s.srv.port, o));
   ASSERT_TRUE(c.Send(s.Get("/pha")));
-  EXPECT_FALSE(c.ReadResponses(1)) << "[check: pha-require-accepts-empty]";
+  EXPECT_FALSE(c.ReadResponses(1));
   s.WaitDone();
-  EXPECT_EQ(s.done.load(), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(s.done.load(), GHSRV_ERR_CANCELLED)
+      << "[check: pha-require-accepts-empty]";
 }
 
 TEST(Pha, ARequestedAnswerWithNoCertificateIsDeclinedAndServed) {
@@ -218,6 +219,23 @@ TEST(Pha, AClientThatDidNotOfferItCannotBeAsked) {
   o.post_handshake_auth = false;
   tls_loopback::Client c;
   ASSERT_TRUE(c.Connect(s.srv.port, o));
+  ASSERT_TRUE(c.Send(s.Get("/pha")));
+  ASSERT_TRUE(c.ReadResponses(1));
+  EXPECT_EQ(s.asked.load(), GHSRV_ERR_UNSUPPORTED)
+      << "[check: pha-unsupported-mapped]";
+}
+
+// The test server's default is TLS 1.3 only (a TLS 1.2 client got the
+// protocol_version alert, 70), so the listener is given both here.
+TEST(Pha, ATls12ConnectionCannotBeAsked) {
+  PhaServer s;
+  s.tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  s.srv.Start(&s.config);
+  Offer o;
+  o.versions = GTLS_VERSION_TLS12;
+  tls_loopback::Client c;
+  const bool ok = c.Connect(s.srv.port, o);
+  ASSERT_TRUE(ok) << "failure=" << c.failure << " eof=" << c.eof;
   ASSERT_TRUE(c.Send(s.Get("/pha")));
   ASSERT_TRUE(c.ReadResponses(1));
   EXPECT_EQ(s.asked.load(), GHSRV_ERR_UNSUPPORTED);
@@ -257,6 +275,40 @@ TEST(Pha, AnAnswerThatNeverComesClosesTheConnectionWithACloseNotify) {
   EXPECT_TRUE(c.ClosedCleanly()) << "[check: pha-closed-no-close-notify]";
   s.WaitDone();
   EXPECT_EQ(s.done.load(), GHSRV_ERR_CANCELLED);
+}
+
+// A reload changes what connections that start afterwards use; one open, with
+// a question on it, keeps the settings it started under and its answer is
+// taken as if nothing had happened.
+TEST(Pha, AReloadWithAnAnswerPendingLeavesTheOpenConnectionAlone) {
+  PhaServer s;
+  s.srv.Start(&s.config);
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port, WithCertificate()));
+  ASSERT_TRUE(c.Send(s.Get("/pha")));
+  for (int i = 0; i < 500 && s.asked.load() < 0; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(s.asked.load(), GHSRV_OK);
+  // Settings that do not offer it, and the same names.
+  ServerTls plain;
+  ASSERT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &plain.settings),
+      GHSRV_OK);
+  // The open connection's client answers now, and the request is served
+  // under the identity the answer made.
+  ASSERT_TRUE(c.ReadResponses(1));
+  s.WaitDone();
+  EXPECT_EQ(s.done.load(), GHSRV_OK);
+  EXPECT_EQ(s.Find("/pha", true).auth, GTLS_CLIENT_AUTH_AUTHENTICATED);
+  // A connection that starts now is under the new settings, which do not
+  // offer it.
+  s.asked = -1;
+  tls_loopback::Client d;
+  ASSERT_TRUE(d.Connect(s.srv.port, WithCertificate()));
+  ASSERT_TRUE(d.Send(s.Get("/pha")));
+  ASSERT_TRUE(d.ReadResponses(1));
+  EXPECT_NE(s.asked.load(), GHSRV_OK) << "[check: pha-reload-not-swapped]";
 }
 
 TEST(Pha, AStopWithAnAnswerPendingEndsTheConnectionAndCancelsTheCall) {
