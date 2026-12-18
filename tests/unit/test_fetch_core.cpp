@@ -29,6 +29,7 @@ namespace {
 
 struct Conn {
   std::string host;
+  bool ipv6 = false;
   uint16_t port = 0;
   GHSRV_FetchConn * token = nullptr;
   bool closed = false;
@@ -51,14 +52,15 @@ struct Net {
   }
 };
 
-GHSRV_Result PortOpen(void * ctx, const char * host, size_t n, uint16_t port,
-    GHSRV_FetchConn * token, void ** handle) {
+GHSRV_Result PortOpen(void * ctx, const char * host, size_t n, int ipv6,
+    uint16_t port, GHSRV_FetchConn * token, void ** handle) {
   Net * net = static_cast<Net *>(ctx);
   if (net->refuse_open) {
     return GHSRV_ERR_IO;
   }
   auto c = std::make_unique<Conn>();
   c->host.assign(host, n);
+  c->ipv6 = ipv6 != 0;
   c->port = port;
   c->token = token;
   *handle = c.get();
@@ -114,7 +116,7 @@ struct Host {
   size_t open_at_resume = 0;
   std::function<void(Host &, size_t)> on_answer;
   std::function<void(Host &)> on_resume;
-  std::function<int(const std::string &)> allow;
+  std::function<int(const std::string &, unsigned)> allow;
   bool refuse_answers = false;
 
   // Call before Build(): describe one want.
@@ -198,9 +200,10 @@ struct Host {
         s->on_resume(*s);
       }
     };
-    h.allow = allow ? +[](void * c, const char * u, size_t n) -> int {
+    h.allow = allow ? +[](void * c, const char * host, size_t n,
+                           unsigned port) -> int {
       Host * s = static_cast<Host *>(c);
-      return s->allow(std::string(u, n));
+      return s->allow(std::string(host, n), port);
     } : nullptr;
     return h;
   }
@@ -671,7 +674,9 @@ TEST(FetchCore, TheCallbackRefusesAUrl) {
   Rig r;
   Host h;
   h.core = r.core;
-  h.allow = [](const std::string & u) { return u.find("private") == std::string::npos; };
+  h.allow = [](const std::string & host, unsigned) {
+    return host.find("private") == std::string::npos;
+  };
   h.Add({{kCrl, "http://private.test/x"}, {kCrl, "http://public.test/x"}});
   ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
   ASSERT_EQ(r.net.conns.size(), 1u);
@@ -981,8 +986,8 @@ TEST(FetchCore, Cve2026_55162_And_123552_TheAllowCallbackIsAsked) {
   Rig r;
   Host h;
   h.core = r.core;
-  h.allow = [](const std::string & u) {
-    return u.find("internal") == std::string::npos ? 1 : 0;
+  h.allow = [](const std::string & host, unsigned) {
+    return host.find("internal") == std::string::npos ? 1 : 0;
   };
   h.Add({{kCrl, "http://internal.test/ca.crl"},
       {kCrl, "http://public.test/ca.crl"}});
@@ -1053,6 +1058,202 @@ TEST(FetchCore, NoTlsIsOffered) {
   r.Connect(0);
   ASSERT_FALSE(r.net.conns[0]->written.empty());
   EXPECT_EQ(r.net.conns[0]->written[0], 'G');
+}
+
+// ------------------------------------------------------------ where a fetch goes
+
+TEST(FetchCore, TheAllowCallbackIsGivenTheParsedHostAndPort) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  std::vector<std::pair<std::string, unsigned>> asked;
+  h.allow = [&](const std::string & host, unsigned port) {
+    asked.emplace_back(host, port);
+    return 1;
+  };
+  h.Add({{kCrl, "http://crl.test:8081/some/path?q=1"},
+      {kCrl, "HTTP://Other.Test/x"}, {kCrl, "http://[2606:4700::1111]:81/y"},
+      {kCrl, "http://93.184.216.34/z"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  // The first URL is asked about and dialed; fail each in turn to reach the
+  // others.
+  for (size_t i = 0; i < 3; i++) {
+    ASSERT_EQ(r.net.conns.size(), i + 1);
+    r.Respond(i, "", 404);
+  }
+  ASSERT_EQ(asked.size(), 4u) << "[check: fetch-allow-ignored]";
+  EXPECT_EQ(asked[0].first, "crl.test") << "[check: fetch-allow-url-text]";
+  EXPECT_EQ(asked[0].second, 8081u);
+  EXPECT_EQ(asked[1].first, "Other.Test");
+  EXPECT_EQ(asked[1].second, 80u);
+  EXPECT_EQ(asked[2].first, "2606:4700::1111") << "no brackets";
+  EXPECT_EQ(asked[2].second, 81u);
+  EXPECT_EQ(asked[3].first, "93.184.216.34");
+  EXPECT_TRUE(r.net.conns[2]->ipv6);
+  EXPECT_FALSE(r.net.conns[0]->ipv6);
+  EXPECT_EQ(r.net.conns[2]->host, "2606:4700::1111");
+}
+
+// A literal address is judged by the address it is, whatever it is spelled
+// like; a name is the dialer's.
+TEST(FetchCore, AnAddressLiteralTheDefaultPolicyRefusesIsNeverDialed) {
+  for (const char * url : {"http://127.0.0.1/", "http://127.255.1.2:6379/x",
+           "http://[::1]/", "http://[::ffff:127.0.0.1]/",
+           "http://[::ffff:7f00:1]:80/", "http://169.254.169.254/latest/meta-data/",
+           "http://[::ffff:169.254.169.254]/", "http://[fd00:ec2::254]/",
+           "http://10.0.0.1/", "http://192.168.1.1:8080/",
+           "http://172.16.0.1/", "http://172.31.255.255/", "http://100.64.0.1/",
+           "http://0.0.0.0/", "http://[::]/", "http://[fe80::1]/",
+           "http://[fd12:3456::1]/", "http://224.0.0.1/",
+           "http://255.255.255.255/", "http://240.0.0.1/",
+           "http://[64:ff9b::7f00:1]/", "http://[2002:7f00:1::]/",
+           "http://[::127.0.0.1]/", "http://192.0.2.7/"}) {
+    Rig r;
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, url}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    EXPECT_EQ(r.net.conns.size(), 0u) << url << " [check: fetch-literal-unchecked]";
+    EXPECT_EQ(ghsrv_fetch_stats(r.core).dials, 0u) << url;
+    EXPECT_EQ(h.unavailable.size(), 1u) << url;
+    EXPECT_EQ(h.resumes, 1) << url;
+  }
+}
+
+TEST(FetchCore, AnAddressLiteralThatIsPublicIsDialedAsItIs) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://93.184.216.34:8080/x"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 1u);
+  EXPECT_EQ(r.net.conns[0]->host, "93.184.216.34");
+  EXPECT_FALSE(r.net.conns[0]->ipv6);
+  EXPECT_EQ(r.net.conns[0]->port, 8080);
+  Rig r6;
+  Host g;
+  g.core = r6.core;
+  g.Add({{kCrl, "http://[2606:4700::1111]/x"}});
+  ASSERT_EQ(g.Begin(r6.now), GHSRV_OK);
+  ASSERT_EQ(r6.net.conns.size(), 1u);
+  EXPECT_TRUE(r6.net.conns[0]->ipv6);
+  EXPECT_EQ(r6.net.conns[0]->host, "2606:4700::1111");
+}
+
+TEST(FetchCore, ARefusedLiteralMovesOnToTheNextUrl) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://127.0.0.1/x"}, {kCrl, "http://[::1]/x"},
+      {kCrl, "http://public.test/x"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 1u);
+  EXPECT_EQ(r.net.conns[0]->host, "public.test");
+}
+
+TEST(FetchCore, ThePolicyTheCoreWasMadeWithIsTheOneApplied) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.address_policy.allow = GHSRV_ADDR_PRIVATE | GHSRV_ADDR_LOOPBACK;
+  });
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://10.1.2.3/x"}, {kCrl, "http://127.0.0.1:81/x"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 1u) << "[check: fetch-policy-ignored]";
+  EXPECT_EQ(r.net.conns[0]->host, "10.1.2.3");
+  r.Respond(0, "", 404);
+  ASSERT_EQ(r.net.conns.size(), 2u);
+  EXPECT_EQ(r.net.conns[1]->host, "127.0.0.1");
+  // Metadata is a class of its own: private and loopback do not allow it.
+  Host g;
+  g.core = r.core;
+  g.Add({{kCrl, "http://169.254.169.254/x"}, {kCrl, "http://100.100.100.200/"}});
+  ASSERT_EQ(g.Begin(r.now), GHSRV_OK);
+  EXPECT_EQ(r.net.conns.size(), 2u);
+  EXPECT_EQ(g.unavailable.size(), 1u);
+  Rig everything([](GHSRV_FetchConfig & c) {
+    c.address_policy.allow = GHSRV_ADDR_ALL;
+  });
+  Host a;
+  a.core = everything.core;
+  a.Add({{kCrl, "http://169.254.169.254/x"}});
+  ASSERT_EQ(a.Begin(everything.now), GHSRV_OK);
+  EXPECT_EQ(everything.net.conns.size(), 1u);
+}
+
+// The dialer is where a name meets an address. The core offers the policy it
+// was made with for each address the dialer resolves to; this port is a
+// stand-in resolver that uses it as the contract says.
+struct Resolving {
+  std::vector<std::pair<std::string, std::vector<std::string>>> table;
+  std::vector<std::string> refused, connected;
+  GHSRV_Fetch ** core = nullptr;
+};
+Resolving * g_resolving = nullptr;
+GHSRV_Result ResolvingOpen(void * ctx, const char * host, size_t n, int ipv6,
+    uint16_t port, GHSRV_FetchConn * token, void ** handle) {
+  Resolving * rs = g_resolving;
+  const std::string name(host, n);
+  std::vector<std::string> addrs;
+  if (ipv6 || name.find_first_not_of("0123456789.") == std::string::npos) {
+    addrs.push_back(name);
+  } else {
+    for (auto & e : rs->table) {
+      if (e.first == name) {
+        addrs = e.second;
+      }
+    }
+  }
+  for (const std::string & a : addrs) {
+    uint8_t b[16];
+    int fam = a.find(':') != std::string::npos ? 6 : 4;
+    const int ok = fam == 6 ? ghsrv_fetch_parse_ipv6(a.data(), a.size(), b)
+                            : ghsrv_fetch_parse_ipv4(a.data(), a.size(), b);
+    if (!ok || !ghsrv_fetch_address_allowed(*rs->core, fam, b)) {
+      rs->refused.push_back(name + "=" + a);
+      return GHSRV_ERR_IO;     // one refused address refuses the name
+    }
+  }
+  rs->connected.push_back(name);
+  return PortOpen(ctx, host, n, ipv6, port, token, handle);
+}
+
+TEST(FetchCore, ANameThatResolvesToAForbiddenAddressIsRefusedByTheDialersCheck) {
+  Resolving rs;
+  rs.table = {{"rebind.test", {"127.0.0.1"}},
+      {"mapped.test", {"::ffff:10.0.0.1"}},
+      {"meta.test", {"169.254.169.254"}},
+      {"mixed.test", {"93.184.216.34", "192.168.0.9"}},
+      {"public.test", {"93.184.216.34", "2606:4700::1111"}}};
+  Rig r([&](GHSRV_FetchConfig & c) { c.ports.open = ResolvingOpen; });
+  rs.core = &r.core;
+  g_resolving = &rs;
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://rebind.test/x"}, {kCrl, "http://mapped.test/x"},
+      {kCrl, "http://meta.test/x"}, {kCrl, "http://mixed.test/x"},
+      {kCrl, "http://public.test/x"}});
+  // Each refused dial fails its URL and the next is tried, at once.
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  EXPECT_EQ(rs.refused.size(), 4u);
+  ASSERT_EQ(rs.connected.size(), 1u);
+  EXPECT_EQ(rs.connected[0], "public.test");
+  ASSERT_EQ(r.net.conns.size(), 1u);
+  EXPECT_EQ(r.net.conns[0]->host, "public.test");
+}
+
+TEST(FetchCore, TheAddressCheckAnswersFromTheCoresPolicy) {
+  Rig deny;
+  uint8_t loop[4] = {127, 0, 0, 1};
+  uint8_t pub[4] = {93, 184, 216, 34};
+  EXPECT_EQ(ghsrv_fetch_address_allowed(deny.core, 4, loop), 0)
+      << "[check: fetch-address-check-open]";
+  EXPECT_EQ(ghsrv_fetch_address_allowed(deny.core, 4, pub), 1);
+  EXPECT_EQ(ghsrv_fetch_address_allowed(nullptr, 4, pub), 0);
+  Rig allow([](GHSRV_FetchConfig & c) {
+    c.address_policy.allow = GHSRV_ADDR_LOOPBACK;
+  });
+  EXPECT_EQ(ghsrv_fetch_address_allowed(allow.core, 4, loop), 1);
 }
 
 } // namespace

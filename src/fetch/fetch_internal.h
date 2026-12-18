@@ -61,7 +61,9 @@ typedef struct GHSRV_FetchUrl {
   size_t host_len;
   int ipv6;             ///< `host` is an IPv6 literal.
   uint16_t port;        ///< 1 to 65535; 80 when the URL gave none.
-  int explicit_port;    ///< The URL gave a port (the `Host` field then carries it unless it is 80).
+  int explicit_port;    ///< The URL gave a port.
+  const char * authority; ///< The authority as written (what `Host` carries, RFC 9112 section 3.2).
+  size_t authority_len;
   const char * path;    ///< The path and query as written; empty when the URL has none.
   size_t path_len;
 } GHSRV_FetchUrl;
@@ -73,8 +75,13 @@ typedef struct GHSRV_FetchUrl {
  * Only the scheme `http` (any case) with an authority; at most
  * ::GHSRV_FETCH_URL_MAX octets, every one printable ASCII 0x21 to 0x7E, no
  * backslash and no `#`; no userinfo; a host of 1 to ::GHSRV_FETCH_HOST_MAX
- * octets that is a registered name, an IPv4 literal or a bracketed IPv6
- * literal; a port of decimal 1 to 65535. The path and query are not changed.
+ * octets that is a registered name without percent-encoding, a dotted-quad
+ * IPv4 address (four decimal octets, no leading zeros; a host whose last
+ * label is a number but is not one is refused, so no spelling the resolver
+ * would read as an address, `127.1` or `0x7f.1`, gets through as a name) or
+ * a bracketed IPv6 address without a zone; a port of decimal 1 to 65535. The
+ * path and query are not changed, and are RFC 3986 `path-abempty` and
+ * `query`: pchar, `/` and `?`, with well-formed percent-encoding.
  *
  * @param url The URL, not NUL-terminated.
  * @param len Its length.
@@ -84,6 +91,74 @@ typedef struct GHSRV_FetchUrl {
  */
 GHSRV_Result ghsrv_fetch_url_parse(
     const char * url, size_t len, GHSRV_FetchUrl * out);
+
+/**
+ * @brief Read a dotted-quad IPv4 address (RFC 3986 `IPv4address`).
+ * @return 1 and the four octets in @p out, 0 when @p s is not one.
+ */
+int ghsrv_fetch_parse_ipv4(const char * s, size_t n, uint8_t out[4]);
+
+/**
+ * @brief Read an IPv6 address (RFC 3986 `IPv6address`, an embedded IPv4
+ *        tail allowed, no zone).
+ * @return 1 and the sixteen octets in @p out, 0 when @p s is not one.
+ */
+int ghsrv_fetch_parse_ipv6(const char * s, size_t n, uint8_t out[16]);
+
+/**
+ * @brief What an address is, for the policy of where a fetch may connect.
+ *
+ * One class per address; a public address is none of these. An address that
+ * carries another (an IPv4-mapped IPv6 address, NAT64, 6to4) is in the class
+ * of the one it carries.
+ */
+typedef enum GHSRV_FetchAddrClass {
+  GHSRV_ADDR_UNSPECIFIED = 1u << 0, ///< 0.0.0.0/8 and `::`.
+  GHSRV_ADDR_LOOPBACK = 1u << 1,    ///< 127.0.0.0/8 and `::1`.
+  GHSRV_ADDR_LINK_LOCAL = 1u << 2,  ///< 169.254.0.0/16 and fe80::/10.
+  GHSRV_ADDR_PRIVATE = 1u << 3,     ///< RFC 1918, 100.64.0.0/10, fc00::/7 and the deprecated site-local.
+  GHSRV_ADDR_METADATA = 1u << 4,    ///< A cloud's metadata service (169.254.169.254 and its kin).
+  GHSRV_ADDR_MULTICAST = 1u << 5,   ///< 224.0.0.0/4, the limited broadcast and ff00::/8.
+  GHSRV_ADDR_RESERVED = 1u << 6,    ///< 240.0.0.0/4, documentation and benchmarking ranges, Teredo.
+  GHSRV_ADDR_ALL = 0x7fu            ///< Every class above.
+} GHSRV_FetchAddrClass;
+
+/**
+ * @brief Where a fetch may connect.
+ *
+ * A zero policy lets a fetch go to a public address only. Each bit of
+ * ::GHSRV_FetchAddrPolicy::allow lets it go to the addresses of that class
+ * too; ::GHSRV_ADDR_METADATA is a class of its own, never allowed by
+ * allowing link-local or private addresses.
+ */
+typedef struct GHSRV_FetchAddrPolicy {
+  unsigned allow;       ///< ::GHSRV_FetchAddrClass bits that may be connected to.
+} GHSRV_FetchAddrPolicy;
+
+/**
+ * @brief The class of an address.
+ * @param family 4 or 6.
+ * @param addr Four or sixteen octets, in network order.
+ * @return A ::GHSRV_FetchAddrClass bit, or 0 for a public address. An unknown
+ *         family or a NULL address is ::GHSRV_ADDR_RESERVED.
+ */
+unsigned ghsrv_fetch_addr_classify(int family, const uint8_t * addr);
+
+/**
+ * @brief Whether a fetch may connect to an address.
+ * @param policy The policy; NULL is a zero one.
+ * @return 1 when @p addr is public or of a class the policy allows, else 0.
+ */
+int ghsrv_fetch_addr_allowed(
+    const GHSRV_FetchAddrPolicy * policy, int family, const uint8_t * addr);
+
+/**
+ * @brief The address a URL's host is, when it is one and not a name.
+ * @param url A URL the reader read.
+ * @param[out] out Sixteen octets, of which the first four are used for IPv4.
+ * @return 4 or 6 for a literal, 0 for a name.
+ */
+int ghsrv_fetch_url_address(const GHSRV_FetchUrl * url, uint8_t out[16]);
 
 /** @brief What one fetch asks of a responder. */
 typedef enum GHSRV_FetchKind {

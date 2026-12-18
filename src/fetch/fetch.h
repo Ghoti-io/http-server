@@ -47,6 +47,9 @@
  *   `revocation_max_bytes_in_flight` as it arrives.
  * - Every want is closed (answered or unavailable) before the handshake is
  *   resumed, whatever failed on the way, an allocation included.
+ * - A URL whose host is an address literal is judged by the address policy
+ *   before it is dialed, and a name by the dialer on each address it
+ *   resolves to; the optional allow callback sees the parsed host and port.
  */
 
 #ifndef GHOTI_IO_GHSRV_FETCH_H
@@ -84,22 +87,43 @@ typedef struct GHSRV_FetchHost {
   /** Resume the handshake at calendar second @p now_unix. Every want is
    *  closed. */
   void (*resume)(void * ctx, int64_t now_unix);
-  /** Whether the URL may be fetched; NULL allows every one. */
-  int (*allow)(void * ctx, const char * url, size_t len);
+  /**
+   * Whether the host @p host of @p len octets (an IPv6 literal without its
+   * brackets, a name as written) may be fetched from at @p port; 0 refuses
+   * that URL and the next is tried. NULL allows every one. It runs before
+   * the host is resolved, on the text of the URL's host, so it can name a
+   * host an operator knows and cannot judge where a name leads: that is the
+   * address policy's, applied by the dialer to each resolved address (see
+   * ::GHSRV_FetchPorts::open).
+   */
+  int (*allow)(void * ctx, const char * host, size_t len, unsigned port);
 } GHSRV_FetchHost;
 
 /** What the core needs of its surroundings. */
 typedef struct GHSRV_FetchPorts {
   void * ctx;
   /**
-   * Start a connection to @p host (an IPv6 literal without brackets) and
-   * @p port, with no TLS. The caller reports the outcome through
-   * ::ghsrv_fetch_connected, ::ghsrv_fetch_failed and the byte calls, and
-   * after ::close reports nothing more. A result other than ::GHSRV_OK fails
-   * the URL.
+   * Start a connection to @p host and @p port, with no TLS. @p ipv6 is set
+   * when @p host is an IPv6 literal (without its brackets): it is an
+   * address, to be connected to as it is and never resolved as a name. A
+   * name is resolved by the dialer, and **every address it resolves to is
+   * to be checked with ::ghsrv_fetch_address_allowed before a connection
+   * is made to it**, and the connection made to the address that was
+   * checked, not to a second resolution of the name (the URL's host is
+   * attacker-chosen text, and a name that resolves to a loopback, private,
+   * link-local or metadata address is how a certificate reaches the
+   * machine's own network). An address literal in the URL has already been
+   * checked by the core.
+   *
+   * The caller reports the outcome through ::ghsrv_fetch_connected,
+   * ::ghsrv_fetch_failed and the byte calls, and after ::close reports
+   * nothing more. It may report ::ghsrv_fetch_connected or
+   * ::ghsrv_fetch_failed before this returns (a dial that completes at once);
+   * it must not report bytes or the peer's end before it returns, which
+   * fails the URL. A result other than ::GHSRV_OK fails the URL.
    */
   GHSRV_Result (*open)(void * ctx, const char * host, size_t host_len,
-      uint16_t port, GHSRV_FetchConn * conn, void ** out_handle);
+      int ipv6, uint16_t port, GHSRV_FetchConn * conn, void ** out_handle);
   /** Send bytes on a connected handle; a failure fails the URL. */
   GHSRV_Result (*write)(
       void * ctx, void * handle, const uint8_t * data, size_t len);
@@ -121,6 +145,8 @@ typedef struct GHSRV_FetchConfig {
   GHSRV_Timeouts timeouts;
   const GHSRV_Allocator * allocator;
   GHSRV_FetchPorts ports;
+  /** Which addresses a fetch may connect to; zero is public addresses only. */
+  GHSRV_FetchAddrPolicy address_policy;
 } GHSRV_FetchConfig;
 
 typedef struct GHSRV_Fetch GHSRV_Fetch;
@@ -142,6 +168,17 @@ typedef struct GHSRV_FetchStats {
 /** @brief Make a core. @return ::GHSRV_OK, ::GHSRV_ERR_INVALID, ::GHSRV_ERR_OOM. */
 GHSRV_Result ghsrv_fetch_create(
     const GHSRV_FetchConfig * config, GHSRV_Fetch ** out);
+
+/**
+ * @brief Whether a fetch may connect to an address, under the policy the
+ *        core was made with.
+ *
+ * What the dialer calls for each address a name resolves to, before it
+ * connects. @p family is 4 or 6 and @p addr four or sixteen octets.
+ * @return 1 to connect, 0 to refuse (the URL fails and the next is tried).
+ */
+int ghsrv_fetch_address_allowed(
+    const GHSRV_Fetch * fetch, int family, const uint8_t * addr);
 
 /** @brief Cancel everything and free the core. NULL is ignored. */
 void ghsrv_fetch_destroy(GHSRV_Fetch * fetch);

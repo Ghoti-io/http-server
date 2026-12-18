@@ -425,7 +425,7 @@ static Admit create_fetch(Want * w, uint64_t now) {
   attach(w, f);
   c->st.dials++;
   if (c->cfg.ports.open(c->cfg.ports.ctx, parsed.host, parsed.host_len,
-          parsed.port, &f->tok, &f->handle) != GHSRV_OK) {
+          parsed.ipv6, parsed.port, &f->tok, &f->handle) != GHSRV_OK) {
     // The dial itself failed: this URL did, and the caller tries the next.
     f->handle = NULL;
     w->state = W_IDLE;
@@ -537,7 +537,17 @@ static void advance(Want * w, uint64_t now) {
     } else {
       continue;
     }
-    if (s->host.allow != NULL && !s->host.allow(s->host.ctx, u->url, u->len)) {
+    // A literal address is judged here, by what it is, whatever it is
+    // spelled like; a name is the dialer's (it sees what the name resolves
+    // to).
+    uint8_t literal[16];
+    const int family = ghsrv_fetch_url_address(&parsed, literal);
+    if (family != 0 &&
+        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {
+      continue;
+    }
+    if (s->host.allow != NULL &&
+        !s->host.allow(s->host.ctx, parsed.host, parsed.host_len, parsed.port)) {
       continue;
     }
     w->tried++;
@@ -795,6 +805,11 @@ GHSRV_Result ghsrv_fetch_create(
   c->a = a;
   *out = c;
   return GHSRV_OK;
+}
+
+int ghsrv_fetch_address_allowed(
+    const GHSRV_Fetch * c, int family, const uint8_t * addr) {
+  return c != NULL && ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, addr);
 }
 
 void ghsrv_fetch_destroy(GHSRV_Fetch * c) {

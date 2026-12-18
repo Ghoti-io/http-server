@@ -193,7 +193,13 @@ TEST(FetchRequest, TheFieldSetIsExactlyTheDesigns) {
 
 TEST(FetchRequest, TheAuthorityIsTheDialedHost) {
   EXPECT_EQ(Built("http://a.test/x", GHSRV_FETCH_CRL).authority, "a.test");
-  EXPECT_EQ(Built("http://a.test:80/x", GHSRV_FETCH_CRL).authority, "a.test");
+  // RFC 9112 section 3.2: the authority as it was written, a port of 80
+  // and the zeros of a port included.
+  EXPECT_EQ(Built("http://a.test:80/x", GHSRV_FETCH_CRL).authority,
+      "a.test:80") << "[check: fetch-host-port-dropped]";
+  EXPECT_EQ(Built("http://a.test:0080/x", GHSRV_FETCH_CRL).authority,
+      "a.test:0080");
+  EXPECT_EQ(Built("http://A.Test/x", GHSRV_FETCH_CRL).authority, "A.Test");
   EXPECT_EQ(Built("http://a.test:81/x", GHSRV_FETCH_CRL).authority,
       "a.test:81");
   EXPECT_EQ(Built("http://[2001:db8::1]/x", GHSRV_FETCH_CRL).authority,

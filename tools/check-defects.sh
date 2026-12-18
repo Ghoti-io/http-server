@@ -5827,16 +5827,136 @@ plant ws-tcp-closed-by-peer src/engine/h1.c testWs_session \
     '    // The server'"'"'s FIN first (RFC 6455 section 7.1.1), then a bounded wait.'
 
 # The URL reader judges every octet before it reads a field.
+# A control character is refused by the octet check, and again by the host
+# check and the path check; the plant removes all three, because removing one
+# changes nothing anyone can see.
 plant url-control-accepted src/fetch/url.c testFetch_url \
   'FetchUrl.ControlCharactersNeverReachTheRequest @ url-control-accepted' \
     '    if (c < 0x21 || c > 0x7E ||' \
-    '    if (c > 0x7E ||'
+    '    if (c > 0x7E ||' \
+    '  return is_unreserved(c) || is_sub_delim(c);' \
+    '  (void)c;
+  return 1;' \
+    '  if (!path_and_query_are_valid(url + auth_end, len - auth_end)) {' \
+    '  if (0) {'
 
 # The scheme compared by its first letter only.
 plant url-scheme-open src/fetch/url.c testFetch_url \
   'FetchUrl.TheSchemeIsHttpInAnyCase @ url-scheme-open' \
     '    if (c != scheme[i]) {' \
     '    if (i > 0 && c != scheme[i]) {'
+
+# Every octet of "http://" compared, not the first letter only.
+plant url-scheme-letter src/fetch/url.c testFetch_url \
+  'FetchUrl.EveryOctetOfTheSchemeIsCompared @ url-scheme-letter' \
+    '  for (size_t i = 0; i < sizeof scheme - 1; i++) {
+    char c = url[i];' \
+    '  for (size_t i = 0; i < sizeof scheme - 3; i++) {
+    char c = url[i];'
+
+# The whole URL bounded at the spec's 2,048 octets.
+plant url-length-bound src/fetch/fetch_internal.h testFetch_url \
+  'FetchUrl.TheWholeUrlIsBounded @ url-length-bound' \
+    '#define GHSRV_FETCH_URL_MAX 2048u' \
+    '#define GHSRV_FETCH_URL_MAX 2049u'
+
+# A percent-encoded octet in a host let through.
+plant url-host-pct src/fetch/url.c testFetch_url \
+  'FetchUrl.AHostIsNeverPercentEncoded @ url-host-pct' \
+    '  return is_unreserved(c) || is_sub_delim(c);' \
+    "  return is_unreserved(c) || is_sub_delim(c) || c == '%';"
+
+# 127.1, 2130706433 and 0x7f.1 let through as names.
+plant url-numeric-host src/fetch/url.c testFetch_url \
+  'FetchUrl.ANumericHostIsADottedQuadOrNothing @ url-numeric-host' \
+    '  if (last_label_is_number(s, n)) {' \
+    '  if (0) {'
+
+# An IPv6 literal judged by its length, not by its grammar.
+plant url-ipv6-grammar src/fetch/url.c testFetch_url \
+  'FetchUrl.AnIpv6AddressIsReadByTheGrammarNotByTheCharacters @ url-ipv6-grammar' \
+    '    if (!ghsrv_fetch_parse_ipv6(r.host, host_len, v6)) {' \
+    '    if ((void)v6, host_len < 2) {'
+
+# A path and a query carried as written, whatever they hold.
+plant url-path-syntax src/fetch/url.c testFetch_url \
+  'FetchUrl.ThePathAndQueryAreRfc3986 @ url-path-syntax' \
+    '  if (!path_and_query_are_valid(url + auth_end, len - auth_end)) {' \
+    '  if (0) {'
+
+plant url-path-pct src/fetch/url.c testFetch_url \
+  'FetchUrl.ThePathAndQueryAreRfc3986 @ url-path-syntax' \
+    '      if (n - i < 3 || !is_hex(s[i + 1]) || !is_hex(s[i + 2])) {' \
+    '      if (0) {'
+
+# The Host field without the port the URL gave, when it is 80.
+plant fetch-host-port-dropped src/fetch/request.c testFetch_request \
+  'FetchRequest.TheAuthorityIsTheDialedHost @ fetch-host-port-dropped' \
+    '  out->authority_len = u->authority_len;' \
+    '  out->authority_len = u->authority_len;
+  if (u->authority_len > 3 && memcmp(u->authority + u->authority_len - 3, ":80", 3) == 0) {
+    out->authority_len -= 3;
+    out->authority[out->authority_len] = 0;
+  }'
+
+# The address policy (src/fetch/addr.c).
+plant addr-private-172 src/fetch/addr.c testFetch_addr \
+  'FetchAddr.EveryClassOfIpv4 @ addr-v4-ranges' \
+    '(a[0] == 172 && (a[1] & 0xf0) == 16)' \
+    '(a[0] == 172 && (a[1] & 0xe0) == 0)'
+
+plant addr-unspecified-slash-8 src/fetch/addr.c testFetch_addr \
+  'FetchAddr.EveryClassOfIpv4 @ addr-v4-ranges' \
+    '  if (a[0] == 0) {' \
+    '  if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0) {'
+
+plant addr-metadata-unnamed src/fetch/addr.c testFetch_addr \
+  'FetchAddr.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate @ addr-metadata' \
+    '  if (is_v4(a, 169, 254, 169, 254) || is_v4(a, 169, 254, 170, 2) ||' \
+    '  if (is_v4(a, 169, 254, 169, 1) || is_v4(a, 169, 254, 170, 2) ||'
+
+plant addr-metadata-is-link-local src/fetch/addr.c testFetch_addr \
+  'FetchAddr.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate @ addr-metadata-distinct' \
+    '  return (ghsrv_fetch_addr_classify(family, addr) & ~allow) == 0;' \
+    '  unsigned c = ghsrv_fetch_addr_classify(family, addr);
+  if (c == GHSRV_ADDR_METADATA) {
+    c = GHSRV_ADDR_LINK_LOCAL;
+  }
+  return (c & ~allow) == 0;'
+
+plant addr-v6-link-local-wide src/fetch/addr.c testFetch_addr \
+  'FetchAddr.EveryClassOfIpv6 @ addr-v6-ranges' \
+    '  if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) {' \
+    '  if (a[0] == 0xfe && (a[1] & 0x80) == 0x80) {'
+
+plant addr-mapped-unwrapped src/fetch/addr.c testFetch_addr \
+  'FetchAddr.AnAddressInsideAnotherIsJudgedAsTheOneItCarries @ addr-embedded' \
+    '  if (all_zero(a, 10) && a[10] == 0xff && a[11] == 0xff) {' \
+    '  if (0) {'
+
+plant addr-nat64-unwrapped src/fetch/addr.c testFetch_addr \
+  'FetchAddr.AnAddressInsideAnotherIsJudgedAsTheOneItCarries @ addr-embedded' \
+    '    if (all_zero(a + 4, 8)) {
+      return classify_v4(a + 12);' \
+    '    if (all_zero(a + 4, 8)) {
+      return 0;'
+
+plant addr-6to4-unwrapped src/fetch/addr.c testFetch_addr \
+  'FetchAddr.AnAddressInsideAnotherIsJudgedAsTheOneItCarries @ addr-embedded' \
+    '  if (a[0] == 0x20 && a[1] == 0x02) {
+    return classify_v4(a + 2);' \
+    '  if (a[0] == 0x20 && a[1] == 0x02) {
+    return 0;'
+
+plant addr-policy-null-allows src/fetch/addr.c testFetch_addr \
+  'FetchAddr.AZeroPolicyAllowsOnlyAPublicAddress @ addr-policy-default-denies' \
+    '  const unsigned allow = policy != NULL ? policy->allow : 0;' \
+    '  const unsigned allow = policy != NULL ? policy->allow : GHSRV_ADDR_ALL;'
+
+plant addr-policy-one-bit-allows-all src/fetch/addr.c testFetch_addr \
+  'FetchAddr.EachBitAllowsItsOwnClassOnly @ addr-policy-bits' \
+    '  return (ghsrv_fetch_addr_classify(family, addr) & ~allow) == 0;' \
+    '  return ghsrv_fetch_addr_classify(family, addr) == 0 || allow != 0;'
 
 # An OCSP request that fits a GET sent as a POST (RFC 5019 section 5).
 plant fetch-post-short src/fetch/request.c testFetch_request \
@@ -5974,6 +6094,32 @@ plant fetch-nonfetchable src/fetch/fetch.c testFetch_core \
   'FetchCore.ANotFetchableUrlIsNeverDialed @ fetch-nonfetchable' \
     '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {' \
     '    if (ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {'
+
+# Where a fetch may go: the allow callback and the address policy.
+plant fetch-allow-ignored src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheAllowCallbackIsGivenTheParsedHostAndPort @ fetch-allow-ignored' \
+    '    if (s->host.allow != NULL &&' \
+    '    if (0 && s->host.allow != NULL &&'
+
+plant fetch-allow-url-text src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheAllowCallbackIsGivenTheParsedHostAndPort @ fetch-allow-url-text' \
+    '        !s->host.allow(s->host.ctx, parsed.host, parsed.host_len, parsed.port)) {' \
+    '        !s->host.allow(s->host.ctx, u->url, u->len, parsed.port)) {'
+
+plant fetch-literal-unchecked src/fetch/fetch.c testFetch_core \
+  'FetchCore.AnAddressLiteralTheDefaultPolicyRefusesIsNeverDialed @ fetch-literal-unchecked' \
+    '    if (family != 0 &&' \
+    '    if (0 && family != 0 &&'
+
+plant fetch-policy-ignored src/fetch/fetch.c testFetch_core \
+  'FetchCore.ThePolicyTheCoreWasMadeWithIsTheOneApplied @ fetch-policy-ignored' \
+    '        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {' \
+    '        !ghsrv_fetch_addr_allowed(&(GHSRV_FetchAddrPolicy){0}, family, literal)) {'
+
+plant fetch-address-check-open src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheAddressCheckAnswersFromTheCoresPolicy @ fetch-address-check-open' \
+    '  return c != NULL && ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, addr);' \
+    '  return c != NULL && (family == 4 || family == 6 || addr != NULL);'
 
 # Roles the fetcher does not play: no proxy from the environment, no TLS.
 plant fetch-proxy-env src/fetch/fetch.c testFetch_core \

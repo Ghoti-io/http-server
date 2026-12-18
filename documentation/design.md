@@ -2185,14 +2185,31 @@ is as strict as it is.
 **The URL reader** (`src/fetch/url.c`) takes `http:` (any case) and nothing
 else. The whole URL is at most 2,048 octets, every one of them printable
 ASCII (0x21 to 0x7E), with no `#` and no backslash; there is no userinfo
-(any `@` in the authority refuses it); the host is 1 to 253 octets, a
-registered name, an IPv4 literal or a bracketed IPv6 literal; the port is
-decimal 1 to 65,535, and 80 when absent. The path and query are carried as
-written. A URL the reader refuses is never dialed and never written into a
-request, so no octet of it can end a line, change the host a request names
-from the host that was dialed, or reach another scheme.
+(any `@` in the authority refuses it). The host is 1 to 253 octets and is
+one of three things: a registered name (RFC 3986 `reg-name`, with no
+percent-encoding, because the host is dialed as written and never decoded);
+a dotted-quad IPv4 address (four decimal octets, no leading zeros); or a
+bracketed IPv6 address read by the RFC 3986 grammar, an embedded IPv4 tail
+allowed and a zone refused. A name whose last label is a number is refused
+unless it is a dotted quad, so that the spellings a resolver reads as an
+address (`127.1`, `2130706433`, `0x7f.1`, `010.0.0.1`) are not let through as
+names. The port is decimal 1 to 65,535 (an empty port is refused where RFC
+3986 would allow it), and 80 when absent. The path and query are RFC 3986
+`path-abempty` and `query`, carried as written: `pchar`, `/` and `?`, every
+`%` followed by two hex digits, which is what an origin-form request target
+is (RFC 9112 section 3.2.1) and refuses `"<>^`{|}[]` and the escape `%zz`.
+A URL the reader refuses is never dialed and never written into a request,
+so no octet of it can end a line, change the host a request names from the
+host that was dialed, or reach another scheme.
 
-**The request** (`src/fetch/request.c`) has `Host`, `Connection: close` and
+What the reader does not decide is where a name leads. A name resolves to
+whatever the resolver says when it is dialed, so the decision about
+loopback, private, link-local and metadata addresses is made on the resolved
+address, by the address policy below, and not on the text.
+
+**The request** (`src/fetch/request.c`) has `Host`, which is the URL's
+authority as it was written (RFC 9112 section 3.2: a port is there when the
+URL gave one, `:80` included, and not when it did not), `Connection: close` and
 `User-Agent` (the library's name, no version) and, by kind, `Accept:
 application/pkix-crl` for a CRL or `Content-Type: application/ocsp-request`
 and `Content-Length` for a POST: no credential, cookie, proxy field or
@@ -2211,6 +2228,27 @@ the content as it arrives; a response that is malformed, past a bound, an
 upgrade, or cut short by the end of the connection is reported as cancelled,
 never as a short answer that looks whole. It has no deadlines: the fetcher
 keeps them.
+
+**The address policy** (`src/fetch/addr.c`) decides where a fetch may
+connect, because the URL cannot: whoever can have a certificate issued that
+chains to the configured anchors chooses the host and the port, and a name
+resolves to whatever the resolver says when it is dialed. So the decision is
+made on the address, after resolution and before the connection. An address
+is in one class (unspecified, loopback, link-local, private, cloud metadata,
+multicast and broadcast, reserved) or in none, which is a public address; an
+address that carries another (an IPv4-mapped IPv6 address, an IPv4-compatible
+one, NAT64, 6to4) is in the class of the one it carries, so `::ffff:127.0.0.1`
+is loopback. The cloud metadata services (169.254.169.254 and its kin) are a
+class of their own, which allowing link-local or private addresses does not
+allow. The policy is a set of the classes a fetch may go to, and the zero
+policy allows public addresses only; an operator with a private CA allows the
+classes its responders live in, and nothing else. The core applies it to a URL
+whose host is an address literal before the dial, and offers
+`ghsrv_fetch_address_allowed` to the dialer, which has to call it for each
+address a name resolves to and connect to the address it checked (a second
+resolution of the name could answer differently), refusing a name if any one
+of its addresses is refused. The optional allow callback is given the parsed
+host and port, before resolution, for an operator who names hosts.
 
 **The core** (`src/fetch/fetch.c`) is one per event loop and does no I/O of
 its own: connections, the budget and the calendar are ports its caller

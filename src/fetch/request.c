@@ -32,7 +32,6 @@
 #include <ghoti.io/certificate/ocsp.h>
 #include <ghoti.io/cutil/allocator.h>
 
-#include <stdio.h>
 #include <string.h>
 
 #define FETCH_USER_AGENT "ghoti.io-http-server"
@@ -76,21 +75,14 @@ static GHSRV_Result make_target(const GHSRV_Allocator * allocator,
   return GHSRV_OK;
 }
 
+// The `Host` value is the URL's authority as it was written, which is what
+// RFC 9112 section 3.2 and RFC 9110 section 7.2 ask for: the port is there
+// when the URL gave one, whatever it is, and not when it did not. The dialed
+// name and this are the same bytes.
 static void make_authority(const GHSRV_FetchUrl * u, GHSRV_FetchRequest * out) {
-  size_t at = 0;
-  if (u->ipv6) {
-    out->authority[at++] = '[';
-  }
-  memcpy(out->authority + at, u->host, u->host_len);
-  at += u->host_len;
-  if (u->ipv6) {
-    out->authority[at++] = ']';
-  }
-  if (u->port != 80) {
-    at += (size_t)snprintf(out->authority + at, 7, ":%u", (unsigned)u->port);
-  }
-  out->authority[at] = '\0';
-  out->authority_len = at;
+  memcpy(out->authority, u->authority, u->authority_len);
+  out->authority[u->authority_len] = '\0';
+  out->authority_len = u->authority_len;
 }
 
 GHSRV_Result ghsrv_fetch_request_build(const char * url, size_t url_len,
