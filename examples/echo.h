@@ -55,6 +55,15 @@
  * - `/slow/N`: `slow` after N milliseconds (at most ::ECHO_SLOW_MAX_MS),
  *   from a thread of its own, so that a later request can be answered first
  *   where the connection allows it.
+ * - `/pha`: asks the client for a certificate on the connection (TLS 1.3
+ *   post-handshake authentication, in the mode of ::EchoConfig::pha_mode),
+ *   waits for the answer, and then answers as `/whoami` does with a `pha`
+ *   line saying how it went (`ok`, `refused`, or what the server said of a
+ *   request it could not make: `unsupported`, `invalid`, `limit`). A request
+ *   pipelined behind it is answered after it, under the identity the answer
+ *   made.
+ * - `/count`: how many requests the handler has been given, itself included,
+ *   as `count=N`.
  *
  * The handler checks nothing: a client that wants to know it got its bytes
  * back compares them, or a digest of them, itself.
@@ -116,7 +125,16 @@ typedef enum EchoRoute {
 typedef struct EchoConfig {
   /** Bytes of the pattern a `GET` gets; 0 for an empty 200. */
   uint64_t generate;
+  /** What `/pha` asks of the client: ::GTLS_CLIENT_AUTH_REQUIRE, or
+   *  ::GTLS_CLIENT_AUTH_REQUEST (also what 0 means). */
+  GTLS_ClientAuthMode pha_mode;
 } EchoConfig;
+
+/** How many requests the handler has been given. */
+static inline GCU_Atomic_Size * echo_requests(void) {
+  static GCU_Atomic_Size count;
+  return &count;
+}
 
 /** One request's state. */
 typedef struct EchoExchange {
@@ -375,6 +393,23 @@ static inline void echo_whoami(GHSRV_Request * request) {
     echo_text(body, sizeof body, &n, "client-certificate",
         tls->client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED ? "authenticated"
                                                            : "none");
+    echo_text(body, sizeof body, &n, "client-auth",
+        tls->client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED ? "authenticated"
+            : tls->client_auth == GTLS_CLIENT_AUTH_DECLINED  ? "declined"
+            : tls->client_auth == GTLS_CLIENT_AUTH_REFUSED   ? "refused"
+            : tls->client_auth == GTLS_CLIENT_AUTH_PENDING   ? "pending"
+                                                             : "not-requested");
+    (void)snprintf(text, sizeof text, "%zu", tls->client_chain.count);
+    echo_text(body, sizeof body, &n, "chain", text);
+    echo_text(body, sizeof body, &n, "post-handshake",
+        tls->client_chain.post_handshake ? "1" : "0");
+    echo_text(body, sizeof body, &n, "revocation",
+        tls->revocation.summary == GTLS_REVOCATION_CHECKED     ? "checked"
+            : tls->revocation.summary == GTLS_REVOCATION_PARTLY ? "partly"
+            : tls->revocation.summary == GTLS_REVOCATION_RESUMED ? "resumed"
+            : tls->revocation.summary == GTLS_REVOCATION_BAD_STAPLE
+            ? "bad-staple"
+            : "not-run");
   }
   GHSRV_ResponseHead h;
   memset(&h, 0, sizeof h);
@@ -518,6 +553,71 @@ static inline void echo_slow(GHSRV_Request * request, unsigned ms) {
   ghsrv_request_release(request); // answered 500 by the server
 }
 
+// `/pha`'s answer: what `/whoami` says, led by how the question went.
+static void echo_pha_answered(
+    GHSRV_Request * request, GHSRV_Result result, void * user_data) {
+  (void)user_data;
+  char body[1280];
+  size_t n = 0;
+  echo_text(body, sizeof body, &n, "pha",
+      result == GHSRV_OK              ? "ok"
+          : result == GHSRV_ERR_CANCELLED ? "refused"
+                                          : "failed");
+  const GHSRV_TlsInfo * tls = ghsrv_request_tls(request);
+  if (tls != NULL) {
+    echo_text(body, sizeof body, &n, "client-auth",
+        tls->client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED ? "authenticated"
+            : tls->client_auth == GTLS_CLIENT_AUTH_DECLINED ? "declined"
+                                                            : "none");
+    char text[32];
+    (void)snprintf(text, sizeof text, "%zu", tls->client_chain.count);
+    echo_text(body, sizeof body, &n, "chain", text);
+    echo_text(body, sizeof body, &n, "post-handshake",
+        tls->client_chain.post_handshake ? "1" : "0");
+  }
+  GHSRV_ResponseHead h;
+  memset(&h, 0, sizeof h);
+  h.status = 200;
+  h.declares_length = 1;
+  h.content_length = n;
+  if (ghsrv_request_respond(request, &h, 0, NULL) == GHSRV_OK) {
+    (void)ghsrv_request_write(request, body, n, 1, NULL);
+  }
+  ghsrv_request_release(request);
+}
+
+/**
+ * @brief Answer `/pha`: ask the client for a certificate and answer when it
+ *        has replied.
+ */
+static inline void echo_pha(GHSRV_Request * request, GTLS_ClientAuthMode mode) {
+  GHSRV_Completion done;
+  memset(&done, 0, sizeof done);
+  done.fn = echo_pha_answered;
+  GHSRV_Result r = ghsrv_request_request_client_auth(
+      request, mode == GTLS_CLIENT_AUTH_REQUIRE ? mode
+                                                : GTLS_CLIENT_AUTH_REQUEST,
+      &done);
+  if (r == GHSRV_OK) {
+    return; // the completion answers, and lets go
+  }
+  char body[64];
+  const int n = snprintf(body, sizeof body, "pha=%s\n",
+      r == GHSRV_ERR_UNSUPPORTED ? "unsupported"
+          : r == GHSRV_ERR_INVALID ? "invalid"
+          : r == GHSRV_ERR_LIMIT   ? "limit"
+                                   : "failed");
+  GHSRV_ResponseHead h;
+  memset(&h, 0, sizeof h);
+  h.status = 200;
+  h.declares_length = 1;
+  h.content_length = (uint64_t)n;
+  if (ghsrv_request_respond(request, &h, 0, NULL) == GHSRV_OK) {
+    (void)ghsrv_request_write(request, body, (size_t)n, 1, NULL);
+  }
+  ghsrv_request_release(request);
+}
+
 /**
  * @brief The handler: pass it to the server with an ::EchoConfig as its
  *        user data.
@@ -525,6 +625,30 @@ static inline void echo_slow(GHSRV_Request * request, unsigned ms) {
 static inline void echo_handler(GHSRV_Request * request, void * user_data) {
   const EchoConfig * config = (const EchoConfig *)user_data;
   const GHSRV_RequestHead * head = ghsrv_request_head(request);
+  (void)gcu_atomic_size_fetch_add(echo_requests(), 1);
+  if (head != NULL && head->method_len == 3 &&
+      memcmp(head->method, "GET", 3) == 0 && head->target_len == 4 &&
+      memcmp(head->target, "/pha", 4) == 0) {
+    echo_pha(request, config->pha_mode);
+    return;
+  }
+  if (head != NULL && head->method_len == 3 &&
+      memcmp(head->method, "GET", 3) == 0 && head->target_len == 6 &&
+      memcmp(head->target, "/count", 6) == 0) {
+    char body[48];
+    const int n = snprintf(body, sizeof body, "count=%zu\n",
+        gcu_atomic_size_load(echo_requests()));
+    GHSRV_ResponseHead h;
+    memset(&h, 0, sizeof h);
+    h.status = 200;
+    h.declares_length = 1;
+    h.content_length = (uint64_t)n;
+    if (ghsrv_request_respond(request, &h, 0, NULL) == GHSRV_OK) {
+      (void)ghsrv_request_write(request, body, (size_t)n, 1, NULL);
+    }
+    ghsrv_request_release(request);
+    return;
+  }
   if (head != NULL && head->method_len == 3 &&
       memcmp(head->method, "GET", 3) == 0 && head->target_len == 7 &&
       memcmp(head->target, "/whoami", 7) == 0) {

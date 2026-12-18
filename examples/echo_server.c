@@ -32,6 +32,10 @@
  *                 [--trusted-proxy ADDRESS/BITS]...
  *                 [--forwarded forwarded|x-forwarded] [--gateway]
  *                 [--authority-port N]... [--ws-origin ORIGIN]
+ *                 [--pha] [--pha-mode request|require]
+ *                 [--revocation-fetch] [--revocation-hard] [--revocation-store]
+ *                 [--revocation-allow-host HOST]...
+ *                 [--revocation-allow-class loopback|private|link-local]...
  *
  * It listens on A (127.0.0.1 unless given) at port P (0, the default, lets
  * the system choose), prints `listening on <address>:<port>` once it is
@@ -50,6 +54,18 @@
  * client that names another is refused. Without any `--name` the first
  * identity answers every name. `--client-ca FILE` asks clients for a
  * certificate that chains to one in FILE, and serves those that send none.
+ * `--pha` offers post-handshake authentication instead of asking at the
+ * handshake: a `GET` of `/pha` asks the client for a certificate (in the mode
+ * of `--pha-mode`, `request` unless given) and answers when it replies; it
+ * needs `--client-ca`, which then only says whom to trust. A client
+ * certificate is checked for revocation as the handshake decides
+ * (`--revocation-hard` refuses one that could not be checked, and the default
+ * accepts it and says so in `/whoami`'s `revocation` line);
+ * `--revocation-fetch` lets the server fetch the lists and responses the
+ * certificate names, `--revocation-store` keeps what it fetched for the
+ * connections after, `--revocation-allow-host` (repeatable) limits a fetch to
+ * the hosts named, and `--revocation-allow-class` (repeatable) lets one go to
+ * loopback, private or link-local addresses, which it never does otherwise.
  * `--hsts` adds `Strict-Transport-Security`. `--trusted-proxy` lists a proxy
  * (repeatable); `--forwarded` says which fields its requests are believed
  * through (`x-forwarded` reads X-Forwarded-For, -Proto and -Host), and
@@ -124,10 +140,18 @@ typedef struct Identity {
   GCERT_Key * key;
 } Identity;
 
+#define MAX_ALLOWED_HOSTS 8
+
 typedef struct Tls {
   Identity id[MAX_IDENTITIES];
   size_t count;
   const char * client_ca;
+  int pha;                       // post-handshake authentication offered
+  int revocation_fetch;          // fetch what a client's chain names
+  int revocation_hard;           // refuse what could not be checked
+  int revocation_store;          // keep what is fetched
+  GCERT_RevocationStore * store;
+  GNIO_TlsRef * store_ref;
   GTLS_Identity identities[MAX_IDENTITIES];
   GTLS_ContextConfig config;
   GNIO_TlsSettings settings;
@@ -207,6 +231,28 @@ static void trust_released(void * user, void * object) {
   (void)object;
 }
 
+static void store_released(void * user, void * object) {
+  (void)user;
+  (void)object;
+}
+
+// The hosts a fetch may go to when any are named (`--revocation-allow-host`).
+static const char * allowed_hosts[MAX_ALLOWED_HOSTS];
+static size_t allowed_host_count;
+
+static int host_allowed(
+    void * user, const char * host, size_t len, unsigned port) {
+  (void)user;
+  (void)port;
+  for (size_t i = 0; i < allowed_host_count; i++) {
+    if (strlen(allowed_hosts[i]) == len &&
+        strncmp(allowed_hosts[i], host, len) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 // The settings of the identities given; 0 with a message when a file cannot
 // be used.
 static int load_tls(Tls * t) {
@@ -247,13 +293,36 @@ static int load_tls(Tls * t) {
       fprintf(stderr, "echo_server: cannot load %s\n", t->client_ca);
       return 0;
     }
-    t->config.client_auth = GTLS_CLIENT_AUTH_REQUEST;
+    // With post-handshake authentication the client is asked for a
+    // certificate by a route (`/pha`), not at the handshake.
+    t->config.client_auth =
+        t->pha ? GTLS_CLIENT_AUTH_NONE : GTLS_CLIENT_AUTH_REQUEST;
     t->settings.trust = t->trust_ref;
+  }
+  t->config.post_handshake_auth = t->pha;
+  if (t->revocation_fetch) {
+    t->config.revocation_fetch = GTLS_REVOCATION_FETCH_ON;
+  }
+  if (t->revocation_fetch || t->revocation_store) {
+    t->config.revocation_mode =
+        t->revocation_hard ? GTLS_REVOCATION_HARD : GTLS_REVOCATION_SOFT;
+  }
+  if (t->revocation_store) {
+    if (gcert_revstore_new(NULL, NULL, &t->store) != GCERT_OK ||
+        gnio_tls_ref_create(NULL, t->store, store_released, NULL,
+            &t->store_ref) != GNIO_OK) {
+      fprintf(stderr, "echo_server: cannot make the revocation store\n");
+      return 0;
+    }
   }
   return 1;
 }
 
 static void free_tls(Tls * t) {
+  if (t->store_ref != NULL) {
+    (void)gnio_tls_ref_release(t->store_ref);
+  }
+  gcert_revstore_free(t->store);
   if (t->trust_ref != NULL) {
     (void)gnio_tls_ref_release(t->trust_ref);
   }
@@ -301,6 +370,8 @@ int main(int argc, char ** argv) {
   uint64_t idle_ms = 0;
   EchoConfig echo;
   echo.generate = 0;
+  echo.pha_mode = GTLS_CLIENT_AUTH_REQUEST;
+  unsigned address_classes = 0;
   EchoWsConfig ws_echo;
   ws_echo.allowed_origin = NULL;
   ws_echo.server = NULL;
@@ -334,6 +405,22 @@ int main(int argc, char ** argv) {
       no_ws = 1;
       continue;
     }
+    if (strcmp(a, "--pha") == 0) {
+      tls.pha = 1;
+      continue;
+    }
+    if (strcmp(a, "--revocation-fetch") == 0) {
+      tls.revocation_fetch = 1;
+      continue;
+    }
+    if (strcmp(a, "--revocation-hard") == 0) {
+      tls.revocation_hard = 1;
+      continue;
+    }
+    if (strcmp(a, "--revocation-store") == 0) {
+      tls.revocation_store = 1;
+      continue;
+    }
     if (strcmp(a, "--cert") == 0 && ok) {
       ok = tls.count < MAX_IDENTITIES;
       if (ok) {
@@ -354,6 +441,29 @@ int main(int argc, char ** argv) {
       ok = number(v, &idle_ms) && idle_ms > 0 && idle_ms <= UINT32_MAX;
     } else if (strcmp(a, "--client-ca") == 0 && ok) {
       tls.client_ca = v;
+    } else if (strcmp(a, "--pha-mode") == 0 && ok) {
+      if (strcmp(v, "require") == 0) {
+        echo.pha_mode = GTLS_CLIENT_AUTH_REQUIRE;
+      } else if (strcmp(v, "request") == 0) {
+        echo.pha_mode = GTLS_CLIENT_AUTH_REQUEST;
+      } else {
+        ok = 0;
+      }
+    } else if (strcmp(a, "--revocation-allow-host") == 0 && ok) {
+      ok = allowed_host_count < MAX_ALLOWED_HOSTS;
+      if (ok) {
+        allowed_hosts[allowed_host_count++] = v;
+      }
+    } else if (strcmp(a, "--revocation-allow-class") == 0 && ok) {
+      if (strcmp(v, "loopback") == 0) {
+        address_classes |= GHSRV_ADDR_LOOPBACK;
+      } else if (strcmp(v, "private") == 0) {
+        address_classes |= GHSRV_ADDR_PRIVATE;
+      } else if (strcmp(v, "link-local") == 0) {
+        address_classes |= GHSRV_ADDR_LINK_LOCAL;
+      } else {
+        ok = 0;
+      }
     } else if (strcmp(a, "--trusted-proxy") == 0 && ok) {
       ok = proxy_count < MAX_PROXIES && parse_prefix(v, &proxies[proxy_count]);
       proxy_count += ok ? 1 : 0;
@@ -398,7 +508,11 @@ int main(int argc, char ** argv) {
           "[--cert FILE --key FILE [--name NAME]...]... [--client-ca FILE] "
           "[--hsts] [--proxy] [--trusted-proxy ADDRESS/BITS]... "
           "[--forwarded forwarded|x-forwarded] [--gateway] "
-          "[--authority-port N]... [--ws-origin ORIGIN] [--ws-raised] [--no-ws] [--log-closes]\n",
+          "[--authority-port N]... [--ws-origin ORIGIN] [--ws-raised] [--no-ws] [--log-closes] "
+          "[--pha] [--pha-mode request|require] "
+          "[--revocation-fetch] [--revocation-hard] [--revocation-store] "
+          "[--revocation-allow-host HOST]... "
+          "[--revocation-allow-class loopback|private|link-local]...\n",
           argv[0]);
       return 2;
     }
@@ -465,6 +579,13 @@ int main(int argc, char ** argv) {
       return 2;
     }
     listen.tls = &tls.settings;
+    listen.revocation_store = tls.store_ref;
+  }
+  // What a fetch may be asked to go to: nothing but public addresses unless
+  // classes are named, and only the hosts named when any are.
+  config.revocation_fetch.address_policy.allow = address_classes;
+  if (allowed_host_count > 0) {
+    config.revocation_fetch.allow = host_allowed;
   }
   const char * problem = ghsrv_listener_config_problem(&listen);
   if (problem != NULL) {
