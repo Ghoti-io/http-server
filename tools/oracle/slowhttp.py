@@ -50,6 +50,8 @@ import os
 import re
 import subprocess
 
+import lifetime
+
 SLACK = int(os.environ.get("GHSRV_INTEROP_SLACK_S", "3"))
 CLIENT_BUFFER_S = 10
 CONNECTIONS = 200
@@ -75,12 +77,13 @@ class Case:
                             list(server_args))
 
     def run(self, engine, image, url, work):
-        cmd = [engine, "run", "--rm", "--network", "host",
-               "-v", "%s:/work:z" % work, "-w", "/work", image,
-               "slowhttptest"] + self.mode_args + [
-                   "-c", str(CONNECTIONS), "-r", str(CONNECTIONS),
-                   "-l", str(self.limit_s), "-p", "3", "-g", "-o", "/work/run",
-                   "-u", url]
+        cmd = lifetime.command(
+            engine, image,
+            ["slowhttptest"] + self.mode_args + [
+                "-c", str(CONNECTIONS), "-r", str(CONNECTIONS),
+                "-l", str(self.limit_s), "-p", "3", "-g", "-o", "/work/run",
+                "-u", url], self.limit_s + 300,
+            ["--network", "host", "-v", "%s:/work:z" % work, "-w", "/work"])
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=self.limit_s + 120)
         out = ANSI.sub("", r.stdout + r.stderr)

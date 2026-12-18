@@ -233,7 +233,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-specs needs a copy of the pinned texts (GHSRV_SPECS_FROM) and says it
 # was skipped when there is none, so it can sit here without the network.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build \
-	check-specs fuzz-replay check-defects
+	check-specs fuzz-replay check-defects check-lifetime-anchors
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -349,7 +349,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs check-defects check-interop interop-plants interop-build
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs check-defects check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -450,6 +450,13 @@ interop-build: ## Build the pinned interoperability peers' images
 
 check-interop: ## Run the interoperability peers against the echo example (needs a container engine)
 	$(PYTHON) tools/oracle/interop.py check $(INTEROP_ARGS)
+
+check-lifetime-anchors: ## Fail if a plant of a container safeguard is stale, or a harness starts one without them
+	@$(PYTHON) tools/oracle/lifetime.py --anchors
+
+check-container-lifetime: ## Kill a harness holding a container, require it to go, and plant each safeguard away (needs the peers' image)
+	$(PYTHON) tools/oracle/lifetime.py --control $(INTEROP_PEERS)
+	$(PYTHON) tools/oracle/lifetime.py --plants $(INTEROP_PEERS)
 
 interop-plants: ## Fail unless each planted defect fails its interoperability case
 	$(PYTHON) tools/oracle/interop.py plants $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE))

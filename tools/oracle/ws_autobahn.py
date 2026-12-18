@@ -43,8 +43,10 @@ import sys
 import tempfile
 import time
 
-from common import (AUTOBAHN_PROBE as PROBE, ENGINE, EchoServer, Failure,
-                    engine_args, images, pins)
+import lifetime
+from common import (AUTOBAHN_PROBE as PROBE, ENGINE, PROBE_LIFETIME,
+                    SERVER_LIFETIME, EchoServer, Failure, engine_args, images,
+                    pins)
 from tls_cases import tls_args
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -86,8 +88,9 @@ def image():
 
 def ask_suite():
     """The suite's own answer: its image's version line, and its case ids."""
-    r = subprocess.run([ENGINE, "run", "--rm", image(), "python", "-c", PROBE],
-                       capture_output=True, text=True)
+    r = subprocess.run(
+        lifetime.command(ENGINE, image(), ["python", "-c", PROBE],
+                         PROBE_LIFETIME), capture_output=True, text=True)
     said = r.stdout.strip().splitlines()[-1:] or [""]
     version = pins()["autobahn"][1]
     if r.returncode != 0 or said[0] != version:
@@ -98,8 +101,9 @@ def ask_suite():
 
 def list_cases(patterns, exclude=()):
     spec = json.dumps({"cases": list(patterns), "exclude-cases": list(exclude)})
-    r = subprocess.run([ENGINE, "run", "--rm", image(), "python", "-c",
-                        LIST_SCRIPT, spec], capture_output=True, text=True)
+    r = subprocess.run(
+        lifetime.command(ENGINE, image(), ["python", "-c", LIST_SCRIPT, spec],
+                         PROBE_LIFETIME), capture_output=True, text=True)
     if r.returncode != 0:
         raise Failure("autobahn: could not ask the suite for its cases: "
                       + r.stderr.strip()[-300:])
@@ -240,15 +244,17 @@ class Bridge:
     with RFC 8441."""
 
     def __init__(self, tree, work, server, tls):
-        self.cmd = [ENGINE, "run", "--rm", "--init", "-i", "--network", "host"] \
-            + engine_args(user=False) + [
-            "--add-host", "%s:127.0.0.1" % NAME, "-v", "%s:/work:z" % work,
-            "-w", "/work", images()["h2"], "python3", "-B", "/work/ws_h2_bridge.py",
-            "--server", "127.0.0.1:%d" % server.port]
+        command = ["python3", "-B", "/work/ws_h2_bridge.py",
+                   "--server", "127.0.0.1:%d" % server.port]
         if tls:
             shutil.copy2(os.path.join(os.path.dirname(tls_args(tree)[1]), "root.pem"),
                          os.path.join(work, "root.pem"))
-            self.cmd += ["--tls", "--ca", "/work/root.pem", "--name", NAME]
+            command += ["--tls", "--ca", "/work/root.pem", "--name", NAME]
+        self.cmd = lifetime.command(
+            ENGINE, images()["h2"], command, SERVER_LIFETIME,
+            ["-i", "--network", "host"] + engine_args(user=False) +
+            ["--add-host", "%s:127.0.0.1" % NAME, "-v", "%s:/work:z" % work,
+             "-w", "/work"])
         shutil.copy2(os.path.join(HERE, "ws_h2_bridge.py"), work)
         self.proc = None
         self.port = None
@@ -298,10 +304,12 @@ def run_wstest(work, url, patterns, extra, timeout):
             "servers": [{"agent": AGENT, "url": url}]}
     with open(os.path.join(work, "fuzzingclient.json"), "w") as f:
         json.dump(spec, f)
-    cmd = [ENGINE, "run", "--rm", "--init", "--network", "host",
-           "-e", "PYTHONUNBUFFERED=1", "--add-host", "%s:127.0.0.1" % NAME,
-           "-v", "%s:/work:z" % work, image(), "wstest", "-m", "fuzzingclient",
-           "-s", "/work/fuzzingclient.json"] + list(extra)
+    cmd = lifetime.command(
+        ENGINE, image(),
+        ["wstest", "-m", "fuzzingclient", "-s", "/work/fuzzingclient.json"] +
+        list(extra), timeout + 300,
+        ["--network", "host", "-e", "PYTHONUNBUFFERED=1",
+         "--add-host", "%s:127.0.0.1" % NAME, "-v", "%s:/work:z" % work])
     log = os.path.join(work, "fuzzingclient.log")
     with open(log, "w") as f:
         try:

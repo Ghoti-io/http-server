@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import time
 
+import lifetime
 from common import ENGINE, Failure, EchoServer, engine_args, free_port, images
 
 LOCAL = "127.0.0.1"
@@ -52,9 +53,11 @@ def peer(name, work, command, stdin=None, timeout=120, extra=(),
     """Runs @p command in the pinned image of peer @p name, with @p work at
     /work and @p extra given to the engine; returns (exit status, stdout,
     stderr)."""
-    cmd = [ENGINE, "run", "--rm", "--init", "-i", "--network", network] + \
-        engine_args(user=False) + list(extra) + \
-        ["-v", "%s:/work:z" % work, "-w", "/work", images()[name]] + command
+    # The bound is past the wait below, which is the case's own timeout.
+    cmd = lifetime.command(
+        ENGINE, images()[name], command, timeout + 300,
+        ["-i", "--network", network] + engine_args(user=False) + list(extra) +
+        ["-v", "%s:/work:z" % work, "-w", "/work"])
     try:
         r = subprocess.run(cmd, input=stdin, capture_output=True,
                            timeout=timeout)
@@ -396,10 +399,11 @@ class Haproxy:
                     "defaults\n  timeout connect 5s\n  timeout client 30s\n"
                     "  timeout server 30s\n" + config)
         os.chmod(os.path.join(work, "haproxy.cfg"), 0o644)
-        self.cmd = [ENGINE, "run", "--rm", "--init", "--name", self.name,
-                    "--network", "host"] + engine_args(user=False) + \
-            ["-v", "%s:/work:z" % work, "-w", "/work", images()["haproxy"],
-             "haproxy", "-db", "-f", "/work/haproxy.cfg"]
+        self.cmd = lifetime.command(
+            ENGINE, images()["haproxy"],
+            ["haproxy", "-db", "-f", "/work/haproxy.cfg"], 1200,
+            ["--network", "host"] + engine_args(user=False) +
+            ["-v", "%s:/work:z" % work, "-w", "/work"], name=self.name)
         self.proc = None
 
     def __enter__(self):

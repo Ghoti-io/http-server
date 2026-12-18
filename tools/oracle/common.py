@@ -20,12 +20,20 @@ import socket
 import subprocess
 import time
 
+import lifetime
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 ENGINE = os.environ.get("GHSRV_CONTAINER") or (
     shutil.which("podman") and "podman") or "docker"
 BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE",
                              "localhost/ghoti-build:gcc16")
+
+# The most a container lives, enforced inside it (lifetime.py): far past any
+# use of it, so it ends only a container nothing else will. A version probe,
+# and the example, which a whole Autobahn mode (7200 s at most per run) keeps.
+PROBE_LIFETIME = 600
+SERVER_LIFETIME = 6 * 3600
 
 
 class Failure(Exception):
@@ -103,14 +111,17 @@ def check_pins(pinned=None):
     for name, (image, version) in sorted((pinned or pins()).items()):
         if name in ASKED:
             command, form = ASKED[name]
-            r = subprocess.run([ENGINE, "run", "--rm", image] + command,
-                               capture_output=True, text=True)
+            r = subprocess.run(
+                lifetime.command(ENGINE, image, command, PROBE_LIFETIME),
+                capture_output=True, text=True)
             right = r.returncode == 0 and r.stdout.startswith(form % version)
             got = r.stdout.split("\n")[0].strip()
         else:
-            r = subprocess.run([ENGINE, "run", "--rm", image, "dpkg-query",
-                                "-W", "-f", "${Version}", name],
-                               capture_output=True, text=True)
+            r = subprocess.run(
+                lifetime.command(ENGINE, image,
+                                 ["dpkg-query", "-W", "-f", "${Version}", name],
+                                 PROBE_LIFETIME),
+                capture_output=True, text=True)
             got = r.stdout.strip()
             right = r.returncode == 0 and got == version
         if not right:
@@ -167,12 +178,12 @@ class EchoServer:
         for extra in EXTRA_PREFIXES:
             mounts += ["-v", "%s:%s:z" % (extra, extra)]
         libs = ":".join("%s/lib/ghoti.io" % d for d in EXTRA_PREFIXES + [pfx(prefix)])
-        self.cmd = [ENGINE, "run", "--rm", "--init", "--network", network] + \
-            engine_args() + (["--name", name] if name else []) + list(options) + [
-                    "-v", "%s:%s:z" % (tree, tree),
-                    ] + prefix_mount(prefix) + mounts + [
-                    "-e", "LD_LIBRARY_PATH=" + libs,
-                    BUILD_IMAGE, self.exe, "--port", "0"] + list(args)
+        opts = ["--network", network] + engine_args() + list(options) + [
+            "-v", "%s:%s:z" % (tree, tree),
+        ] + prefix_mount(prefix) + mounts + ["-e", "LD_LIBRARY_PATH=" + libs]
+        self.cmd = lifetime.command(
+            ENGINE, BUILD_IMAGE, [self.exe, "--port", "0"] + list(args),
+            SERVER_LIFETIME, opts, name=name)
         self.proc = None
         self.port = None
 

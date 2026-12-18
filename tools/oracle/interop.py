@@ -58,6 +58,7 @@ import browser_cases  # noqa: E402
 import common  # noqa: E402
 import h2_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
+import lifetime  # noqa: E402
 import slowhttp  # noqa: E402
 import tls_cases  # noqa: E402
 import ws_autobahn  # noqa: E402
@@ -69,14 +70,20 @@ from common import (ENGINE, EchoServer, Failure, check_pins,  # noqa: E402
 BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE",
                              "localhost/ghoti-build:gcc16")
 
+# The most a client's and a build's container lives (lifetime.py).
+CLIENT_LIFETIME = 600
+BUILD_LIFETIME = 3600
+
 # ---- curl ------------------------------------------------------------------------
 
 def curl(work, *args):
     """Runs curl in the peers' image; returns (headers, body, stderr)."""
-    cmd = [ENGINE, "run", "--rm", "--network", "host"] + engine_args() + [
-           "-v", "%s:/work:z" % work, "-w", "/work", peers_image(),
-           "curl", "-sS", "-v", "-D", "/work/headers", "-o", "/work/body",
-           "--max-time", "30"] + list(args)
+    cmd = lifetime.command(
+        ENGINE, peers_image(),
+        ["curl", "-sS", "-v", "-D", "/work/headers", "-o", "/work/body",
+         "--max-time", "30"] + list(args), CLIENT_LIFETIME,
+        ["--network", "host"] + engine_args() +
+        ["-v", "%s:/work:z" % work, "-w", "/work"])
     r = subprocess.run(cmd, capture_output=True)
     if r.returncode != 0:
         raise Failure("curl %s exited %d: %s" % (" ".join(args), r.returncode,
@@ -265,12 +272,14 @@ def stop_case(sig, busy):
                 dl = None
                 if busy:
                     dl = subprocess.Popen(
-                        [ENGINE, "run", "--rm", "--network", "host"] +
-                        engine_args() +
-                        ["-v", "%s:/work:z" % work, "-w", "/work",
-                         peers_image(), "curl", "-sS", "-D", "/work/headers",
-                         "-o", "/work/body", "--limit-rate", STOP_RATE,
-                         "--max-time", "30", server.url("/big")],
+                        lifetime.command(
+                            ENGINE, peers_image(),
+                            ["curl", "-sS", "-D", "/work/headers",
+                             "-o", "/work/body", "--limit-rate", STOP_RATE,
+                             "--max-time", "30", server.url("/big")],
+                            CLIENT_LIFETIME,
+                            ["--network", "host"] + engine_args() +
+                            ["-v", "%s:/work:z" % work, "-w", "/work"]),
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     # Under way: the first bytes are in.
                     deadline = time.monotonic() + 20
@@ -735,11 +744,13 @@ def build_example(tree, prefix):
     mounts = []
     for extra in common.EXTRA_PREFIXES:
         mounts += ["-v", "%s:%s:z" % (extra, extra)]
-    cmd = [ENGINE, "run", "--rm", "--init"] + engine_args() + [
-           "-v", "%s:%s:z" % (tree, tree)] + common.prefix_mount(prefix) + \
-           mounts + [
-           "-w", tree, "-e", "PKG_CONFIG_PATH=" + pkg_path(prefix),
-           BUILD_IMAGE, "make", "-j2", "examples", "PREFIX=" + common.pfx(prefix)]
+    cmd = lifetime.command(
+        ENGINE, BUILD_IMAGE,
+        ["make", "-j2", "examples", "PREFIX=" + common.pfx(prefix)],
+        BUILD_LIFETIME,
+        engine_args() + ["-v", "%s:%s:z" % (tree, tree)] +
+        common.prefix_mount(prefix) + mounts +
+        ["-w", tree, "-e", "PKG_CONFIG_PATH=" + pkg_path(prefix)])
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise Failure("the planted copy did not build:\n" + r.stdout[-3000:]
@@ -757,11 +768,14 @@ def build_http_copy(http_tree, scratch, prefix, path, edits):
         edit(copy, path, old, new)
     inst = os.path.join(scratch, "http-prefix")
     os.makedirs(inst)
-    cmd = [ENGINE, "run", "--rm", "--init"] + engine_args() + [
-           "-v", "%s:%s:z" % (copy, copy), "-v", "%s:%s:z" % (inst, inst)
-           ] + common.prefix_mount(prefix) + ["-w", copy,
-           "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig" % common.pfx(prefix),
-           BUILD_IMAGE, "make", "-j4", "install", "PREFIX=" + inst]
+    cmd = lifetime.command(
+        ENGINE, BUILD_IMAGE, ["make", "-j4", "install", "PREFIX=" + inst],
+        BUILD_LIFETIME,
+        engine_args() +
+        ["-v", "%s:%s:z" % (copy, copy), "-v", "%s:%s:z" % (inst, inst)] +
+        common.prefix_mount(prefix) +
+        ["-w", copy,
+         "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig" % common.pfx(prefix)])
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise Failure("the planted HTTP library did not build:\n"
