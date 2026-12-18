@@ -337,11 +337,10 @@ plant status-oom-not-503 src/message/message.c testMessage \
 # ---- The HTTP/1.1 engine ---------------------------------------------------------
 
 # A client engine given the server's table: the role decides the protocol.
-plant role-h1-client-runs-server src/engine/engine.c testEngine \
-  'EngineUnbuilt.EveryProtocolCallIsUnsupportedAndWritesNothing' \
-    '    return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops : NULL;' \
-    '    (void)role;
-    return &ghsrv_h1_server_ops;'
+plant role-h1-client-runs-server src/engine/engine.c testH1_client \
+  'H1Client.IsBuiltAndWritesTheRequestExactly @ role-h1-client-runs-server' \
+    '                                     : &ghsrv_h1_client_ops;' \
+    '                                     : &ghsrv_h1_server_ops;'
 
 # Reading goes on while a response is outstanding: a pipelined request is
 # taken before the one ahead of it is answered.
@@ -5826,6 +5825,176 @@ plant ws-tcp-closed-by-peer src/engine/h1.c testWs_session \
     '    // The server'"'"'s FIN first (RFC 6455 section 7.1.1), then a bounded wait.
     staged_close(h);' \
     '    // The server'"'"'s FIN first (RFC 6455 section 7.1.1), then a bounded wait.'
+
+# The URL reader judges every octet before it reads a field.
+plant url-control-accepted src/fetch/url.c testFetch_url \
+  'FetchUrl.ControlCharactersNeverReachTheRequest @ url-control-accepted' \
+    '    if (c < 0x21 || c > 0x7E ||' \
+    '    if (c > 0x7E ||'
+
+# The scheme compared by its first letter only.
+plant url-scheme-open src/fetch/url.c testFetch_url \
+  'FetchUrl.TheSchemeIsHttpInAnyCase @ url-scheme-open' \
+    '    if (c != scheme[i]) {' \
+    '    if (i > 0 && c != scheme[i]) {'
+
+# An OCSP request that fits a GET sent as a POST (RFC 5019 section 5).
+plant fetch-post-short src/fetch/request.c testFetch_request \
+  'FetchRequest.AShortOcspRequestIsAGet @ fetch-post-short' \
+    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&' \
+    '    if (cr == GCERT_OK && n <= 0 &&'
+
+# One that does not fit sent as a GET.
+plant fetch-get-long src/fetch/request.c testFetch_request \
+  'FetchRequest.ALongOcspRequestIsAPostOfTheRequestAsItWas @ fetch-get-long' \
+    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&' \
+    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_URL_MAX &&'
+
+# base64url, where the standard alphabet is the one a responder reads.
+plant fetch-base64url src/fetch/request.c testFetch_request \
+  'FetchRequest.TheEncodingIsStandardBase64WithThreeCharactersEscaped @ fetch-base64url' \
+    '    GHSRV_FetchUrl g;
+' \
+    '    GHSRV_FetchUrl g;
+    for (size_t i = 0; cr == GCERT_OK && i + 2 < n; i++) {
+      if (get[i] == '"'%'"' && get[i + 1] == '"'2'"' && get[i + 2] == '"'B'"') {
+        get[i] = '"'-'"';
+        memmove(get + i + 1, get + i + 3, n - i - 3);
+        n -= 2;
+      }
+    }
+'
+
+# A second request on the same connection taken, as a pooled connection would.
+plant fetch-pooled src/engine/h1_client.c testH1_client \
+  'H1Client.OneExchangeAndNoSecond @ fetch-pooled' \
+    '  if (h->shutting || h->phase != C_IDLE) {' \
+    '  if (h->shutting) {'
+
+# A body that ends short of its length reported as the whole answer.
+plant fetch-short-body-complete src/engine/h1_client.c testH1_client \
+  'H1Client.ATruncatedBodyIsNeverAShortAnswer @ fetch-short-body-complete' \
+    '  // Closed before a whole response: never a complete one.
+  cut(h, out_event);' \
+    '  // Closed before a whole response: never a complete one.
+  out_event->type = GHSRV_ENGINE_EVENT_END;
+  out_event->exchange = 1;
+  end_exchange(h, GHSRV_ENGINE_CLOSED);'
+
+# The content cap not given to the parser.
+plant fetch-body-past-bound src/engine/h1_client.c testH1_client \
+  'H1Client.TheContentIsBoundedByTheLimit @ fetch-body-past-bound' \
+    '  cl.max_body_bytes = e->limits.body_max_bytes;' \
+    '  cl.max_body_bytes = UINT64_MAX;
+  cl.max_chunk_size = UINT64_MAX;' \
+    '  cl.max_chunk_size = e->limits.body_max_bytes;' \
+    '  (void)cl.max_chunk_size;'
+
+# The head cap not given to the parser.
+plant fetch-head-unbounded src/engine/h1_client.c testH1_client \
+  'H1Client.TheHeadIsBoundedByItsOwnLimit @ fetch-head-unbounded' \
+    '  cl.max_head_bytes = e->limits.revocation_max_response_head_bytes;
+  if (cl.max_line_length > cl.max_head_bytes) {
+    cl.max_line_length = cl.max_head_bytes;
+  }' \
+    '  cl.max_head_bytes = 1u << 24;
+  cl.max_line_length = 1u << 24;'
+
+# The fetcher's core (src/fetch/fetch.c).
+plant fetch-sharing-never src/fetch/fetch.c testFetch_core \
+  'FetchCore.OneFetchServesEveryWaiter @ fetch-sharing-never' \
+    '    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&' \
+    '    if (0 && !f->nonce && !f->done && f->kind == kind && f->bound == bound &&'
+
+plant fetch-nonce-shared src/fetch/fetch.c testFetch_core \
+  'FetchCore.AWantWithANonceIsNeverShared @ fetch-nonce-shared' \
+    '    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&' \
+    '    if (!f->done && f->kind == kind && f->bound == bound &&' \
+    '  if (t->nonce_len == 0) {
+    const uint8_t * req' \
+    '  if (1) {
+    const uint8_t * req'
+
+plant fetch-cap-unenforced src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheCapAndTheQueue @ fetch-cap-unenforced' \
+    '  if (c->nfetch >= c->cfg.limits.revocation_max_fetches_per_loop || pressed ||' \
+    '  if (pressed ||'
+
+plant fetch-no-cancel-at-zero src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheLastWaiterGoingTakesTheFetchWithIt @ fetch-no-cancel-at-zero' \
+    '  if (f->waiter_count == 0 && !f->delivering) {' \
+    '  if (0) {'
+
+plant fetch-urls-uncapped src/fetch/fetch.c testFetch_core \
+  'FetchCore.EveryUrlButTheEighthIsNeverTried @ fetch-urls-uncapped' \
+    '         w->tried < GHSRV_FETCH_URLS_MAX) {' \
+    '         1) {'
+
+plant fetch-bytes-uncounted src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheBytesInFlightAreChargedAndBounded @ fetch-bytes-uncounted' \
+    '      c->cfg.ports.charge(c->cfg.ports.ctx, add) != 0) {' \
+    '      0) {'
+
+plant fetch-bounds-unapplied src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheUrlClockAndTheSuspensionClock @ fetch-bounds-unapplied' \
+    '      if (f->url_deadline <= now_ms) {' \
+    '      if (0) {'
+
+plant fetch-queue-outlives src/fetch/fetch.c testFetch_core \
+  'FetchCore.AQueuedWantExpiresWithItsSuspension @ fetch-queue-outlives' \
+    '      if (s->deadline <= now_ms) {' \
+    '      if (0) {'
+
+plant fetch-resume-want-open src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheHandshakeResumesOnlyWhenEveryWantIsClosed @ fetch-resume-want-open' \
+    '  for (size_t i = 0; i < s->count; i++) {
+    if (s->wants[i].state != W_CLOSED) {' \
+    '  for (size_t i = 0; i < 1 && i < s->count; i++) {
+    if (s->wants[i].state != W_CLOSED) {'
+
+plant fetch-oom-left-open src/fetch/fetch.c testFetch_core \
+  'FetchCore.AnAllocationThatFailsLeavesNoWantOpen @ fetch-oom-left-open' \
+    '      if (wants[i].state == GTLS_FETCH_NONE) {
+        host->unavailable(host->ctx, i);
+        c->st.unavailable++;
+      }' \
+    '      (void)i;'
+
+plant fetch-answer-judged src/fetch/fetch.c testFetch_core \
+  'FetchCore.AFetchIsDialedWrittenReadAndHandedBack @ fetch-answer-judged' \
+    '    if (f->status_ok && f->len > 0) {' \
+    '    if (f->status_ok && f->len > 3 && f->buf[0] == 0x30) {'
+
+plant fetch-status-unjudged src/fetch/fetch.c testFetch_core \
+  'FetchCore.OnlyA200IsAnAnswer @ fetch-status-unjudged' \
+    '    if (st != 200) {' \
+    '    if (0) {'
+
+plant fetch-nonfetchable src/fetch/fetch.c testFetch_core \
+  'FetchCore.ANotFetchableUrlIsNeverDialed @ fetch-nonfetchable' \
+    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {' \
+    '    if (ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {'
+
+# Roles the fetcher does not play: no proxy from the environment, no TLS.
+plant fetch-proxy-env src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheEnvironmentIsNeverConsulted @ fetch-proxy-env' \
+    '#include <string.h>' \
+    '#include <stdlib.h>
+#include <string.h>' \
+    '  if (c->cfg.ports.open(c->cfg.ports.ctx, parsed.host, parsed.host_len,' \
+    '  if (c->cfg.ports.open(c->cfg.ports.ctx,
+          getenv("http_proxy") ? "proxy.test" : parsed.host,
+          getenv("http_proxy") ? 10 : parsed.host_len,'
+
+plant fetch-tls-offered src/fetch/url.c testFetch_core \
+  'FetchCore.NoTlsIsOffered @ fetch-tls-offered' \
+    '  for (size_t i = 0; i < sizeof scheme - 1; i++) {
+    char c = url[i];' \
+    '  const int tls = len > 8 && (url[4] == 115 || url[4] == 83);
+  for (size_t i = 0; i < sizeof scheme - 1; i++) {
+    char c = url[i + (i >= 4 && tls ? 1 : 0)];' \
+    '  size_t pos = sizeof scheme - 1;' \
+    '  size_t pos = sizeof scheme - 1 + (tls ? 1 : 0);'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

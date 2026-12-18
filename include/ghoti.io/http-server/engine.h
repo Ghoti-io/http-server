@@ -76,13 +76,16 @@
  * responses written as RFC 9112 and RFC 9110 have it, with its timeouts. Of
  * HTTP/2 in the server role (RFC 9113), the connection (its preface and
  * SETTINGS, the time limits on both, and its end with GOAWAY), requests and
- * responses. The client role
- * is declared and not built yet: creating such an
+ * responses. The
+ * HTTP/1.1 client role is built for one user, the revocation fetcher: one
+ * request on one connection, sent with `Connection: close`, and its
+ * response read under the bounds in ::GHSRV_Limits; it follows no redirect,
+ * keeps no connection and has no deadlines of its own. The HTTP/2 client
+ * role is declared and not built: creating such an
  * engine succeeds and reports the role and protocol it was given, it has no
  * output and no deadline, and every call that would run the protocol checks
  * its arguments, its role and its time, keeps the time, and then returns
- * ::GHSRV_ERR_UNSUPPORTED, writing nothing. The HTTP/1.1 client role is built
- * with the revocation fetcher, which is its one user here.
+ * ::GHSRV_ERR_UNSUPPORTED, writing nothing.
  *
  * An engine is used from one thread at a time.
  */
@@ -181,6 +184,14 @@ typedef struct GHSRV_RequestHead {
   size_t protocol_len;        ///< Its length in bytes.
   const GHSRV_Field * fields; ///< The fields; NULL when there are none.
   size_t field_count;         ///< How many.
+  /**
+   * A client engine's request, when @p end is zero: non-zero if its content
+   * is @p content_length bytes, which the engine writes as `Content-Length`;
+   * zero if it is of unknown length, which an HTTP/1.1 engine sends chunked.
+   * A server engine writes zero and ignores the field.
+   */
+  int declares_length;
+  uint64_t content_length;    ///< See @p declares_length.
 } GHSRV_RequestHead;
 
 /** @brief A response head: the one a server engine sends, or the one a client

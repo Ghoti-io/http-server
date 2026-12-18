@@ -355,6 +355,7 @@ in 64 bits, where 32-bit fields cannot overflow.
 | `revocation_max_bytes_in_flight` | 32 MiB | revocation answers being fetched at once, server-wide, counted against the memory budget | four CRLs at the per-CRL cap at once, one sixteenth of the default budget |
 | `revocation_max_crl_bytes` | 8 MiB | one CRL | room for about two hundred thousand revoked certificates at some forty bytes an entry |
 | `revocation_max_fetches_per_loop` | 64 | revocation fetches in progress on one event loop; a further one waits for a slot within its own deadline | bounds the sockets and memory the fetcher holds per loop |
+| `revocation_max_response_head_bytes` | 8 KiB | the head (status line and fields) of an answerer's response; a longer head fails that URL and the next is tried | a responder's head is a few hundred octets; the answerer is a host a certificate named, so the head is read under a bound of its own. At least 1 KiB and at most 64 KiB |
 
 `_validate()` also requires `h2_max_dispatched_streams` at most 2^31-1 (the
 streams a connection can name, RFC 9113 section 5.1.1);
@@ -364,7 +365,8 @@ nor 65,535; `ws_max_frame_payload` not above
 `ws_max_frame_payload`; `ws_max_fragments` and `ws_max_control_per_interval`
 at most 2^32-1 (the codec counts them in 32 bits); and
 `revocation_max_crl_bytes` not above `revocation_max_bytes_in_flight` (a CRL
-larger than everything allowed in flight could never be held).
+larger than everything allowed in flight could never be held); and
+`revocation_max_response_head_bytes` from 1 KiB to 64 KiB.
 
 **What one HTTP/2 connection can hold**, with the defaults, when its peer does
 its worst:
@@ -2169,6 +2171,73 @@ both safeguards apply and that no harness starts a container another way;
 `make check-container-lifetime` kills a harness holding a container each of
 those ways, requires the container to go, and removes each safeguard in turn
 to see that control fail.
+
+## The revocation fetcher
+
+A server context that asks for client certificates can check them against
+what their issuers publish: an OCSP responder (RFC 6960) or a CRL
+distribution point (RFC 5280 section 4.2.1.13). `tls` suspends the
+handshake and names what it wants; the fetcher gets it over plain HTTP/1.1
+and hands the bytes back, unjudged, for `tls` and `certificate` to judge.
+The URLs are text a peer's certificate chose, which is why every rule below
+is as strict as it is.
+
+**The URL reader** (`src/fetch/url.c`) takes `http:` (any case) and nothing
+else. The whole URL is at most 2,048 octets, every one of them printable
+ASCII (0x21 to 0x7E), with no `#` and no backslash; there is no userinfo
+(any `@` in the authority refuses it); the host is 1 to 253 octets, a
+registered name, an IPv4 literal or a bracketed IPv6 literal; the port is
+decimal 1 to 65,535, and 80 when absent. The path and query are carried as
+written. A URL the reader refuses is never dialed and never written into a
+request, so no octet of it can end a line, change the host a request names
+from the host that was dialed, or reach another scheme.
+
+**The request** (`src/fetch/request.c`) has `Host`, `Connection: close` and
+`User-Agent` (the library's name, no version) and, by kind, `Accept:
+application/pkix-crl` for a CRL or `Content-Type: application/ocsp-request`
+and `Content-Length` for a POST: no credential, cookie, proxy field or
+`Accept-Encoding`. An OCSP request is a GET when the URL the certificate
+library writes for it (the responder's URL, a slash and the standard base64
+of the request, with `+`, `/` and `=` percent-encoded) is at most 255 octets
+(RFC 5019 section 5), and otherwise a POST of the request to the responder's
+URL as written. A CRL is a GET of the URL as written.
+
+**The client engine** (`src/engine/h1_client.c`) is the HTTP/1.1 client role
+of the engine interface, for this one user: one exchange per connection, a
+second request refused, the response parsed by the `http` codec with the head
+held to `revocation_max_response_head_bytes` and the content to the bound of
+the want. It reports a head (an interim head, `100`, as one of its own) and
+the content as it arrives; a response that is malformed, past a bound, an
+upgrade, or cut short by the end of the connection is reported as cancelled,
+never as a short answer that looks whole. It has no deadlines: the fetcher
+keeps them.
+
+**The core** (`src/fetch/fetch.c`) is one per event loop and does no I/O of
+its own: connections, the budget and the calendar are ports its caller
+supplies, and it is told the time.
+
+- A want's URLs are tried in order, at most eight for one want, each with
+  its own clock (`revocation_url_ms`, from its connection's start); a
+  suspension has `revocation_fetch_ms` in all. At that time every want still
+  open is made unavailable and the handshake resumes. The handshake is
+  never resumed with a want open.
+- Only a `200` is an answer, with a body of at least one octet. A redirect
+  is not followed: its status fails the URL and the next one is tried, and
+  nothing in the response (a `Location`, a `Content-Type`) is read.
+- Fetches are shared: a want whose URL, kind, request and bound match one in
+  flight on the loop joins it. A want that carries a nonce is never shared,
+  because the answer is for that request alone. The waiters are counted, and
+  a fetch with none left is closed at once.
+- At most `revocation_max_fetches_per_loop` fetches run. A want that is not
+  a joiner waits in a first-in first-out queue under its suspension's clock,
+  and is admitted when a fetch ends or when the budget eases.
+- The answer buffer grows with arrival, never to a declared length, and what
+  it holds is charged to the budget and to `revocation_max_bytes_in_flight`
+  as it grows; growth the budget refuses fails the URL.
+- A host that cancels (its connection ended) during any callback is safe:
+  what the core walks it takes off its lists first.
+- A want whose URL is not `http:`, or that the caller marked not to be
+  fetched, or that the optional allow callback refuses, is never dialed.
 
 ## Plants
 

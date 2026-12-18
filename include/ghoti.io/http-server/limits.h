@@ -218,6 +218,13 @@ typedef struct GHSRV_Limits {
    * a decompression bomb sooner.
    */
   size_t ws_max_expansion_ratio;
+  /**
+   * The revocation fetcher: the head of an answerer's response (its status
+   * line and fields), in bytes. A longer head fails the URL it came from,
+   * and the next is tried. At least ::GHSRV_REVOCATION_HEAD_MIN and at most
+   * ::GHSRV_REVOCATION_HEAD_MAX, which ::ghsrv_limits_validate checks.
+   */
+  size_t revocation_max_response_head_bytes;
 } GHSRV_Limits;
 
 /** Default for GHSRV_Limits::body_max_bytes: 8 MiB. */
@@ -254,6 +261,12 @@ typedef struct GHSRV_Limits {
 #define GHSRV_DEFAULT_REVOCATION_MAX_CRL_BYTES ((size_t)8 << 20)
 /** Default for GHSRV_Limits::revocation_max_fetches_per_loop. */
 #define GHSRV_DEFAULT_REVOCATION_MAX_FETCHES_PER_LOOP ((size_t)64)
+/** Default for GHSRV_Limits::revocation_max_response_head_bytes: 8 KiB. */
+#define GHSRV_DEFAULT_REVOCATION_MAX_RESPONSE_HEAD_BYTES ((size_t)8 << 10)
+/** The least GHSRV_Limits::revocation_max_response_head_bytes: 1 KiB. */
+#define GHSRV_REVOCATION_HEAD_MIN ((size_t)1 << 10)
+/** The most GHSRV_Limits::revocation_max_response_head_bytes: 64 KiB. */
+#define GHSRV_REVOCATION_HEAD_MAX ((size_t)64 << 10)
 /** Default for GHSRV_Limits::h1_max_unread_body_bytes: 64 KiB. */
 #define GHSRV_DEFAULT_H1_MAX_UNREAD_BODY_BYTES ((size_t)64 << 10)
 /** Default for GHSRV_Limits::h1_max_drain_bytes: 64 KiB. */
@@ -276,7 +289,8 @@ GHSRV_API void ghsrv_limits_default(GHSRV_Limits * limits);
  *         zero, for more than 2^31-1 dispatched HTTP/2 streams, for an HTTP/2
  *         connection buffer below the stream buffer or below 65,535, for a
  *         WebSocket frame cap above the message cap, or for a CRL cap above
- *         the revocation bytes in flight.
+ *         the revocation bytes in flight, or a revocation response head cap
+ *         outside ::GHSRV_REVOCATION_HEAD_MIN to ::GHSRV_REVOCATION_HEAD_MAX.
  */
 GHSRV_API GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits);
 

@@ -216,6 +216,7 @@ void ghsrv_engine_set_head_check(
 
 /** The HTTP/1.1 server's table (h1.c). */
 extern const GHSRV_EngineOps ghsrv_h1_server_ops;
+extern const GHSRV_EngineOps ghsrv_h1_client_ops;
 
 /** The HTTP/2 server's table (h2.c). */
 extern const GHSRV_EngineOps ghsrv_h2_server_ops;

@@ -67,7 +67,9 @@
   X(16, ws_max_fragments, GHSRV_DEFAULT_WS_MAX_FRAGMENTS)                    \
   X(17, ws_max_control_per_interval,                                         \
       GHSRV_DEFAULT_WS_MAX_CONTROL_PER_INTERVAL)                             \
-  X(18, ws_max_expansion_ratio, GHSRV_DEFAULT_WS_MAX_EXPANSION_RATIO)
+  X(18, ws_max_expansion_ratio, GHSRV_DEFAULT_WS_MAX_EXPANSION_RATIO)        \
+  X(19, revocation_max_response_head_bytes,                                  \
+      GHSRV_DEFAULT_REVOCATION_MAX_RESPONSE_HEAD_BYTES)
 
 #define GHSRV_TIMEOUTS_FIELDS(X)                                             \
   X(0, h1_head_ms, GHSRV_DEFAULT_H1_HEAD_MS)                                 \
@@ -169,6 +171,13 @@ GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits) {
   // held, so a fetch of one would always fail: say so now instead.
   if (limits->revocation_max_crl_bytes >
       limits->revocation_max_bytes_in_flight) {
+    return GHSRV_ERR_INVALID;
+  }
+  // The head of a responder's response: room for a status line and a few
+  // fields, and no more than a parser should be asked to hold for a peer
+  // the certificate chose.
+  if (limits->revocation_max_response_head_bytes < GHSRV_REVOCATION_HEAD_MIN ||
+      limits->revocation_max_response_head_bytes > GHSRV_REVOCATION_HEAD_MAX) {
     return GHSRV_ERR_INVALID;
   }
   return GHSRV_OK;

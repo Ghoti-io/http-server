@@ -29,7 +29,7 @@ struct Field {
 // added to it fails the size assertion until it is listed here with its
 // default, and the distinctness assertion catches a field listed twice in
 // place of one left out.
-constexpr std::array<Field, 19> kFields = {{
+constexpr std::array<Field, 20> kFields = {{
     {&GHSRV_Limits::body_max_bytes, "body_max_bytes", size_t{8} << 20},
     {&GHSRV_Limits::h2_max_dispatched_streams, "h2_max_dispatched_streams",
         100},
@@ -64,6 +64,8 @@ constexpr std::array<Field, 19> kFields = {{
     {&GHSRV_Limits::ws_max_control_per_interval,
         "ws_max_control_per_interval", 128},
     {&GHSRV_Limits::ws_max_expansion_ratio, "ws_max_expansion_ratio", 1032},
+    {&GHSRV_Limits::revocation_max_response_head_bytes,
+        "revocation_max_response_head_bytes", size_t{8} << 10},
 }};
 static_assert(kFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
     "GHSRV_Limits changed: list every field in kFields with its default");
@@ -146,6 +148,7 @@ TEST(Limits, ValidateAcceptsEveryFieldAtItsSmallest) {
     l.*f.member = 1;
   }
   l.h2_max_connection_buffered_bytes = 65535;
+  l.revocation_max_response_head_bytes = GHSRV_REVOCATION_HEAD_MIN;
   // A streamed part is at least four octets, so the frame and message caps
   // that bound it are at least four as well.
   l.ws_stream_chunk_bytes = 4;
@@ -164,6 +167,7 @@ TEST(Limits, ValidateAcceptsEveryFieldAtTheMaximum) {
   l.output_max_bytes = SIZE_MAX / 4;  // the engine's sums must not wrap
   l.ws_max_fragments = UINT32_MAX;
   l.ws_max_control_per_interval = UINT32_MAX;
+  l.revocation_max_response_head_bytes = GHSRV_REVOCATION_HEAD_MAX;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
 }
 
@@ -216,6 +220,22 @@ TEST(Limits, ValidateRefusesACrlCapAboveTheBytesInFlight) {
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID);
   l.revocation_max_crl_bytes = l.revocation_max_bytes_in_flight;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+}
+
+// The head of a responder's response is held under a bound of its own, and
+// the bound is neither too small to read a status line nor large enough to
+// make a certificate-chosen host hold much.
+TEST(Limits, ValidateBoundsTheRevocationResponseHead) {
+  GHSRV_Limits l = Defaults();
+  EXPECT_EQ(l.revocation_max_response_head_bytes, size_t{8} << 10);
+  l.revocation_max_response_head_bytes = GHSRV_REVOCATION_HEAD_MIN - 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID);
+  l.revocation_max_response_head_bytes = GHSRV_REVOCATION_HEAD_MIN;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+  l.revocation_max_response_head_bytes = GHSRV_REVOCATION_HEAD_MAX;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+  l.revocation_max_response_head_bytes = GHSRV_REVOCATION_HEAD_MAX + 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID);
 }
 
 // More streams than a connection can name (RFC 9113 section 5.1.1).

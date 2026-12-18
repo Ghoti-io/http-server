@@ -42,9 +42,10 @@ const GHSRV_EngineOps * ghsrv_engine_ops_for(
     GHSRV_Role role, GHSRV_EngineKind kind) {
   switch (kind) {
   case GHSRV_ENGINE_HTTP1:
-    // The HTTP/1.1 client is built with its one user, the revocation
+    // The HTTP/1.1 client is built for its one user, the revocation
     // fetcher.
-    return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops : NULL;
+    return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops
+                                     : &ghsrv_h1_client_ops;
   case GHSRV_ENGINE_HTTP2:
     return role == GHSRV_ROLE_SERVER ? &ghsrv_h2_server_ops : NULL;
   }
