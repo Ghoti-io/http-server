@@ -335,6 +335,29 @@
 #define ghsrv_ws_options_default GHOTIIO_HTTP_SERVER(ghsrv_ws_options_default)
 #define ghsrv_ws_agreed GHOTIIO_HTTP_SERVER(ghsrv_ws_agreed)
 
+/* Internal names of the revocation fetcher and its client engine. */
+#define ghsrv_h1_client_ops GHOTIIO_HTTP_SERVER(ghsrv_h1_client_ops)
+#define ghsrv_fetch_addr_allowed GHOTIIO_HTTP_SERVER(ghsrv_fetch_addr_allowed)
+#define ghsrv_fetch_addr_classify GHOTIIO_HTTP_SERVER(ghsrv_fetch_addr_classify)
+#define ghsrv_fetch_url_address GHOTIIO_HTTP_SERVER(ghsrv_fetch_url_address)
+#define ghsrv_fetch_request_build GHOTIIO_HTTP_SERVER(ghsrv_fetch_request_build)
+#define ghsrv_fetch_request_free GHOTIIO_HTTP_SERVER(ghsrv_fetch_request_free)
+#define ghsrv_fetch_address_allowed GHOTIIO_HTTP_SERVER(ghsrv_fetch_address_allowed)
+#define ghsrv_fetch_begin GHOTIIO_HTTP_SERVER(ghsrv_fetch_begin)
+#define ghsrv_fetch_cancel GHOTIIO_HTTP_SERVER(ghsrv_fetch_cancel)
+#define ghsrv_fetch_connected GHOTIIO_HTTP_SERVER(ghsrv_fetch_connected)
+#define ghsrv_fetch_create GHOTIIO_HTTP_SERVER(ghsrv_fetch_create)
+#define ghsrv_fetch_data GHOTIIO_HTTP_SERVER(ghsrv_fetch_data)
+#define ghsrv_fetch_destroy GHOTIIO_HTTP_SERVER(ghsrv_fetch_destroy)
+#define ghsrv_fetch_eof GHOTIIO_HTTP_SERVER(ghsrv_fetch_eof)
+#define ghsrv_fetch_failed GHOTIIO_HTTP_SERVER(ghsrv_fetch_failed)
+#define ghsrv_fetch_next_deadline GHOTIIO_HTTP_SERVER(ghsrv_fetch_next_deadline)
+#define ghsrv_fetch_stats GHOTIIO_HTTP_SERVER(ghsrv_fetch_stats)
+#define ghsrv_fetch_tick GHOTIIO_HTTP_SERVER(ghsrv_fetch_tick)
+#define ghsrv_fetch_parse_ipv4 GHOTIIO_HTTP_SERVER(ghsrv_fetch_parse_ipv4)
+#define ghsrv_fetch_parse_ipv6 GHOTIIO_HTTP_SERVER(ghsrv_fetch_parse_ipv6)
+#define ghsrv_fetch_url_parse GHOTIIO_HTTP_SERVER(ghsrv_fetch_url_parse)
+
 /// @endcond
 
 #endif // GHOTI_IO_GHSRV_NAMESPACE_H
