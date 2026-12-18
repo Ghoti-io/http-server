@@ -151,10 +151,6 @@ static GHSRV_Result check_tls(const GNIO_TlsSettings * s, unsigned protocols,
     *why = "early data is not built yet";
     return GHSRV_ERR_UNSUPPORTED;
   }
-  if (c->post_handshake_auth != 0) {
-    *why = "post-handshake authentication is not built yet";
-    return GHSRV_ERR_UNSUPPORTED;
-  }
   // HTTP/2 that cannot be served is refused only where it is all that is
   // served; beside HTTP/1.1, or a hook, it is left out of what is offered.
   if (protocols == GHSRV_PROTOCOL_HTTP2 && hook_count == 0 &&

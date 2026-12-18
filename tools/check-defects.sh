@@ -2105,13 +2105,6 @@ plant early-data-accepted src/server/listener.c testListener \
     '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
     '  if (c->anti_replay != NULL) {'
 
-# Post-handshake authentication accepted with nothing built to ask for
-# it.
-plant pha-accepted src/server/listener.c testListener \
-  'ListenerConfig.EarlyDataAndPostHandshakeAuthAreNotBuilt @ pha-refused' \
-    '  if (c->post_handshake_auth != 0) {' \
-    '  if (0) {'
-
 # A reload that skips the listener's own checks.
 plant reload-unchecked src/server/listener.c testTls \
   'TlsReload.ARefusedReloadChangesNothing @ reload-checked' \
@@ -6484,3 +6477,53 @@ plant pha-h2-counted-as-peer src/engine/h2.c testPha_h2 \
     '  (void)ghttp_h2_conn_count_refusal(state_of(engine)->codec);
   return end_short(engine, now_ms, exchange, GHTTP_H2_HTTP_1_1_REQUIRED);'
 
+# S7b: post-handshake authentication, over TLS.
+plant pha-refused-again src/server/listener.c testListener \
+  'ListenerConfig.PostHandshakeAuthIsAccepted @ pha-refused' \
+    '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
+    '  if (c->post_handshake_auth != 0) {
+    *why = "post-handshake authentication is not built yet";
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  if (c->max_early_data != 0 || c->anti_replay != NULL) {'
+
+plant pha-record-stale src/session/pha.c testPha \
+  'Pha.AnAnswerAuthenticatesTheClientAndTheAskingRequestReadsIt @ pha-record-stale' \
+    '    r->tls = ghsrv_tls_record_retain(record);
+    ghsrv_tls_record_release(old);' \
+    '    (void)old;'
+
+plant pha-pipelined-old-identity src/driver/driver.c testPha \
+  'Pha.ARequestPipelinedBehindIsJudgedUnderTheNewIdentity @ pha-pipelined-old-identity' \
+    '    d->tls = fresh;
+  }' \
+    '  }'
+
+plant pha-refused-served src/session/pha.c testPha \
+  'Pha.ARequiredAnswerWithNoCertificateRefusesTheConnection @ pha-require-accepts-empty' \
+    '  if (status == GTLS_CLIENT_AUTH_REFUSED) {
+    // The connection ends' \
+    '  if (0) {
+    // The connection ends'
+
+plant pha-closed-no-close-notify src/driver/driver.c testPha \
+  'Pha.AnAnswerThatNeverComesClosesTheConnectionWithACloseNotify @ pha-closed-no-close-notify' \
+    '    if (queued == 0) {
+      close_in_stages(d);
+    }
+    return;
+  }
+  size_t pending = 0;' \
+    '    if (queued == 0) {
+      close_truncated(d);
+    }
+    return;
+  }
+  size_t pending = 0;'
+
+plant pha-asks-the-authenticated src/driver/driver.c testPha \
+  'Pha.AnAuthenticatedClientIsNotAskedAgain @ pha-asks-the-authenticated' \
+    '      status == GTLS_CLIENT_AUTH_AUTHENTICATED) {
+    // `tls` says the same' \
+    '      status == (GTLS_ClientAuthStatus)99) {
+    // `tls` says the same'

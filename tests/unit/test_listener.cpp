@@ -154,14 +154,27 @@ TEST(ListenerConfig, WhatTlsOrNetRefuseIsRefused) {
   EXPECT_FALSE(d.Accepted());
 }
 
-TEST(ListenerConfig, EarlyDataAndPostHandshakeAuthAreNotBuilt) {
+TEST(ListenerConfig, EarlyDataIsNotBuilt) {
   Config c;
   c.tls.config.max_early_data = 1000;
   EXPECT_EQ(Listen(c.c), GHSRV_ERR_UNSUPPORTED)
       << "[check: early-data-refused]";
-  Config d;
-  d.tls.config.post_handshake_auth = 1;
-  EXPECT_EQ(Listen(d.c), GHSRV_ERR_UNSUPPORTED) << "[check: pha-refused]";
+}
+
+// Post-handshake authentication is the listener's to offer, with a trust
+// store to check the answer against.
+TEST(ListenerConfig, PostHandshakeAuthIsAccepted) {
+  Config c;
+  GNIO_TlsRef * ref = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(nullptr, tls_files::pki().trust,
+                [](void *, void *) {}, nullptr, &ref),
+      GNIO_OK);
+  c.tls.settings.trust = ref;
+  c.tls.config.post_handshake_auth = 1;
+  std::string why;
+  EXPECT_EQ(c.Checked(&why), GHSRV_OK) << why << " [check: pha-refused]";
+  EXPECT_TRUE(c.Accepted());
+  (void)gnio_tls_ref_release(ref);
 }
 
 // HTTP/2 over TLS 1.2 needs its suite and its group (RFC 9113 section 9.2.2).

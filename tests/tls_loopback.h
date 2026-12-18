@@ -62,6 +62,7 @@ struct Offer {
   unsigned versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   bool certificate = false;      ///< Present client.der when asked.
   const tls_files::Identity * identity = nullptr; ///< Present this one instead.
+  bool post_handshake_auth = false; ///< Offer to answer a later request.
   const GTLS_Session * session = nullptr; ///< Offered to resume.
   std::vector<GTLS_Tls12Suite> suites; ///< TLS 1.2 suites offered; none: the default list.
 };
@@ -95,6 +96,7 @@ struct Client {
     config.role = GTLS_ROLE_CLIENT;
     config.versions = offer.versions;
     config.trust = p.trust;
+    config.post_handshake_auth = offer.post_handshake_auth ? 1 : 0;
     suites = offer.suites;
     if (!suites.empty()) {
       config.tls12_suites = suites.data();
