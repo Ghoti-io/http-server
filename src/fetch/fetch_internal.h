@@ -35,6 +35,7 @@
 #include <ghoti.io/http-server/allocator.h>
 #include <ghoti.io/http-server/core.h>
 #include <ghoti.io/http-server/engine.h>
+#include <ghoti.io/http-server/revocation.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -110,36 +111,6 @@ int ghsrv_fetch_parse_ipv4(const char * s, size_t n, uint8_t out[4]);
  * @return 1 and the sixteen octets in @p out, 0 when @p s is not one.
  */
 int ghsrv_fetch_parse_ipv6(const char * s, size_t n, uint8_t out[16]);
-
-/**
- * @brief What an address is, for the policy of where a fetch may connect.
- *
- * One class per address; a public address is none of these. An address that
- * carries another (an IPv4-mapped IPv6 address, NAT64, 6to4) is in the class
- * of the one it carries.
- */
-typedef enum GHSRV_FetchAddrClass {
-  GHSRV_ADDR_UNSPECIFIED = 1u << 0, ///< 0.0.0.0/8 and `::`.
-  GHSRV_ADDR_LOOPBACK = 1u << 1,    ///< 127.0.0.0/8 and `::1`.
-  GHSRV_ADDR_LINK_LOCAL = 1u << 2,  ///< 169.254.0.0/16 and fe80::/10.
-  GHSRV_ADDR_PRIVATE = 1u << 3,     ///< RFC 1918, 100.64.0.0/10, fc00::/7 and the deprecated site-local.
-  GHSRV_ADDR_METADATA = 1u << 4,    ///< A cloud's metadata service (169.254.169.254 and its kin).
-  GHSRV_ADDR_MULTICAST = 1u << 5,   ///< 224.0.0.0/4, the limited broadcast and ff00::/8.
-  GHSRV_ADDR_RESERVED = 1u << 6,    ///< 240.0.0.0/4, documentation and benchmarking ranges, Teredo.
-  GHSRV_ADDR_ALL = 0x7fu            ///< Every class above.
-} GHSRV_FetchAddrClass;
-
-/**
- * @brief Where a fetch may connect.
- *
- * A zero policy lets a fetch go to a public address only. Each bit of
- * ::GHSRV_FetchAddrPolicy::allow lets it go to the addresses of that class
- * too; ::GHSRV_ADDR_METADATA is a class of its own, never allowed by
- * allowing link-local or private addresses.
- */
-typedef struct GHSRV_FetchAddrPolicy {
-  unsigned allow;       ///< ::GHSRV_FetchAddrClass bits that may be connected to.
-} GHSRV_FetchAddrPolicy;
 
 /**
  * @brief The class of an address.

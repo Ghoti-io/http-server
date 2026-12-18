@@ -357,6 +357,16 @@
 #define ghsrv_fetch_parse_ipv4 GHOTIIO_HTTP_SERVER(ghsrv_fetch_parse_ipv4)
 #define ghsrv_fetch_parse_ipv6 GHOTIIO_HTTP_SERVER(ghsrv_fetch_parse_ipv6)
 #define ghsrv_fetch_url_parse GHOTIIO_HTTP_SERVER(ghsrv_fetch_url_parse)
+#define ghsrv_revocation_create GHOTIIO_HTTP_SERVER(ghsrv_revocation_create)
+#define ghsrv_revocation_destroy GHOTIIO_HTTP_SERVER(ghsrv_revocation_destroy)
+#define ghsrv_revocation_fetcher GHOTIIO_HTTP_SERVER(ghsrv_revocation_fetcher)
+#define ghsrv_revocation_note_loop GHOTIIO_HTTP_SERVER(ghsrv_revocation_note_loop)
+#define ghsrv_revocation_outstanding GHOTIIO_HTTP_SERVER(ghsrv_revocation_outstanding)
+#define ghsrv_revocation_quiesce GHOTIIO_HTTP_SERVER(ghsrv_revocation_quiesce)
+#define ghsrv_revocation_resolver GHOTIIO_HTTP_SERVER(ghsrv_revocation_resolver)
+#define ghsrv_revocation_stats GHOTIIO_HTTP_SERVER(ghsrv_revocation_stats)
+#define ghsrv_server_revocation GHOTIIO_HTTP_SERVER(ghsrv_server_revocation)
+#define ghsrv_server_revocation_resolver GHOTIIO_HTTP_SERVER(ghsrv_server_revocation_resolver)
 
 /// @endcond
 

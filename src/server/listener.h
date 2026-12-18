@@ -99,17 +99,19 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
  * @param config The configuration.
  * @param allocator The record's; must outlive it.
  * @param budget The TLS endpoint's: the server's budget allocator.
+ * @param fetcher The server's revocation fetcher, given to the settings that
+ *        ask for evidence to be fetched; NULL when there is none.
  * @param out_record Receives the record.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID; ::GHSRV_ERR_OOM.
  */
 GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
     const GHSRV_Allocator * allocator, const GNIO_Allocator * budget,
-    GHSRV_ListenerRecord ** out_record);
+    const GNIO_TlsFetcher * fetcher, GHSRV_ListenerRecord ** out_record);
 
 /** @brief Serve new connections with new settings; see
  *         ::ghsrv_server_reload_tls. */
-GHSRV_Result ghsrv_listener_reload(
-    GHSRV_ListenerRecord * record, const GNIO_TlsSettings * settings);
+GHSRV_Result ghsrv_listener_reload(GHSRV_ListenerRecord * record,
+    const GNIO_TlsSettings * settings, const GNIO_TlsFetcher * fetcher);
 
 /** @brief See ::ghsrv_server_rotate_ticket_key. */
 GHSRV_Result ghsrv_listener_rotate(GHSRV_ListenerRecord * record,

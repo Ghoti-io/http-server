@@ -70,6 +70,7 @@
 #include <ghoti.io/http-server/core.h>
 #include <ghoti.io/http-server/limits.h>
 #include <ghoti.io/http-server/request.h>
+#include <ghoti.io/http-server/revocation.h>
 #include <ghoti.io/http-server/timeouts.h>
 #include <ghoti.io/http-server/websocket.h>
 
@@ -121,6 +122,12 @@ typedef struct GHSRV_ServerConfig {
    * extended CONNECT. Fixed for the life of the server.
    */
   const GHSRV_WsConfig * websocket;
+  /**
+   * Where revocation fetches may go (::GHSRV_RevocationFetch), for every
+   * listener whose TLS configuration sets `revocation_fetch`. The zero value,
+   * which ::ghsrv_server_config_default leaves, allows public addresses only.
+   */
+  GHSRV_RevocationFetch revocation_fetch;
   /**
    * The allocator the budget forwards to; NULL for
    * ::ghsrv_allocator_default. It must be safe to use from every loop's

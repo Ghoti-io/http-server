@@ -321,6 +321,9 @@ struct Server {
   std::function<void(GHSRV_Request *)> on_request;
   bool stopped = false;
   int threads = 1; // the server's own threads, each with a loop
+  // Runs between the server's creation and its threads, for a test that
+  // sets up what only a made server can be given.
+  std::function<void(GHSRV_Server *)> after_create;
   // A WebSocket handler, used when it names a hook.
   GHSRV_WsConfig websocket = {nullptr, nullptr, nullptr};
 
@@ -341,6 +344,9 @@ struct Server {
   void Start(const GHSRV_ListenerConfig * listener_config = nullptr) {
     config.websocket = websocket.upgrade != nullptr ? &websocket : nullptr;
     ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
+    if (after_create) {
+      after_create(server);
+    }
     ASSERT_EQ(ghsrv_server_run_threads(server, threads), GHSRV_OK);
     GCU_Socket_Address a;
     ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),

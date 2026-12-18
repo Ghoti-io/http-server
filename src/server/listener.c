@@ -140,6 +140,10 @@ static GHSRV_Result check_tls(const GNIO_TlsSettings * s, unsigned protocols,
     *why = "the ALPN list is the server's to build";
     return GHSRV_ERR_INVALID;
   }
+  if (s->fetcher != NULL) {
+    *why = "the revocation fetcher is the server's to supply";
+    return GHSRV_ERR_INVALID;
+  }
   if (c == NULL) {
     return GHSRV_OK; // `net` refuses it, with its own sentence.
   }
@@ -161,11 +165,18 @@ static GHSRV_Result check_tls(const GNIO_TlsSettings * s, unsigned protocols,
   return GHSRV_OK;
 }
 
+static void check_start(void * ctx, GNIO_Conn * conn, GTLS_Conn * tls) {
+  (void)ctx;
+  (void)conn;
+  (void)tls;
+}
+static const GNIO_TlsFetcher check_fetcher = {NULL, check_start, check_start};
+
 // The settings as `net` is given them: the caller's, with the ALPN list of
 // the protocols and hooks, in the server's order of preference.
 static GHSRV_TlsBlock * block_create(const GNIO_TlsSettings * s,
     unsigned protocols, const GHSRV_ProtocolHook * hooks, size_t hook_count,
-    const GHSRV_Allocator * a) {
+    const GNIO_TlsFetcher * fetcher, const GHSRV_Allocator * a) {
   if (hook_count > (SIZE_MAX - sizeof(GHSRV_TlsBlock)) / sizeof(char *) - 3) {
     return NULL;
   }
@@ -189,6 +200,12 @@ static GHSRV_TlsBlock * block_create(const GNIO_TlsSettings * s,
   }
   b->settings.alpn = b->alpn;
   b->settings.alpn_count = n;
+  // The fetcher is the server's: given to the settings that ask for evidence
+  // to be fetched, and to no others.
+  b->settings.fetcher = s->config != NULL &&
+          s->config->revocation_fetch != GTLS_REVOCATION_FETCH_OFF
+      ? fetcher
+      : NULL;
   if (s->config != NULL) {
     b->config = *s->config;
     if ((protocols & GHSRV_PROTOCOL_HTTP2) != 0 && over == H2_TLS13_ONLY) {
@@ -341,8 +358,10 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
     return r;
   }
   const GHSRV_Allocator * a = ghsrv_allocator_default();
+  // Only to be asked about: the settings are judged as they will be given,
+  // with the server's fetcher in them.
   GHSRV_TlsBlock * b = block_create(config->tls, config->protocols,
-      config->hooks, config->hook_count, a);
+      config->hooks, config->hook_count, &check_fetcher, a);
   if (b == NULL) {
     *out_why = "out of memory while checking the TLS settings";
     return GHSRV_ERR_OOM;
@@ -405,7 +424,7 @@ static GHSRV_Result from_net(GNIO_Result r) {
 
 GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
     const GHSRV_Allocator * allocator, const GNIO_Allocator * budget,
-    GHSRV_ListenerRecord ** out_record) {
+    const GNIO_TlsFetcher * fetcher, GHSRV_ListenerRecord ** out_record) {
   GHSRV_ListenerRecord * r =
       gcu_allocator_calloc(allocator, 1, sizeof *r);
   if (r == NULL) {
@@ -433,7 +452,7 @@ GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
   GHSRV_Result result = failed ? GHSRV_ERR_OOM : GHSRV_OK;
   if (result == GHSRV_OK && config->tls != NULL) {
     r->block = block_create(config->tls, r->protocols, r->hooks,
-        r->hook_count, allocator);
+        r->hook_count, fetcher, allocator);
     if (r->block == NULL) {
       result = GHSRV_ERR_OOM;
     } else {
@@ -455,8 +474,8 @@ GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
   return GHSRV_OK;
 }
 
-GHSRV_Result ghsrv_listener_reload(
-    GHSRV_ListenerRecord * record, const GNIO_TlsSettings * settings) {
+GHSRV_Result ghsrv_listener_reload(GHSRV_ListenerRecord * record,
+    const GNIO_TlsSettings * settings, const GNIO_TlsFetcher * fetcher) {
   const char * why = NULL;
   GHSRV_Result result =
       check_tls(settings, record->protocols, record->hook_count, &why);
@@ -464,7 +483,7 @@ GHSRV_Result ghsrv_listener_reload(
     return result;
   }
   GHSRV_TlsBlock * b = block_create(settings, record->protocols,
-      record->hooks, record->hook_count, record->allocator);
+      record->hooks, record->hook_count, fetcher, record->allocator);
   if (b == NULL) {
     return GHSRV_ERR_OOM;
   }

@@ -61,6 +61,7 @@ struct Offer {
   std::vector<std::string> alpn;
   unsigned versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   bool certificate = false;      ///< Present client.der when asked.
+  const tls_files::Identity * identity = nullptr; ///< Present this one instead.
   const GTLS_Session * session = nullptr; ///< Offered to resume.
   std::vector<GTLS_Tls12Suite> suites; ///< TLS 1.2 suites offered; none: the default list.
 };
@@ -106,7 +107,12 @@ struct Client {
       config.alpn = alpn.data();
       config.alpn_count = alpn.size();
     }
-    if (offer.certificate) {
+    if (offer.identity != nullptr) {
+      config.chain = offer.identity->chain;
+      config.chain_lens = offer.identity->lens;
+      config.chain_count = 1;
+      config.key = offer.identity->key;
+    } else if (offer.certificate) {
       config.chain = p.client.chain;
       config.chain_lens = p.client.lens;
       config.chain_count = 1;

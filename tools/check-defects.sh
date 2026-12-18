@@ -6367,3 +6367,47 @@ if [ $skipped -gt 0 ]; then
   printf 'check-defects: %d plants skipped by GHOTI_PLANT_ONLY; this is not the gate\n' "$skipped"
 fi
 printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'
+
+# S7b: the server's revocation fetching (src/server/revocation*.c).
+plant fetch-addr-unchecked src/server/revocation_resolve.c testRevocation_resolve \
+  'RevocationResolve.LoopbackIsRefusedByTheZeroPolicy @ fetch-addr-unchecked' \
+    '  return family != 0 && ghsrv_fetch_addr_allowed(r->policy, family, a->bytes);' \
+    '  return family != 0 || ghsrv_fetch_addr_allowed(r->policy, family, a->bytes);'
+
+plant fetch-addr-mixed src/server/revocation_resolve.c testRevocation_resolve \
+  'RevocationResolve.AMixedNameIsRefusedWhole @ fetch-addr-mixed' \
+    '        if (!address_ok(l->resolve, &copy[i])) {' \
+    '        if (i == 0 && !address_ok(l->resolve, &copy[i])) {'
+
+plant fetch-addr-families src/server/revocation_resolve.c testRevocation_resolve \
+  'RevocationResolve.AnAddressInTheOtherFamilyRefusesTheNameToo @ fetch-addr-families' \
+    '        if (!address_ok(l->resolve, &copy[i])) {' \
+    '        if (f == V4 && !address_ok(l->resolve, &copy[i])) {'
+
+plant fetch-allow-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.TheAllowCallbackSeesTheHostAndPortAndCanRefuse @ fetch-allow-wired' \
+    '  host.allow = rev->policy.allow != NULL ? host_allow : NULL;' \
+    '  host.allow = NULL;'
+
+plant fetch-fetcher-supplied src/server/listener.c testRevocation_server \
+  'RevocationServer.ACallerSuppliedFetcherIsRefused @ fetch-fetcher-supplied' \
+    '  if (s->fetcher != NULL) {' \
+    '  if (0 && s->fetcher != NULL) {'
+
+plant fetch-bounds-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.AnAnswererThatNeverAnswersEndsAtTheClocks @ fetch-bounds-wired' \
+    '  fc.timeouts = rev->timeouts;' \
+    '  ghsrv_timeouts_default(&fc.timeouts);'
+
+plant fetch-sharing-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.TwoClientsAtOnceShareOneFetch @ fetch-sharing-wired' \
+    '  LoopFetch * lf = lf_find(rev, loop);
+  if (lf == NULL) {
+    lf = lf_make(rev, loop);
+  }' \
+    '  LoopFetch * lf = lf_make(rev, loop);'
+
+plant fetch-store-unused src/server/listener.c testRevocation_server \
+  'RevocationServer.TheSameClientTwiceIsFetchedForOnce @ fetch-store-unused' \
+    '      ec.revocation_store = config->revocation_store;' \
+    '      ec.revocation_store = NULL;'
