@@ -6527,3 +6527,9 @@ plant pha-asks-the-authenticated src/driver/driver.c testPha \
     // `tls` says the same' \
     '      status == (GTLS_ClientAuthStatus)99) {
     // `tls` says the same'
+
+# S7b: a URL a real certificate carries, refused by the reader.
+plant url-corpus-refused src/fetch/url.c testFetch_url_corpus \
+  'FetchUrlCorpus.EveryHttpUrlACertificateCarriesIsRead @ url-corpus-refused' \
+    "strchr(\"!\$&'()*+,;=\", c)" \
+    "strchr(\"!\$&'*+,;=\", c)"

@@ -21,6 +21,11 @@
 #   ca.crl                    its list, with `revoked` on it
 #   good.der, good.pkcs8      a client leaf (clientAuth) the list does not name
 #   revoked.der, revoked.pkcs8  a client leaf the list names
+#   mixed.der, mixed.pkcs8    a leaf whose distribution points name an ldap:
+#                             URL, an https: URL and then the list's http:
+#                             URL, which is the one to be used
+#   ldaponly.der, ldaponly.pkcs8  a leaf whose only distribution point is an
+#                             ldap: URL, so no URL can be fetched
 #   selfsigned.der, selfsigned.pkcs8  a self-signed certificate that names the
 #                             same list, which no server trusts
 #
@@ -53,3 +58,21 @@ openssl req -x509 -new -key "$work/self.key" -sha256 -subj "/CN=self-signed clie
 openssl x509 -in "$work/self.pem" -outform der -out "$out/selfsigned.der"
 openssl pkcs8 -topk8 -nocrypt -in "$work/self.key" -outform der \
   -out "$out/selfsigned.pkcs8"
+
+# Leaves of the CA with distribution points that are not all http:.
+for n in mixed ldaponly; do
+  openssl ecparam -name prime256v1 -genkey -noout -out "$work/$n.key"
+  openssl req -new -key "$work/$n.key" -subj "/CN=$n client" -out "$work/$n.csr"
+  if [ "$n" = mixed ]; then
+    dp="URI:ldap://crl.test/cn=rev-ca,URI:https://crl.test:8443/rev-ca.crl,URI:http://crl.test:8080/rev-ca.crl"
+  else
+    dp="URI:ldap://crl.test/cn=rev-ca"
+  fi
+  printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\ncrlDistributionPoints=%s\n' "$dp" \
+    >"$work/$n.ext"
+  openssl x509 -req -in "$work/$n.csr" -CA "$work/rev-ca.pem" \
+    -CAkey "$work/rev-ca.key.pem" -set_serial "$([ "$n" = mixed ] && echo 21 || echo 22)" \
+    -days 36500 -sha256 -extfile "$work/$n.ext" -out "$work/$n.pem" 2>/dev/null
+  openssl x509 -in "$work/$n.pem" -outform der -out "$out/$n.der"
+  openssl pkcs8 -topk8 -nocrypt -in "$work/$n.key" -outform der -out "$out/$n.pkcs8"
+done

@@ -54,6 +54,10 @@ GCU_Resolver_Result Query(void * data, const char * name,
 struct Fixtures {
   tls_files::Identity good{"../revocation/good"};
   tls_files::Identity revoked{"../revocation/revoked"};
+  // Distribution points of an ldap: URL, an https: URL and the list's http:
+  // URL, in that order; and of an ldap: URL alone.
+  tls_files::Identity mixed{"../revocation/mixed"};
+  tls_files::Identity ldaponly{"../revocation/ldaponly"};
   std::vector<uint8_t> ca = tls_files::Load("../revocation/ca.der");
   std::vector<uint8_t> crl = tls_files::Load("../revocation/ca.crl");
   GCERT_TrustStore * trust = nullptr;
@@ -205,6 +209,52 @@ TEST(RevocationServer, ARevokedClientIsRefusedAndTheDialerIsReleased) {
   }
   EXPECT_GE(s.resp.Count("/rev-ca.crl"), 1);
   EXPECT_EQ(s.requests.load(), 0);
+}
+
+// A certificate often lists ldap: and https: beside the http: URL. They are
+// skipped, never dialed and never an error by themselves; the check goes on
+// with the http: URL.
+TEST(RevocationServer, NonHttpUrlsAreSkippedAndTheHttpUrlIsUsed) {
+  RevServer s;
+  s.Start(true);
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(s.Serve(c, fx().mixed)) << "[check: fetch-skip-ldap]";
+  }
+  ASSERT_EQ(s.infos.size(), 1u);
+  EXPECT_EQ(s.infos[0].client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED);
+  EXPECT_EQ(s.infos[0].revocation.summary, GTLS_REVOCATION_CHECKED);
+  EXPECT_GE(s.resp.Count("/rev-ca.crl"), 1);
+  // Only the http: URL's name was looked up and dialed.
+  EXPECT_EQ(s.resp.Count("cn=rev-ca"), 0);
+  EXPECT_EQ(s.resp.Count("8443"), 0);
+}
+
+// With no usable URL the context's policy decides: hard refuses, soft serves
+// and says the check could not be made.
+TEST(RevocationServer, AnLdapOnlyCertificateFollowsThePolicyAndDialsNothing) {
+  {
+    RevServer s;
+    s.Start(true, GTLS_REVOCATION_HARD);
+    tls_loopback::Client c;
+    EXPECT_FALSE(s.Serve(c, fx().ldaponly)) << "[check: fetch-ldap-only-hard]";
+    EXPECT_EQ(s.resp.accepted.load(), 0);
+    EXPECT_EQ(s.lookups.load(), 0);
+    EXPECT_EQ(s.requests.load(), 0);
+  }
+  {
+    RevServer s;
+    s.Start(true, GTLS_REVOCATION_SOFT);
+    {
+      tls_loopback::Client c;
+      ASSERT_TRUE(s.Serve(c, fx().ldaponly));
+    }
+    ASSERT_EQ(s.infos.size(), 1u);
+    EXPECT_EQ(s.infos[0].client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED);
+    EXPECT_NE(s.infos[0].revocation.summary, GTLS_REVOCATION_CHECKED);
+    EXPECT_EQ(s.resp.accepted.load(), 0);
+    EXPECT_EQ(s.lookups.load(), 0);
+  }
 }
 
 TEST(RevocationServer, AFetchNeverGoesToAnAddressThePolicyRefuses) {
