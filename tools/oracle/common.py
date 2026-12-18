@@ -95,6 +95,7 @@ AUTOBAHN_PROBE = (
 ASKED = {
     "autobahn": (["python", "-c", AUTOBAHN_PROBE], "%s\n"),
     "openssl": (["openssl", "version"], "OpenSSL %s "),
+    "openssl-ocsp": (["openssl", "version"], "OpenSSL %s "),
     "gnutls-cli": (["gnutls-cli", "--version"], "gnutls-cli %s\n"),
     "h2verify": (["h2verify", "-version"], "h2verify %s\n"),
     "h2": (["h2-version"], "h2 %s\n"),
@@ -131,13 +132,14 @@ def check_pins(pinned=None):
     return "peers: " + ", ".join(found)
 
 
-def drift_is_caught():
+def drift_is_caught(check=None):
     """The peers whose drift check does not fail when the pin names another
-    version than the image holds."""
+    version than the image holds. @p check is the check asked (check_pins)."""
+    check = check or check_pins
     missed = []
     for name, (image, version) in sorted(pins().items()):
         try:
-            check_pins({name: (image, version + "-drifted")})
+            check({name: (image, version + "-drifted")})
         except Failure as why:
             if str(why).startswith(name + ":"):
                 continue

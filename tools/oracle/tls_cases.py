@@ -245,6 +245,48 @@ def s_client_client_cert(tree, prefix, app_dir):
                 tls_args(tree, "--client-ca", root), run)
 
 
+def s_client_pha(tree, prefix, app_dir):
+    """A route asks the client for a certificate after the handshake
+    (RFC 8446 section 4.6.2); `openssl s_client -enable_pha` answers it, and
+    the asking request and the request after it read the identity the answer
+    made."""
+    def run(server, work):
+        os.chmod(os.path.join(work, "client.key.pem"), 0o644)
+        request = (("GET /pha HTTP/1.1\r\nHost: toy.test:%d\r\n\r\n"
+                    "GET /whoami HTTP/1.1\r\nHost: toy.test:%d\r\n"
+                    "Connection: close\r\n\r\n")
+                   % (server.port, server.port)).encode()
+        out = s_client(work, server.port,
+                       ["-tls1_3", "-enable_pha", "-cert", "client.pem",
+                        "-key", "client.key.pem", "-ign_eof"], request,
+                       hold=2)
+        parts = out.split("HTTP/1.1 200 OK")
+        if len(parts) != 3:
+            raise Failure("s_client: two answers were expected: %s"
+                          % out[-1200:])
+        asking, behind = parts[1], parts[2]
+        for want in ("pha=ok", "client-auth=authenticated", "post-handshake=1"):
+            if want not in asking:
+                raise Failure("s_client: the asking request did not read "
+                              "%r: %s" % (want, asking[-800:]))
+        # The request behind it was read after the answer: authenticated.
+        for want in ("client-auth=authenticated", "post-handshake=1"):
+            if want not in behind:
+                raise Failure("s_client: the request behind the question "
+                              "was not judged under the answer (%r): %s"
+                              % (want, behind[-800:]))
+        # A client that did not offer it is told so, and still served.
+        out = s_client(work, server.port, ["-tls1_3", "-ign_eof"],
+                       get(server.port, "Connection: close\r\n").replace(
+                           b"/whoami", b"/pha"))
+        if "pha=unsupported" not in out:
+            raise Failure("s_client: a client that did not offer it was not "
+                          "refused as unsupported: %s" % out[-800:])
+    root = os.path.join(fixtures(tree), "root.pem")
+    with_server(tree, prefix, app_dir,
+                tls_args(tree, "--client-ca", root, "--pha"), run)
+
+
 def s_client_close_notify(tree, prefix, app_dir):
     def run(server, work):
         out = s_client(work, server.port, ["-ign_eof", "-msg"],
@@ -552,6 +594,7 @@ CASES = [
     ("curl-tls-421", curl_tls_421),
     ("s_client-alpn", s_client_alpn),
     ("s_client-client-cert", s_client_client_cert),
+    ("s_client-pha", s_client_pha),
     ("s_client-close-notify", s_client_close_notify),
     ("gnutls-versions", gnutls_versions),
     ("gnutls-unknown-sni", gnutls_unknown_sni),

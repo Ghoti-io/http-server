@@ -60,12 +60,16 @@ import h2_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
 import lifetime  # noqa: E402
 import slowhttp  # noqa: E402
+import revocation_cases  # noqa: E402
 import tls_cases  # noqa: E402
 import ws_autobahn  # noqa: E402
 import ws_peer_cases  # noqa: E402
 from ws_plants import WS_PLANTS  # noqa: E402
 from common import (ENGINE, EchoServer, Failure, check_pins,  # noqa: E402
                     engine_args, peers_image)
+
+# The revocation and post-handshake cases run as TLS cases.
+tls_cases.CASES.extend(revocation_cases.CASES)
 
 BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE",
                              "localhost/ghoti-build:gcc16")
@@ -344,7 +348,7 @@ CURL_CASES = [
 
 # The cases a whole `check` runs, as a number that is written down: a case
 # that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 90
+EXPECTED_CASES = 99
 PASSED = []
 
 
@@ -482,6 +486,50 @@ CROSSED_STREAMS = [(
 # Each plant: (name, file, case it must fail, [(old, new), ...]). Each takes
 # the mechanism away whole: a timer is both armed (the deadline) and run.
 PLANTS = [
+    # Revocation fetching.
+    ("interop-fetch-addr-open", "src/fetch/fetch.c", "crl-address-policy",
+     [("    if (family != 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {",
+       "    if (family < 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {")]),
+    ("interop-fetch-nonhttp-dialed", "src/fetch/fetch.c",
+     "revocation-non-http-urls",
+     [("    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {",
+       "    if (0) {")]),
+    ("interop-fetch-answer-dropped-ocsp", "src/fetch/fetch.c",
+     "openssl-ocsp-responder",
+     [("    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
+       "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]),
+    ("interop-fetch-answer-dropped-crl", "src/fetch/fetch.c", "crl-server",
+     [("    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
+       "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]),
+    ("interop-fetch-answer-dropped-gnutls", "src/fetch/fetch.c",
+     "gnutls-client-cert-revocation",
+     [("    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
+       "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]),
+    ("interop-fetch-url-clock-off", "src/fetch/fetch.c", "crl-pathologies",
+     [("  w->uclock = now + c->cfg.timeouts.revocation_url_ms;",
+       "  w->uclock = now + 3600000;"),
+      ("  s->deadline = now_ms + c->cfg.timeouts.revocation_fetch_ms;",
+       "  s->deadline = now_ms + 3600000;")]),
+    # A server that did not offer to wait for a hard answer.
+    ("interop-revocation-hard-ignored", "examples/echo_server.c",
+     "revocation-non-http-urls",
+     [("        t->revocation_hard ? GTLS_REVOCATION_HARD : GTLS_REVOCATION_SOFT;",
+       "        GTLS_REVOCATION_SOFT;")]),
+    # Post-handshake authentication.
+    ("interop-pha-record-stale-gnutls", "src/session/pha.c", "gnutls-pha",
+     [("    r->tls = ghsrv_tls_record_retain(record);\n    ghsrv_tls_record_release(old);",
+       "    (void)old;\n    (void)record;")]),
+    ("interop-h2-asks-tls", "src/session/pha.c", "curl-h2-pha",
+     [("  if (s->engine->kind == GHSRV_ENGINE_HTTP2) {",
+       "  if (0 && s->engine->kind == GHSRV_ENGINE_HTTP2) {")]),
+    # The request behind the asking one is judged under the identity the
+    # connection had before the answer.
+    ("interop-pha-pipelined-old-identity", "src/driver/driver.c",
+     "s_client-pha", [("    d->tls = fresh;\n  }", "  }")]),
+    # The asking request keeps the record it began with.
+    ("interop-pha-record-stale", "src/session/pha.c", "s_client-pha",
+     [("    r->tls = ghsrv_tls_record_retain(record);\n    ghsrv_tls_record_release(old);",
+       "    (void)old;\n    (void)record;")]),
     ("interop-curl-100-dropped", "src/message/message.c", "curl-expect-100",
      [("          !state->no_content) {\n        a = GHSRV_EXPECT_CONTINUE;",
        "          !state->no_content) {\n        a = GHSRV_EXPECT_NONE;")]),
@@ -664,6 +712,17 @@ PLANTS = [
 # What each plant's case says when it fails for the planted defect: without it,
 # a port in use or a peer's timeout would pass for a catch.
 EXPECT = {
+    'interop-fetch-addr-open': 'a fetch to loopback was allowed',
+    'interop-fetch-nonhttp-dialed': 'mixed:',
+    'interop-fetch-answer-dropped-ocsp': 'OCSP good:',
+    'interop-fetch-answer-dropped-crl': 'CRL good:',
+    'interop-fetch-answer-dropped-gnutls': 'gnutls-cli: a good client',
+    'interop-fetch-url-clock-off': 'soft /slow.crl',
+    'interop-revocation-hard-ignored': 'hard: an ldap-only client was served',
+    'interop-pha-record-stale-gnutls': 'the question was not answered',
+    'interop-h2-asks-tls': 'the stream was not reset',
+    'interop-pha-pipelined-old-identity': 'request behind the question',
+    'interop-pha-record-stale': 'the asking request did not read',
     'interop-curl-100-dropped': 'no 100 Continue before the final response',
     'interop-head-timeout-removed': 'closed on second None, before 8 s',
     'interop-body-floor-removed': 'closed on second None, before 16 s',
@@ -828,6 +887,19 @@ def run_plants(tree, prefix, app_dir, only=None, http_tree=None):
     for name in common.drift_is_caught():
         print("interop-plants: interop-pin-drift-%s: a drifted pin PASSED" % name)
         bad.append("interop-pin-drift-" + name)
+    # interop-pin-skipped: a check that leaves a peer's pin out must be seen
+    # to miss that peer's drift, for each peer, or the drift check above
+    # would not notice a pin that is never asked.
+    if only is None or "interop-pin-skipped" in only:
+        for name in sorted(common.pins()):
+            def skipping(pinned, skipped=name):
+                return common.check_pins(
+                    {k: v for k, v in pinned.items() if k != skipped})
+            if name not in common.drift_is_caught(skipping):
+                print("interop-plants: interop-pin-skipped: a pin of %s that "
+                      "is never asked was not seen" % name)
+                bad.append("interop-pin-skipped-" + name)
+        print("interop-plants: interop-pin-skipped: caught for every peer")
     for name, path, case, edits in PLANTS:
         if only is not None and name not in only:
             continue
@@ -890,7 +962,8 @@ def main():
     a.http_tree = os.path.abspath(a.http_tree) if a.http_tree else None
     try:
         print("interop: " + check_pins())
-        known = ([n for n, _, _, _ in PLANTS] if a.mode == "plants"
+        known = ([n for n, _, _, _ in PLANTS] + ["interop-pin-skipped"]
+                 if a.mode == "plants"
                  else case_names())
         for name in a.only or []:
             if name not in known:
