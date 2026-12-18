@@ -27,6 +27,7 @@
  * allows for by taking what it needs off the lists before it calls out.
  */
 
+
 #include <ghoti.io/http-server/macros.h>
 
 #include "fetch.h"
@@ -43,6 +44,9 @@ typedef struct Fetch Fetch;
 
 typedef enum { W_IDLE = 0, W_QUEUED, W_FETCHING, W_CLOSED } WantState;
 
+// How the table of live fetches by connection id is hashed.
+#define FETCH_BUCKETS 64u
+
 struct Want {
   GHSRV_FetchSusp * s;
   size_t index;
@@ -57,17 +61,18 @@ struct Want {
   Want * wnext, * wprev; // the fetch's waiters
   Want * qnext, * qprev; // the queue
   int inq;               // on the queue
-};
-
-// What the ports are given to name a fetch's connection by.
-struct GHSRV_FetchConn {
-  Fetch * fetch;
+  // This want's own clock for the URL it is attempting, from the moment it
+  // was attached to a fetch (its own dial, or a fetch it joined).
+  uint64_t uclock;
+  Want * cnext, * cprev; // the clock list, oldest first
+  int inclock;
 };
 
 struct Fetch {
-  GHSRV_FetchConn tok;
+  uint64_t id;           // what the ports call this connection; never reused
   GHSRV_Fetch * core;
-  Fetch * next, * prev;
+  Fetch * next, * prev;  // the fetches in flight
+  Fetch * hnext;         // the table by id
   char * url;
   size_t url_len;
   GHSRV_FetchKind kind;
@@ -78,12 +83,18 @@ struct Fetch {
   GHSRV_Engine * engine;
   void * handle;
   int connected;
-  uint64_t url_deadline;
+  // The port is inside open(): what it reports there is held and acted on
+  // when open() has returned and the handle is known.
+  int dialing;
+  int pend_connected;
+  int pend_failed;
+  int pend_bad;          // bytes or an end before open() returned
   Want * waiters;
   size_t waiter_count;
   uint8_t * buf;
   size_t len, cap;
   int seen_100;
+  unsigned interim;      // interim heads skipped
   int status_ok;
   int delivering;
   int done;
@@ -95,30 +106,47 @@ struct GHSRV_FetchSusp {
   GHSRV_FetchSusp ** slot;
   Want * wants;
   size_t count;
+  size_t active;         // wants attached to a fetch now
   uint64_t deadline;
   int resumed;
   int busy;
   int dead;
-  GHSRV_FetchSusp * next, * prev;
+  GHSRV_FetchSusp * next, * prev;   // the suspensions, oldest (soonest due) first
 };
 
 struct GHSRV_Fetch {
   GHSRV_FetchConfig cfg;
   const GHSRV_Allocator * a;
   Fetch * fetches;
+  Fetch * table[FETCH_BUCKETS];
+  uint64_t next_id;
   size_t nfetch;
   Want * qhead, * qtail;
   size_t nqueue;
-  GHSRV_FetchSusp * susps;
+  GHSRV_FetchSusp * shead, * stail;
   size_t nsusp;
+  Want * chead, * ctail;
   size_t bytes;
   GHSRV_FetchStats st;
+  uint64_t clock;        // the latest time any call was given
   int draining;
+  int retry;             // the queue is waiting on the budget
+  uint64_t retry_at;
 };
 
 static void advance(Want * w, uint64_t now);
 static void fetch_fail(Fetch * f, uint64_t now);
 static void drain_queue(GHSRV_Fetch * c, uint64_t now);
+
+// The time a call is given never runs backward, so that the lists of
+// deadlines, which are appended to, stay in order.
+static uint64_t mono(GHSRV_Fetch * c, uint64_t now) {
+  if (now < c->clock) {
+    return c->clock;
+  }
+  c->clock = now;
+  return now;
+}
 
 // ---------------------------------------------------------------- lifetime
 
@@ -139,10 +167,12 @@ static void susp_unlink(GHSRV_FetchSusp * s) {
   if (s->prev) {
     s->prev->next = s->next;
   } else {
-    c->susps = s->next;
+    c->shead = s->next;
   }
   if (s->next) {
     s->next->prev = s->prev;
+  } else {
+    c->stail = s->prev;
   }
   s->next = s->prev = NULL;
   c->nsusp--;
@@ -165,11 +195,48 @@ static void susp_end(GHSRV_FetchSusp * s) {
   }
 }
 
+static void clock_unlink(Want * w) {
+  GHSRV_Fetch * c = w->s->core;
+  if (!w->inclock) {
+    return;
+  }
+  w->inclock = 0;
+  if (w->cprev) {
+    w->cprev->cnext = w->cnext;
+  } else {
+    c->chead = w->cnext;
+  }
+  if (w->cnext) {
+    w->cnext->cprev = w->cprev;
+  } else {
+    c->ctail = w->cprev;
+  }
+  w->cnext = w->cprev = NULL;
+}
+
+// Every URL a want attempts gets the whole of `revocation_url_ms` from the
+// moment the want is attached to it, so a want that joins a fetch that is
+// already running has its own time and not what is left of the first one's.
+static void clock_link(Want * w, uint64_t now) {
+  GHSRV_Fetch * c = w->s->core;
+  w->uclock = now + c->cfg.timeouts.revocation_url_ms;
+  w->inclock = 1;
+  w->cnext = NULL;
+  w->cprev = c->ctail;
+  if (c->ctail) {
+    c->ctail->cnext = w;
+  } else {
+    c->chead = w;
+  }
+  c->ctail = w;
+}
+
 static void waiter_unlink(Want * w) {
   Fetch * f = w->f;
   if (f == NULL) {
     return;
   }
+  clock_unlink(w);
   if (w->wprev) {
     w->wprev->wnext = w->wnext;
   } else {
@@ -180,6 +247,7 @@ static void waiter_unlink(Want * w) {
   }
   w->wnext = w->wprev = NULL;
   f->waiter_count--;
+  w->s->active--;
   w->f = NULL;
 }
 
@@ -203,6 +271,15 @@ static void queue_unlink(Want * w) {
   c->nqueue--;
 }
 
+static Fetch * fetch_lookup(GHSRV_Fetch * c, uint64_t id) {
+  for (Fetch * f = c->table[id % FETCH_BUCKETS]; f != NULL; f = f->hnext) {
+    if (f->id == id) {
+      return f;
+    }
+  }
+  return NULL;
+}
+
 static void fetch_unlink(Fetch * f) {
   GHSRV_Fetch * c = f->core;
   if (f->prev) {
@@ -218,8 +295,17 @@ static void fetch_unlink(Fetch * f) {
 }
 
 // Everything a fetch holds, given back. The fetch is already off the list.
+// Its id leaves the table here, so that an event the port reports for it
+// from now on finds nothing.
 static void fetch_free(Fetch * f) {
   GHSRV_Fetch * c = f->core;
+  for (Fetch ** p = &c->table[f->id % FETCH_BUCKETS]; *p != NULL;
+       p = &(*p)->hnext) {
+    if (*p == f) {
+      *p = f->hnext;
+      break;
+    }
+  }
   if (f->handle) {
     c->cfg.ports.close(c->cfg.ports.ctx, f->handle);
     f->handle = NULL;
@@ -235,12 +321,21 @@ static void fetch_free(Fetch * f) {
   gcu_allocator_free(c->a, f);
 }
 
-// A fetch no waiter wants is closed at once.
-static void fetch_release_if_unwanted(Fetch * f, uint64_t now) {
+// A fetch no waiter wants is closed at once: 1 when it was. Not while it is
+// delivering: its waiters are being walked, and the walk frees it.
+static int fetch_drop_if_unwanted(Fetch * f) {
   if (f->waiter_count == 0 && !f->delivering) {
-    GHSRV_Fetch * c = f->core;
     fetch_unlink(f);
     fetch_free(f);
+    return 1;
+  }
+  return 0;
+}
+
+// The same, and what waited for the slot is admitted.
+static void fetch_release_if_unwanted(Fetch * f, uint64_t now) {
+  GHSRV_Fetch * c = f->core;
+  if (fetch_drop_if_unwanted(f)) {
     drain_queue(c, now);
   }
 }
@@ -295,6 +390,9 @@ static int same_bytes(const void * a, size_t an, const void * b, size_t bn) {
   return an == bn && (an == 0 || memcmp(a, b, an) == 0);
 }
 
+// The key is the exact URL, the kind, the exact request, and the bound on
+// the answer: a want whose bound is smaller than the answer a fetch may
+// bring does not join it, so no want is handed more than it asked for.
 static Fetch * find_join(GHSRV_Fetch * c, const char * url, size_t url_len,
     GHSRV_FetchKind kind, const uint8_t * req, size_t req_len, size_t bound) {
   for (Fetch * f = c->fetches; f != NULL; f = f->next) {
@@ -307,7 +405,7 @@ static Fetch * find_join(GHSRV_Fetch * c, const char * url, size_t url_len,
   return NULL;
 }
 
-static void attach(Want * w, Fetch * f) {
+static void attach(Want * w, Fetch * f, uint64_t now) {
   w->f = f;
   w->wprev = NULL;
   w->wnext = f->waiters;
@@ -316,7 +414,9 @@ static void attach(Want * w, Fetch * f) {
   }
   f->waiters = w;
   f->waiter_count++;
+  w->s->active++;
   w->state = W_FETCHING;
+  clock_link(w, now);
 }
 
 // What a want's candidate URL asks, and the bound on the answer.
@@ -332,7 +432,44 @@ static size_t want_bound(const Want * w) {
   return b;
 }
 
-typedef enum { ADMIT_ATTACHED, ADMIT_QUEUED, ADMIT_FAILED } Admit;
+// What the port reported from inside open(), now that it has returned: the
+// request goes out on a connection that is up. Returns 0, or 1 when the URL
+// failed.
+static int fetch_connect(Fetch * f, uint64_t now_ms) {
+  GHSRV_Fetch * c = f->core;
+  f->connected = 1;
+  size_t n = 0;
+  const uint8_t * out = ghsrv_engine_output(f->engine, &n);
+  if (n > 0 && c->cfg.ports.write(c->cfg.ports.ctx, f->handle, out, n) != GHSRV_OK) {
+    return 1;
+  }
+  (void)ghsrv_engine_output_consume(f->engine, now_ms, n);
+  return 0;
+}
+
+// The fetch in flight this want's candidate URL may join, if any. A want
+// with a nonce joins nothing: the answer is for its request alone.
+static Fetch * join_target(const Want * w) {
+  GHSRV_Fetch * c = w->s->core;
+  const GTLS_RevocationWant * t = w->w;
+  if (t->nonce_len != 0) {
+    return NULL;
+  }
+  const GTLS_RevocationUrl * u = &t->urls[w->cand];
+  const uint8_t * req = w->cand_kind == GHSRV_FETCH_OCSP ? t->request : NULL;
+  const size_t req_len = w->cand_kind == GHSRV_FETCH_OCSP ? t->request_len : 0;
+  return find_join(c, u->url, u->len, w->cand_kind, req, req_len, want_bound(w));
+}
+
+typedef enum { ADMIT_ATTACHED, ADMIT_QUEUED, ADMIT_HELD, ADMIT_FAILED } Admit;
+
+// A fetch that never got to be: not on the lists, never dialed.
+static void fetch_abandon(Fetch * f) {
+  GHSRV_Fetch * c = f->core;
+  gcu_allocator_free(c->a, f->url);
+  gcu_allocator_free(c->a, f->req);
+  gcu_allocator_free(c->a, f);
+}
 
 static Admit create_fetch(Want * w, uint64_t now) {
   GHSRV_Fetch * c = w->s->core;
@@ -345,7 +482,6 @@ static Admit create_fetch(Want * w, uint64_t now) {
     return ADMIT_FAILED;
   }
   f->core = c;
-  f->tok.fetch = f;
   f->kind = w->cand_kind;
   f->bound = want_bound(w);
   f->nonce = t->nonce_len > 0;
@@ -413,21 +549,35 @@ static Admit create_fetch(Want * w, uint64_t now) {
   if (r != GHSRV_OK) {
     goto fail;
   }
-  f->url_deadline = now + c->cfg.timeouts.revocation_url_ms;
-  // On the list before the dial, so that a port that answers at once finds
-  // it there.
+  // On the lists before the dial, so that a port that answers at once finds
+  // it there. The id is the token: a port that reports after the fetch is
+  // gone is told nothing, because nothing has this id.
+  f->id = ++c->next_id;
   f->next = c->fetches;
   if (c->fetches) {
     c->fetches->prev = f;
   }
   c->fetches = f;
   c->nfetch++;
-  attach(w, f);
+  f->hnext = c->table[f->id % FETCH_BUCKETS];
+  c->table[f->id % FETCH_BUCKETS] = f;
+  attach(w, f, now);
   c->st.dials++;
-  if (c->cfg.ports.open(c->cfg.ports.ctx, parsed.host, parsed.host_len,
-          parsed.ipv6, parsed.port, &f->tok, &f->handle) != GHSRV_OK) {
-    // The dial itself failed: this URL did, and the caller tries the next.
-    f->handle = NULL;
+  GHSRV_FetchConn token;
+  token.id = f->id;
+  f->dialing = 1;
+  void * handle = NULL;
+  r = c->cfg.ports.open(c->cfg.ports.ctx, parsed.host, parsed.host_len,
+      parsed.ipv6, parsed.port, token, &handle);
+  f->dialing = 0;
+  if (r == GHSRV_OK) {
+    f->handle = handle;
+  }
+  // The dial failed, here or from inside open(): this URL did, and the
+  // caller tries the next. A report of bytes before open() returned is a
+  // port that breaks its contract, and fails the URL the same way.
+  if (r != GHSRV_OK || f->pend_failed || f->pend_bad ||
+      (f->pend_connected && fetch_connect(f, now) != 0)) {
     w->state = W_IDLE;
     waiter_unlink(w);
     fetch_unlink(f);
@@ -437,9 +587,7 @@ static Admit create_fetch(Want * w, uint64_t now) {
   return ADMIT_ATTACHED;
 fail:
   ghsrv_engine_destroy(f->engine);
-  gcu_allocator_free(a, f->url);
-  gcu_allocator_free(a, f->req);
-  gcu_allocator_free(a, f);
+  fetch_abandon(f);
   return ADMIT_FAILED;
 }
 
@@ -458,58 +606,71 @@ static void enqueue(Want * w) {
   c->nqueue++;
 }
 
-static Admit admit(Want * w, uint64_t now, int from_queue) {
+// Join a fetch in flight, or take a slot for a fetch of the want's own.
+// `ADMIT_QUEUED`: the loop is full, or the budget is pressed, so nothing
+// behind it can go either. `ADMIT_HELD`: this want's suspension already has
+// as many fetches as one handshake may, and wants of others can still go.
+static Admit admit(Want * w, uint64_t now) {
   GHSRV_Fetch * c = w->s->core;
-  const GTLS_RevocationWant * t = w->w;
-  const GTLS_RevocationUrl * u = &t->urls[w->cand];
-  if (t->nonce_len == 0) {
-    const uint8_t * req = w->cand_kind == GHSRV_FETCH_OCSP ? t->request : NULL;
-    const size_t req_len = w->cand_kind == GHSRV_FETCH_OCSP ? t->request_len : 0;
-    Fetch * f = find_join(c, u->url, u->len, w->cand_kind, req, req_len,
-        want_bound(w));
-    if (f != NULL) {
-      attach(w, f);
-      c->st.shared++;
-      return ADMIT_ATTACHED;
-    }
+  Fetch * join = join_target(w);
+  if (join != NULL) {
+    attach(w, join, now);
+    c->st.shared++;
+    return ADMIT_ATTACHED;
   }
   const int pressed = c->cfg.ports.pressed != NULL &&
       c->cfg.ports.pressed(c->cfg.ports.ctx);
+  if (pressed) {
+    c->retry = 1;
+  }
   if (c->nfetch >= c->cfg.limits.revocation_max_fetches_per_loop || pressed ||
-      c->bytes >= c->cfg.limits.revocation_max_bytes_in_flight ||
-      (!from_queue && c->nqueue > 0)) {
-    if (!from_queue) {
-      enqueue(w);
-    }
+      c->bytes >= c->cfg.limits.revocation_max_bytes_in_flight) {
     return ADMIT_QUEUED;
+  }
+  if (w->s->active >= GHSRV_FETCH_PER_SUSPENSION_MAX) {
+    return ADMIT_HELD;
   }
   return create_fetch(w, now);
 }
 
+// Admit the wants that wait, oldest first, until one cannot go. A want held
+// back by its own suspension's share is passed over, and keeps its place.
 static void drain_queue(GHSRV_Fetch * c, uint64_t now) {
   if (c->draining) {
     return;
   }
   c->draining = 1;
-  while (c->qhead != NULL) {
-    Want * w = c->qhead;
-    // Tried in place, so that a want that stays keeps its turn.
-    Admit r = admit(w, now, 1);
-    if (r == ADMIT_QUEUED) {
+  c->retry = 0;
+  int again = 1;
+  while (again) {
+    again = 0;
+    for (Want * w = c->qhead; w != NULL; w = w->qnext) {
+      const Admit r = admit(w, now);
+      if (r == ADMIT_HELD) {
+        continue;
+      }
+      if (r == ADMIT_QUEUED) {
+        break;
+      }
+      // Something happened, and a callback may have changed the queue: look
+      // again from the front.
+      queue_unlink(w);
+      if (r == ADMIT_FAILED) {
+        w->state = W_IDLE;
+        c->st.urls_failed++;
+        GHSRV_FetchSusp * s = w->s;
+        s->busy++;
+        advance(w, now);
+        susp_unref(s);
+      }
+      again = 1;
       break;
     }
-    queue_unlink(w);
-    if (r == ADMIT_FAILED) {
-      w->state = W_IDLE;
-      c->st.urls_failed++;
-      GHSRV_FetchSusp * s = w->s;
-      s->busy++;
-      advance(w, now);
-      susp_unref(s);
-    } else {
-      w->state = W_FETCHING;
-    }
   }
+  if (c->nqueue == 0) {
+    c->retry = 0;
+  }
+  c->retry_at = now + GHSRV_FETCH_RETRY_MS;
   c->draining = 0;
 }
 
@@ -550,14 +711,25 @@ static void advance(Want * w, uint64_t now) {
         !s->host.allow(s->host.ctx, parsed.host, parsed.host_len, parsed.port)) {
       continue;
     }
+    // The callback was the host's: it may have ended its own suspension.
+    if (s->dead) {
+      return;
+    }
     w->tried++;
     w->cand = i;
     w->cand_kind = kind;
-    Admit r = admit(w, now, 0);
-    if (r != ADMIT_FAILED) {
+    // Joined at once, or waiting in the queue in the order it came; the
+    // queue is walked now, so a want that can go goes. A fetch that fails
+    // comes back here, from the walk, for the next URL.
+    Fetch * join = join_target(w);
+    if (join != NULL) {
+      attach(w, join, now);
+      c->st.shared++;
       return;
     }
-    c->st.urls_failed++;
+    enqueue(w);
+    drain_queue(c, now);
+    return;
   }
   want_unavailable(w, now);
 }
@@ -663,20 +835,86 @@ static int grow(Fetch * f, size_t need) {
   return 1;
 }
 
+static int name_is(const GHSRV_Field * f, const char * lower) {
+  const size_t n = strlen(lower);
+  if (f->name_len != n) {
+    return 0;
+  }
+  for (size_t i = 0; i < n; i++) {
+    char c = f->name[i];
+    if (c >= 'A' && c <= 'Z') {
+      c = (char)(c - 'A' + 'a');
+    }
+    if (c != lower[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+// A field value that is exactly one token, case-insensitively, within
+// optional whitespace.
+static int value_is(const GHSRV_Field * f, const char * lower) {
+  size_t a = 0;
+  size_t b = f->value_len;
+  while (a < b && (f->value[a] == ' ' || f->value[a] == '\t')) {
+    a++;
+  }
+  while (b > a && (f->value[b - 1] == ' ' || f->value[b - 1] == '\t')) {
+    b--;
+  }
+  const size_t n = strlen(lower);
+  if (b - a != n) {
+    return 0;
+  }
+  for (size_t i = 0; i < n; i++) {
+    char c = f->value[a + i];
+    if (c >= 'A' && c <= 'Z') {
+      c = (char)(c - 'A' + 'a');
+    }
+    if (c != lower[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+// The bytes handed on are the content as the responder framed it, and the
+// fetcher decodes nothing: a response in a transfer coding but `chunked`
+// (RFC 9112 section 6.1) or a content coding but `identity` (RFC 9110
+// section 8.4) is one it cannot hand on as the answer.
+static int head_codings_are_plain(const GHSRV_ResponseHead * r) {
+  for (size_t i = 0; i < r->field_count; i++) {
+    const GHSRV_Field * f = &r->fields[i];
+    if (name_is(f, "transfer-encoding") && !value_is(f, "chunked")) {
+      return 0;
+    }
+    if (name_is(f, "content-encoding") && !value_is(f, "identity")) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 // One engine event. Returns 1 when the fetch is over (and freed).
 static int on_event(Fetch * f, uint64_t now, const GHSRV_EngineEvent * ev) {
   switch (ev->type) {
   case GHSRV_ENGINE_EVENT_HEAD: {
     const unsigned st = ev->response->status;
     if (st < 200) {
-      if (st == 100 && !f->seen_100) {
-        f->seen_100 = 1;
+      // RFC 9110 section 15.2: a client may ignore an interim response,
+      // and one that expects none has to be able to read past them. Any
+      // number up to a bound is skipped. A 101 is not read past: the engine
+      // ends the exchange for a switch of protocol, which this client does
+      // not speak.
+      if (f->interim < GHSRV_FETCH_INTERIM_MAX) {
+        f->interim++;
         return 0;
       }
       fetch_fail(f, now);
       return 1;
     }
-    if (st != 200) {
+    if (st != 200 || !head_codings_are_plain(ev->response)) {
       fetch_fail(f, now);
       return 1;
     }
@@ -712,37 +950,45 @@ static int on_event(Fetch * f, uint64_t now, const GHSRV_EngineEvent * ev) {
 }
 
 void ghsrv_fetch_connected(
-    GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn * conn) {
-  Fetch * f = conn->fetch;
-  if (f->done || f->connected) {
+    GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn conn) {
+  now_ms = mono(c, now_ms);
+  Fetch * f = fetch_lookup(c, conn.id);
+  if (f == NULL || f->done || f->connected) {
     return;
   }
-  f->connected = 1;
-  size_t n = 0;
-  const uint8_t * out = ghsrv_engine_output(f->engine, &n);
-  if (n > 0 && c->cfg.ports.write(c->cfg.ports.ctx, f->handle, out, n) != GHSRV_OK) {
-    fetch_fail(f, now_ms);
+  if (f->dialing) {
+    f->pend_connected = 1;
     return;
   }
-  (void)ghsrv_engine_output_consume(f->engine, now_ms, n);
-}
-
-void ghsrv_fetch_failed(
-    GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn * conn) {
-  (void)c;
-  Fetch * f = conn->fetch;
-  if (!f->done) {
+  if (fetch_connect(f, now_ms) != 0) {
     fetch_fail(f, now_ms);
   }
 }
 
-void ghsrv_fetch_data(GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn * conn,
+void ghsrv_fetch_failed(GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn conn) {
+  now_ms = mono(c, now_ms);
+  Fetch * f = fetch_lookup(c, conn.id);
+  if (f == NULL || f->done) {
+    return;
+  }
+  if (f->dialing) {
+    f->pend_failed = 1;
+    return;
+  }
+  fetch_fail(f, now_ms);
+}
+
+void ghsrv_fetch_data(GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn conn,
     const void * data, size_t len) {
-  (void)c;
-  Fetch * f = conn->fetch;
+  now_ms = mono(c, now_ms);
+  Fetch * f = fetch_lookup(c, conn.id);
   const uint8_t * p = data;
   size_t off = 0;
-  if (f->done) {
+  if (f == NULL || f->done) {
+    return;
+  }
+  if (f->dialing) {
+    f->pend_bad = 1;
     return;
   }
   // The engine is offered what is left, and then nothing, until it reports
@@ -767,10 +1013,14 @@ void ghsrv_fetch_data(GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn * conn,
   }
 }
 
-void ghsrv_fetch_eof(GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn * conn) {
-  (void)c;
-  Fetch * f = conn->fetch;
-  if (f->done) {
+void ghsrv_fetch_eof(GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchConn conn) {
+  now_ms = mono(c, now_ms);
+  Fetch * f = fetch_lookup(c, conn.id);
+  if (f == NULL || f->done) {
+    return;
+  }
+  if (f->dialing) {
+    f->pend_bad = 1;
     return;
   }
   GHSRV_EngineEvent ev;
@@ -816,8 +1066,8 @@ void ghsrv_fetch_destroy(GHSRV_Fetch * c) {
   if (c == NULL) {
     return;
   }
-  while (c->susps != NULL) {
-    GHSRV_FetchSusp * s = c->susps;
+  while (c->shead != NULL) {
+    GHSRV_FetchSusp * s = c->shead;
     for (size_t i = 0; i < s->count; i++) {
       Want * w = &s->wants[i];
       queue_unlink(w);
@@ -840,6 +1090,7 @@ GHSRV_Result ghsrv_fetch_begin(GHSRV_Fetch * c, uint64_t now_ms,
       host->resume == NULL) {
     return GHSRV_ERR_INVALID;
   }
+  now_ms = mono(c, now_ms);
   *slot = NULL;
   const GTLS_RevocationWant * wants = NULL;
   size_t count = 0;
@@ -866,11 +1117,15 @@ GHSRV_Result ghsrv_fetch_begin(GHSRV_Fetch * c, uint64_t now_ms,
   s->count = count;
   s->deadline = now_ms + c->cfg.timeouts.revocation_fetch_ms;
   s->slot = slot;
-  s->next = c->susps;
-  if (c->susps) {
-    c->susps->prev = s;
+  // Appended: every suspension has the same span, so the list is in order of
+  // its deadlines and the soonest is always the first.
+  s->prev = c->stail;
+  if (c->stail) {
+    c->stail->next = s;
+  } else {
+    c->shead = s;
   }
-  c->susps = s;
+  c->stail = s;
   c->nsusp++;
   *slot = s;
   s->busy++;
@@ -891,63 +1146,66 @@ GHSRV_Result ghsrv_fetch_begin(GHSRV_Fetch * c, uint64_t now_ms,
   return GHSRV_OK;
 }
 
-void ghsrv_fetch_cancel(GHSRV_Fetch * c, GHSRV_FetchSusp ** slot) {
+void ghsrv_fetch_cancel(
+    GHSRV_Fetch * c, uint64_t now_ms, GHSRV_FetchSusp ** slot) {
   if (c == NULL || slot == NULL || *slot == NULL) {
     return;
   }
+  now_ms = mono(c, now_ms);
   GHSRV_FetchSusp * s = *slot;
   *slot = NULL;
   if (s->dead) {
     return;
   }
   s->busy++;
-  for (size_t i = 0; i < s->count; i++) {
-    Want * w = &s->wants[i];
-    if (w->state == W_FETCHING || w->state == W_QUEUED) {
-      Fetch * f = w->f;
-      queue_unlink(w);
-      waiter_unlink(w);
-      w->state = W_CLOSED;
-      if (f != NULL) {
-        fetch_release_if_unwanted(f, 0);
-      }
-    }
-  }
+  // The suspension is over before anything is released, so that whatever
+  // the release admits or fails finds it dead and tells its host nothing.
   s->slot = NULL;
   susp_end(s);
-  s->busy--;
-  if (s->busy == 0 && s->dead) {
-    susp_free(s);
+  // Every want comes off the queue and off its fetch, and a fetch left with
+  // no waiter closes, all before anything waiting is admitted, so that the
+  // slots this frees cannot go to a want of this same suspension. A fetch
+  // that is delivering is the delivery's to free, and the delivery admits
+  // what waits when it ends.
+  int freed = 0;
+  for (size_t i = 0; i < s->count; i++) {
+    Want * w = &s->wants[i];
+    Fetch * f = w->f;
+    queue_unlink(w);
+    waiter_unlink(w);
+    w->state = W_CLOSED;
+    if (f != NULL && fetch_drop_if_unwanted(f)) {
+      freed = 1;
+    }
   }
+  if (freed) {
+    drain_queue(c, now_ms);
+  }
+  susp_unref(s);
 }
 
 uint64_t ghsrv_fetch_next_deadline(const GHSRV_Fetch * c) {
   uint64_t d = GHSRV_DEADLINE_NONE;
-  for (const GHSRV_FetchSusp * s = c->susps; s != NULL; s = s->next) {
-    if (s->deadline < d) {
-      d = s->deadline;
-    }
+  if (c->shead != NULL && c->shead->deadline < d) {
+    d = c->shead->deadline;
   }
-  for (const Fetch * f = c->fetches; f != NULL; f = f->next) {
-    if (f->url_deadline < d) {
-      d = f->url_deadline;
-    }
+  if (c->chead != NULL && c->chead->uclock < d) {
+    d = c->chead->uclock;
+  }
+  if (c->retry && c->nqueue > 0 && c->retry_at < d) {
+    d = c->retry_at;
   }
   return d;
 }
 
 void ghsrv_fetch_tick(GHSRV_Fetch * c, uint64_t now_ms) {
+  now_ms = mono(c, now_ms);
   // A suspension out of time first: its wants are over, so what its URLs
-  // would have gone on to try is never dialed.
+  // would have gone on to try is never dialed. The list is in order, and
+  // what a callback does to it is seen at the next look at its head.
   for (;;) {
-    GHSRV_FetchSusp * late = NULL;
-    for (GHSRV_FetchSusp * s = c->susps; s != NULL; s = s->next) {
-      if (s->deadline <= now_ms) {
-        late = s;
-        break;
-      }
-    }
-    if (late == NULL) {
+    GHSRV_FetchSusp * late = c->shead;
+    if (late == NULL || late->deadline > now_ms) {
       break;
     }
     late->busy++;
@@ -963,18 +1221,24 @@ void ghsrv_fetch_tick(GHSRV_Fetch * c, uint64_t now_ms) {
     }
     susp_unref(late);
   }
+  // A want whose own clock for its URL is out: it leaves the fetch, which
+  // goes on for the others if there are any, and tries its next URL.
   for (;;) {
-    Fetch * late = NULL;
-    for (Fetch * f = c->fetches; f != NULL; f = f->next) {
-      if (f->url_deadline <= now_ms) {
-        late = f;
-        break;
-      }
-    }
-    if (late == NULL) {
+    Want * w = c->chead;
+    if (w == NULL || w->uclock > now_ms) {
       break;
     }
-    fetch_fail(late, now_ms);
+    Fetch * f = w->f;
+    GHSRV_FetchSusp * s = w->s;
+    s->busy++;
+    waiter_unlink(w);
+    w->state = W_IDLE;
+    c->st.urls_failed++;
+    if (f != NULL) {
+      fetch_release_if_unwanted(f, now_ms);
+    }
+    advance(w, now_ms);
+    susp_unref(s);
   }
   // A want waiting for the budget to ease is tried again at every tick.
   drain_queue(c, now_ms);

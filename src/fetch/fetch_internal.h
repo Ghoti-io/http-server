@@ -51,6 +51,12 @@ extern "C" {
 #define GHSRV_FETCH_GET_URL_MAX 255u
 /** URLs tried for one want; the 9th and later are never fetched. */
 #define GHSRV_FETCH_URLS_MAX 8u
+/** Fetches one suspended handshake has running at once; the rest of its wants wait their turn. */
+#define GHSRV_FETCH_PER_SUSPENSION_MAX 4u
+/** Interim (1xx) responses skipped before the final one; a ninth fails the URL. */
+#define GHSRV_FETCH_INTERIM_MAX 8u
+/** How soon a pressed budget is looked at again, in milliseconds. */
+#define GHSRV_FETCH_RETRY_MS 50u
 
 /**
  * @brief An `http:` URL as the reader found it: pointers into the text it

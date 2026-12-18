@@ -36,8 +36,9 @@
  *   carries a nonce is never shared.
  * - At most `revocation_max_fetches_per_loop` fetches run; a want past that
  *   waits in a FIFO queue under its suspension's clock.
- * - A URL gets `revocation_url_ms` from its connection's start, a
- *   suspension `revocation_fetch_ms`; at the second every want still open
+ * - A want's URL gets `revocation_url_ms` from the moment the want is
+ *   attached to it (a want that joins a fetch already running has its own
+ *   clock for it), a suspension `revocation_fetch_ms`; at the second every want still open
  *   is made unavailable and the handshake resumes.
  * - Only status 200 is an answer. Any other status, a redirect included, a
  *   head or body past its bound, a body short of its length, or a refused
@@ -70,8 +71,15 @@
 extern "C" {
 #endif
 
-/** One fetch's connection, as the ports name it. */
-typedef struct GHSRV_FetchConn GHSRV_FetchConn;
+/**
+ * One fetch's connection, as the ports name it: a number the core never
+ * gives to a second fetch, so a port that reports for a connection the core
+ * has already finished with (a late byte, a reset after a close) is talking
+ * about nothing, and is ignored.
+ */
+typedef struct GHSRV_FetchConn {
+  uint64_t id;
+} GHSRV_FetchConn;
 
 /** A suspended handshake, as the core sees it. */
 typedef struct GHSRV_FetchHost {
@@ -123,7 +131,7 @@ typedef struct GHSRV_FetchPorts {
    * fails the URL. A result other than ::GHSRV_OK fails the URL.
    */
   GHSRV_Result (*open)(void * ctx, const char * host, size_t host_len,
-      int ipv6, uint16_t port, GHSRV_FetchConn * conn, void ** out_handle);
+      int ipv6, uint16_t port, GHSRV_FetchConn conn, void ** out_handle);
   /** Send bytes on a connected handle; a failure fails the URL. */
   GHSRV_Result (*write)(
       void * ctx, void * handle, const uint8_t * data, size_t len);
@@ -201,25 +209,37 @@ GHSRV_Result ghsrv_fetch_begin(GHSRV_Fetch * fetch, uint64_t now_ms,
  * @brief The connection ended: forget its suspension without telling the
  *        host anything, and cancel every fetch left with no waiter. Safe
  *        from inside any host callback and with a NULL slot.
+ *
+ * The suspension is over before anything else happens: nothing it asked for
+ * is admitted in the slots this frees, and its host is not called. Hosts of
+ * other suspensions may be (a want of theirs that was waiting for a slot is
+ * dialed now, on the clock @p now_ms). Time never runs backward in the core:
+ * a @p now_ms earlier than a time it was already given is taken as that one.
  */
-void ghsrv_fetch_cancel(GHSRV_Fetch * fetch, GHSRV_FetchSusp ** slot);
+void ghsrv_fetch_cancel(
+    GHSRV_Fetch * fetch, uint64_t now_ms, GHSRV_FetchSusp ** slot);
 
 /** @brief The connection of @p conn is established. */
 void ghsrv_fetch_connected(GHSRV_Fetch * fetch, uint64_t now_ms,
-    GHSRV_FetchConn * conn);
+    GHSRV_FetchConn conn);
 /** @brief The connection failed or was reset. */
 void ghsrv_fetch_failed(GHSRV_Fetch * fetch, uint64_t now_ms,
-    GHSRV_FetchConn * conn);
+    GHSRV_FetchConn conn);
 /** @brief Bytes arrived. */
 void ghsrv_fetch_data(GHSRV_Fetch * fetch, uint64_t now_ms,
-    GHSRV_FetchConn * conn, const void * data, size_t len);
+    GHSRV_FetchConn conn, const void * data, size_t len);
 /** @brief The peer closed its end. */
 void ghsrv_fetch_eof(GHSRV_Fetch * fetch, uint64_t now_ms,
-    GHSRV_FetchConn * conn);
+    GHSRV_FetchConn conn);
 
 /** @brief The earliest time ::ghsrv_fetch_tick has work, or ::GHSRV_DEADLINE_NONE. */
 uint64_t ghsrv_fetch_next_deadline(const GHSRV_Fetch * fetch);
-/** @brief Fail what is past its clock. */
+/**
+ * @brief Fail what is past its clock, and admit what waits for the budget.
+ *
+ * ::ghsrv_fetch_next_deadline names the next time this has work, which
+ * includes the next look at a budget that is pressed.
+ */
 void ghsrv_fetch_tick(GHSRV_Fetch * fetch, uint64_t now_ms);
 
 /** @brief The counts. */

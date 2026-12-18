@@ -6030,10 +6030,10 @@ plant fetch-nonce-shared src/fetch/fetch.c testFetch_core \
   'FetchCore.AWantWithANonceIsNeverShared @ fetch-nonce-shared' \
     '    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&' \
     '    if (!f->done && f->kind == kind && f->bound == bound &&' \
-    '  if (t->nonce_len == 0) {
-    const uint8_t * req' \
-    '  if (1) {
-    const uint8_t * req'
+    '  if (t->nonce_len != 0) {
+    return NULL;' \
+    '  if (0) {
+    return NULL;'
 
 plant fetch-cap-unenforced src/fetch/fetch.c testFetch_core \
   'FetchCore.TheCapAndTheQueue @ fetch-cap-unenforced' \
@@ -6057,13 +6057,13 @@ plant fetch-bytes-uncounted src/fetch/fetch.c testFetch_core \
 
 plant fetch-bounds-unapplied src/fetch/fetch.c testFetch_core \
   'FetchCore.TheUrlClockAndTheSuspensionClock @ fetch-bounds-unapplied' \
-    '      if (f->url_deadline <= now_ms) {' \
-    '      if (0) {'
+    '    if (w == NULL || w->uclock > now_ms) {' \
+    '    if (w == NULL || 1) {'
 
 plant fetch-queue-outlives src/fetch/fetch.c testFetch_core \
   'FetchCore.AQueuedWantExpiresWithItsSuspension @ fetch-queue-outlives' \
-    '      if (s->deadline <= now_ms) {' \
-    '      if (0) {'
+    '    if (late == NULL || late->deadline > now_ms) {' \
+    '    if (late == NULL || 1) {'
 
 plant fetch-resume-want-open src/fetch/fetch.c testFetch_core \
   'FetchCore.TheHandshakeResumesOnlyWhenEveryWantIsClosed @ fetch-resume-want-open' \
@@ -6087,8 +6087,8 @@ plant fetch-answer-judged src/fetch/fetch.c testFetch_core \
 
 plant fetch-status-unjudged src/fetch/fetch.c testFetch_core \
   'FetchCore.OnlyA200IsAnAnswer @ fetch-status-unjudged' \
-    '    if (st != 200) {' \
-    '    if (0) {'
+    '    if (st != 200 || !head_codings_are_plain(ev->response)) {' \
+    '    if (!head_codings_are_plain(ev->response)) {'
 
 plant fetch-nonfetchable src/fetch/fetch.c testFetch_core \
   'FetchCore.ANotFetchableUrlIsNeverDialed @ fetch-nonfetchable' \
@@ -6121,14 +6121,175 @@ plant fetch-address-check-open src/fetch/fetch.c testFetch_core \
     '  return c != NULL && ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, addr);' \
     '  return c != NULL && (family == 4 || family == 6 || addr != NULL);'
 
+# Time, cancel, and the order things happen in.
+plant fetch-cancel-clock-zero src/fetch/fetch.c testFetch_core \
+  'FetchCore.ACancelAdmitsWhatWaitedOnTheCallersClock @ fetch-cancel-clock-zero' \
+    '  now_ms = mono(c, now_ms);
+  GHSRV_FetchSusp * s = *slot;' \
+    '  now_ms = 0;
+  GHSRV_FetchSusp * s = *slot;'
+
+plant fetch-clock-backward src/fetch/fetch.c testFetch_core \
+  'FetchCore.TimeNeverRunsBackward @ fetch-clock-backward' \
+    '  if (now < c->clock) {' \
+    '  if (0) {'
+
+plant fetch-cancel-admits-own src/fetch/fetch.c testFetch_core \
+  'FetchCore.ACancelNeverAdmitsOrAnswersTheSuspensionItEnds @ fetch-cancel-admits-own' \
+    '    if (f != NULL && fetch_drop_if_unwanted(f)) {' \
+    '    if (f != NULL && (fetch_release_if_unwanted(f, now_ms), 0)) {'
+
+plant fetch-waiter-freed src/fetch/fetch.c testFetch_core \
+  'FetchCore.ADeliveryWhoseWaitersAreAllCanceledIsNotFreedUnderIt @ fetch-waiter-freed' \
+    '  if (f->waiter_count == 0 && !f->delivering) {
+    fetch_unlink(f);' \
+    '  if (f->waiter_count == 0) {
+    fetch_unlink(f);'
+
+plant fetch-open-failed src/fetch/fetch.c testFetch_core \
+  'FetchCore.AFailureReportedInsideOpenIsNotAUseAfterFree @ fetch-open-failed' \
+    '    f->pend_failed = 1;' \
+    '    f->pend_failed = 0;'
+
+plant fetch-open-connected src/fetch/fetch.c testFetch_core \
+  'FetchCore.AConnectReportedInsideOpenSendsTheRequestWhenOpenReturns @ fetch-open-connected' \
+    '    f->pend_connected = 1;' \
+    '    f->pend_connected = 0;'
+
+plant fetch-open-bytes src/fetch/fetch.c testFetch_core \
+  'FetchCore.BytesReportedInsideOpenFailTheUrl @ fetch-open-bytes' \
+    '  if (r != GHSRV_OK || f->pend_failed || f->pend_bad ||' \
+    '  if (r != GHSRV_OK || f->pend_failed ||'
+
+plant fetch-conn-id-reused src/fetch/fetch.c testFetch_core \
+  'FetchCore.AnEventForAConnectionThatIsGoneIsIgnored @ fetch-conn-id-reused' \
+    '  f->id = ++c->next_id;' \
+    '  f->id = 1; (void)c->next_id;'
+
+plant fetch-url-clock-shared src/fetch/fetch.c testFetch_core \
+  'FetchCore.AWantThatJoinsHasItsOwnUrlClock @ fetch-url-clock-shared' \
+    '  w->uclock = now + c->cfg.timeouts.revocation_url_ms;' \
+    '  w->uclock = w->f->waiter_count > 1 ? w->f->waiters->wnext->uclock : now + c->cfg.timeouts.revocation_url_ms;'
+
+plant fetch-pressed-no-retry src/fetch/fetch.c testFetch_core \
+  'FetchCore.APressedBudgetIsRetriedOnTheClock @ fetch-pressed-no-retry' \
+    '  if (c->retry && c->nqueue > 0 && c->retry_at < d) {' \
+    '  if (0 && c->retry && c->nqueue > 0 && c->retry_at < d) {'
+
+plant fetch-susp-share-unbounded src/fetch/fetch.c testFetch_core \
+  'FetchCore.OneSuspensionCannotTakeEveryDial @ fetch-susp-share-unbounded' \
+    '  if (w->s->active >= GHSRV_FETCH_PER_SUSPENSION_MAX) {' \
+    '  if (0 && w->s->active >= GHSRV_FETCH_PER_SUSPENSION_MAX) {'
+
+# What a response may be.
+plant fetch-interim-once src/fetch/fetch.c testFetch_core \
+  'FetchCore.InterimResponsesAreSkippedUpToABound @ fetch-interim-once' \
+    '      if (f->interim < GHSRV_FETCH_INTERIM_MAX) {' \
+    '      if (st == 100 && f->interim < 1) {'
+
+plant fetch-interim-unbounded src/fetch/fetch.c testFetch_core \
+  'FetchCore.InterimResponsesAreSkippedUpToABound @ fetch-interim-unbounded' \
+    '      if (f->interim < GHSRV_FETCH_INTERIM_MAX) {' \
+    '      if (1) {'
+
+plant fetch-coding-ignored src/fetch/fetch.c testFetch_core \
+  'FetchCore.ACodedResponseIsNotAnAnswer @ fetch-coding-ignored' \
+    '    if (st != 200 || !head_codings_are_plain(ev->response)) {' \
+    '    if (st != 200) {'
+
+plant fetch-chunked-cut src/fetch/fetch.c testFetch_core \
+  'FetchCore.WhatAConnectionEndedBodyTells @ fetch-chunked-cut' \
+    '  case GHSRV_ENGINE_EVENT_CANCELLED:
+    fetch_fail(f, now);
+    return 1;' \
+    '  case GHSRV_ENGINE_EVENT_CANCELLED:
+    return 1;'
+
+# The library's own limits, the ports that can refuse, and what is fetched.
+plant fetch-bytes-limit-ignored src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheLibraryLimitOnBytesInFlightIsCrossed @ fetch-bytes-limit-ignored' \
+    '  if (c->bytes + add > c->cfg.limits.revocation_max_bytes_in_flight ||
+      c->cfg.ports.charge(c->cfg.ports.ctx, add) != 0) {' \
+    '  if (c->cfg.ports.charge(c->cfg.ports.ctx, add) != 0) {'
+
+plant fetch-bytes-admit-ignored src/fetch/fetch.c testFetch_core \
+  'FetchCore.AWantIsNotAdmittedWhileTheLimitOnBytesIsReached @ fetch-bytes-admit-ignored' \
+    '      c->bytes >= c->cfg.limits.revocation_max_bytes_in_flight) {' \
+    '      0) {'
+
+plant fetch-length-bound-off-by-one src/fetch/fetch.c testFetch_core \
+  'FetchCore.AContentLengthAtTheBoundIsAnAnswerAndOnePastIsNot @ fetch-length-bound-off-by-one' \
+    '    if (ev->response->declares_length && ev->response->content_length > f->bound) {' \
+    '    if (ev->response->declares_length && ev->response->content_length >= f->bound) {'
+
+plant fetch-write-failure-ignored src/fetch/fetch.c testFetch_core \
+  'FetchCore.AWriteThatFailsFailsTheUrlAtOnce @ fetch-write-failure-ignored' \
+    '  if (n > 0 && c->cfg.ports.write(c->cfg.ports.ctx, f->handle, out, n) != GHSRV_OK) {' \
+    '  if (n > 0 && c->cfg.ports.write(c->cfg.ports.ctx, f->handle, out, n) == 12345) {'
+
+plant fetch-answer-oom-final src/fetch/fetch.c testFetch_core \
+  'FetchCore.AnAnswerRefusedForMemoryGoesOnToTheNextUrl @ fetch-answer-oom-final' \
+    '      } else if (r == GHSRV_ERR_OOM) {' \
+    '      } else if (0) {'
+
+plant fetch-ocsp-depth-ignored src/fetch/fetch.c testFetch_core \
+  'FetchCore.AnOcspUrlOfAWantAboveTheLeafIsNotFetched @ fetch-ocsp-depth-ignored' \
+    '      if (t->request == NULL || t->request_len == 0 || t->depth != 0) {' \
+    '      if (t->request == NULL || t->request_len == 0) {'
+
+plant fetch-delta-skipped src/fetch/fetch.c testFetch_core \
+  'FetchCore.ADeltaCrlUrlIsFetchedAsACrl @ fetch-delta-skipped' \
+    '    } else if (u->kind == GCERT_URL_CRL || u->kind == GCERT_URL_DELTA_CRL) {' \
+    '    } else if (u->kind == GCERT_URL_CRL) {'
+
+plant fetch-crl-cap-ignored src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheLibraryCapOnACrlBoundsTheWantsOwn @ fetch-crl-cap-ignored' \
+    '  if (b > w->s->core->cfg.limits.revocation_max_crl_bytes) {' \
+    '  if (0) {'
+
+plant fetch-bound-unkeyed src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheBoundIsPartOfWhatIsShared @ fetch-bound-unkeyed' \
+    '    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&' \
+    '    if (!f->nonce && !f->done && f->kind == kind && (f->bound == bound || 1) &&'
+
+plant fetch-queue-lifo src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheQueueIsServedInTheOrderItWasJoined @ fetch-queue-lifo' \
+    '    for (Want * w = c->qhead; w != NULL; w = w->qnext) {' \
+    '    for (Want * w = c->qtail; w != NULL; w = w->qprev) {'
+
+plant fetch-queue-jumped src/fetch/fetch.c testFetch_core \
+  'FetchCore.ANewWantNeverJumpsAQueueThatWaits @ fetch-queue-jumped' \
+    '    enqueue(w);
+    drain_queue(c, now);
+    return;' \
+    '    {
+      const Admit direct = admit(w, now);
+      if (direct == ADMIT_ATTACHED) {
+        return;
+      }
+    }
+    enqueue(w);
+    drain_queue(c, now);
+    return;'
+
+plant fetch-redirect-followed src/fetch/fetch.c testFetch_core \
+  'FetchCore.Cve2026_118766_AndCve2026_70667_ARedirectIsNeverFollowed @ fetch-redirect-followed' \
+    '    if (st != 200 || !head_codings_are_plain(ev->response)) {' \
+    '    if (st >= 300 && st < 400) {
+      void * other = NULL;
+      GHSRV_FetchConn none = {0};
+      (void)f->core->cfg.ports.open(f->core->cfg.ports.ctx, "third.test", 10, 0, 80, none, &other);
+    }
+    if (st != 200 || !head_codings_are_plain(ev->response)) {'
+
 # Roles the fetcher does not play: no proxy from the environment, no TLS.
 plant fetch-proxy-env src/fetch/fetch.c testFetch_core \
   'FetchCore.TheEnvironmentIsNeverConsulted @ fetch-proxy-env' \
     '#include <string.h>' \
     '#include <stdlib.h>
 #include <string.h>' \
-    '  if (c->cfg.ports.open(c->cfg.ports.ctx, parsed.host, parsed.host_len,' \
-    '  if (c->cfg.ports.open(c->cfg.ports.ctx,
+    '  r = c->cfg.ports.open(c->cfg.ports.ctx, parsed.host, parsed.host_len,' \
+    '  r = c->cfg.ports.open(c->cfg.ports.ctx,
           getenv("http_proxy") ? "proxy.test" : parsed.host,
           getenv("http_proxy") ? 10 : parsed.host_len,'
 

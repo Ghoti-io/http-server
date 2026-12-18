@@ -31,7 +31,7 @@ struct Conn {
   std::string host;
   bool ipv6 = false;
   uint16_t port = 0;
-  GHSRV_FetchConn * token = nullptr;
+  GHSRV_FetchConn token{};
   bool closed = false;
   std::string written;
 };
@@ -42,6 +42,9 @@ struct Net {
   size_t charge_limit = SIZE_MAX;
   bool pressed = false;
   bool refuse_open = false;
+  bool refuse_write = false;
+  // What the port does from inside open(), for a dial that completes at once.
+  std::function<void(Conn *)> in_open;
   int64_t wall = 1700000000;
   size_t open_now() const {
     size_t n = 0;
@@ -53,7 +56,7 @@ struct Net {
 };
 
 GHSRV_Result PortOpen(void * ctx, const char * host, size_t n, int ipv6,
-    uint16_t port, GHSRV_FetchConn * token, void ** handle) {
+    uint16_t port, GHSRV_FetchConn token, void ** handle) {
   Net * net = static_cast<Net *>(ctx);
   if (net->refuse_open) {
     return GHSRV_ERR_IO;
@@ -63,11 +66,18 @@ GHSRV_Result PortOpen(void * ctx, const char * host, size_t n, int ipv6,
   c->ipv6 = ipv6 != 0;
   c->port = port;
   c->token = token;
-  *handle = c.get();
+  Conn * raw = c.get();
+  *handle = raw;
   net->conns.push_back(std::move(c));
+  if (net->in_open) {
+    net->in_open(raw);
+  }
   return GHSRV_OK;
 }
-GHSRV_Result PortWrite(void *, void * h, const uint8_t * d, size_t n) {
+GHSRV_Result PortWrite(void * ctx, void * h, const uint8_t * d, size_t n) {
+  if (static_cast<Net *>(ctx)->refuse_write) {
+    return GHSRV_ERR_IO;
+  }
   static_cast<Conn *>(h)->written.append(reinterpret_cast<const char *>(d), n);
   return GHSRV_OK;
 }
@@ -102,7 +112,7 @@ struct Url {
 struct Host {
   GHSRV_Fetch * core = nullptr;
   GHSRV_FetchSusp * slot = nullptr;
-  ~Host() { ghsrv_fetch_cancel(core, &slot); }
+  ~Host() { ghsrv_fetch_cancel(core, 0, &slot); }
   std::vector<GTLS_RevocationWant> wants;
   std::vector<std::vector<GTLS_RevocationUrl>> urls;
   std::vector<std::vector<Url>> texts;
@@ -118,6 +128,7 @@ struct Host {
   std::function<void(Host &)> on_resume;
   std::function<int(const std::string &, unsigned)> allow;
   bool refuse_answers = false;
+  int oom_answers = 0;  // the next this many answers are refused for memory
 
   // Call before Build(): describe one want.
   void Add(std::vector<Url> u, const std::string & request = "",
@@ -177,6 +188,10 @@ struct Host {
       Host * s = static_cast<Host *>(c);
       if (s->refuse_answers) {
         return GHSRV_ERR_LIMIT;
+      }
+      if (s->oom_answers > 0) {
+        s->oom_answers--;
+        return GHSRV_ERR_OOM;
       }
       s->answers.emplace_back(i, std::string(static_cast<const char *>(d), n));
       s->kinds.push_back(kind);
@@ -365,10 +380,10 @@ TEST(FetchCore, TheLastWaiterGoingTakesTheFetchWithIt) {
   b.Add({{kCrl, "http://c.test/x"}});
   ASSERT_EQ(a.Begin(r.now), GHSRV_OK);
   ASSERT_EQ(b.Begin(r.now), GHSRV_OK);
-  ghsrv_fetch_cancel(r.core, &a.slot);
+  ghsrv_fetch_cancel(r.core, r.now, &a.slot);
   EXPECT_FALSE(r.net.conns[0]->closed) << "one waiter is left";
   EXPECT_EQ(ghsrv_fetch_stats(r.core).in_flight, 1u);
-  ghsrv_fetch_cancel(r.core, &b.slot);
+  ghsrv_fetch_cancel(r.core, r.now, &b.slot);
   EXPECT_TRUE(r.net.conns[0]->closed) << "[check: fetch-no-cancel-at-zero]";
   EXPECT_EQ(ghsrv_fetch_stats(r.core).in_flight, 0u);
   EXPECT_EQ(a.resumes + b.resumes, 0) << "a canceled suspension is not resumed";
@@ -384,7 +399,7 @@ TEST(FetchCore, ACancelWhileTheBodyIsArriving) {
   r.Connect(0);
   r.Send(0, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial");
   EXPECT_GT(r.net.charged, 0u);
-  ghsrv_fetch_cancel(r.core, &a.slot);
+  ghsrv_fetch_cancel(r.core, r.now, &a.slot);
   EXPECT_EQ(r.net.charged, 0u);
   EXPECT_TRUE(r.net.conns[0]->closed);
 }
@@ -398,8 +413,8 @@ TEST(FetchCore, ADeliveryThatCancelsAnotherWaiterOrItself) {
   }
   // Waiters are served newest first: c, b, a. c cancels a while delivering,
   // b cancels itself from its own resume.
-  c.on_answer = [&](Host &, size_t) { ghsrv_fetch_cancel(r.core, &a.slot); };
-  b.on_resume = [&](Host & self) { ghsrv_fetch_cancel(r.core, &self.slot); };
+  c.on_answer = [&](Host &, size_t) { ghsrv_fetch_cancel(r.core, r.now, &a.slot); };
+  b.on_resume = [&](Host & self) { ghsrv_fetch_cancel(r.core, r.now, &self.slot); };
   for (Host * h : {&a, &b, &c}) {
     ASSERT_EQ(h->Begin(r.now), GHSRV_OK);
   }
@@ -873,7 +888,7 @@ TEST(FetchCore, AnyScriptAnyCancelLeavesNothingBehind) {
       case 3: {
         const size_t i = rnd(static_cast<uint32_t>(nhost));
         canceled[i] = true;
-        ghsrv_fetch_cancel(r.core, &hs[i]->slot);
+        ghsrv_fetch_cancel(r.core, r.now, &hs[i]->slot);
         break;
       }
       case 4:
@@ -891,7 +906,7 @@ TEST(FetchCore, AnyScriptAnyCancelLeavesNothingBehind) {
     }
     for (size_t i = 0; i < nhost; i++) {
       canceled[i] = true;
-      ghsrv_fetch_cancel(r.core, &hs[i]->slot);
+      ghsrv_fetch_cancel(r.core, r.now, &hs[i]->slot);
     }
     EXPECT_EQ(ghsrv_fetch_stats(r.core).in_flight, 0u) << seed;
     EXPECT_EQ(ghsrv_fetch_stats(r.core).queued, 0u) << seed;
@@ -936,8 +951,8 @@ TEST(FetchCore, Cve2026_118766_AndCve2026_70667_ARedirectIsNeverFollowed) {
     ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
     r.Connect(0);
     r.Send(0, std::string("HTTP/1.1 302 Found\r\nLocation: ") + loc +
-              "\r\nContent-Length: 0\r\n\r\n");
-    EXPECT_EQ(r.net.conns.size(), 1u) << loc;
+              "\r\nContent-Length: 3\r\n\r\nabc");
+    EXPECT_EQ(r.net.conns.size(), 1u) << loc << " [check: fetch-redirect-followed]";
     EXPECT_EQ(h.unavailable.size(), 1u) << loc;
     EXPECT_EQ(ghsrv_fetch_stats(r.core).dials, 1u) << loc;
   }
@@ -1191,7 +1206,7 @@ struct Resolving {
 };
 Resolving * g_resolving = nullptr;
 GHSRV_Result ResolvingOpen(void * ctx, const char * host, size_t n, int ipv6,
-    uint16_t port, GHSRV_FetchConn * token, void ** handle) {
+    uint16_t port, GHSRV_FetchConn token, void ** handle) {
   Resolving * rs = g_resolving;
   const std::string name(host, n);
   std::vector<std::string> addrs;
@@ -1254,6 +1269,703 @@ TEST(FetchCore, TheAddressCheckAnswersFromTheCoresPolicy) {
     c.address_policy.allow = GHSRV_ADDR_LOOPBACK;
   });
   EXPECT_EQ(ghsrv_fetch_address_allowed(allow.core, 4, loop), 1);
+}
+
+// ------------------------------------------------------------- review round 1
+
+// The clock a cancel admits what was waiting on is the caller's, not zero:
+// a want that took a freed slot with a clock of zero was failed at the next
+// tick, having been given a deadline in 1970.
+TEST(FetchCore, ACancelAdmitsWhatWaitedOnTheCallersClock) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.limits.revocation_max_fetches_per_loop = 1;
+    c.timeouts.revocation_fetch_ms = 600000;
+  });
+  Host a, b;
+  a.core = b.core = r.core;
+  a.Add({{kCrl, "http://a.test/x"}});
+  b.Add({{kCrl, "http://b.test/x"}});
+  ASSERT_EQ(a.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(b.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 1u);
+  r.now += 100500;
+  ghsrv_fetch_cancel(r.core, r.now, &a.slot);
+  ASSERT_EQ(r.net.conns.size(), 2u);
+  EXPECT_EQ(ghsrv_fetch_next_deadline(r.core), r.now + 2000)
+      << "[check: fetch-cancel-clock-zero]";
+  r.Advance(1);
+  EXPECT_EQ(b.unavailable.size(), 0u);
+  EXPECT_FALSE(r.net.conns[1]->closed);
+  r.Advance(2000);
+  EXPECT_EQ(b.unavailable.size(), 1u);
+}
+
+// A call given an earlier time than one before it is run at the later: the
+// lists of deadlines are appended to and stay in order.
+TEST(FetchCore, TimeNeverRunsBackward) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.timeouts.revocation_fetch_ms = 600000;
+  });
+  Host a, b;
+  a.core = b.core = r.core;
+  a.Add({{kCrl, "http://a.test/x"}});
+  b.Add({{kCrl, "http://b.test/x"}});
+  ASSERT_EQ(a.Begin(5000), GHSRV_OK);
+  ASSERT_EQ(b.Begin(1000), GHSRV_OK);
+  ghsrv_fetch_cancel(r.core, 0, &a.slot);
+  EXPECT_EQ(ghsrv_fetch_next_deadline(r.core), 5000u + 2000u)
+      << "[check: fetch-clock-backward]";
+}
+
+// A cancel is the end of its suspension before it is anything else: what a
+// freed slot admits is never one of its own wants, and its host hears
+// nothing.
+TEST(FetchCore, ACancelNeverAdmitsOrAnswersTheSuspensionItEnds) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.limits.revocation_max_fetches_per_loop = 1;
+  });
+  Host a;
+  a.core = r.core;
+  a.Add({{kCrl, "http://a.test/0"}});
+  a.Add({{kCrl, "http://a.test/1"}});
+  ASSERT_EQ(a.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 1u);
+  ASSERT_EQ(ghsrv_fetch_stats(r.core).queued, 1u);
+  ghsrv_fetch_cancel(r.core, r.now, &a.slot);
+  EXPECT_EQ(r.net.conns.size(), 1u) << "[check: fetch-cancel-admits-own]";
+  EXPECT_EQ(r.net.open_now(), 0u);
+  EXPECT_EQ(a.unavailable.size(), 0u);
+  EXPECT_EQ(a.answers.size(), 0u);
+  EXPECT_EQ(a.resumes, 0);
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).queued, 0u);
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).in_flight, 0u);
+}
+
+// A callback that takes every waiter of the fetch being delivered away must
+// not free it under the delivery, and nothing is admitted until the
+// delivery has ended.
+TEST(FetchCore, ADeliveryWhoseWaitersAreAllCanceledIsNotFreedUnderIt) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.limits.revocation_max_fetches_per_loop = 1;
+  });
+  Host a, b, q;
+  a.core = b.core = q.core = r.core;
+  a.Add({{kCrl, "http://c.test/x"}});
+  b.Add({{kCrl, "http://c.test/x"}});
+  q.Add({{kCrl, "http://q.test/x"}});
+  ASSERT_EQ(a.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(b.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(q.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 1u);
+  size_t seen = 0;
+  // b is served first (newest first); it cancels both.
+  b.on_answer = [&](Host &, size_t) {
+    ghsrv_fetch_cancel(r.core, r.now, &a.slot);
+    ghsrv_fetch_cancel(r.core, r.now, &b.slot);
+    seen = r.net.conns.size();
+    EXPECT_EQ(ghsrv_fetch_stats(r.core).in_flight, 0u)
+        << "[check: fetch-waiter-freed]";
+    EXPECT_EQ(seen, 1u) << "nothing is admitted until the delivery has ended";
+  };
+  r.Respond(0, "x");
+  EXPECT_EQ(r.net.conns.size(), 2u) << "q is admitted once the delivery ends";
+  EXPECT_EQ(a.answers.size(), 0u);
+}
+
+// The port may say a connection is up, or has failed, from inside open():
+// a dial that completes at once. The core finishes the open first.
+TEST(FetchCore, AFailureReportedInsideOpenIsNotAUseAfterFree) {
+  Rig r;
+  bool once = true;
+  r.net.in_open = [&](Conn * c) {
+    if (once) {
+      once = false;
+      ghsrv_fetch_failed(r.core, r.now, c->token);
+    }
+  };
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://c.test/1"}, {kCrl, "http://c.test/2"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 2u) << "the next URL is tried [check: fetch-open-failed]";
+  EXPECT_TRUE(r.net.conns[0]->closed);
+  EXPECT_FALSE(r.net.conns[1]->closed);
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).in_flight, 1u);
+}
+
+TEST(FetchCore, AConnectReportedInsideOpenSendsTheRequestWhenOpenReturns) {
+  Rig r;
+  r.net.in_open = [&](Conn * c) { ghsrv_fetch_connected(r.core, r.now, c->token); };
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://c.test/1"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  EXPECT_NE(r.net.conns[0]->written.find("GET /1 HTTP/1.1"), std::string::npos)
+      << "[check: fetch-open-connected]";
+  r.Send(0, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx");
+  EXPECT_EQ(h.answers.size(), 1u);
+}
+
+TEST(FetchCore, BytesReportedInsideOpenFailTheUrl) {
+  for (int which = 0; which < 2; which++) {
+    Rig r;
+    bool once = true;
+    r.net.in_open = [&](Conn * c) {
+      if (once) {
+        once = false;
+        if (which == 0) {
+          ghsrv_fetch_data(r.core, r.now, c->token, "HTTP/1.1 200 OK\r\n", 17);
+        } else {
+          ghsrv_fetch_eof(r.core, r.now, c->token);
+        }
+      }
+    };
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}, {kCrl, "http://c.test/2"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK) << which;
+    ASSERT_EQ(r.net.conns.size(), 2u) << which << " [check: fetch-open-bytes]";
+    EXPECT_TRUE(r.net.conns[0]->closed) << which;
+  }
+}
+
+// What a port reports for a connection the core has finished with finds
+// nothing: the token is a number that is never given to a second fetch.
+TEST(FetchCore, AnEventForAConnectionThatIsGoneIsIgnored) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://c.test/1"}, {kCrl, "http://c.test/2"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  const GHSRV_FetchConn first = r.net.conns[0]->token;
+  r.Connect(0);
+  ghsrv_fetch_eof(r.core, r.now, first);
+  ASSERT_EQ(r.net.conns.size(), 2u);
+  const GHSRV_FetchConn second = r.net.conns[1]->token;
+  EXPECT_NE(first.id, second.id) << "[check: fetch-conn-id-reused]";
+  const std::string full = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+  ghsrv_fetch_connected(r.core, r.now, first);
+  ghsrv_fetch_data(r.core, r.now, first, full.data(), full.size());
+  ghsrv_fetch_eof(r.core, r.now, first);
+  ghsrv_fetch_failed(r.core, r.now, first);
+  EXPECT_EQ(h.answers.size(), 0u);
+  EXPECT_FALSE(r.net.conns[1]->closed);
+  EXPECT_EQ(r.net.conns[1]->written.size(), 0u);
+  r.Respond(1, "y");
+  EXPECT_EQ(h.answers.size(), 1u);
+}
+
+// Each want's URL has the whole of the URL clock from when it was attached
+// to the fetch, not what the first waiter has left of it.
+TEST(FetchCore, AWantThatJoinsHasItsOwnUrlClock) {
+  Rig r;
+  Host a, b;
+  a.core = b.core = r.core;
+  a.Add({{kCrl, "http://c.test/x"}});
+  b.Add({{kCrl, "http://c.test/x"}});
+  ASSERT_EQ(a.Begin(r.now), GHSRV_OK);
+  r.Advance(1500);
+  ASSERT_EQ(b.Begin(r.now), GHSRV_OK);
+  EXPECT_EQ(r.net.conns.size(), 1u);
+  r.Advance(500);
+  EXPECT_EQ(a.unavailable.size(), 1u);
+  EXPECT_EQ(b.unavailable.size(), 0u) << "[check: fetch-url-clock-shared]";
+  EXPECT_FALSE(r.net.conns[0]->closed) << "b is still waiting on it";
+  r.Advance(1500);
+  EXPECT_EQ(b.unavailable.size(), 1u);
+  EXPECT_TRUE(r.net.conns[0]->closed);
+}
+
+// A budget that is pressed is looked at again: nothing else is going to
+// call back when it eases.
+TEST(FetchCore, APressedBudgetIsRetriedOnTheClock) {
+  Rig r;
+  r.net.pressed = true;
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://c.test/1"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  EXPECT_EQ(r.net.conns.size(), 0u);
+  const uint64_t d = ghsrv_fetch_next_deadline(r.core);
+  EXPECT_LE(d, r.now + GHSRV_FETCH_RETRY_MS) << "[check: fetch-pressed-no-retry]";
+  r.net.pressed = false;
+  r.now = d;
+  ghsrv_fetch_tick(r.core, r.now);
+  EXPECT_EQ(r.net.conns.size(), 1u);
+}
+
+// One handshake does not take the whole loop: a suspension has at most
+// ::GHSRV_FETCH_PER_SUSPENSION_MAX fetches of its own, and what it holds
+// back does not hold back the wants of others.
+TEST(FetchCore, OneSuspensionCannotTakeEveryDial) {
+  Rig r;
+  Host a, b;
+  a.core = b.core = r.core;
+  for (int i = 0; i < 10; i++) {
+    a.Add({{kCrl, "http://a.test/" + std::to_string(i)}});
+  }
+  b.Add({{kCrl, "http://b.test/0"}});
+  ASSERT_EQ(a.Begin(r.now), GHSRV_OK);
+  EXPECT_EQ(r.net.conns.size(), GHSRV_FETCH_PER_SUSPENSION_MAX)
+      << "[check: fetch-susp-share-unbounded]";
+  ASSERT_EQ(b.Begin(r.now), GHSRV_OK);
+  EXPECT_EQ(r.net.conns.size(), GHSRV_FETCH_PER_SUSPENSION_MAX + 1u)
+      << "b is not behind a's held wants";
+  EXPECT_EQ(r.net.conns.back()->host, "b.test");
+  // One of a's ends: the next of a's, in order, is dialed.
+  r.Respond(0, "x");
+  ASSERT_EQ(r.net.conns.size(), GHSRV_FETCH_PER_SUSPENSION_MAX + 2u);
+  EXPECT_EQ(r.net.conns.back()->host, "a.test");
+  EXPECT_EQ(r.net.conns.back()->written.size(), 0u);
+}
+
+// RFC 9110 section 15.2: any number of interim responses may precede the
+// final one; 101 is a switch to a protocol this client does not speak.
+TEST(FetchCore, InterimResponsesAreSkippedUpToABound) {
+  for (int count : {0, 1, 2, 8}) {
+    Rig r;
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    std::string wire;
+    const int codes[] = {100, 103, 102, 100, 103, 102, 100, 103};
+    for (int i = 0; i < count; i++) {
+      wire += "HTTP/1.1 " + std::to_string(codes[i]) + " X\r\n\r\n";
+    }
+    wire += "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+    r.Send(0, wire);
+    EXPECT_EQ(h.answers.size(), 1u) << count << " [check: fetch-interim-once]";
+  }
+  for (int count : {9, 50}) {
+    Rig r;
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    std::string wire;
+    for (int i = 0; i < count; i++) {
+      wire += "HTTP/1.1 100 Continue\r\n\r\n";
+    }
+    wire += "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+    r.Send(0, wire);
+    EXPECT_EQ(h.answers.size(), 0u) << count << " [check: fetch-interim-unbounded]";
+    EXPECT_EQ(h.unavailable.size(), 1u) << count;
+  }
+}
+
+TEST(FetchCore, ASwitchToAnotherProtocolIsNotAnAnswer) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://c.test/1"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  r.Connect(0);
+  r.Send(0, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n"
+            "Connection: Upgrade\r\n\r\nHTTP/1.1 200 OK\r\n"
+            "Content-Length: 1\r\n\r\nx");
+  EXPECT_EQ(h.answers.size(), 0u);
+  EXPECT_EQ(h.unavailable.size(), 1u);
+}
+
+// The bytes handed to the host are the content as the responder framed it;
+// the fetcher decodes nothing, so a coding it cannot undo is a failure.
+TEST(FetchCore, ACodedResponseIsNotAnAnswer) {
+  struct Case { const char * field; bool ok; };
+  const Case cases[] = {
+    {"Content-Encoding: gzip", false},
+    {"Content-Encoding: br", false},
+    {"Content-Encoding: gzip, identity", false},
+    {"Content-Encoding: identity", true},
+    {"Content-Encoding: IDENTITY", true},
+    {"Transfer-Encoding: gzip, chunked", false},
+  };
+  for (const Case & c : cases) {
+    Rig r;
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    const bool te = std::strncmp(c.field, "Transfer", 8) == 0;
+    std::string wire = "HTTP/1.1 200 OK\r\n" + std::string(c.field) + "\r\n";
+    if (te) {
+      wire += "\r\n1\r\nx\r\n0\r\n\r\n";
+    } else {
+      wire += "Content-Length: 1\r\n\r\nx";
+    }
+    r.Send(0, wire);
+    EXPECT_EQ(h.answers.size(), c.ok ? 1u : 0u) << c.field
+        << " [check: fetch-coding-ignored]";
+  }
+}
+
+// What a response cut by the connection says about it. A length that was
+// declared, and a chunked body, are both held to their end; a body that is
+// to be ended by the connection cannot be told from one that was cut, and
+// the bound and the DER parse in the handshake are what judge it.
+TEST(FetchCore, WhatAConnectionEndedBodyTells) {
+  {
+    Rig r;  // chunked, ended between chunks
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    r.Send(0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+              "3\r\nabc\r\n");
+    ghsrv_fetch_eof(r.core, r.now, r.net.conns[0]->token);
+    EXPECT_EQ(h.answers.size(), 0u);
+    EXPECT_EQ(h.unavailable.size(), 1u) << "[check: fetch-chunked-cut]";
+  }
+  {
+    Rig r;  // chunked, whole
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    r.Send(0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+              "3\r\nabc\r\n0\r\n\r\n");
+    ASSERT_EQ(h.answers.size(), 1u);
+    EXPECT_EQ(h.answers[0].second, "abc");
+  }
+  {
+    Rig r;  // close-delimited: the connection's end is the end
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    r.Send(0, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc");
+    ghsrv_fetch_eof(r.core, r.now, r.net.conns[0]->token);
+    ASSERT_EQ(h.answers.size(), 1u);
+    EXPECT_EQ(h.answers[0].second, "abc");
+  }
+}
+
+// ------------------------------------------- what the library limits bound
+
+// `revocation_max_bytes_in_flight` is the library's own bound, apart from
+// the port's budget: a second fetch that would take it past the limit is
+// refused its growth, and a want is not admitted while it is reached.
+TEST(FetchCore, TheLibraryLimitOnBytesInFlightIsCrossed) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.limits.revocation_max_bytes_in_flight = 4096;
+    c.limits.revocation_max_crl_bytes = 4096;
+  });
+  Host a, b;
+  a.core = b.core = r.core;
+  a.Add({{kCrl, "http://a.test/1"}});
+  b.Add({{kCrl, "http://b.test/1"}});
+  a.wants[0].max_crl_bytes = 4096;
+  b.wants[0].max_crl_bytes = 4096;
+  ASSERT_EQ(a.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(b.Begin(r.now), GHSRV_OK);
+  r.Connect(0);
+  r.Connect(1);
+  r.Send(0, "HTTP/1.1 200 OK\r\nContent-Length: 3000\r\n\r\n" + std::string(2500, 'x'));
+  ASSERT_EQ(ghsrv_fetch_stats(r.core).bytes, 4096u);
+  r.Send(1, "HTTP/1.1 200 OK\r\nContent-Length: 3000\r\n\r\n" + std::string(3000, 'y'));
+  EXPECT_LE(r.net.peak, 4096u) << "[check: fetch-bytes-limit-ignored]";
+  EXPECT_EQ(b.answers.size(), 0u);
+  EXPECT_EQ(b.unavailable.size(), 1u);
+}
+
+TEST(FetchCore, AWantIsNotAdmittedWhileTheLimitOnBytesIsReached) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.limits.revocation_max_bytes_in_flight = 2048;
+    c.limits.revocation_max_crl_bytes = 2048;
+  });
+  Host a, b;
+  a.core = b.core = r.core;
+  a.Add({{kCrl, "http://a.test/1"}});
+  b.Add({{kCrl, "http://b.test/1"}});
+  a.wants[0].max_crl_bytes = 2048;
+  ASSERT_EQ(a.Begin(r.now), GHSRV_OK);
+  r.Connect(0);
+  r.Send(0, "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\n\r\n" + std::string(1500, 'x'));
+  ASSERT_EQ(ghsrv_fetch_stats(r.core).bytes, 2048u);
+  ASSERT_EQ(b.Begin(r.now), GHSRV_OK);
+  EXPECT_EQ(r.net.conns.size(), 1u) << "[check: fetch-bytes-admit-ignored]";
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).queued, 1u);
+  r.Send(0, std::string(548, 'x'));
+  EXPECT_EQ(a.answers.size(), 1u);
+  EXPECT_EQ(r.net.conns.size(), 2u) << "b goes when the bytes are given back";
+}
+
+// A body exactly at the bound is an answer; one octet past it is not.
+TEST(FetchCore, AContentLengthAtTheBoundIsAnAnswerAndOnePastIsNot) {
+  for (size_t len : {9u, 10u, 11u}) {
+    Rig r;
+    Host h;
+    h.core = r.core;
+    h.Add({{kOcsp, "http://o.test/"}}, "req");
+    h.wants[0].max_ocsp_bytes = 10;
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    r.Send(0, "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(len) +
+              "\r\n\r\n" + std::string(len, 'x'));
+    EXPECT_EQ(h.answers.size(), len <= 10 ? 1u : 0u)
+        << len << " [check: fetch-length-bound-off-by-one]";
+  }
+}
+
+TEST(FetchCore, ALengthThatDoesNotFitANumberIsNotAnAnswer) {
+  for (const char * v : {"18446744073709551616", "18446744073709551615",
+           "9999999999999999999999999", "-1", "+5", "0x10", "5 5", ""}) {
+    Rig r;
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    r.Send(0, std::string("HTTP/1.1 200 OK\r\nContent-Length: ") + v +
+              "\r\n\r\nhello");
+    EXPECT_EQ(h.answers.size(), 0u) << '"' << v << '"';
+    EXPECT_EQ(h.unavailable.size(), 1u) << '"' << v << '"';
+  }
+}
+
+// RFC 9110 section 8.6: a list of equal values is that value; unequal values
+// are an error.
+TEST(FetchCore, ARepeatedLengthIsOneLengthAndDifferentOnesAreNone) {
+  for (const auto & c : std::vector<std::pair<std::string, bool>>{
+           {"Content-Length: 5, 5\r\n", true},
+           {"Content-Length: 5\r\nContent-Length: 5\r\n", true},
+           {"Content-Length: 5, 6\r\n", false},
+           {"Content-Length: 5\r\nContent-Length: 6\r\n", false}}) {
+    Rig r;
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/1"}});
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(0);
+    r.Send(0, "HTTP/1.1 200 OK\r\n" + c.first + "\r\nhello");
+    EXPECT_EQ(h.answers.size(), c.second ? 1u : 0u) << c.first;
+  }
+}
+
+// ----------------------------------------------- the ports that can refuse
+
+TEST(FetchCore, AWriteThatFailsFailsTheUrlAtOnce) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  h.Add({{kCrl, "http://c.test/1"}, {kCrl, "http://c.test/2"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  r.net.refuse_write = true;
+  r.Connect(0);
+  EXPECT_TRUE(r.net.conns[0]->closed);
+  ASSERT_EQ(r.net.conns.size(), 2u) << "[check: fetch-write-failure-ignored]";
+  EXPECT_EQ(h.unavailable.size(), 0u);
+  r.Connect(1);
+  EXPECT_TRUE(r.net.conns[1]->closed);
+  EXPECT_EQ(h.unavailable.size(), 1u);
+  EXPECT_EQ(h.resumes, 1);
+}
+
+// An answer the host could not take for memory is not a verdict on the
+// URL: the want is still open, and its next URL is tried.
+TEST(FetchCore, AnAnswerRefusedForMemoryGoesOnToTheNextUrl) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  h.oom_answers = 1;
+  h.Add({{kCrl, "http://c.test/1"}, {kCrl, "http://c.test/2"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  r.Respond(0, "abc");
+  ASSERT_EQ(r.net.conns.size(), 2u) << "[check: fetch-answer-oom-final]";
+  EXPECT_EQ(h.unavailable.size(), 0u);
+  r.Respond(1, "abc");
+  EXPECT_EQ(h.answers.size(), 1u);
+  EXPECT_EQ(h.resumes, 1);
+}
+
+// ---------------------------------------------------- what is and is not fetched
+
+TEST(FetchCore, AnOcspUrlOfAWantAboveTheLeafIsNotFetched) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  h.Add({{kOcsp, "http://o.test/"}}, "req", "", 1);
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  EXPECT_EQ(r.net.conns.size(), 0u) << "[check: fetch-ocsp-depth-ignored]";
+  EXPECT_EQ(h.unavailable.size(), 1u);
+}
+
+TEST(FetchCore, ADeltaCrlUrlIsFetchedAsACrl) {
+  Rig r;
+  Host h;
+  h.core = r.core;
+  h.Add({{GCERT_URL_DELTA_CRL, "http://d.test/delta.crl"}});
+  ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 1u) << "[check: fetch-delta-skipped]";
+  r.Connect(0);
+  EXPECT_NE(r.net.conns[0]->written.find("Accept: application/pkix-crl"),
+      std::string::npos);
+  r.Respond(0, "delta");
+  EXPECT_EQ(h.kinds.at(0), GCERT_EVIDENCE_CRL);
+}
+
+TEST(FetchCore, TheLibraryCapOnACrlBoundsTheWantsOwn) {
+  Rig r([](GHSRV_FetchConfig & c) { c.limits.revocation_max_crl_bytes = 2000; });
+  for (size_t len : {2000u, 2001u}) {
+    Host h;
+    h.core = r.core;
+    h.Add({{kCrl, "http://c.test/" + std::to_string(len)}});
+    h.wants[0].max_crl_bytes = 1 << 20;
+    ASSERT_EQ(h.Begin(r.now), GHSRV_OK);
+    r.Connect(r.net.conns.size() - 1);
+    r.Send(r.net.conns.size() - 1, "HTTP/1.1 200 OK\r\nContent-Length: " +
+        std::to_string(len) + "\r\n\r\n" + std::string(len, 'x'));
+    EXPECT_EQ(h.answers.size(), len == 2000 ? 1u : 0u)
+        << len << " [check: fetch-crl-cap-ignored]";
+  }
+}
+
+// What a fetch is shared on includes the bound a want will take: one that
+// would take less than the answer may be is never handed it.
+TEST(FetchCore, TheBoundIsPartOfWhatIsShared) {
+  Rig r;
+  Host a, b, c;
+  a.core = b.core = c.core = r.core;
+  for (Host * h : {&a, &b, &c}) {
+    h->Add({{kCrl, "http://c.test/x"}});
+  }
+  a.wants[0].max_crl_bytes = 1000;
+  b.wants[0].max_crl_bytes = 5000;
+  c.wants[0].max_crl_bytes = 1000;
+  for (Host * h : {&a, &b, &c}) {
+    ASSERT_EQ(h->Begin(r.now), GHSRV_OK);
+  }
+  EXPECT_EQ(r.net.conns.size(), 2u) << "[check: fetch-bound-unkeyed]";
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).shared, 1u);
+}
+
+// The queue is first in, first out, and says which URL goes next.
+TEST(FetchCore, TheQueueIsServedInTheOrderItWasJoined) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.limits.revocation_max_fetches_per_loop = 1;
+  });
+  std::vector<std::unique_ptr<Host>> hs;
+  for (const char * n : {"a", "b", "c", "d"}) {
+    hs.push_back(std::make_unique<Host>());
+    hs.back()->core = r.core;
+    hs.back()->Add({{kCrl, std::string("http://") + n + ".test/x"}});
+    ASSERT_EQ(hs.back()->Begin(r.now), GHSRV_OK);
+  }
+  r.Respond(0, "x");
+  ASSERT_EQ(r.net.conns.size(), 2u);
+  EXPECT_EQ(r.net.conns[1]->host, "b.test") << "[check: fetch-queue-lifo]";
+  r.Respond(1, "x");
+  ASSERT_EQ(r.net.conns.size(), 3u);
+  EXPECT_EQ(r.net.conns[2]->host, "c.test");
+  r.Respond(2, "x");
+  ASSERT_EQ(r.net.conns.size(), 4u);
+  EXPECT_EQ(r.net.conns[3]->host, "d.test");
+}
+
+TEST(FetchCore, ANewWantNeverJumpsAQueueThatWaits) {
+  Rig r([](GHSRV_FetchConfig & c) {
+    c.limits.revocation_max_fetches_per_loop = 1;
+  });
+  r.net.pressed = true;
+  Host b, c;
+  b.core = c.core = r.core;
+  b.Add({{kCrl, "http://b.test/x"}});
+  c.Add({{kCrl, "http://c.test/x"}});
+  ASSERT_EQ(b.Begin(r.now), GHSRV_OK);
+  r.net.pressed = false;
+  ASSERT_EQ(c.Begin(r.now), GHSRV_OK);
+  ASSERT_EQ(r.net.conns.size(), 1u);
+  EXPECT_EQ(r.net.conns[0]->host, "b.test") << "[check: fetch-queue-jumped]";
+}
+
+// The acceptance counts, at the defaults.
+TEST(FetchCore, AThousandHandshakesForOneUrlAreOneDial) {
+  Rig r;
+  std::vector<std::unique_ptr<Host>> hs;
+  for (int i = 0; i < 1000; i++) {
+    hs.push_back(std::make_unique<Host>());
+    hs.back()->core = r.core;
+    hs.back()->Add({{kCrl, "http://c.test/x.crl"}});
+    ASSERT_EQ(hs.back()->Begin(r.now), GHSRV_OK);
+  }
+  EXPECT_EQ(r.net.conns.size(), 1u);
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).shared, 999u);
+  r.Respond(0, "crl");
+  for (auto & h : hs) {
+    ASSERT_EQ(h->answers.size(), 1u);
+  }
+}
+
+TEST(FetchCore, TheSixtyFifthDistinctFetchWaits) {
+  Rig r;
+  std::vector<std::unique_ptr<Host>> hs;
+  for (int i = 0; i < 65; i++) {
+    hs.push_back(std::make_unique<Host>());
+    hs.back()->core = r.core;
+    hs.back()->Add({{kCrl, "http://c.test/" + std::to_string(i)}});
+    ASSERT_EQ(hs.back()->Begin(r.now), GHSRV_OK);
+  }
+  EXPECT_EQ(r.net.conns.size(), 64u);
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).queued, 1u);
+}
+
+// ----------------------------------------------- one more look at allocation
+
+// Every allocation in turn refused, once and from then on, over a run that
+// shares a fetch, cancels a waiter, queues a want and sends a POST.
+TEST(FetchCore, AnAllocationThatFailsAnywhereInAWiderRunLeavesNothingOpen) {
+  for (bool sticky : {false, true}) {
+    bool whole = false;
+    for (long fail = 0; fail < 600 && !whole; fail++) {
+      Rig r([](GHSRV_FetchConfig & c) {
+        c.limits.revocation_max_fetches_per_loop = 2;
+      });
+      r.a.fail_at = static_cast<long>(r.a.allocations.load()) + fail;
+      r.a.sticky = sticky;
+      Host a, b, c, d;
+      a.core = b.core = c.core = d.core = r.core;
+      a.Add({{kCrl, "http://c.test/x"}});
+      b.Add({{kCrl, "http://c.test/x"}});
+      c.Add({{kOcsp, "http://o.test/" + std::string(300, 'p')}},
+          std::string(300, 'r'));
+      d.Add({{kCrl, "http://d.test/x"}, {kCrl, "http://e.test/x"}});
+      std::vector<Host *> hs = {&a, &b, &c, &d};
+      std::vector<bool> began;
+      for (Host * h : hs) {
+        began.push_back(h->Begin(r.now) == GHSRV_OK);
+      }
+      ghsrv_fetch_cancel(r.core, r.now, &b.slot);
+      for (int round = 0; round < 8; round++) {
+        for (size_t i = 0; i < r.net.conns.size(); i++) {
+          if (!r.net.conns[i]->closed) {
+            r.Respond(i, "answer");
+          }
+        }
+      }
+      r.a.fail_at = -1;
+      r.Advance(10000);
+      for (Host * h : hs) {
+        if (h == &b) {
+          EXPECT_EQ(h->answers.size(), 0u);
+          continue;
+        }
+        EXPECT_EQ(h->resumes, 1) << "fail=" << fail << " sticky=" << sticky;
+        EXPECT_EQ(h->open_at_resume, 0u) << "fail=" << fail;
+      }
+      EXPECT_EQ(ghsrv_fetch_stats(r.core).in_flight, 0u);
+      EXPECT_EQ(ghsrv_fetch_stats(r.core).queued, 0u);
+      EXPECT_EQ(ghsrv_fetch_stats(r.core).suspensions, 0u);
+      whole = began[0] && began[2] && began[3] && a.answers.size() == 1 &&
+          c.answers.size() == 1 && d.answers.size() == 1;
+    }
+    EXPECT_TRUE(whole) << "a run with no refusal is the control";
+  }
 }
 
 } // namespace

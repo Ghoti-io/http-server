@@ -2223,11 +2223,18 @@ URL as written. A CRL is a GET of the URL as written.
 of the engine interface, for this one user: one exchange per connection, a
 second request refused, the response parsed by the `http` codec with the head
 held to `revocation_max_response_head_bytes` and the content to the bound of
-the want. It reports a head (an interim head, `100`, as one of its own) and
-the content as it arrives; a response that is malformed, past a bound, an
-upgrade, or cut short by the end of the connection is reported as cancelled,
-never as a short answer that looks whole. It has no deadlines: the fetcher
-keeps them.
+the want. It reports each head (an interim head, `100` and the other 1xx, as
+one of its own) and the content as it arrives; a response that is malformed,
+past a bound, a switch of protocol, or a body whose framing was cut short is
+reported as cancelled, never as a short answer that looks whole. That holds
+for a body with a `Content-Length` (the connection ended before the length)
+and for a chunked body (it ended before the last chunk). It does not hold for
+a body that has neither: its end is the end of the connection (RFC 9112
+section 6.3), so a connection cut at any point looks like a whole body, and
+nothing in the protocol can tell the two apart. What guards that case is the
+bound on the answer, and the check the handshake makes of the bytes it is
+handed (a CRL or OCSP response that was cut does not parse or verify). It has
+no deadlines: the fetcher keeps them.
 
 **The address policy** (`src/fetch/addr.c`) decides where a fetch may
 connect, because the URL cannot: whoever can have a certificate issued that
@@ -2255,25 +2262,51 @@ its own: connections, the budget and the calendar are ports its caller
 supplies, and it is told the time.
 
 - A want's URLs are tried in order, at most eight for one want, each with
-  its own clock (`revocation_url_ms`, from its connection's start); a
-  suspension has `revocation_fetch_ms` in all. At that time every want still
+  its own clock (`revocation_url_ms`, from the moment the want is attached to
+  that URL's fetch, so a want that joins a fetch already running has the
+  whole of it and not what the first waiter has left); a suspension has
+  `revocation_fetch_ms` in all. At that time every want still
   open is made unavailable and the handshake resumes. The handshake is
   never resumed with a want open.
 - Only a `200` is an answer, with a body of at least one octet. A redirect
   is not followed: its status fails the URL and the next one is tried, and
-  nothing in the response (a `Location`, a `Content-Type`) is read.
+  nothing in the response (a `Location`, a `Content-Type`) is read. Interim
+  responses (RFC 9110 section 15.2: `100`, `102`, `103`) are read past, up to
+  eight before the final one; a `101` ends the exchange. The bytes handed
+  to the handshake are the content as the responder framed it, so a response
+  with a `Transfer-Encoding` other than `chunked` alone, or a
+  `Content-Encoding` other than `identity`, is refused: the request offers no
+  coding (no `Accept-Encoding`, which is what an origin may take as leave to
+  send any), and what comes back in one is not something to decode here.
 - Fetches are shared: a want whose URL, kind, request and bound match one in
   flight on the loop joins it. A want that carries a nonce is never shared,
   because the answer is for that request alone. The waiters are counted, and
   a fetch with none left is closed at once.
-- At most `revocation_max_fetches_per_loop` fetches run. A want that is not
-  a joiner waits in a first-in first-out queue under its suspension's clock,
-  and is admitted when a fetch ends or when the budget eases.
+- At most `revocation_max_fetches_per_loop` fetches run, and one suspended
+  handshake has at most four of its own running (what it wants beyond that
+  waits its turn and does not hold back the wants of others), so one
+  handshake cannot take every dial. A want that is not a joiner waits in a
+  first-in first-out queue under its suspension's clock, and is admitted when
+  a fetch ends, a want is canceled, or the budget eases; a budget that is
+  pressed is looked at again every fifty milliseconds, which
+  `ghsrv_fetch_next_deadline` reports.
+- A connection is named to the ports by a number the core never gives to a
+  second fetch. A port may report that a dial succeeded or failed from
+  inside `open` (the core finishes the open first and then acts on it); what
+  it reports for a connection the core has finished with is ignored, which
+  is what a late byte or a reset after a close is.
+- Time never runs backward in the core: a call given an earlier time than one
+  before it is run at the later, so the lists of deadlines, which are
+  appended to, stay in order and the next deadline is the head of one.
 - The answer buffer grows with arrival, never to a declared length, and what
   it holds is charged to the budget and to `revocation_max_bytes_in_flight`
   as it grows; growth the budget refuses fails the URL.
 - A host that cancels (its connection ended) during any callback is safe:
-  what the core walks it takes off its lists first.
+  what the core walks it takes off its lists first. A cancel ends its
+  suspension before it releases anything, so nothing it asked for is
+  admitted in the slots it frees, its host is not called, and what waited for
+  a slot is admitted on the clock the caller gave. A fetch that is being
+  delivered is freed by the delivery, never by a cancel in a callback.
 - A want whose URL is not `http:`, or that the caller marked not to be
   fetched, or that the optional allow callback refuses, is never dialed.
 
@@ -2339,6 +2372,29 @@ plant breaks:
   close-delimited response closed in order by a refusal or a timeout; and
   the bytes that recognize the HTTP/2 preface kept from the first piece of a
   head only (caught by feeding fixtures cut at every byte).
+- **The revocation fetcher**: a URL reader that compares the scheme short of
+  its first letter, takes a numeric host that is not a dotted quad, a
+  percent-encoded host, an IPv6 address that is not one or a path outside RFC
+  3986, or a URL past 2,048 octets; a `Host` that drops the port; an address
+  policy with a range wrong, a metadata address not its own class, an
+  embedded address judged as itself, or an empty policy that allows
+  something; a literal address dialed, the allow callback given the URL
+  text, or the policy the core was made with ignored; a request that is a GET
+  one octet past 255 or a POST one octet short; a fetch shared across a
+  nonce, a bound or a kind, a cap or a queue not kept, a queue served last in
+  first out or jumped by a new want, a per-handshake share not kept; a
+  length, a bound, the library's byte limit or its CRL cap off by one or
+  unapplied; a cancel that admits on a clock of zero, admits its own wants,
+  or frees a fetch under its own delivery; a dial reported from inside open
+  acted on too early or never; a late event taken for a new connection's; a
+  joiner given the first waiter's clock; a pressed budget never looked at
+  again; a want closed twice or a handshake resumed with one open; one
+  interim response allowed, or any number; a coded response taken for the
+  answer; a redirect followed; a write failure waited out; an answer refused
+  for memory taken as a verdict on the URL; and, in the harness, a port, the
+  GET boundary either way, the engine's bound and a body ended short each
+  caught by an invariant, and the core's holdings, cap, due times and
+  resumes by a scripted run.
 - **The fuzz harness's invariants**: a cancel reported twice; a write after
   the engine said it would write nothing more; a handler run for a refused
   request; unread content past its bound; responses out of order; and a
