@@ -3403,12 +3403,17 @@ plant ws-idle-state-kept src/engine/ws.c testWs_engine_verify \
   (void)gcu_allocator_malloc(a, 65536);
 '
 
+# The excess is planted on the send, so that only a connection that sends holds
+# it: planted on every connection, the thousand idle ones of the test before the
+# asserting one took gigabytes, and a capped run was killed before it.
 plant ws-worst-case-exceeded src/engine/ws.c testWs_engine_verify \
   'WsEngineVerify.TheWorstCaseOfOneConnectionAtTheDefaultsIsWithinTheStatedFigure @ worst-case-memory' \
-    '  ws->quantum = quantum;
+    '  binary = binary != 0;
+  end = end != 0;
 ' \
-    '  ws->quantum = quantum;
-  (void)gcu_allocator_malloc(a, (size_t)6 << 20);
+    '  binary = binary != 0;
+  end = end != 0;
+  (void)gcu_allocator_malloc(ws->a, (size_t)1 << 20);
 '
 
 plant ws-oom-mapped-ok src/engine/ws.c testWs_engine_parity \
