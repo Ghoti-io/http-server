@@ -62,6 +62,18 @@ GHSRV_Result ghsrv_sess_pha_begin(
   if (s->config.pha_start == NULL || s->ws_upgraded) {
     return GHSRV_ERR_UNSUPPORTED;
   }
+  if (s->engine->kind == GHSRV_ENGINE_HTTP2) {
+    // HTTP/2 forbids it, and `tls` is not asked (RFC 9113 section 9.2.1,
+    // RFC 8740 section 3): the stream is reset HTTP_1_1_REQUIRED, which tells
+    // a client that wants to be asked to retry on HTTP/1.1, and the request
+    // is over. The reset is the server's own, not the peer's.
+    if (ghsrv_h2_http11_required(s->engine, ghsrv_sess_now(s), r->exchange) ==
+        GHSRV_OK) {
+      r->cancelled = 1;
+      ghsrv_sess_let_go(s, r);
+    }
+    return GHSRV_ERR_UNSUPPORTED;
+  }
   GHSRV_Result k = s->config.pha_start(s->config.pha_user, c->pha_mode);
   if (k != GHSRV_OK) {
     return k;

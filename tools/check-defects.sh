@@ -6464,3 +6464,23 @@ plant pha-gone-ends-wait src/session/pha.c testPha_session \
     '  r->pha = NULL;
   s->pha_pending = 0;
   s->pha_request = NULL;'
+
+# S7b: post-handshake authentication over HTTP/2.
+plant pha-h2-no-reset src/session/pha.c testPha_h2 \
+  'PhaH2.TheStreamIsResetHttp11RequiredAndTlsIsNotAsked @ pha-h2-no-reset' \
+    '    if (ghsrv_h2_http11_required(s->engine, ghsrv_sess_now(s), r->exchange) ==
+        GHSRV_OK) {' \
+    '    if (0 && ghsrv_h2_http11_required(s->engine, ghsrv_sess_now(s), r->exchange) ==
+        GHSRV_OK) {'
+
+plant pha-h2-asks-tls src/session/pha.c testPha_h2 \
+  'PhaH2.TheStreamIsResetHttp11RequiredAndTlsIsNotAsked @ pha-h2-asks-tls' \
+    '  if (s->engine->kind == GHSRV_ENGINE_HTTP2) {' \
+    '  if (0 && s->engine->kind == GHSRV_ENGINE_HTTP2) {'
+
+plant pha-h2-counted-as-peer src/engine/h2.c testPha_h2 \
+  'PhaH2.TheResetIsNotCountedAgainstThePeer @ pha-h2-counted-as-peer' \
+    '  return end_short(engine, now_ms, exchange, GHTTP_H2_HTTP_1_1_REQUIRED);' \
+    '  (void)ghttp_h2_conn_count_refusal(state_of(engine)->codec);
+  return end_short(engine, now_ms, exchange, GHTTP_H2_HTTP_1_1_REQUIRED);'
+

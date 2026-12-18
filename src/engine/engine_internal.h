@@ -290,6 +290,20 @@ GHSRV_Result ghsrv_h2_over_budget(
 GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms);
 
 /**
+ * @brief End the exchange's stream with `RST_STREAM(HTTP_1_1_REQUIRED)`: the
+ *        request asked for something HTTP/2 forbids (post-handshake
+ *        authentication, RFC 9113 section 9.2.1), and the client is to retry
+ *        on HTTP/1.1. The reset is the server's own and is not counted
+ *        against the peer.
+ *
+ * @return GHSRV_OK; GHSRV_ERR_INVALID for an engine that is not an HTTP/2
+ *   server, an earlier time or an unknown exchange; GHSRV_ERR_CANCELLED for
+ *   an exchange already canceled.
+ */
+GHSRV_Result ghsrv_h2_http11_required(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+
+/**
  * @brief Answers the Extended CONNECT of a WebSocket (RFC 8441) the server
  *        engine reported: @p accept with a 200 begins the tunnel, and the
  *        octets of both ways are then the stream's DATA (the request's through

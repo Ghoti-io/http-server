@@ -2532,6 +2532,20 @@ GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms) {
   return GHSRV_OK;
 }
 
+// The stream is ended with HTTP_1_1_REQUIRED, which is the only thing HTTP/2
+// has to say to a request that needs what it forbids (RFC 9113 section
+// 9.2.1). The reset is this server's own and spends none of the peer's
+// budget of resets (end_short).
+GHSRV_Result ghsrv_h2_http11_required(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  if (engine == NULL || engine->ops != &ghsrv_h2_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  return end_short(engine, now_ms, exchange, GHTTP_H2_HTTP_1_1_REQUIRED);
+}
+
 // ---- WebSocket (RFC 8441) ---------------------------------------------------
 
 GHSRV_Result ghsrv_h2_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
