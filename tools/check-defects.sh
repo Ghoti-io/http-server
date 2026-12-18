@@ -6282,6 +6282,62 @@ plant fetch-redirect-followed src/fetch/fetch.c testFetch_core \
     }
     if (st != 200 || !head_codings_are_plain(ev->response)) {'
 
+# The fetch harness: what it asserts is seen to fail.
+plant fuzz-fetch-port-zero src/fetch/url.c fuzz-replay \
+  'port zero read' \
+    '  r.port = 80;' \
+    '  r.port = 0;'
+
+plant fuzz-fetch-get-boundary-low src/fetch/request.c fuzz-replay \
+  'a request that is a GET past 255 octets or a POST within them' \
+    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&' \
+    '    if (cr == GCERT_OK && n < GHSRV_FETCH_GET_URL_MAX &&'
+
+plant fuzz-fetch-get-boundary-high src/fetch/request.c fuzz-replay \
+  'a request that is a GET past 255 octets or a POST within them' \
+    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&' \
+    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX + 1 &&'
+
+plant fuzz-fetch-body-past-bound src/engine/h1_client.c fuzz-replay \
+  'content past its bound' \
+    '  cl.max_body_bytes = e->limits.body_max_bytes;' \
+    '  cl.max_body_bytes = UINT64_MAX;
+  cl.max_chunk_size = UINT64_MAX;' \
+    '  cl.max_chunk_size = e->limits.body_max_bytes;' \
+    '  (void)cl.max_chunk_size;'
+
+plant fuzz-fetch-short-body src/engine/h1_client.c fuzz-replay \
+  'an end before the declared length' \
+    '  // Closed before a whole response: never a complete one.
+  cut(h, out_event);' \
+    '  // Closed before a whole response: never a complete one.
+  out_event->type = GHSRV_ENGINE_EVENT_END;
+  out_event->exchange = 1;
+  end_exchange(h, GHSRV_ENGINE_CLOSED);'
+
+plant fuzz-core-resume-open src/fetch/fetch.c fuzz-replay \
+  'a handshake resumed with a want open' \
+    '    if (s->wants[i].state != W_CLOSED) {
+      return;' \
+    '    if (0) {
+      return;'
+
+plant fuzz-core-bytes src/fetch/fetch.c fuzz-replay \
+  'what the core holds is not what the budget was charged' \
+    '    c->bytes -= f->cap;
+    c->cfg.ports.release' \
+    '    c->cfg.ports.release'
+
+plant fuzz-core-cap src/fetch/fetch.c fuzz-replay \
+  'more fetches running than the cap' \
+    '  if (c->nfetch >= c->cfg.limits.revocation_max_fetches_per_loop || pressed ||' \
+    '  if (c->nfetch > c->cfg.limits.revocation_max_fetches_per_loop || pressed ||'
+
+plant fuzz-core-due-left src/fetch/fetch.c fuzz-replay \
+  'something left due at the time of a tick' \
+    '    if (w == NULL || w->uclock > now_ms) {' \
+    '    if (w == NULL || 1) {'
+
 # Roles the fetcher does not play: no proxy from the environment, no TLS.
 plant fetch-proxy-env src/fetch/fetch.c testFetch_core \
   'FetchCore.TheEnvironmentIsNeverConsulted @ fetch-proxy-env' \
