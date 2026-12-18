@@ -1086,15 +1086,30 @@ octets, which `ghsrv_ws_pending` says is due. The codec's event data is valid
 only until its next feed, so the engine never decodes inside `take`.
 
 **The reader goes first.** From the moment a message is handed to a read
-until the reader returns, the engine decodes nothing further
-(`ghsrv_ws_hold`, `ghsrv_ws_release`), whichever loop the reader runs on: what
-it sends is queued ahead of anything the client's next frames bring about, so
-a message that arrived together with a Close, or with a frame that fails the
-connection, is still answered. The return is posted to the connection's loop
-when the reader ran elsewhere; a return that cannot be posted is found at the
-connection's next activity, as a release is, and a delivery that cannot be
-posted closes the WebSocket with 1011. Sending this end's Close lifts the
-hold.
+until the reader has returned and everything sent while it ran has been framed
+into the output, the engine decodes nothing further (`ghsrv_ws_hold`,
+`ghsrv_ws_release`), whichever loop the reader runs on. What it sends is so
+ahead of anything the client's next frames bring about, at any size: a message
+that arrived together with a Close, or with a frame that fails the connection,
+is still answered in full. Sends are framed in order, so the wait also covers
+what was queued ahead of the reader's own. Releasing at the reader's return alone was not
+enough, since a reply over `output_max_bytes` was framed only in part when the
+Close was decoded, and the rest canceled. RFC 6455 leaves room for the wait:
+section 5.5.1 lets an endpoint delay its Close until the message it is sending
+is sent, and section 5.5.2 asks for a Pong as soon as is practical. What it
+costs is everything the client sends meanwhile: Pings wait, a Close and (over
+HTTP/1.1) the end of the client's side are not seen, and the ping, idle and
+frame clocks stand still. The write floor and stall bound a client that does
+not take the output, a reset stream or a lost connection ends the WebSocket,
+and so does a server stop. Sending this end's Close lifts the hold.
+
+The reader's return is posted to the connection's loop when the reader ran
+elsewhere. A post fails when the loop is being destroyed or cannot be woken,
+and nothing can then tell the connection, so what failed is left marked on the
+request: the session looks for the marks each time it settles, again after it
+has handed out deliveries, and, while an open WebSocket's peer clocks stand
+still, at a deadline one second off. A return found so releases the hold; a
+delivery that could not be posted closes the WebSocket with 1011.
 
 **Sending.** A send takes what fits under the output bound and reports how
 much; a call over the message cap, or over it with what earlier calls of the
@@ -1351,8 +1366,10 @@ everything that serves one depends on it:
 - **A release whose notice is lost.** The application's last release posts
   a notice to the connection's thread; when that post fails, the connection
   finds the request at its next activity (a request only the library holds,
-  its response not ended) and fails it as the notice would have, 500 and
-  close.
+  its response not ended) and does what the notice would have: a request is
+  answered 500 and close, an open WebSocket is closed with 1011, and over
+  HTTP/2 its connection stays up. A WebSocket whose peer clocks stand still
+  is looked at by a deadline too, a second off.
 - **A call queued as its loop goes.** A call posted from another thread just
   before the library let go may still be waiting when the connection's loop
   is destroyed (`net` destroys a server thread's loop once its connections

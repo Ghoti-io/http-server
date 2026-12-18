@@ -783,6 +783,87 @@ TEST(WsSessionHold, AMessageAheadOfABadFrameOrACloseIsEchoedFirst) {
   }
 }
 
+TEST(WsSessionHold, ADeliveryThatCannotBePostedIsFoundAtOnce) {
+  Rig t;
+  t.Make();
+  t.Open();
+  t.Read();
+  ghsrv_request_test_refuse_posts(1);
+  t.In(wsrig::text("lost"));
+  auto frames = wsrig::frames_of(t.Out());
+  ASSERT_EQ(frames.size(), 1u) << "[check: h1-lost-delivery-waits]";
+  EXPECT_EQ(frames[0].code(), 1011);
+}
+
+// Nothing is read and no peer clock runs while a message waits to be read, so
+// a release whose notice is lost has only the session's own deadline.
+TEST(WsSessionHold, AReleaseLostWhileADeliveryIsHeldIsFoundByATick) {
+  Rig t;
+  t.Make();
+  t.Open();
+  t.In(wsrig::text("unread"));
+  GHSRV_Request * r = t.hooked.at(0);
+  t.hooked.at(0) = nullptr;
+  ghsrv_request_test_refuse_posts(1);
+  std::thread([r] { ghsrv_request_release(r); }).join();
+  const uint64_t due = ghsrv_session_next_deadline(t.s);
+  ASSERT_LE(due, t.now + 1000u) << "[check: h1-recheck]";
+  t.Tick(due);
+  auto frames = wsrig::frames_of(t.Out());
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].code(), 1011);
+}
+
+TEST(WsSessionHold, AReplyOverTheOutputBoundGoesWholeAheadOfTheClose) {
+  struct Big {
+    std::string data = std::string(512 * 1024, 'a');
+    GHSRV_Completion done{};
+    int completions = 0;
+    GHSRV_Result completed = GHSRV_ERR_INTERNAL;
+  };
+  for (const bool takes : {true, false}) {
+    Big big;
+    Rig t;
+    t.Make();
+    t.Open();
+    ASSERT_GT(big.data.size(), t.limits.output_max_bytes);
+    big.done.fn = [](GHSRV_Request *, GHSRV_Result res, void * u) {
+      static_cast<Big *>(u)->completions++;
+      static_cast<Big *>(u)->completed = res;
+    };
+    big.done.user_data = &big;
+    ASSERT_EQ(ghsrv_ws_read(t.hooked.at(0),
+                  [](GHSRV_Request * r, GHSRV_Result res,
+                      const GHSRV_WsEvent * e, void * u) {
+                    Big * b = static_cast<Big *>(u);
+                    if (res == GHSRV_OK && e->type == GHSRV_WS_EV_MESSAGE) {
+                      (void)ghsrv_ws_send(r, false, b->data.data(),
+                          b->data.size(), true, &b->done);
+                    }
+                  },
+                  &big, nullptr),
+        GHSRV_OK);
+    t.In(wsrig::text("first") + wsrig::close_frame(1000));
+    ASSERT_EQ(big.completions, 0) << "[check: h1-reply-cut]";
+    if (!takes) {
+      // The write floor still ends a client that takes nothing.
+      t.Tick(t.now + 1000000);
+      EXPECT_EQ(big.completions, 1);
+      EXPECT_EQ(big.completed, GHSRV_ERR_CANCELLED);
+      continue;
+    }
+    auto frames = wsrig::frames_of(t.Out());
+    size_t total = 0;
+    for (size_t i = 0; i + 1 < frames.size(); i++) {
+      total += frames[i].payload.size();
+    }
+    EXPECT_EQ(total, big.data.size());
+    ASSERT_FALSE(frames.empty());
+    EXPECT_EQ(frames.back().code(), 1000);
+    EXPECT_EQ(big.completed, GHSRV_OK);
+  }
+}
+
 // ---- Want of memory, at every allocation -------------------------------------
 
 // Over HTTP/1.1: a WebSocket accepted with compression carries a message each

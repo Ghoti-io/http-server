@@ -712,6 +712,30 @@ static void deliver_all(GHSRV_Session * s) {
   }
 }
 
+// What a post that failed left to be found: a release, a reader's return or a
+// lost delivery. A request the application let go of without the notice
+// reaching here is failed as the notice would have failed it. Non-zero when
+// there was something.
+static int look_unseen(GHSRV_Session * s) {
+  if (gcu_atomic_size_load(&s->unseen) == 0) {
+    return 0;
+  }
+  gcu_atomic_size_store(&s->unseen, 0);
+  for (size_t i = s->live_count; i > 0; i--) {
+    GHSRV_Request * r = s->live[i - 1];
+    if (r->ws != NULL) {
+      ghsrv_sessws_owed(s, r);
+    }
+    if (!r->response_ended && ghsrv_request_released_unseen(r)) {
+      // As the notice would have: an open WebSocket is closed, not failed.
+      if (r->ws == NULL || !ghsrv_sessws_released(s, r)) {
+        fail_exchange(s, r);
+      }
+    }
+  }
+  return 1;
+}
+
 // Brings everything up to date after any change: events read, queued
 // content written, until neither moves; then reads delivered.
 static void settle(GHSRV_Session * s) {
@@ -722,23 +746,7 @@ static void settle(GHSRV_Session * s) {
     write_all(s);
     return;
   }
-  // A request the application let go of without the notice reaching here
-  // (its post failed) is failed as the notice would have failed it.
-  if (gcu_atomic_size_load(&s->unseen) > 0) {
-    gcu_atomic_size_store(&s->unseen, 0);
-    for (size_t i = s->live_count; i > 0; i--) {
-      GHSRV_Request * r = s->live[i - 1];
-      if (r->ws != NULL) {
-        ghsrv_sessws_owed(s, r);
-      }
-      if (!r->response_ended && ghsrv_request_released_unseen(r)) {
-        // As the notice would have: an open WebSocket is closed, not failed.
-        if (r->ws == NULL || !ghsrv_sessws_released(s, r)) {
-          fail_exchange(s, r);
-        }
-      }
-    }
-  }
+  (void)look_unseen(s);
   int moved;
   do {
     read_events(s);
@@ -748,6 +756,9 @@ static void settle(GHSRV_Session * s) {
     // ever happens on the connection.
     moved |= ghsrv_sessws_pump(s);
     moved |= write_all(s);
+    // A delivery just made may have failed to be posted, and nothing else
+    // need ever happen on the connection.
+    moved |= look_unseen(s);
   } while (moved && !s->closed);
   read_events(s);
   deliver_all(s);

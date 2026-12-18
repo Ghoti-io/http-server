@@ -50,6 +50,7 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include "session_private.h"
+#include "../engine/rate_internal.h"
 
 #include "../message/message_internal.h"
 #include "../message/ws_message_internal.h"
@@ -95,6 +96,16 @@ struct GHSRV_WsConn {
   int counted;             ///< Counted in the server's open WebSockets.
   GHSRV_Call * sends;      ///< Sends waiting for room in the output.
   GHSRV_Call ** sends_tail;
+  // How many sends have been queued and how many have left the queue; how
+  // many had been queued when the message now with its reader was handed
+  // over; and, the reader having returned, how many must have left before the
+  // engine decodes on (0 when nothing waits for that).
+  uint64_t sends_in;
+  uint64_t sends_out;
+  uint64_t sends_at_hold;
+  uint64_t release_after;
+  /** When to look again for a notice that could not be posted; 0 for never. */
+  uint64_t recheck_at;
   // HTTP/2: the tunnel's own octets, in and out, and its places in the
   // session's lists.
   int h2;
@@ -110,6 +121,9 @@ struct GHSRV_WsConn {
 };
 
 static const uint8_t kNone = 0;
+
+/** How often a WebSocket whose peer's clocks stand still is looked at. */
+#define WS_RECHECK_MS 1000u
 
 static int is_http1(const GHSRV_Session * s) {
   return s->engine->kind == GHSRV_ENGINE_HTTP1;
@@ -197,10 +211,31 @@ static void heap_remove(GHSRV_Session * s, GHSRV_WsConn * wc) {
 }
 
 // Sets the tunnel's place in the heap to its engine's next deadline.
+// A reader's return, or the application's release, that could not be posted to
+// the connection leaves only a mark behind (GHSRV_Request.unseen), and a
+// WebSocket whose peer's clocks stand still has no deadline that would bring
+// the connection back to see it. So such a one has a deadline for that.
+static void arm_recheck(GHSRV_WsConn * wc) {
+  if (wc->state != WSC_OPEN || wc->carrier_ended || wc->orphan ||
+      !ghsrv_ws_waiting(wc->ws)) {
+    wc->recheck_at = 0;
+    return;
+  }
+  const uint64_t t = ghsrv_sess_now(wc->s);
+  if (wc->recheck_at == 0 || wc->recheck_at <= t) {
+    wc->recheck_at = ghsrv_rate_add_sat(t, WS_RECHECK_MS);
+  }
+}
+
+static uint64_t conn_deadline(const GHSRV_WsConn * wc) {
+  uint64_t d = ghsrv_ws_next_deadline(wc->ws);
+  return wc->recheck_at != 0 && wc->recheck_at < d ? wc->recheck_at : d;
+}
+
 static void retime_conn(GHSRV_WsConn * wc) {
   GHSRV_Session * s = wc->s;
   uint64_t d = wc->ws != NULL && !wc->carrier_ended
-      ? ghsrv_ws_next_deadline(wc->ws)
+      ? conn_deadline(wc)
       : GHSRV_DEADLINE_NONE;
   if (d == GHSRV_DEADLINE_NONE) {
     heap_remove(s, wc);
@@ -849,6 +884,7 @@ static int deliver(GHSRV_WsConn * wc, int let_go) {
   if (ev.type == GHSRV_WS_EV_MESSAGE) {
     // Nothing further is decoded until the reader has returned.
     ghsrv_ws_hold(ws);
+    wc->sends_at_hold = wc->sends_in;
   }
   ghsrv_call_deliver_ws_read(c, GHSRV_OK, &ev);
   if (ev.type == GHSRV_WS_EV_CLOSE) {
@@ -862,6 +898,20 @@ static int deliver(GHSRV_WsConn * wc, int let_go) {
     }
   }
   return 1;
+}
+
+// The reader of a message has returned. What was sent while it ran is to go
+// ahead of whatever the peer sent next, and only what is framed is ahead of
+// it: the engine decodes on once those sends have left the queue, at once when
+// there are none. A peer that takes no output is ended by the write clocks,
+// and a send that a Close or the connection's end cancels leaves the queue
+// too.
+static void reader_returned(GHSRV_WsConn * wc) {
+  if (wc->sends_in != wc->sends_at_hold && wc->sends_out < wc->sends_in) {
+    wc->release_after = wc->sends_in;
+  } else {
+    ghsrv_ws_release(wc->ws, ghsrv_sess_now(wc->s));
+  }
 }
 
 // Gives the engine the sends that fit.
@@ -891,6 +941,12 @@ static int send_queue(GHSRV_WsConn * wc) {
     wc->sends = c->next;
     if (wc->sends == NULL) {
       wc->sends_tail = &wc->sends;
+    }
+    // Counted, and the engine released, before the completion runs.
+    wc->sends_out++;
+    if (wc->release_after != 0 && wc->sends_out >= wc->release_after) {
+      wc->release_after = 0;
+      ghsrv_ws_release(ws, ghsrv_sess_now(s));
     }
     ghsrv_call_complete(c, res);
     moved = 1;
@@ -957,6 +1013,7 @@ static int pump_conn(GHSRV_Session * s, GHSRV_WsConn * wc) {
     }
     moved = 1;
   }
+  arm_recheck(wc);
   return moved;
 }
 
@@ -1039,6 +1096,7 @@ static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
     s->engine->ops->want_write(s->engine, wc->exchange,
         ghsrv_ws_output_size(ws));
   }
+  arm_recheck(wc);
   retime_conn(wc);
   return moved;
 }
@@ -1146,7 +1204,7 @@ GHSRV_Result ghsrv_sessws_perform(GHSRV_Session * s, GHSRV_Call * c) {
   int complete = 0;
   if (c->kind == GHSRV_CALL_WS_RESUME) {
     if (wc != NULL && wc->ws != NULL) {
-      ghsrv_ws_release(wc->ws, ghsrv_sess_now(s));
+      reader_returned(wc);
       mark_dirty(wc);
     }
     ghsrv_call_complete(c, GHSRV_OK);
@@ -1207,6 +1265,7 @@ static GHSRV_Result perform_inner(
     c->next = NULL;
     *wc->sends_tail = c;
     wc->sends_tail = &c->next;
+    wc->sends_in++;
     return GHSRV_OK;
   case GHSRV_CALL_WS_PING:
     res = ghsrv_ws_engine_ping(ws, t, c->data, c->len);
@@ -1243,7 +1302,7 @@ void ghsrv_sessws_owed(GHSRV_Session * s, GHSRV_Request * r) {
   if (what == GHSRV_WS_OWED_FAILURE) {
     ghsrv_ws_out_of_memory(wc->ws, ghsrv_sess_now(s));
   } else {
-    ghsrv_ws_release(wc->ws, ghsrv_sess_now(s));
+    reader_returned(wc);
   }
   mark_dirty(wc);
 }
@@ -1349,7 +1408,7 @@ uint64_t ghsrv_sessws_next_deadline(const GHSRV_Session * s) {
   uint64_t d = s->wheap_n > 0 ? s->wheap[0]->deadline : GHSRV_DEADLINE_NONE;
   GHSRV_WsConn * wc = s->wsc;
   if (wc != NULL && wc->ws != NULL) {
-    uint64_t w = ghsrv_ws_next_deadline(wc->ws);
+    uint64_t w = conn_deadline(wc);
     d = w < d ? w : d;
   }
   return d;

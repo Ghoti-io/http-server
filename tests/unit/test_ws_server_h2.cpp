@@ -262,7 +262,10 @@ TYPED_TEST(WsH2, AnApplicationThatDoesNotReadHoldsTheClientToTheWindowsUntilItDo
   f.ws.seen.hold = true;
   f.Start();
   H2<TypeParam> h;
-  ASSERT_TRUE(h.Start(f.ws.srv.port));
+  // The client takes the echoes: with no window for them the server would, in
+  // the end, stop reading it, which is not what this test is about.
+  ASSERT_TRUE(h.Start(f.ws.srv.port, {{4, 1u << 24}}));
+  ASSERT_TRUE(h.Send(h2rig::WindowUpdate(0, 1u << 24)));
   ASSERT_EQ(h.OpenTunnel(1), "200");
   ASSERT_TRUE(f.ws.seen.WaitAccepted(1));
   // Many small messages: the engine holds the first one for the application

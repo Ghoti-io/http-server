@@ -5364,9 +5364,9 @@ plant ws-ended-tunnels-unbounded src/session/session_ws.c testWs_session_h2 \
 plant ws-lost-release-fails-tunnel src/session/session.c testWs_session_h2 \
   'WsSessionH2Ends.AReleaseWhoseNoticeIsLostStillClosesTheWebSocket @ lost-release-fails-the-tunnel' \
     'if (r->ws == NULL || !ghsrv_sessws_released(s, r)) {
-          fail_exchange(s, r);' \
+        fail_exchange(s, r);' \
     'if (1) {
-          fail_exchange(s, r);'
+        fail_exchange(s, r);'
 
 plant ws-call-read-after-done src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2Calls.ACallWithNoCompletionIsNotReadAfterItIsDone @ h2-null-done-loop' \
@@ -5482,8 +5482,8 @@ plant ws-reader-not-waited-for-h1 src/engine/ws.c testWs_session \
 
 plant ws-lost-return-holds src/session/session.c testWs_session_h2 \
   'WsSessionH2Hold.AReadersReturnThatCannotBePostedIsFoundLater @ h2-lost-return-holds' \
-    '        ghsrv_sessws_owed(s, r);' \
-    '        (void)0;'
+    '      ghsrv_sessws_owed(s, r);' \
+    '      (void)0;'
 
 plant ws-lost-delivery-silent src/request/request.c testWs_session_h2 \
   'WsSessionH2Hold.ADeliveryThatCannotBePostedFailsTheWebSocket @ h2-lost-delivery-silent' \
@@ -5493,6 +5493,43 @@ plant ws-lost-delivery-silent src/request/request.c testWs_session_h2 \
     '    owe_ws(call->request, GHSRV_WS_OWED_RESUME);
   }
   call_free(call);'
+
+# A failed post recovers with nothing further arriving.
+
+plant ws-lost-delivery-waits src/session/session.c testWs_session \
+  'WsSessionHold.ADeliveryThatCannotBePostedIsFoundAtOnce @ h1-lost-delivery-waits' \
+    '    moved |= look_unseen(s);' \
+    ''
+
+plant ws-no-recheck-h1 src/session/session_ws.c testWs_session \
+  'WsSessionHold.AReleaseLostWhileADeliveryIsHeldIsFoundByATick @ h1-recheck' \
+    '    uint64_t w = conn_deadline(wc);' \
+    '    uint64_t w = ghsrv_ws_next_deadline(wc->ws);'
+
+plant ws-no-recheck-h2 src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Hold.AReturnLostAfterTheNextReadWasAskedForIsFoundByATick @ h2-lost-return-loop' \
+    '      ? conn_deadline(wc)' \
+    '      ? ghsrv_ws_next_deadline(wc->ws)'
+
+# A reply larger than the output bound goes whole ahead of the peer's Close.
+
+plant ws-reply-cut-by-close src/session/session_ws.c testWs_session_h2 \
+  'WsSessionH2Hold.AReplyOverTheOutputBoundGoesWholeAheadOfACloseOrAFailure @ reply-cut' \
+    '  if (wc->sends_in != wc->sends_at_hold && wc->sends_out < wc->sends_in) {' \
+    '  if (0) {'
+
+plant ws-reply-cut-by-close-h1 src/session/session_ws.c testWs_session \
+  'WsSessionHold.AReplyOverTheOutputBoundGoesWholeAheadOfTheClose @ h1-reply-cut' \
+    '  if (wc->sends_in != wc->sends_at_hold && wc->sends_out < wc->sends_in) {' \
+    '  if (0) {'
+
+# The hold's documented cost: the peer's clocks stand still during it.
+
+plant ws-hold-runs-clocks src/engine/ws.c testWs_session_h2 \
+  'WsSessionH2Hold.WhileTheReaderRunsAPingWaitsAndNoPeerClockRuns @ h2-hold-stops-clocks' \
+    '    ws->held_app = 1;
+    freeze(ws);' \
+    '    ws->held_app = 1;'
 
 plant ws-hold-keeps-the-peers-close src/engine/ws.c testWs_session_h2 \
   'WsSessionH2Hold.ACloseSentWhileAReaderIsAwaySeesThePeersAnswer @ h2-hold-keeps-the-peers-close' \

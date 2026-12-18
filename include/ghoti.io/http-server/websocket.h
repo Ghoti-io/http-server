@@ -344,11 +344,31 @@ GHSRV_API GHSRV_Result ghsrv_ws_agreed(
  * @brief Ask for the next delivery: a message (or, streaming, a part), or the
  *        end. One read waits at a time.
  *
- * While @p fn runs for a message the library decodes nothing further from the
- * client, so what @p fn sends goes ahead of whatever the client sent next: a
- * message that arrived together with a Close, or with a frame that fails the
- * connection, can still be answered. A send made after @p fn has returned has
- * no such place.
+ * While @p fn runs for a message, and then until what was sent while it ran
+ * has been framed into the output, the library decodes nothing further from
+ * the client. So what @p fn sends goes ahead of whatever the client sent next,
+ * whatever its size: a message that arrived together with a Close, or with a
+ * frame that fails the connection, can still be answered in full. A send made
+ * after @p fn has returned (from a send's completion, say) has no such place,
+ * and a Close this end sends cancels what is not yet framed. Sends are framed
+ * in order, so when @p fn sends while earlier ones are still queued, the hold
+ * lasts until those are framed too: a client that does not take output is, in
+ * time, not read from either.
+ *
+ * Everything the client sends waits meanwhile. Its Pings are not answered
+ * until the hold ends (RFC 6455 section 5.5.2 asks for a Pong as soon as is
+ * practical), its Close and a frame that fails the connection are not seen
+ * (section 5.5.1 lets an endpoint finish the message it is sending first),
+ * over HTTP/1.1 the end of its side of the connection is not seen, and the
+ * ping, idle and frame clocks do not run. What still ends the WebSocket: the
+ * floor and stall time on output the client does not take, a reset of its
+ * HTTP/2 stream or the loss of the connection when the transport reports it,
+ * and a server stop. A client that sends and does not read until its send is
+ * done, against a reply over the output bound, is ended by that floor.
+ *
+ * Do not block in @p fn for anything that needs a later delivery, or a
+ * completion due on the same loop: neither can happen until @p fn returns,
+ * and no timer ends the wait.
  *
  * The library reads at most one delivery ahead of the application: while no
  * read is made, it stops reading from the client, over HTTP/1.1 by leaving

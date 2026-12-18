@@ -22,6 +22,7 @@
 #include "../h2_rig.h"
 #include "../ws_rig.h"
 
+#include <chrono>
 #include <deque>
 #include <string>
 #include <future>
@@ -1306,12 +1307,190 @@ TEST(WsSessionH2Hold, AReadersReturnThatCannotBePostedIsFoundLater) {
   // The only post the reader's thread makes now is its return.
   ghsrv_request_test_refuse_posts(1);
   there.Run();
-  t.Spin();
-  t.In(h2rig::Ping());
+  // Nothing more arrives: only the deadline brings the session to look.
+  const uint64_t due = ghsrv_session_next_deadline(t.s);
+  ASSERT_NE(due, GHSRV_DEADLINE_NONE);
+  ASSERT_LE(due, t.now + 1000u);
+  t.Tick(due);
   ASSERT_EQ(t.Read(0), GHSRV_OK);
   ASSERT_EQ(t.reads.size(), 1u);
   EXPECT_TRUE(t.reads[0].has_event) << "[check: h2-lost-return-holds]";
   EXPECT_EQ(t.reads[0].data, "second");
+}
+
+// The ordinary read loop: the reader, on another loop, asks for the next from
+// inside its callback, and the connection has run that read before the return,
+// so nothing but the deadline is left to find the return by.
+TEST(WsSessionH2Hold, AReturnLostAfterTheNextReadWasAskedForIsFoundByATick) {
+  struct Again {
+    Rig * t = nullptr;
+    std::vector<std::string> got;
+    std::promise<void> asked;
+    std::promise<void> go;
+    // Nothing here waits without end: a reader run on the wrong thread must
+    // fail the test, not hang it.
+    std::thread::id test = std::this_thread::get_id();
+    static void Cb(GHSRV_Request * r, GHSRV_Result res, const GHSRV_WsEvent * e,
+        void * u) {
+      Again * a = static_cast<Again *>(u);
+      if (res != GHSRV_OK || e->type != GHSRV_WS_EV_MESSAGE) {
+        return;
+      }
+      a->got.emplace_back(reinterpret_cast<const char *>(e->data), e->len);
+      if (a->got.size() == 1) {
+        ASSERT_NE(std::this_thread::get_id(), a->test);
+        EXPECT_EQ(ghsrv_ws_read(r, Cb, a, nullptr), GHSRV_OK);
+        a->asked.set_value();
+        ASSERT_EQ(a->go.get_future().wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+        // The next post is the return's.
+        ghsrv_request_test_refuse_posts(1);
+      }
+    }
+  } again;
+  Elsewhere there;
+  Rig t;
+  again.t = &t;
+  t.Make();
+  t.Connect();
+  t.Open(1);
+  t.Accept(0);
+  ASSERT_EQ(ghsrv_ws_read(t.hooked.at(0), Again::Cb, &again, there.loop),
+      GHSRV_OK);
+  t.In(h2rig::Data(1, wsrig::text("first") + wsrig::text("second"), false));
+  // The reader is not this thread's to run.
+  ASSERT_TRUE(again.got.empty());
+  there.go.set_value();
+  there.done = true; // told to run: not to be told again on the way out
+  ASSERT_EQ(again.asked.get_future().wait_for(std::chrono::seconds(10)),
+      std::future_status::ready);
+  t.Spin(); // the connection runs the read while the reader has not returned
+  again.go.set_value();
+  there.ran.get_future().wait();
+  t.Spin();
+  ASSERT_EQ(again.got.size(), 1u);
+  const uint64_t due = ghsrv_session_next_deadline(t.s);
+  ASSERT_LE(due, t.now + 1000u) << "[check: h2-lost-return-loop]";
+  t.Tick(due);
+  ASSERT_EQ(again.got.size(), 2u);
+  EXPECT_EQ(again.got[1], "second");
+}
+
+// The documented cost of the hold, and its end.
+TEST(WsSessionH2Hold, WhileTheReaderRunsAPingWaitsAndNoPeerClockRuns) {
+  Elsewhere there;
+  Rig t;
+  t.Make();
+  t.Connect();
+  t.Open(1);
+  t.Accept(0);
+  Echoing echo;
+  echo.t = &t;
+  echo.loop = there.loop;
+  echo.silent = true;
+  ASSERT_EQ(echo.Read(), GHSRV_OK);
+  t.In(h2rig::Data(1, wsrig::text("first") + wsrig::ping("p"), false));
+  t.Tick(t.now + t.timeouts.ws_idle_ms + 1);
+  t.Take();
+  EXPECT_TRUE(t.Data(1).empty()) << "[check: h2-hold-stops-clocks]";
+  there.Run();
+  t.Spin();
+  t.Take();
+  auto frames = wsrig::frames_of(t.Data(1));
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].opcode, 0xA);
+}
+
+// A reply over the output bound, sent from the reader of a message.
+struct BigReply {
+  std::string big = std::string(512 * 1024, 'a');
+  GHSRV_Completion done{};
+  GHSRV_Result sent = GHSRV_ERR_INTERNAL;
+  int completions = 0;
+  GHSRV_Result completed = GHSRV_ERR_INTERNAL;
+  GCU_Loop * loop = nullptr;
+  GHSRV_Result Read(GHSRV_Request * r) {
+    done.fn = [](GHSRV_Request *, GHSRV_Result res, void * u) {
+      BigReply * b = static_cast<BigReply *>(u);
+      b->completions++;
+      b->completed = res;
+    };
+    done.user_data = this;
+    return ghsrv_ws_read(r,
+        [](GHSRV_Request * rr, GHSRV_Result res, const GHSRV_WsEvent * e,
+            void * u) {
+          BigReply * b = static_cast<BigReply *>(u);
+          if (res == GHSRV_OK && e->type == GHSRV_WS_EV_MESSAGE) {
+            b->sent = ghsrv_ws_send(
+                rr, false, b->big.data(), b->big.size(), true, &b->done);
+          }
+        },
+        this, loop);
+  }
+};
+
+// The reply's data octets, and the code of the Close that followed all of them.
+void ExpectWhole(const std::string & wire, size_t size, uint16_t code) {
+  size_t total = 0;
+  const auto frames = wsrig::frames_of(wire);
+  for (size_t i = 0; i + 1 < frames.size(); i++) {
+    total += frames[i].payload.size();
+  }
+  EXPECT_EQ(total, size) << "[check: reply-cut]";
+  ASSERT_FALSE(frames.empty());
+  EXPECT_EQ(frames.back().opcode, 8);
+  EXPECT_EQ(frames.back().code(), code);
+}
+
+TEST(WsSessionH2Hold, AReplyOverTheOutputBoundGoesWholeAheadOfACloseOrAFailure) {
+  const struct {
+    std::string next;
+    uint16_t code;
+  } cases[] = {{wsrig::close_frame(1000), 1000}, {wsrig::frame(3, "x"), 1002}};
+  for (const bool elsewhere : {false, true}) {
+    for (const auto & c : cases) {
+      Elsewhere there;
+      Rig t;
+      t.Make();
+      t.Connect({{4, 1u << 24}});
+      t.In(h2rig::WindowUpdate(0, 1u << 24));
+      t.Open(1);
+      t.Accept(0);
+      BigReply b;
+      ASSERT_GT(b.big.size(), t.limits.output_max_bytes);
+      b.loop = elsewhere ? there.loop : nullptr;
+      ASSERT_EQ(b.Read(t.hooked.at(0)), GHSRV_OK);
+      t.In(h2rig::Data(1, wsrig::text("first") + c.next, false));
+      if (elsewhere) {
+        there.Run();
+      }
+      for (int i = 0; i < 50; i++) {
+        t.Spin();
+        t.Take();
+      }
+      ExpectWhole(t.Data(1), b.big.size(), c.code);
+      EXPECT_EQ(b.completions, 1);
+      EXPECT_EQ(b.completed, GHSRV_OK);
+    }
+  }
+}
+
+TEST(WsSessionH2Hold, AClientThatTakesNoneOfAHeldReplyIsStillEnded) {
+  Rig t;
+  t.Make();
+  t.Connect();
+  t.Open(1);
+  t.Accept(0);
+  BigReply b;
+  ASSERT_EQ(b.Read(t.hooked.at(0)), GHSRV_OK);
+  t.In(h2rig::Data(1, wsrig::text("first") + wsrig::close_frame(1000), false));
+  t.Take();
+  ASSERT_EQ(b.completions, 0);
+  t.Tick(t.now + 1000000);
+  t.Take();
+  EXPECT_EQ(b.completions, 1);
+  EXPECT_EQ(b.completed, GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(t.Open_(), 0u);
 }
 
 TEST(WsSessionH2Hold, ADeliveryThatCannotBePostedFailsTheWebSocket) {
@@ -1326,10 +1505,9 @@ TEST(WsSessionH2Hold, ADeliveryThatCannotBePostedFailsTheWebSocket) {
   echo.loop = there.loop;
   ASSERT_EQ(echo.Read(), GHSRV_OK);
   ghsrv_request_test_refuse_posts(1);
+  // No input follows the one that brought the delivery.
   t.In(h2rig::Data(1, wsrig::text("lost"), false));
-  t.In(h2rig::Ping());
   EXPECT_EQ(echo.calls, 0);
-  there.Run();
   auto frames = wsrig::frames_of(t.Data(1));
   ASSERT_EQ(frames.size(), 1u) << "[check: h2-lost-delivery-silent]";
   EXPECT_EQ(frames[0].code(), 1011);

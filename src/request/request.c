@@ -469,7 +469,8 @@ static void * call_extra(GHSRV_Call * c) {
 // and a completion never runs inside the call that started it.
 static GHSRV_Result submit(GHSRV_Call * call);
 
-// The connection could not be told by a post: it looks at its next activity.
+// The connection could not be told by a post: it looks for this when next it
+// settles, which a WebSocket waiting on the reader has a deadline for.
 static void owe_ws(GHSRV_Request * request, size_t what) {
   (void)GCU_MUTEX_LOCK(request->lock);
   if (request->attached && request->unseen != NULL) {

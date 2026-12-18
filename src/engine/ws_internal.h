@@ -194,6 +194,10 @@ int ghsrv_ws_take(GHSRV_Ws * ws, uint64_t now_ms, GHSRV_WsEvent * event);
  */
 void ghsrv_ws_hold(GHSRV_Ws * ws);
 
+/** @brief Whether the peer's clocks stand still on an open WebSocket: a
+ *         delivery is held, or its reader is out. */
+int ghsrv_ws_waiting(const GHSRV_Ws * ws);
+
 /** @brief The reader has returned: reading goes on. */
 void ghsrv_ws_release(GHSRV_Ws * ws, uint64_t now_ms);
 

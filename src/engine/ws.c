@@ -491,6 +491,10 @@ void ghsrv_ws_hold(GHSRV_Ws * ws) {
   }
 }
 
+int ghsrv_ws_waiting(const GHSRV_Ws * ws) {
+  return ws && ws->frozen && ws->phase == GHSRV_WS_OPEN;
+}
+
 void ghsrv_ws_release(GHSRV_Ws * ws, uint64_t now_ms) {
   if (ws && ws->held_app) {
     enter(ws, now_ms);

@@ -257,6 +257,7 @@
 #define ghsrv_ws_input_ended GHOTIIO_HTTP_SERVER(ghsrv_ws_input_ended)
 #define ghsrv_ws_hold GHOTIIO_HTTP_SERVER(ghsrv_ws_hold)
 #define ghsrv_ws_release GHOTIIO_HTTP_SERVER(ghsrv_ws_release)
+#define ghsrv_ws_waiting GHOTIIO_HTTP_SERVER(ghsrv_ws_waiting)
 #define ghsrv_ws_peer_half_closed GHOTIIO_HTTP_SERVER(ghsrv_ws_peer_half_closed)
 #define ghsrv_ws_out_of_memory GHOTIIO_HTTP_SERVER(ghsrv_ws_out_of_memory)
 #define ghsrv_ws_phase GHOTIIO_HTTP_SERVER(ghsrv_ws_phase)
