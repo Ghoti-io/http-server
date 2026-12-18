@@ -41,12 +41,26 @@ extern "C" {
 
 // ---- From session.c --------------------------------------------------------
 
+/** Reads what is held and writes what is due, as after any input. */
+void ghsrv_sess_settle(GHSRV_Session * s);
 /** The clock's time, the calendar told to the engine. */
 uint64_t ghsrv_sess_now(GHSRV_Session * s);
 /** The live request of an exchange; NULL for none. */
 GHSRV_Request * ghsrv_sess_find(GHSRV_Session * s, uint64_t exchange);
 /** The library is done with the request: its calls told, its reference let go. */
 void ghsrv_sess_let_go(GHSRV_Session * s, GHSRV_Request * r);
+/** The request's post-handshake authentication call (session/pha.c). */
+GHSRV_Result ghsrv_sess_pha_begin(
+    GHSRV_Session * s, GHSRV_Request * r, GHSRV_Call * c);
+/** The clock of the wait; non-zero when it ended the wait. */
+int ghsrv_sess_pha_tick(GHSRV_Session * s);
+/** The request is gone: its call, if it holds the wait, is canceled and the
+ *  wait ends. */
+void ghsrv_sess_pha_gone(GHSRV_Session * s, GHSRV_Request * r);
+/** The wait ends in failure: the call is canceled and the connection is to be
+ *  closed. */
+void ghsrv_sess_pha_fail(GHSRV_Session * s);
+
 /** The engine ended the request's exchange (the engine's own cancel). */
 void ghsrv_sess_cancel(GHSRV_Session * s, GHSRV_Request * r);
 

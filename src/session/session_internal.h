@@ -133,6 +133,15 @@ typedef struct GHSRV_SessionConfig {
   /** Decides a request whose Origin is not its own; NULL refuses it. */
   GHSRV_WsOriginAllowedFn ws_origin_allowed;
   void * ws_user;
+  /**
+   * Asks the client for a certificate on the connection (TLS 1.3
+   * post-handshake authentication) and says how that went as the request
+   * call's result: ::GHSRV_OK, ::GHSRV_ERR_UNSUPPORTED, ::GHSRV_ERR_INVALID,
+   * ::GHSRV_ERR_LIMIT, ::GHSRV_ERR_CANCELLED or ::GHSRV_ERR_IO. The outcome
+   * comes later, as ghsrv_session_pha_done(). NULL: not a TLS connection.
+   */
+  GHSRV_Result (*pha_start)(void * pha_user, GTLS_ClientAuthMode mode);
+  void * pha_user;
   /** The server's counts of WebSockets open and ever opened; NULL for none. */
   GCU_Atomic_Size * ws_open;
   GCU_Atomic_Size * ws_accepted;
@@ -187,6 +196,15 @@ struct GHSRV_Session {
   size_t wdirty_cap;
   int wgoaway;             ///< The tunnels were told of the client's GOAWAY.
   uint64_t ws_visits;      ///< Tunnels looked at, for the tests.
+  /** Post-handshake authentication (pha.c): the request that asked and its
+   *  call, while the client's answer is awaited; the clock's time by which
+   *  it is due; and whether the wait ended in a way the connection does not
+   *  survive (the clock, the held octets past their bound). */
+  GHSRV_Request * pha_request;
+  GHSRV_Call * pha_call;
+  int pha_pending;
+  uint64_t pha_deadline;
+  int pha_failed;
 };
 
 typedef struct GHSRV_Session GHSRV_Session;
@@ -213,6 +231,20 @@ GHSRV_Result ghsrv_session_input(
 
 /** @brief The peer has closed its sending side. */
 GHSRV_Result ghsrv_session_input_end(GHSRV_Session * session);
+
+/**
+ * The outcome of the post-handshake authentication the session's request
+ * asked for (the connection's `on_tls_client_auth`): @p record is the TLS
+ * record made after it, which the asking request reads from now on. The
+ * octets held behind the request are then given to the protocol. A refusal
+ * cancels the call and leaves the connection to end.
+ */
+void ghsrv_session_pha_done(GHSRV_Session * session,
+    GTLS_ClientAuthStatus status, GHSRV_TlsRecord * record);
+
+/** Whether a wait for a post-handshake answer ended in a way the connection
+ *  does not survive: the driver closes it, with a close_notify. */
+int ghsrv_session_pha_expired(const GHSRV_Session * session);
 
 /** @brief Time has passed: whatever was waiting for it happens. */
 GHSRV_Result ghsrv_session_tick(GHSRV_Session * session);

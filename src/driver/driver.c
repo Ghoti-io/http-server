@@ -253,7 +253,16 @@ static void flush_once(GHSRV_Driver * d) {
   // connection's next call, never inside this one.
   uint64_t at = ghsrv_session_next_deadline(s);
   (void)gnio_conn_set_deadline(c, at == GHSRV_DEADLINE_NONE ? GNIO_NEVER : at);
-  // 4. The close state.
+  // 4. The close state. A wait for a post-handshake answer that ended badly
+  // closes the connection, with a close_notify once what is queued is out.
+  if (ghsrv_session_pha_expired(s)) {
+    size_t queued = 0;
+    (void)ghsrv_session_output(s, &queued);
+    if (queued == 0) {
+      close_in_stages(d);
+    }
+    return;
+  }
   size_t pending = 0;
   (void)ghsrv_session_output(s, &pending);
   switch (ghsrv_session_close_state(s)) {
@@ -397,6 +406,50 @@ static int prepare(void * user, GHSRV_Request * r) {
   return 1;
 }
 
+// ---- Post-handshake authentication -------------------------------------------------
+
+// The session's question to the client (session.c, pha.c): what `tls` says,
+// as the result of the request's call.
+static GHSRV_Result pha_start(void * user, GTLS_ClientAuthMode mode) {
+  GHSRV_Driver * d = (GHSRV_Driver *)user;
+  if (d->ended || d->conn == NULL) {
+    return GHSRV_ERR_CANCELLED;
+  }
+  GTLS_ClientAuthStatus status = GTLS_CLIENT_AUTH_NOT_REQUESTED;
+  if (gnio_conn_tls_client_auth(d->conn, &status, NULL) == GTLS_OK &&
+      status == GTLS_CLIENT_AUTH_AUTHENTICATED) {
+    // `tls` says the same; this says it without a round trip.
+    return GHSRV_ERR_INVALID;
+  }
+  GTLS_Result tr = GTLS_OK;
+  GNIO_Result nr = gnio_conn_tls_request_client_auth(d->conn, mode, &tr);
+  if (nr == GNIO_ERR_CANCELLED) {
+    return GHSRV_ERR_CANCELLED;
+  }
+  if (nr != GNIO_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  switch (tr) {
+  case GTLS_OK:
+    return GHSRV_OK;
+  case GTLS_ERR_UNSUPPORTED:
+  case GTLS_ERR_INVALID:
+    // The client did not offer it, the connection is TLS 1.2 or h2, or the
+    // listener's context does not allow it. A question still open, and a
+    // client already authenticated, were answered above.
+    return GHSRV_ERR_UNSUPPORTED;
+  case GTLS_ERR_LIMIT:
+    return GHSRV_ERR_LIMIT;
+  case GTLS_ERR_FAILED:
+  case GTLS_ERR_CLOSED:
+    return GHSRV_ERR_CANCELLED;
+  case GTLS_ERR_OOM:
+    return GHSRV_ERR_OOM;
+  default:
+    return GHSRV_ERR_IO;
+  }
+}
+
 // ---- The connection's callbacks ---------------------------------------------------
 
 static int start_session(
@@ -424,6 +477,10 @@ static int start_session(
   sc.ws_user = d->config.ws_user;
   sc.ws_open = d->config.hooks.ws_open;
   sc.ws_accepted = d->config.hooks.ws_accepted;
+  if (d->tls != NULL) {
+    sc.pha_start = pha_start;
+    sc.pha_user = d;
+  }
   sc.scheme = d->tls != NULL ? "https" : d->config.scheme;
   sc.secure = d->tls != NULL;
   if (l != NULL) {
@@ -806,6 +863,37 @@ static void on_tls_renegotiation(GNIO_Conn * conn, void * ctx) {
   leave(d);
 }
 
+// A post-handshake authentication has an outcome: the TLS record is made
+// again, the session is told, and the octets it held are read (D-S7-12). The
+// record the connection had is kept by the new one, for the requests that
+// read it.
+static void on_tls_client_auth(
+    GNIO_Conn * conn, void * ctx, GTLS_ClientAuthStatus status) {
+  GHSRV_Driver * d = (GHSRV_Driver *)ctx;
+  if (d->is_hook || d->session == NULL || d->tls == NULL) {
+    return;
+  }
+  enter(d);
+  GHSRV_TlsRecord * fresh = NULL;
+  if (status != GTLS_CLIENT_AUTH_REFUSED) {
+    GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &fresh);
+    if (r != GHSRV_OK) {
+      if (r != GHSRV_ERR_OOM) {
+        internal_error(d);
+      }
+      (void)gone(d, gnio_conn_close(conn,
+                        r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
+      leave(d);
+      return;
+    }
+    ghsrv_tls_record_chain(fresh, d->tls);
+    d->tls = fresh;
+  }
+  ghsrv_session_pha_done(d->session, status, fresh);
+  flush(d);
+  leave(d);
+}
+
 // ---- Making one -------------------------------------------------------------------
 
 GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
@@ -864,6 +952,7 @@ GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
   h.on_timeout = on_timeout;
   h.on_stop = on_stop;
   h.on_tls_renegotiation = on_tls_renegotiation;
+  h.on_tls_client_auth = on_tls_client_auth;
   *out_handler = h;
   *out_driver = d;
   return GHSRV_OK;

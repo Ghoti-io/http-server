@@ -93,7 +93,9 @@ typedef enum GHSRV_CallKind {
   GHSRV_CALL_WS_PING,
   GHSRV_CALL_WS_CLOSE,
   /** The library's own: the reader of a message has returned. */
-  GHSRV_CALL_WS_RESUME
+  GHSRV_CALL_WS_RESUME,
+  /** Post-handshake authentication (session/pha.c). */
+  GHSRV_CALL_PHA
 } GHSRV_CallKind;
 
 /**
@@ -129,6 +131,7 @@ typedef struct GHSRV_Call {
   bool ws_binary;                ///< ws send: binary, else text.
   unsigned ws_status;            ///< ws accept: the status sent.
   uint16_t ws_code;              ///< ws close: the code, 0 for none.
+  GTLS_ClientAuthMode pha_mode;  ///< pha: what is asked of the client.
   void * read_user;
   GCU_Loop * read_loop;
   const uint8_t * slice;    ///< read: what is delivered.
@@ -200,6 +203,9 @@ struct GHSRV_Request {
   GHSRV_Field * trailers;    ///< The peer's trailer fields, copied.
   size_t trailer_count;
   GHSRV_Call * read;         ///< The read waiting for content.
+  /** The post-handshake authentication this request asked for and has not
+   *  been answered; the session's (session/pha.c). */
+  GHSRV_Call * pha;
   /** The WebSocket this request is, or may become; NULL for none. */
   struct GHSRV_WsConn * ws;
   /** What an accepted WebSocket agreed (ghsrv_ws_agreed()); written before

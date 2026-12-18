@@ -1,0 +1,166 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * Post-handshake authentication, the session's half (RFC 8446 section
+ * 4.6.2): a request asks the client for a certificate, and the connection
+ * goes on reading while the answer is awaited.
+ *
+ * **Nothing is parsed ahead of the answer.** While the question is open the
+ * session keeps the client's octets (up to `pha_max_buffered_bytes`) and
+ * gives the protocol none, so a request pipelined behind the asking one is
+ * not read until the identity it will be judged under is known. The held
+ * octets are the next request's: read_events() reads them only once the
+ * answer has been taken.
+ *
+ * **The clock.** `pha_answer_ms` runs from the question being written. The
+ * connection's other clocks need no pause: the asking request is in
+ * progress, so no idle or head clock runs, and no octet reaches the protocol
+ * to start a body clock.
+ *
+ * **An end the connection does not survive** (the clock, or more octets held
+ * than the bound) cancels the asking call and request and leaves the driver
+ * to close the connection with a close_notify.
+ */
+
+#include <ghoti.io/http-server/macros.h>
+
+#include "session_private.h"
+
+#include "../driver/tls_info.h"
+
+// ---- Starting ---------------------------------------------------------------------
+
+GHSRV_Result ghsrv_sess_pha_begin(
+    GHSRV_Session * s, GHSRV_Request * r, GHSRV_Call * c) {
+  if (c->pha_mode != GTLS_CLIENT_AUTH_REQUEST &&
+      c->pha_mode != GTLS_CLIENT_AUTH_REQUIRE) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (r->head_sent || r->response_ended || s->pha_pending || s->shutting) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (s->config.pha_start == NULL || s->ws_upgraded) {
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  GHSRV_Result k = s->config.pha_start(s->config.pha_user, c->pha_mode);
+  if (k != GHSRV_OK) {
+    return k;
+  }
+  uint64_t t = ghsrv_sess_now(s);
+  const uint64_t span = s->engine->timeouts.pha_answer_ms;
+  s->pha_deadline = span > UINT64_MAX - t ? UINT64_MAX : t + span;
+  s->pha_pending = 1;
+  s->pha_request = r;
+  s->pha_call = c;
+  r->pha = c;
+  return GHSRV_OK;
+}
+
+// ---- Ending ------------------------------------------------------------------------
+
+// Forgets the wait; returns the call that was waiting.
+static GHSRV_Call * clear(GHSRV_Session * s) {
+  GHSRV_Call * c = s->pha_call;
+  if (s->pha_request != NULL) {
+    s->pha_request->pha = NULL;
+  }
+  s->pha_request = NULL;
+  s->pha_call = NULL;
+  s->pha_pending = 0;
+  return c;
+}
+
+void ghsrv_session_pha_done(GHSRV_Session * s, GTLS_ClientAuthStatus status,
+    GHSRV_TlsRecord * record) {
+  if (s == NULL || !s->pha_pending) {
+    return;
+  }
+  GHSRV_Request * r = s->pha_request;
+  if (status == GTLS_CLIENT_AUTH_REFUSED) {
+    // The connection ends with a TLS alert, which `net` sends once this
+    // returns. Nothing more is read for the protocol: the octets held were
+    // sent under an identity that failed, so the wait is left standing.
+    GHSRV_Call * c = clear(s);
+    s->pha_pending = 1;
+    if (c != NULL) {
+      ghsrv_call_complete(c, GHSRV_ERR_CANCELLED);
+    }
+    return;
+  }
+  if (r != NULL) {
+    // The asking request reads the record made after the exchange. The one
+    // it held stays valid, because the new one holds it.
+    GHSRV_TlsRecord * old = r->tls;
+    r->tls = ghsrv_tls_record_retain(record);
+    ghsrv_tls_record_release(old);
+  }
+  GHSRV_Call * c = clear(s);
+  if (c != NULL) {
+    ghsrv_call_complete(c, GHSRV_OK);
+  }
+  // What was held is read now, under the identity the answer made.
+  ghsrv_sess_settle(s);
+}
+
+int ghsrv_sess_pha_tick(GHSRV_Session * s) {
+  if (!s->pha_pending || ghsrv_sess_now(s) < s->pha_deadline) {
+    return 0;
+  }
+  ghsrv_sess_pha_fail(s);
+  return 1;
+}
+
+void ghsrv_sess_pha_fail(GHSRV_Session * s) {
+  if (!s->pha_pending) {
+    return;
+  }
+  GHSRV_Request * r = s->pha_request;
+  GHSRV_Call * c = clear(s);
+  s->pha_failed = 1;
+  if (c != NULL) {
+    ghsrv_call_complete(c, GHSRV_ERR_CANCELLED);
+  }
+  if (r != NULL) {
+    ghsrv_sess_cancel(s, r);
+  }
+}
+
+void ghsrv_sess_pha_gone(GHSRV_Session * s, GHSRV_Request * r) {
+  if (s->pha_request != r) {
+    return;
+  }
+  // The request ended before the answer. The question is still open on the
+  // wire and the answer is still read: the octets held wait for it, and its
+  // outcome is the record the next request begins with.
+  GHSRV_Call * c = r->pha;
+  r->pha = NULL;
+  s->pha_request = NULL;
+  s->pha_call = NULL;
+  if (c != NULL) {
+    ghsrv_call_complete(c, GHSRV_ERR_CANCELLED);
+  }
+}
+
+int ghsrv_session_pha_expired(const GHSRV_Session * s) {
+  return s != NULL && s->pha_failed;
+}

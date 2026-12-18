@@ -6411,3 +6411,56 @@ plant fetch-store-unused src/server/listener.c testRevocation_server \
   'RevocationServer.TheSameClientTwiceIsFetchedForOnce @ fetch-store-unused' \
     '      ec.revocation_store = config->revocation_store;' \
     '      ec.revocation_store = NULL;'
+
+# S7b: post-handshake authentication, the session's half.
+plant pha-no-wait src/session/session.c testPha_session \
+  'PhaSession.NothingIsParsedAheadOfTheAnswer @ pha-no-wait' \
+    '    if (s->pha_pending || s->pha_failed) {
+      break;
+    }
+    GHSRV_EngineEvent ev;' \
+    '    GHSRV_EngineEvent ev;'
+
+plant pha-read-stopped-early src/session/session.c testPha_session \
+  'PhaSession.ReadingContinuesToTheBoundAndStopsAtIt @ pha-read-stopped-early' \
+    '        s->in_len < s->engine->limits.pha_max_buffered_bytes;' \
+    '        s->in_len <= s->engine->limits.pha_max_buffered_bytes;'
+
+plant pha-buffer-unbounded src/session/session.c testPha_session \
+  'PhaSession.OctetsPastTheBoundEndTheConnection @ pha-buffer-unbounded' \
+    '  if (s->pha_pending && s->in_len > s->engine->limits.pha_max_buffered_bytes) {' \
+    '  if (0 && s->pha_pending && s->in_len > s->engine->limits.pha_max_buffered_bytes) {'
+
+plant pha-timer-missing src/session/session.c testPha_session \
+  'PhaSession.TheClockCancelsTheCallAndEndsTheConnection @ pha-timer-missing' \
+    '  if (s->pha_pending && s->pha_deadline < d) {' \
+    '  if (0 && s->pha_pending && s->pha_deadline < d) {'
+
+plant pha-clock-ignored src/session/pha.c testPha_session \
+  'PhaSession.TheClockCancelsTheCallAndEndsTheConnection @ pha-clock-ignored' \
+    '  if (!s->pha_pending || ghsrv_sess_now(s) < s->pha_deadline) {' \
+    '  if (1 || !s->pha_pending || ghsrv_sess_now(s) < s->pha_deadline) {'
+
+plant pha-one-at-a-time src/session/pha.c testPha_session \
+  'PhaSession.OneQuestionAtATime @ pha-one-at-a-time' \
+    '  if (r->head_sent || r->response_ended || s->pha_pending || s->shutting) {' \
+    '  if (r->head_sent || r->response_ended || s->shutting) {'
+
+plant pha-after-head src/session/pha.c testPha_session \
+  'PhaSession.NotAfterTheFinalHeadHasBeenSent @ pha-after-head' \
+    '  if (r->head_sent || r->response_ended || s->pha_pending || s->shutting) {' \
+    '  if (r->response_ended || s->pha_pending || s->shutting) {'
+
+plant pha-refused-reads-on src/session/pha.c testPha_session \
+  'PhaSession.ARefusalCancelsTheCallAndReadsNothingMore @ pha-refused-reads-on' \
+    '    s->pha_pending = 1;
+    if (c != NULL) {' \
+    '    if (c != NULL) {'
+
+plant pha-gone-ends-wait src/session/pha.c testPha_session \
+  'PhaSession.ARequestThatEndsBeforeTheAnswerLeavesTheWaitStanding @ pha-gone-ends-wait' \
+    '  r->pha = NULL;
+  s->pha_request = NULL;' \
+    '  r->pha = NULL;
+  s->pha_pending = 0;
+  s->pha_request = NULL;'

@@ -54,6 +54,16 @@ typedef struct GHSRV_TlsRecord GHSRV_TlsRecord;
 GHSRV_Result ghsrv_tls_record_create(const GNIO_Conn * conn,
     const GHSRV_Allocator * allocator, GHSRV_TlsRecord ** out_record);
 
+/**
+ * @brief Make @p prior the record @p record replaced, taking the caller's
+ *        reference to it.
+ *
+ * What a request read from the older record stays readable for as long as
+ * any reference to the newer one is held, however many authentications the
+ * connection has been through. Call it once, right after creating @p record.
+ */
+void ghsrv_tls_record_chain(GHSRV_TlsRecord * record, GHSRV_TlsRecord * prior);
+
 /** @brief Take another reference; any thread. NULL gives NULL. */
 GHSRV_TlsRecord * ghsrv_tls_record_retain(GHSRV_TlsRecord * record);
 

@@ -201,6 +201,7 @@ static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
   if (r->ws != NULL) {
     ghsrv_sessws_gone(s, r);
   }
+  ghsrv_sess_pha_gone(s, r);
   unlink_request(s, r);
   r->response_ended = 1;
   fail_waiting(r, r->cancelled ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID);
@@ -231,6 +232,7 @@ static void cancel_and_keep(GHSRV_Session * s, GHSRV_Request * r) {
   if (r->ws != NULL) {
     ghsrv_sessws_gone(s, r);
   }
+  ghsrv_sess_pha_gone(s, r);
   drop_unread(s, r);
   delivered(s, r);
   fail_waiting(r, GHSRV_ERR_CANCELLED);
@@ -508,11 +510,19 @@ static void handle(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
 // Reads events until there are none: from the held input, then the end of
 // the peer's stream once the input is used up.
 static void read_events(GHSRV_Session * s) {
-  if (s->reading || s->closed) {
+  // Nothing is given to the protocol while a post-handshake answer is
+  // awaited (pha.c), and none after one has failed the connection.
+  if (s->reading || s->closed || s->pha_pending || s->pha_failed) {
     return;
   }
   s->reading = 1;
   for (;;) {
+    // A handler that has just asked for a post-handshake answer stops the
+    // reading here: the octets behind its request are not parsed until the
+    // answer is taken, however many are already held.
+    if (s->pha_pending || s->pha_failed) {
+      break;
+    }
     GHSRV_EngineEvent ev;
     size_t used = 0;
     if (s->ws_upgraded) {
@@ -895,6 +905,12 @@ static GHSRV_Result perform(GHSRV_Session * s, GHSRV_Call * c) {
       return result;
     }
     break;
+  case GHSRV_CALL_PHA:
+    result = ghsrv_sess_pha_begin(s, r, c);
+    if (result != GHSRV_OK) {
+      return result;
+    }
+    break;
   default:
     return GHSRV_ERR_INVALID;
   }
@@ -1005,6 +1021,11 @@ GHSRV_Result ghsrv_session_input(
     s->in_len += len;
   }
   enter(s);
+  if (s->pha_pending && s->in_len > s->engine->limits.pha_max_buffered_bytes) {
+    // More held behind the question than the bound: the connection is closed
+    // rather than the held octets given to the protocol early.
+    ghsrv_sess_pha_fail(s);
+  }
   settle(s);
   leave(s);
   return GHSRV_OK;
@@ -1026,6 +1047,7 @@ GHSRV_Result ghsrv_session_tick(GHSRV_Session * s) {
     return GHSRV_ERR_INVALID;
   }
   enter(s);
+  (void)ghsrv_sess_pha_tick(s);
   // Not stopped by the connection's close: an engine that has closed with
   // output still to write keeps that output's write timers (a peer that
   // stops reading must not hold it forever), and only a tick runs them.
@@ -1098,8 +1120,14 @@ int ghsrv_session_wants_read(const GHSRV_Session * s) {
     return !s->closed && !s->input_ended && s->in_len == 0 &&
         ghsrv_sessws_wants_read(s);
   }
-  return s != NULL && !s->closed && !s->input_ended && s->in_len == 0 &&
-      ghsrv_engine_wants_read(s->engine);
+  if (s != NULL && s->pha_pending) {
+    // The client's answer is read, and what comes with it is held, up to the
+    // bound. Past it reading stops, which leaves the rest with the client.
+    return !s->closed && !s->input_ended &&
+        s->in_len < s->engine->limits.pha_max_buffered_bytes;
+  }
+  return s != NULL && !s->closed && !s->input_ended && !s->pha_failed &&
+      s->in_len == 0 && ghsrv_engine_wants_read(s->engine);
 }
 
 uint64_t ghsrv_session_next_deadline(const GHSRV_Session * s) {
@@ -1108,7 +1136,13 @@ uint64_t ghsrv_session_next_deadline(const GHSRV_Session * s) {
   }
   uint64_t d = ghsrv_engine_next_deadline(s->engine);
   uint64_t w = ghsrv_sessws_next_deadline(s);
-  return w < d ? w : d;
+  if (w < d) {
+    d = w;
+  }
+  if (s->pha_pending && s->pha_deadline < d) {
+    d = s->pha_deadline;
+  }
+  return d;
 }
 
 int ghsrv_session_response_cut(const GHSRV_Session * s) {
@@ -1168,6 +1202,12 @@ GHSRV_Result ghsrv_session_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
 }
 
 // ---- For the WebSocket half ------------------------------------------------------
+
+void ghsrv_sess_settle(GHSRV_Session * s) {
+  enter(s);
+  settle(s);
+  leave(s);
+}
 
 uint64_t ghsrv_sess_now(GHSRV_Session * s) {
   return now(s);

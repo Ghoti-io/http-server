@@ -757,6 +757,21 @@ GHSRV_Result ghsrv_request_finish(GHSRV_Request * request,
   return noted(request, submit(c));
 }
 
+GHSRV_Result ghsrv_request_request_client_auth(GHSRV_Request * request,
+    GTLS_ClientAuthMode mode, const GHSRV_Completion * done) {
+  if (request == NULL || request->loop == NULL ||
+      (mode != GTLS_CLIENT_AUTH_REQUEST && mode != GTLS_CLIENT_AUTH_REQUIRE)) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Call * c = NULL;
+  GHSRV_Result r = call_new(request, GHSRV_CALL_PHA, done, 0, &c);
+  if (r != GHSRV_OK) {
+    return noted(request, r);
+  }
+  c->pha_mode = mode;
+  return noted(request, submit(c));
+}
+
 GHSRV_Result ghsrv_request_abort(
     GHSRV_Request * request, const GHSRV_Completion * done) {
   if (request == NULL || request->loop == NULL) {

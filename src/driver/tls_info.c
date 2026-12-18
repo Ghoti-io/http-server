@@ -39,6 +39,9 @@ struct GHSRV_TlsRecord {
   GCU_Atomic_Size refs;
   const GHSRV_Allocator * allocator;
   GHSRV_TlsInfo info;
+  /** The record this one replaced, held so that what a request read from it
+   *  stays readable while the request holds this one. */
+  GHSRV_TlsRecord * prior;
   // The bytes info points at follow.
 };
 
@@ -123,6 +126,15 @@ GHSRV_Result ghsrv_tls_record_create(const GNIO_Conn * conn,
   return GHSRV_OK;
 }
 
+void ghsrv_tls_record_chain(
+    GHSRV_TlsRecord * record, GHSRV_TlsRecord * prior) {
+  if (record != NULL && record != prior) {
+    record->prior = prior;
+  } else {
+    ghsrv_tls_record_release(prior);
+  }
+}
+
 GHSRV_TlsRecord * ghsrv_tls_record_retain(GHSRV_TlsRecord * record) {
   if (record != NULL) {
     (void)gcu_atomic_size_fetch_add(&record->refs, 1);
@@ -133,7 +145,9 @@ GHSRV_TlsRecord * ghsrv_tls_record_retain(GHSRV_TlsRecord * record) {
 void ghsrv_tls_record_release(GHSRV_TlsRecord * record) {
   if (record != NULL &&
       gcu_atomic_size_fetch_sub(&record->refs, 1) == 1) {
+    GHSRV_TlsRecord * prior = record->prior;
     gcu_allocator_free(record->allocator, record);
+    ghsrv_tls_record_release(prior);
   }
 }
 

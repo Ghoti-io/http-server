@@ -447,6 +447,55 @@ GHSRV_API GHSRV_Result ghsrv_request_abort(
     GHSRV_Request * request, const GHSRV_Completion * done);
 
 /**
+ * @brief Ask the client for a certificate now, on this connection (TLS 1.3
+ *        post-handshake authentication, RFC 8446 section 4.6.2).
+ *
+ * Legal from the handler's start until the request's final response head has
+ * been sent. The client must have offered the extension, and the listener
+ * must allow it (`post_handshake_auth`). While the answer is awaited the
+ * connection keeps taking the client's octets but gives the protocol none of
+ * them: a request pipelined behind this one is not parsed until the outcome
+ * is known, so it is judged as the new identity's. At most
+ * `pha_max_buffered_bytes` are held; past that the connection is closed. If
+ * the client has not answered within `pha_answer_ms` the call completes
+ * ::GHSRV_ERR_CANCELLED, the request is canceled and the connection is closed
+ * with a close_notify.
+ *
+ * Ask before reading the content: the content of this request is among the
+ * octets held back, so a read waits for the answer.
+ *
+ * The completion reports ::GHSRV_OK when the exchange finished, whatever it
+ * found. Read what it found from ::ghsrv_request_tls, which from then on
+ * gives this request the record made after the exchange (its
+ * `client_auth`, `client_chain` and `revocation`); every other request keeps
+ * the record it began with, and one that begins afterwards gets the new one.
+ * Under ::GTLS_CLIENT_AUTH_REQUEST a client that sends no certificate is
+ * ::GTLS_CLIENT_AUTH_DECLINED, still ::GHSRV_OK; under
+ * ::GTLS_CLIENT_AUTH_REQUIRE it is refused, the connection ends with a TLS
+ * alert, and the call completes ::GHSRV_ERR_CANCELLED. Do not call
+ * ::ghsrv_request_tls on this request from another thread while the call is
+ * outstanding.
+ *
+ * @param request The request.
+ * @param mode ::GTLS_CLIENT_AUTH_REQUEST or ::GTLS_CLIENT_AUTH_REQUIRE.
+ * @param done Where the outcome is reported; NULL for nowhere. Copied.
+ * @return ::GHSRV_OK when asked; ::GHSRV_ERR_UNSUPPORTED (on the
+ *         connection's thread) for a connection that is not TLS 1.3, a
+ *         listener that does not allow it, a client that did not offer it, or
+ *         an HTTP/2 connection (RFC 9113 section 9.2.1: the stream is reset
+ *         with HTTP_1_1_REQUIRED, and a client that wants to be asked
+ *         retries on HTTP/1.1); ::GHSRV_ERR_INVALID for a NULL argument, a
+ *         mode that is neither, a final head already sent, a request still
+ *         waiting for an answer to one, or a client already authenticated;
+ *         ::GHSRV_ERR_LIMIT when the connection's bound on them is reached
+ *         or its output has no room (try again after the output drains);
+ *         ::GHSRV_ERR_CANCELLED; ::GHSRV_ERR_OOM; ::GHSRV_ERR_IO.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_request_client_auth(
+    GHSRV_Request * request, GTLS_ClientAuthMode mode,
+    const GHSRV_Completion * done);
+
+/**
  * @brief Ask for the next content of the request.
  *
  * @p fn is posted to @p loop with the content that has arrived (as much as
