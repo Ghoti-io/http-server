@@ -1657,7 +1657,7 @@ refused, and listening refuses the same ones:
 | no protocol, or an unknown one | there would be nothing to serve |
 | `net`'s `on_accept`, `on_closed`, `ctx`, `tls` or `forwarding_proxies` set | the server sets them |
 | an ALPN list in the TLS settings or the context config | the list is built from the protocols and hooks, so that it cannot offer what nothing serves |
-| early data or post-handshake authentication, as `GHSRV_ERR_UNSUPPORTED` | nothing here answers for them yet (RFC 8470; RFC 8446 section 4.6.2) |
+| early data, as `GHSRV_ERR_UNSUPPORTED` | nothing here answers for it yet (RFC 8470) |
 | `h2` alone, with TLS 1.2 and not TLS 1.3, and without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, without secp256r1, or with no RSA key | RFC 9113 section 9.2.2: the listener could serve nothing. With HTTP/1.1 or a hook beside it, or with TLS 1.3 allowed, it is not refused (below) |
 | a hook without TLS, or named `h2`, `h2c`, `http/1.1`, `http/1.0`, empty, over 255 bytes or twice | a hook is chosen by ALPN alone |
 | proxies listed and believed about nothing, forwarding or a gateway with no proxy listed, a prefix that is none | each says something the listener would not do |
@@ -2257,6 +2257,57 @@ resolution of the name could answer differently), refusing a name if any one
 of its addresses is refused. The optional allow callback is given the parsed
 host and port, before resolution, for an operator who names hosts.
 
+An operator whose responders are on an internal network sets the classes in
+`GHSRV_ServerConfig.revocation_fetch.address_policy.allow` (for instance
+`GHSRV_ADDR_PRIVATE`, or `GHSRV_ADDR_LOOPBACK` for a responder on the same
+host; the example server's `--revocation-allow-class`), and the optional allow
+callback narrows that to the hosts it names. Left at zero, which is the
+default, a name that resolves to anything but a public address is refused,
+and so is a literal. The cloud metadata class is never reached by allowing
+another.
+
+**Post-handshake authentication** (RFC 8446 section 4.6.2) lets a route ask a
+client for a certificate after the handshake, so that only the routes that
+need one trouble the client for it. The listener offers it with
+`post_handshake_auth` in its TLS context, and a handler asks with
+`ghsrv_request_request_client_auth(request, mode, completion)`, in the mode
+`GTLS_CLIENT_AUTH_REQUEST` (an answer with no certificate is declined and the
+request goes on) or `GTLS_CLIENT_AUTH_REQUIRE` (it ends the connection). The
+call is refused with `GHSRV_ERR_UNSUPPORTED` when the client did not offer it,
+the connection is TLS 1.2 or HTTP/2, `GHSRV_ERR_INVALID` when the client is
+already authenticated or a question is open, and `GHSRV_ERR_LIMIT` when `tls`
+has no room for one more now (the caller may ask again).
+
+While the answer is awaited the session reads the client's octets, up to
+`pha_max_buffered_bytes`, and gives the protocol none, so a request pipelined
+behind the asking one is not parsed until the identity it will be judged under
+is known; the held octets are read once the answer is taken. The clock
+`pha_answer_ms` runs from the question being written. When it passes, or more
+octets arrive than the bound, the connection is closed with a `close_notify`
+and the asking call completes cancelled. The answer makes a new TLS record,
+which replaces the connection's: the asking request and every request read
+after it see the new `client_auth`, `client_chain` (with `post_handshake` set)
+and `revocation`, and a request already in progress keeps the one it had,
+which stays valid because the new record holds it. A request that ends before
+the answer leaves the question open and its answer is still read. Under
+HTTP/2 the question is never put to `tls` (RFC 8740 section 3, RFC 9113
+section 9.2.1): the stream is reset `HTTP_1_1_REQUIRED`, which a client that
+wants to be asked retries over HTTP/1.1, and the reset is the server's own and
+not counted against the peer.
+
+**URLs that are not fetched.** A certificate often lists an `ldap:` URL, and
+sometimes `https:` or `file:`, beside the `http:` URL of the same list or
+responder. Only an `http:` URL is read by the URL reader (`src/fetch/url.c`),
+so the others are skipped without being dialed, resolved or counted as an
+error, and the check goes on with the next URL, in the order the certificate
+lists them. When no URL is left, the fetch ends as unavailable, and the
+context's revocation mode decides: `hard` refuses the certificate, `soft`
+accepts it and records that the check could not be made. An `ldap:`-only
+certificate is therefore the same case as a certificate with no URL at all.
+The reader's strictness is fixed, with no switches; a corpus of the URLs of
+real certificates (`tests/data/urls/cert-urls.txt`, extracted by
+`tools/extract-cert-urls.sh`) is read in full by the tests.
+
 **The core** (`src/fetch/fetch.c`) is one per event loop and does no I/O of
 its own: connections, the budget and the calendar are ports its caller
 supplies, and it is told the time.
@@ -2457,7 +2508,7 @@ plant breaks:
 - **Listeners**: `h2` advertised by an HTTP/1.1 listener and `http/1.0` not at
   all; a caller's ALPN list or `net.tls` taken; no protocol accepted; HTTP/2
   accepted by the public call; each RFC 9113 section 9.2.2 check dropped; early
-  data or post-handshake authentication accepted; a reload that skips the
+  data accepted; post-handshake authentication refused again; a reload that skips the
   checks; the endpoint never destroyed, or forgotten.
 - **Choosing and closing**: a client with no ALPN served HTTP/1.1 by an
   HTTP/2-only listener; the preface answered 505, or closed quietly only in the

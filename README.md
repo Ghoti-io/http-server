@@ -121,7 +121,11 @@ another name than the connection was opened with. It serves WebSocket routes
 under `/ws/` (`examples/echo_ws.h`, written against the installed headers):
 `/ws/echo` sends each message back. With `--cert` and `--key` it serves TLS; `--client-ca`,
 `--hsts`, `--proxy`, `--trusted-proxy`, `--forwarded` and `--gateway` set the
-rest of a listener. It prints the address it listens on and stops, draining for
+rest of a listener. `--pha` makes the `/pha`
+route ask the client for a certificate after the handshake, and
+`--revocation-fetch` lets the server fetch OCSP responses and CRLs for client
+certificates (`--revocation-allow-class` and `--revocation-allow-host` say
+where it may go). It prints the address it listens on and stops, draining for
 five seconds, on SIGINT or SIGTERM.
 
 ```bash
