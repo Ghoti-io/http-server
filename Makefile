@@ -233,7 +233,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-specs needs a copy of the pinned texts (GHSRV_SPECS_FROM) and says it
 # was skipped when there is none, so it can sit here without the network.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build \
-	check-specs fuzz-replay check-defects check-lifetime-anchors
+	check-specs fuzz-replay check-defects-selftest check-defects check-lifetime-anchors
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -349,7 +349,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs check-defects check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-specs check-defects check-defects-selftest check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -413,6 +413,12 @@ check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a
 check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside EDGES_ALLOWED
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --includes .
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --links $(APP_DIR)
+
+# check-defects.sh is itself a gate, so it is shown to fail: a stand-in for
+# make drives it through a caught plant, a plant that passes, a stale anchor,
+# a plant below its verdict and a miscount, and the exit status is required.
+check-defects-selftest: ## Fail unless check-defects.sh turns red for a failing plant
+	@tools/check-defects-selftest.sh
 
 # The tests are a gate only if they are seen to fail. tools/check-defects.sh
 # copies the tree, plants each defect it lists, and requires that the test

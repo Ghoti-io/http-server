@@ -26,6 +26,10 @@
 # and is a stale patch - so an anchor that does not match exactly once is its
 # own error, named as such.
 #
+# The verdict is the last thing in this file, and tools/check-defects-selftest.sh
+# (a prerequisite of `make test`) shows that a plant at the very end, and a
+# plant that fails, turn it red.
+#
 # This file is the library's plant list: each `plant` line below is one defect
 # the tests are known to catch. documentation/design.md, "Plants", says what
 # each one stands for.
@@ -135,9 +139,13 @@ printf 'check-defects: control passes\n'
 # when the defect then crashes the program, which prints no FAILED line
 # (the tests' allocator poisons freed memory, so a read after free faults).
 skipped=0
+total=0
+caught=0
+failed_plants=0
 plant() {
   name=$1 file=$2 exe=$3 expect=$4
   shift 4
+  total=$((total + 1))
   if [ -n "${GHOTI_PLANT_ONLY:-}" ]; then
     wanted=0
     for only in $GHOTI_PLANT_ONLY; do
@@ -158,7 +166,7 @@ plant() {
       if [ "$uses" -ne 1 ]; then
         printf 'check-defects: %s: %s is in the tests %s times, not once, so a match would not name one assertion\n' \
           "$name" "$tag" "$uses" >&2
-        fail=1
+        failed_plants=$((failed_plants + 1)); fail=1
         return
       fi
       ;;
@@ -183,13 +191,13 @@ PY
   if [ $rc -ne 0 ]; then
     printf 'check-defects: %s: THE PATCH DID NOT APPLY (stale anchor), nothing was tested\n' "$name" >&2
     rm -rf "$dir"
-    fail=1
+    failed_plants=$((failed_plants + 1)); fail=1
     return
   fi
   if cmp -s "$ROOT/$file" "$dir/$file"; then
     printf 'check-defects: %s: the patched file equals the original\n' "$name" >&2
     rm -rf "$dir"
-    fail=1
+    failed_plants=$((failed_plants + 1)); fail=1
     return
   fi
   # A fresh timestamp, so that make rebuilds the object whatever the clock.
@@ -216,11 +224,12 @@ PY
   if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
     printf '\033[0;31mcheck-defects: %s: %s did not finish in %ss; a hang is not a caught defect\033[0m\n' \
       "$name" "$exe" "$LIMIT" >&2
-    fail=1
+    failed_plants=$((failed_plants + 1)); fail=1
   elif [ $rc -eq 0 ]; then
     printf '\033[0;31mcheck-defects: %s: %s PASSED with the defect planted\033[0m\n' "$name" "$exe" >&2
-    fail=1
+    failed_plants=$((failed_plants + 1)); fail=1
   elif grep -q -- "$pattern" "$dir.log"; then
+    caught=$((caught + 1))
     # What the plant made fail, so a plant caught only by a test's
     # precondition, or by a whole family of tests at once, shows here.
     if [ "$exe" = fuzz-replay ]; then
@@ -237,7 +246,7 @@ PY
     printf '\033[0;31mcheck-defects: %s: the run failed, but not in %s - read %s\033[0m\n' \
       "$name" "$expect" "$dir.log" >&2
     tail -20 "$dir.log" >&2
-    fail=1
+    failed_plants=$((failed_plants + 1)); fail=1
   fi
   rm -rf "$dir"
 }
@@ -6357,15 +6366,6 @@ plant fetch-tls-offered src/fetch/url.c testFetch_core \
     '  size_t pos = sizeof scheme - 1;' \
     '  size_t pos = sizeof scheme - 1 + (tls ? 1 : 0);'
 
-if [ $fail -ne 0 ]; then
-  printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
-  exit 1
-fi
-if [ $skipped -gt 0 ]; then
-  printf 'check-defects: %d plants skipped by GHOTI_PLANT_ONLY; this is not the gate\n' "$skipped"
-fi
-printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'
-
 # S7b: the server's revocation fetching (src/server/revocation*.c).
 plant fetch-addr-unchecked src/server/revocation_resolve.c testRevocation_resolve \
   'RevocationResolve.LoopbackIsRefusedByTheZeroPolicy @ fetch-addr-unchecked' \
@@ -6555,3 +6555,37 @@ plant pha-reload-not-swapped src/server/listener.c testPha \
   'Pha.AReloadWithAnAnswerPendingLeavesTheOpenConnectionAlone @ pha-reload-not-swapped' \
     '  result = from_net(gnio_tls_endpoint_swap(record->endpoint, &b->settings));' \
     '  result = GHSRV_OK;'
+
+
+
+# ---- The verdict: the last thing in this file ------------------------------------
+#
+# EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`
+# is read, and it ends the script with `exit`: a plant written below it never
+# runs, and the count below, which is of the `plant` lines in this file against
+# the plants that ran, turns the gate red for it. The S7b block once sat below
+# the verdict, so that a failing one printed its red line and the script still
+# exited 0; "no red line in the log" and "the exit status" are two different
+# readings, and this block exists so that the second is the gate.
+expected=$(grep -c '^plant ' "$0")
+if [ "$total" -ne "$expected" ]; then
+  printf 'check-defects: %s plant lines in %s, %s of them run: a plant below the verdict, or one that did not run\n' \
+    "$expected" "$0" "$total" >&2
+  fail=1
+fi
+if [ $((caught + skipped + failed_plants)) -ne "$total" ]; then
+  printf 'check-defects: %s plants run, %s caught, %s skipped, %s failed: the counts do not add up\n' \
+    "$total" "$caught" "$skipped" "$failed_plants" >&2
+  fail=1
+fi
+if [ $fail -ne 0 ]; then
+  printf '\033[0;31mcheck-defects: FAILED (%s plants, %s caught, %s failed)\033[0m\n' \
+    "$total" "$caught" "$failed_plants" >&2
+  exit 1
+fi
+if [ $skipped -gt 0 ]; then
+  printf 'check-defects: %d plants skipped by GHOTI_PLANT_ONLY; this is not the gate\n' "$skipped"
+fi
+printf 'check-defects: %s plants run, %s caught by their named test\n' "$total" "$caught"
+printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'
+exit 0
