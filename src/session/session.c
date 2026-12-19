@@ -823,7 +823,11 @@ static GHSRV_Result do_read(GHSRV_Session * s, GHSRV_Request * r,
   return GHSRV_OK;
 }
 
-static GHSRV_Result perform(GHSRV_Session * s, GHSRV_Call * c) {
+// @p changed is set when a call that is refused has nevertheless changed what
+// the connection owes the peer, so that the driver is told as it is for a call
+// that is accepted.
+static GHSRV_Result perform(
+    GHSRV_Session * s, GHSRV_Call * c, int * changed) {
   GHSRV_Request * r = c->request;
   GHSRV_Result result = GHSRV_OK;
   if (r->cancelled) {
@@ -905,12 +909,22 @@ static GHSRV_Result perform(GHSRV_Session * s, GHSRV_Call * c) {
       return result;
     }
     break;
-  case GHSRV_CALL_PHA:
+  case GHSRV_CALL_PHA: {
+    const int ended = r->response_ended;
     result = ghsrv_sess_pha_begin(s, r, c);
     if (result != GHSRV_OK) {
+      if (!ended && r->response_ended) {
+        // HTTP/2: the call is refused, and the stream was reset (the engine
+        // holds the RST_STREAM) and the request let go. Outside a driver
+        // call nothing else will flush that, so it is settled and the driver
+        // woken as for any call that changed something.
+        settle(s);
+        *changed = 1;
+      }
       return result;
     }
     break;
+  }
   default:
     return GHSRV_ERR_INVALID;
   }
@@ -920,8 +934,13 @@ static GHSRV_Result perform(GHSRV_Session * s, GHSRV_Call * c) {
 
 GHSRV_Result ghsrv_session_perform(GHSRV_Session * s, GHSRV_Call * c) {
   enter(s);
-  GHSRV_Result result = perform(s, c);
+  int changed = 0;
+  GHSRV_Result result = perform(s, c, &changed);
   if (result != GHSRV_OK) {
+    if (changed) {
+      leave_and_wake(s);
+      return result;
+    }
     // Refused before anything changed: the driver has nothing to follow.
     leave(s);
     return result;

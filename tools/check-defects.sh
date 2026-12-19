@@ -6558,6 +6558,15 @@ plant pha-reload-not-swapped src/server/listener.c testPha \
 
 
 
+# S7b review: the HTTP/2 refusal of a post-handshake ask changes what the
+# connection owes the peer, so the driver is woken for it.
+plant pha-h2-reset-unwoken src/session/session.c testPha_h2 \
+  'PhaH2.AnAskMadeOutsideTheHandlerWakesTheDriverForTheReset @ pha-h2-reset-unwoken' \
+    '        settle(s);
+        *changed = 1;' \
+    '        settle(s);
+        *changed = 0;'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

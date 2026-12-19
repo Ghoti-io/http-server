@@ -60,6 +60,8 @@ struct Rig {
   GHSRV_Result start_result = GHSRV_OK;
   int starts = 0;
   GTLS_ClientAuthMode asked = GTLS_CLIENT_AUTH_NONE;
+  // How often the session told its driver that something changed.
+  std::atomic<int> wakes{0};
   std::function<void(GHSRV_Request *)> on_request;
 
   explicit Rig(GHSRV_Limits * limits = nullptr,
@@ -90,6 +92,8 @@ struct Rig {
       return self->start_result;
     };
     c.pha_user = this;
+    c.wake = [](void * u) { static_cast<Rig *>(u)->wakes++; };
+    c.wake_user = this;
     EXPECT_EQ(ghsrv_session_create(&c, &s), GHSRV_OK);
   }
   ~Rig() {

@@ -2,8 +2,8 @@
  * @file
  *
  * Post-handshake authentication over HTTP/2: `tls` is never asked (RFC 8740
- * forbids it, RFC 9113 section 9.2.1), the stream is reset with
- * HTTP_1_1_REQUIRED, the call fails and the request is over, and the reset
+ * section 3 and RFC 9113 section 9.2.3 forbid it), the stream is reset with
+ * HTTP_1_1_REQUIRED (RFC 9113 section 7), the call fails and the request is over, and the reset
  * is the server's own, not the peer's.
  *
  * Copyright 2026 by Corey Pennycuff
@@ -54,6 +54,41 @@ TEST(PhaH2, TheStreamIsResetHttp11RequiredAndTlsIsNotAsked) {
   h.status = 200;
   EXPECT_NE(ghsrv_request_respond(r.got[0], &h, 1, nullptr), GHSRV_OK);
   EXPECT_EQ(ghsrv_session_close_state(r.s), GHSRV_ENGINE_OPEN);
+}
+
+// A handler that asks after it has returned, or from another thread, asks
+// outside any call of the driver. The reset is output the driver has to be
+// told of, as it is for every other call that queues something.
+TEST(PhaH2, AnAskMadeOutsideTheHandlerWakesTheDriverForTheReset) {
+  H2Rig r;
+  r.Open();
+  r.Send(Headers(1, Get({}, "/pha")));
+  r.Spin();
+  ASSERT_EQ(r.got.size(), 1u);
+  const int before = r.wakes.load();
+  EXPECT_EQ(ghsrv_request_request_client_auth(
+                r.got[0], GTLS_CLIENT_AUTH_REQUEST, nullptr),
+      GHSRV_ERR_UNSUPPORTED);
+  EXPECT_GT(r.wakes.load(), before) << "[check: pha-h2-reset-unwoken]";
+  // What the driver comes for is there: the reset, and nothing was asked of
+  // `tls`.
+  r.wire.Add(r.Take());
+  EXPECT_EQ(r.wire.Of(GHTTP_H2_RST_STREAM, 1).size(), 1u);
+  EXPECT_EQ(r.starts, 0);
+}
+
+// The same ask on HTTP/1.1, which has always woken the driver: the control
+// that the count above is of the right thing.
+TEST(PhaH2, AnHttp1AskOutsideTheHandlerWakesTheDriverToo) {
+  pharig::Rig r;
+  r.In(pharig::Rig::Get("/pha"));
+  r.Spin();
+  ASSERT_EQ(r.got.size(), 1u);
+  const int before = r.wakes.load();
+  EXPECT_EQ(ghsrv_request_request_client_auth(
+                r.got[0], GTLS_CLIENT_AUTH_REQUEST, nullptr),
+      GHSRV_OK);
+  EXPECT_GT(r.wakes.load(), before);
 }
 
 TEST(PhaH2, TheResetIsNotCountedAgainstThePeer) {
