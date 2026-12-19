@@ -106,10 +106,6 @@ GHSRV_Result ghsrv_server_revocation_resolver(GHSRV_Server * server,
 /** @brief The fetcher TLS settings are given: valid until it is destroyed. */
 const GNIO_TlsFetcher * ghsrv_revocation_fetcher(const GHSRV_Revocation * rev);
 
-/** @brief Tell it which loop the calling thread runs a connection of; called
- *         when a connection is accepted, before it can suspend. */
-void ghsrv_revocation_note_loop(GHSRV_Revocation * rev, GCU_Loop * loop);
-
 /**
  * @brief Release what the budget would count (the dialer) when nothing is
  *        outstanding, and say how much is.
@@ -126,6 +122,8 @@ size_t ghsrv_revocation_outstanding(GHSRV_Revocation * rev);
 
 /** @brief Counts across the loops, for tests: dials made and bytes held. */
 typedef struct GHSRV_RevocationStats {
+  size_t loops;       ///< Loops that hold a fetcher now.
+  size_t suspended;   ///< Handshakes suspended for a fetch, over those loops.
   uint64_t dials;
   uint64_t shared;
   uint64_t answered;

@@ -210,6 +210,30 @@ TEST(RevocationResolve, TheMetadataAddressIsNotAllowedByAllowingLinkLocal) {
   EXPECT_EQ(r.resp.accepted.load(), 0);
 }
 
+// The refusal above needs a control, or it would hold for any name the
+// responder cannot be reached by (the responder is on loopback, the metadata
+// address is not): a name with a loopback address beside the metadata one is
+// refused whole until, and only until, the metadata class is allowed.
+TEST(RevocationResolve, TheMetadataClassIsTheOnlyThingKeepingAMixedNameOut) {
+  {
+    Rig r;
+    r.hook.names["meta-mixed.test"].v4 = {kLoop, kMeta};
+    r.Make(GHSRV_ADDR_LINK_LOCAL | GHSRV_ADDR_PRIVATE | GHSRV_ADDR_LOOPBACK);
+    Outcome o = r.Dial("meta-mixed.test");
+    EXPECT_NE(o.result, GNIO_OK);
+    EXPECT_EQ(r.resp.accepted.load(), 0);
+  }
+  {
+    Rig r;
+    r.hook.names["meta-mixed.test"].v4 = {kLoop, kMeta};
+    r.Make(GHSRV_ADDR_LINK_LOCAL | GHSRV_ADDR_PRIVATE | GHSRV_ADDR_LOOPBACK |
+        GHSRV_ADDR_METADATA);
+    Outcome o = r.Dial("meta-mixed.test");
+    EXPECT_EQ(o.result, GNIO_OK);
+    EXPECT_EQ(r.resp.accepted.load(), 1);
+  }
+}
+
 TEST(RevocationResolve, TheNameIsLookedUpOnceAndNeverAgain) {
   // A name that answers a refused address on a second query connects to the
   // address it answered the first time: the dialer is given the judged

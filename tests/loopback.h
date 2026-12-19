@@ -324,6 +324,9 @@ struct Server {
   // Runs between the server's creation and its threads, for a test that
   // sets up what only a made server can be given.
   std::function<void(GHSRV_Server *)> after_create;
+  // With `threads` 0 the test runs the loops itself: this runs after the
+  // server is made and before it listens, and is where a test attaches them.
+  std::function<void(GHSRV_Server *)> before_listen;
   // A WebSocket handler, used when it names a hook.
   GHSRV_WsConfig websocket = {nullptr, nullptr, nullptr};
 
@@ -347,7 +350,12 @@ struct Server {
     if (after_create) {
       after_create(server);
     }
-    ASSERT_EQ(ghsrv_server_run_threads(server, threads), GHSRV_OK);
+    if (threads > 0) {
+      ASSERT_EQ(ghsrv_server_run_threads(server, threads), GHSRV_OK);
+    }
+    if (before_listen) {
+      before_listen(server);
+    }
     GCU_Socket_Address a;
     ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
         GCU_SOCKET_OK);

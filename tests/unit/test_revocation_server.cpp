@@ -12,6 +12,7 @@
 
 #include "tls_loopback.h"
 #include "responder.h"
+#include "counting_allocator.h"
 
 #include "../../src/server/revocation.h"
 
@@ -21,7 +22,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -101,7 +104,17 @@ struct RevServer {
   std::atomic<int> requests{0};
   std::vector<GHSRV_TlsInfo> infos;
   bool allow_observes = false;
+  // Called with the count, from the allow callback.
+  std::function<void(int)> on_allow;
+  // A test that refuses memory: a response the server could not make is its
+  // outcome, not a failure.
+  bool memory_may_fail = false;
+  // 0: the responder's. Otherwise the port every fetch is dialed at.
+  uint16_t dial_port = 0;
   loopback::Server srv;
+  // Loops the test runs itself, on its own thread (UseOwnLoops).
+  std::vector<GCU_Loop *> loops;
+  std::vector<GNIO_Loop *> handles;
 
   RevServer() {
     ghsrv_listener_config_default(&config);
@@ -120,8 +133,12 @@ struct RevServer {
       h.status = 200;
       h.declares_length = 1;
       h.content_length = 2;
-      EXPECT_EQ(ghsrv_request_respond(r, &h, 0, nullptr), GHSRV_OK);
-      EXPECT_EQ(ghsrv_request_write(r, "ok", 2, 1, nullptr), GHSRV_OK);
+      const GHSRV_Result sent = ghsrv_request_respond(r, &h, 0, nullptr);
+      const GHSRV_Result wrote = ghsrv_request_write(r, "ok", 2, 1, nullptr);
+      if (!memory_may_fail) {
+        EXPECT_EQ(sent, GHSRV_OK);
+        EXPECT_EQ(wrote, GHSRV_OK);
+      }
       infos.push_back(*ghsrv_request_tls(r));
       ghsrv_request_release(r);
     };
@@ -151,15 +168,67 @@ struct RevServer {
         self->allowed_calls++;
         self->allowed_host.assign(host, len);
         self->allowed_port = port;
+        if (self->on_allow) {
+          self->on_allow(self->allowed_calls.load());
+        }
         return self->allow_refuses ? 0 : 1;
       };
       srv.config.revocation_fetch.allow_user = this;
     }
     srv.after_create = [this](GHSRV_Server * s) {
-      ASSERT_EQ(ghsrv_server_revocation_resolver(s, &resolver, resp.port),
+      ASSERT_EQ(ghsrv_server_revocation_resolver(
+                    s, &resolver, dial_port != 0 ? dial_port : resp.port),
           GHSRV_OK);
     };
     srv.Start(&config);
+  }
+  // The server runs on @p n loops that this thread runs, so that what a loop
+  // is holding can be read, and which connection is on which loop is not left
+  // to chance of a thread each. Before Start.
+  void UseOwnLoops(size_t n) {
+    srv.threads = 0;
+    srv.before_listen = [this, n](GHSRV_Server * sv) {
+      for (size_t i = 0; i < n; i++) {
+        GCU_Loop * l = nullptr;
+        GNIO_Loop * h = nullptr;
+        ASSERT_EQ(gcu_loop_create(&l, nullptr), GCU_LOOP_OK);
+        ASSERT_EQ(ghsrv_server_attach_loop(sv, l, &h), GHSRV_OK);
+        loops.push_back(l);
+        handles.push_back(h);
+      }
+    };
+  }
+  // Runs the loops until @p done or @p ms have passed.
+  bool Pump(const std::function<bool()> & done, int ms) {
+    const auto end =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (!done()) {
+      if (std::chrono::steady_clock::now() > end) {
+        return false;
+      }
+      for (GCU_Loop * l : loops) {
+        (void)gcu_loop_run_once(l, 1);
+      }
+    }
+    return true;
+  }
+  GHSRV_Revocation * Rev() {
+    return ghsrv_server_revocation(srv.server);
+  }
+  // Stops a server that runs on the test's own loops, and everything it
+  // holds, as ghsrv_server_destroy asks for it.
+  void Finish() {
+    ASSERT_EQ(ghsrv_server_stop(srv.server, 0), GHSRV_OK);
+    EXPECT_TRUE(Pump([this] { return ghsrv_revocation_outstanding(Rev()) == 0; },
+        10000));
+    for (size_t i = 0; i < loops.size(); i++) {
+      (void)gcu_loop_destroy(loops[i]);
+      EXPECT_EQ(gnio_server_detach_loop(handles[i]), GNIO_OK);
+    }
+    size_t outstanding = 0;
+    EXPECT_EQ(ghsrv_server_destroy(srv.server, &outstanding), GHSRV_OK)
+        << outstanding;
+    srv.server = nullptr;
   }
   bool Connect(tls_loopback::Client & c, const tls_files::Identity & id) {
     Offer offer;
@@ -237,7 +306,14 @@ TEST(RevocationServer, AnLdapOnlyCertificateFollowsThePolicyAndDialsNothing) {
     RevServer s;
     s.Start(true, GTLS_REVOCATION_HARD);
     tls_loopback::Client c;
-    EXPECT_FALSE(s.Serve(c, fx().ldaponly)) << "[check: fetch-ldap-only-hard]";
+    // Nothing to fetch is told to the handshake at once ("unavailable"), so
+    // it ends with the policy's answer and does not wait for a clock.
+    const auto begin = std::chrono::steady_clock::now();
+    EXPECT_FALSE(s.Serve(c, fx().ldaponly));
+    EXPECT_LT(std::chrono::steady_clock::now() - begin,
+        std::chrono::seconds(3))
+        << "the handshake waited on a fetch that was never made "
+           "[check: fetch-ldap-only-hard]";
     EXPECT_EQ(s.resp.accepted.load(), 0);
     EXPECT_EQ(s.lookups.load(), 0);
     EXPECT_EQ(s.requests.load(), 0);
@@ -247,11 +323,25 @@ TEST(RevocationServer, AnLdapOnlyCertificateFollowsThePolicyAndDialsNothing) {
     s.Start(true, GTLS_REVOCATION_SOFT);
     {
       tls_loopback::Client c;
+      const auto begin = std::chrono::steady_clock::now();
       ASSERT_TRUE(s.Serve(c, fx().ldaponly));
+      EXPECT_LT(std::chrono::steady_clock::now() - begin,
+          std::chrono::seconds(3));
+      // A second request on the connection carries the same report.
+      ASSERT_TRUE(c.Send(s.Get()));
+      ASSERT_TRUE(c.ReadResponses(2));
     }
-    ASSERT_EQ(s.infos.size(), 1u);
-    EXPECT_EQ(s.infos[0].client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED);
-    EXPECT_NE(s.infos[0].revocation.summary, GTLS_REVOCATION_CHECKED);
+    ASSERT_EQ(s.infos.size(), 2u);
+    for (const GHSRV_TlsInfo & i : s.infos) {
+      EXPECT_EQ(i.client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED);
+      // A check was made and had nothing to go on: the report says the leaf
+      // was left unchecked, which a report never filled in (all zero) cannot
+      // say.
+      EXPECT_EQ(i.revocation.summary, GTLS_REVOCATION_PARTLY);
+      EXPECT_EQ(i.revocation.result, GTLS_OK);
+      ASSERT_GE(i.revocation.count, 1u);
+      EXPECT_EQ(i.revocation.outcome[0].status, GCERT_OUTCOME_UNCHECKED);
+    }
     EXPECT_EQ(s.resp.accepted.load(), 0);
     EXPECT_EQ(s.lookups.load(), 0);
   }
@@ -402,6 +492,425 @@ TEST(RevocationServer, ACallerSuppliedFetcherIsRefused) {
   const char * why = ghsrv_listener_config_problem(&config);
   ASSERT_NE(why, nullptr) << "[check: fetch-fetcher-supplied]";
   EXPECT_NE(std::string(why).find("fetcher"), std::string::npos);
+}
+
+
+// ---- The wiring: what the core is told, and when --------------------------------
+
+// A thread that connects with an identity, keeps the connection until told
+// to leave, and says whether its handshake went through.
+struct Holder {
+  std::atomic<bool> leave{false};
+  std::atomic<int> connected{0};
+  std::vector<std::thread> threads;
+  void Add(RevServer & s, const tls_files::Identity & id) {
+    threads.emplace_back([this, &s, &id] {
+      tls_loopback::Client c;
+      if (s.Connect(c, id)) {
+        connected++;
+        while (!leave.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+      }
+    });
+  }
+  void Join() {
+    leave = true;
+    for (std::thread & th : threads) {
+      th.join();
+    }
+    threads.clear();
+  }
+  ~Holder() {
+    Join();
+  }
+};
+
+const std::function<std::string(const std::string &)> kHold =
+    [](const std::string &) { return std::string("\x01hold"); };
+
+// Two loops run by one thread: a thread-local "the loop of the last accept"
+// is the wrong loop for every connection that is not the last one accepted.
+// Several clients are held in a fetch the responder never answers, then leave:
+// each one's suspension must be found, on its own loop, and canceled, so that
+// the fetchers are gone long before the clocks (20 s) would end them.
+TEST(RevocationServer, ACancelFindsTheLoopTheConnectionRunsOnNotTheThreads) {
+  RevServer s;
+  s.resp.answer = kHold;
+  s.srv.config.timeouts.revocation_url_ms = 20000;
+  s.srv.config.timeouts.revocation_fetch_ms = 20000;
+  s.UseOwnLoops(2);
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  ASSERT_EQ(s.loops.size(), 2u);
+  constexpr size_t kClients = 8;
+  Holder h;
+  for (size_t i = 0; i < kClients; i++) {
+    h.Add(s, fx().good);
+  }
+  const bool held = s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).suspended == kClients; },
+      15000);
+  const GHSRV_RevocationStats mid = ghsrv_revocation_stats(s.Rev());
+  EXPECT_TRUE(held) << mid.suspended << " of " << kClients << " suspended";
+  // The test means nothing unless both loops hold some of them.
+  EXPECT_GE(mid.loops, 2u) << "every connection ran on one loop";
+  h.leave = true;
+  const bool gone = s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).suspended == 0; }, 5000);
+  EXPECT_TRUE(gone) << ghsrv_revocation_stats(s.Rev()).suspended
+                    << " suspensions outlived their connections "
+                       "[check: fetch-cancel-own-loop]";
+  h.Join();
+  s.Finish();
+}
+
+// A client that leaves while its fetch is still dialing takes the fetch with
+// it: the dial is canceled, nothing is left holding the loop's fetcher, and no
+// clock has to end it. The responder is a listener whose queue is full, so
+// that the connect hangs.
+TEST(RevocationServer, AClientThatLeavesMidDialTakesItsFetchWithIt) {
+  responder::Blackhole hole;
+  ASSERT_TRUE(hole.Start());
+  RevServer s;
+  s.dial_port = hole.port;
+  s.srv.config.timeouts.revocation_url_ms = 20000;
+  s.srv.config.timeouts.revocation_fetch_ms = 20000;
+  s.UseOwnLoops(1);
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  Holder h;
+  h.Add(s, fx().good);
+  ASSERT_TRUE(s.Pump([&] {
+    const GHSRV_RevocationStats st = ghsrv_revocation_stats(s.Rev());
+    return st.suspended == 1 && st.dials >= 1;
+  }, 15000));
+  EXPECT_EQ(s.resp.accepted.load(), 0);
+  h.leave = true;
+  EXPECT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).loops == 0; }, 5000))
+      << "the fetch outlived its last waiter "
+         "[check: fetch-close-cancels-dial]";
+  EXPECT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_outstanding(s.Rev()) == 0; }, 3000))
+      << "the dial is still held [check: fetch-cancel-reaches-core]";
+  h.Join();
+  s.Finish();
+}
+
+// A client that leaves while its fetch is answering: the connection to the
+// responder is closed by the server, which has no use for the answer.
+TEST(RevocationServer, AClientThatLeavesMidAnswerClosesTheFetchsConnection) {
+  RevServer s;
+  s.resp.answer = [](const std::string &) {
+    // The head of an answer that never ends.
+    return std::string("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
+                       "partial\x01hold");
+  };
+  s.srv.config.timeouts.revocation_url_ms = 20000;
+  s.srv.config.timeouts.revocation_fetch_ms = 20000;
+  s.UseOwnLoops(1);
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  Holder h;
+  h.Add(s, fx().good);
+  ASSERT_TRUE(s.Pump([&] { return s.resp.accepted.load() >= 1; }, 15000));
+  ASSERT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).bytes > 0; }, 5000));
+  h.leave = true;
+  EXPECT_TRUE(s.Pump([&] { return s.resp.peer_closed.load() >= 1; }, 5000))
+      << "[check: fetch-cancel-closes-connection]";
+  EXPECT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).loops == 0; }, 5000));
+  EXPECT_EQ(ghsrv_revocation_stats(s.Rev()).bytes, 0u);
+  h.Join();
+  s.Finish();
+}
+
+// The budget is pressed while a want is admitted: the want waits and is tried
+// again within the retry interval, whatever else the loop's timer is waiting
+// for (here, another handshake's clock 20 s away).
+TEST(RevocationServer, APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer) {
+  RevServer s;
+  std::atomic<int> ocsp_holds{0};
+  s.resp.answer = [&](const std::string & line) {
+    if (line.find("/rev-ca.crl") != std::string::npos) {
+      return responder::Responder::Ok(
+          std::string(fx().crl.begin(), fx().crl.end()));
+    }
+    // The first OCSP request is never answered; the others are.
+    if (ocsp_holds++ == 0) {
+      return std::string("\x01hold");
+    }
+    return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+                       "Connection: close\r\n\r\n");
+  };
+  s.srv.config.timeouts.revocation_url_ms = 20000;
+  s.srv.config.timeouts.revocation_fetch_ms = 20000;
+  // A budget of 4 MiB pressed at a thousandth is pressed by the connections'
+  // own buffers.
+  s.srv.config.net_limits.budget_bytes = 4u << 20;
+  s.UseOwnLoops(1);
+  std::atomic<bool> pressed{false};
+  s.allow_observes = true;
+  s.on_allow = [&](int n) {
+    if (n == 2) {
+      GNIO_Budget * b = gnio_server_budget(ghsrv_server_net(s.srv.server));
+      gnio_budget_set_pressure(b, 1);
+      pressed = true;
+    }
+  };
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  GNIO_Budget * budget = gnio_server_budget(ghsrv_server_net(s.srv.server));
+  Holder h;
+  h.Add(s, fx().revoked);
+  ASSERT_TRUE(s.Pump([&] { return s.resp.accepted.load() >= 1; }, 15000));
+  std::atomic<int> second{-1};
+  std::thread second_client([&] {
+    tls_loopback::Client c;
+    second = s.Serve(c, fx().good) ? 1 : 0;
+  });
+  ASSERT_TRUE(s.Pump([&] { return pressed.load(); }, 15000));
+  // Pressed: the second client's fetch is held, whatever the clocks say.
+  s.Pump([] { return false; }, 300);
+  EXPECT_EQ(s.resp.accepted.load(), 1);
+  gnio_budget_set_pressure(budget, GNIO_BUDGET_PRESSURE_DEFAULT);
+  EXPECT_TRUE(s.Pump([&] { return second.load() >= 0; }, 8000))
+      << "[check: fetch-timer-rearmed]";
+  second_client.join();
+  EXPECT_EQ(second.load(), 1);
+  EXPECT_GE(s.resp.accepted.load(), 2) << "[check: fetch-pressed-held]";
+  h.Join();
+  s.Finish();
+}
+
+// More than the server-wide bound on answer bytes is never held, across the
+// loops: two fetches that each fit alone do not both fit.
+TEST(RevocationServer, TheServerWideBoundOnAnswerBytesHoldsAcrossLoops) {
+  RevServer s;
+  s.resp.answer = [](const std::string &) {
+    return std::string("HTTP/1.1 200 OK\r\nContent-Length: 1400\r\n\r\n"
+                       "partial\x01hold");
+  };
+  s.srv.config.timeouts.revocation_url_ms = 20000;
+  s.srv.config.timeouts.revocation_fetch_ms = 20000;
+  // One answer buffer (1 KiB to start) fits; two do not.
+  s.srv.config.limits.revocation_max_bytes_in_flight = 1500;
+  s.srv.config.limits.revocation_max_crl_bytes = 1500;
+  s.UseOwnLoops(2);
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  // Rounds of two clients with different keys, until a round puts them on two
+  // loops: a fetch of each, held, so that they are in flight together.
+  bool two_loops = false;
+  size_t peak = 0;
+  for (int round = 0; round < 20 && !two_loops; round++) {
+    Holder h;
+    h.Add(s, fx().good);
+    h.Add(s, fx().revoked);
+    ASSERT_TRUE(s.Pump([&] { return h.connected.load() == 2; }, 15000));
+    ASSERT_TRUE(s.Pump([&] {
+      return ghsrv_revocation_stats(s.Rev()).suspended == 2;
+    }, 15000));
+    // Watched for a while: the bytes held, and whether the two are on two loops.
+    s.Pump([&] {
+      const GHSRV_RevocationStats st = ghsrv_revocation_stats(s.Rev());
+      peak = std::max(peak, st.bytes);
+      two_loops = two_loops || st.loops == 2;
+      return false;
+    }, 400);
+    h.leave = true;
+    ASSERT_TRUE(s.Pump(
+        [&] { return ghsrv_revocation_stats(s.Rev()).suspended == 0; }, 5000));
+    h.Join();
+  }
+  EXPECT_TRUE(two_loops) << "no round put the two on two loops";
+  EXPECT_GT(peak, 0u);
+  EXPECT_LE(peak, 1500u) << "[check: fetch-bytes-bound]";
+  s.Finish();
+}
+
+// A reload of a listener that fetches keeps it fetching: the listener's new
+// settings are given the server's fetcher as the first were.
+TEST(RevocationServer, AReloadedListenerStillFetches) {
+  RevServer s;
+  s.Start(true);
+  ServerTls again;
+  again.config.client_auth = GTLS_CLIENT_AUTH_REQUIRE;
+  again.config.revocation_mode = GTLS_REVOCATION_HARD;
+  again.config.revocation_fetch = GTLS_REVOCATION_FETCH_ON;
+  again.settings.trust = s.trust.ref;
+  ASSERT_EQ(ghsrv_server_reload_tls(s.srv.server, s.srv.listener,
+                &again.settings),
+      GHSRV_OK)
+      << "[check: fetch-reload-keeps-fetcher]";
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(s.Serve(c, fx().good));
+  }
+  ASSERT_EQ(s.infos.size(), 1u);
+  EXPECT_EQ(s.infos[0].revocation.summary, GTLS_REVOCATION_CHECKED);
+  EXPECT_GE(s.resp.Count("/rev-ca.crl"), 1);
+  // And a revoked client is still refused by it.
+  {
+    tls_loopback::Client c;
+    EXPECT_FALSE(s.Serve(c, fx().revoked));
+  }
+}
+
+// A server stopped with a handshake suspended on a fetch that never answers
+// holds nothing afterwards: no suspension, no dial, no bytes.
+TEST(RevocationServer, AServerStoppedMidFetchHoldsNothing) {
+  RevServer s;
+  s.resp.answer = [](const std::string &) {
+    return std::string("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
+                       "partial\x01hold");
+  };
+  s.srv.config.timeouts.revocation_url_ms = 20000;
+  s.srv.config.timeouts.revocation_fetch_ms = 20000;
+  s.UseOwnLoops(1);
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  Holder h;
+  h.Add(s, fx().good);
+  ASSERT_TRUE(s.Pump([&] {
+    return ghsrv_revocation_stats(s.Rev()).bytes > 0;
+  }, 15000));
+  // Stopped with the suspension open and the client still there.
+  ASSERT_EQ(ghsrv_server_stop(s.srv.server, 0), GHSRV_OK);
+  EXPECT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_outstanding(s.Rev()) == 0; }, 10000));
+  EXPECT_EQ(ghsrv_revocation_stats(s.Rev()).bytes, 0u);
+  h.Join();
+  for (size_t i = 0; i < s.loops.size(); i++) {
+    (void)gcu_loop_destroy(s.loops[i]);
+    EXPECT_EQ(gnio_server_detach_loop(s.handles[i]), GNIO_OK);
+  }
+  size_t outstanding = 0;
+  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding), GHSRV_OK)
+      << outstanding;
+  s.srv.server = nullptr;
+}
+
+// What a fetcher counted is kept when its loop's fetcher is freed.
+TEST(RevocationServer, TheTotalsOutliveTheLoopsFetcher) {
+  RevServer s;
+  s.Start(true);
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(s.Serve(c, fx().good));
+  }
+  s.srv.StopAndJoin();
+  const GHSRV_RevocationStats st =
+      ghsrv_revocation_stats(ghsrv_server_revocation(s.srv.server));
+  EXPECT_GE(st.dials, 2u);
+  EXPECT_GE(st.answered, 1u) << "[check: fetch-totals-kept]";
+  EXPECT_EQ(st.loops, 0u);
+}
+
+// A responder that goes on sending after the answer is whole, and closes late:
+// the answer is used once, and the extra octets and the late end change
+// nothing (the connection was the core's to close, and it did).
+TEST(RevocationServer, OctetsAfterTheAnswerAreIgnored) {
+  RevServer s;
+  s.resp.answer = [](const std::string & line) {
+    if (line.find("/rev-ca.crl") != std::string::npos) {
+      return responder::Responder::Ok(
+                 std::string(fx().crl.begin(), fx().crl.end())) +
+          std::string("trailing octets that nobody asked for\x01hold");
+    }
+    return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+                       "Connection: close\r\n\r\n");
+  };
+  s.Start(true);
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(s.Serve(c, fx().good));
+  }
+  ASSERT_EQ(s.infos.size(), 1u);
+  EXPECT_EQ(s.infos[0].revocation.summary, GTLS_REVOCATION_CHECKED);
+  EXPECT_EQ(s.resp.Count("/rev-ca.crl"), 1);
+}
+
+// A blackholed address does not hold a soft handshake until the handshake's
+// own clock: the URL clock ends it, and the next URL is tried; and what the
+// canceled dials held is freed, so that the loop's fetcher goes and the server
+// can be destroyed.
+TEST(RevocationServer, ABlackholedAddressEndsAtTheUrlClock) {
+  responder::Blackhole hole;
+  ASSERT_TRUE(hole.Start());
+  RevServer s;
+  s.dial_port = hole.port;
+  s.srv.config.timeouts.revocation_url_ms = 300;
+  s.srv.config.timeouts.revocation_fetch_ms = 3000;
+  s.UseOwnLoops(1);
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  std::atomic<int> served{-1};
+  const auto begin = std::chrono::steady_clock::now();
+  std::thread client([&] {
+    tls_loopback::Client c;
+    served = s.Serve(c, fx().good) ? 1 : 0;
+  });
+  EXPECT_TRUE(s.Pump([&] { return served.load() >= 0; }, 10000));
+  const auto took = std::chrono::steady_clock::now() - begin;
+  client.join();
+  EXPECT_EQ(served.load(), 1);
+  // Two URLs, each cut at its own clock.
+  EXPECT_LT(took, std::chrono::milliseconds(2500));
+  ASSERT_EQ(s.infos.size(), 1u);
+  EXPECT_EQ(s.infos[0].revocation.summary, GTLS_REVOCATION_PARTLY);
+  EXPECT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).loops == 0; }, 5000))
+      << "[check: fetch-canceled-dial-freed]";
+  s.Finish();
+}
+
+// Memory that runs out while a fetch is made. The allocation after the server
+// is listening are refused in turn, once each and then from one on, and the
+// client is let in or not; what must hold in every case is that nothing hangs,
+// nothing is left held when the server is destroyed, and every block that was
+// given out came back.
+TEST(RevocationServer, MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld) {
+  size_t window = 0;
+  int served = 0, refused = 0;
+  for (long n = -1; n < 4000; n++) {
+    for (int sticky = 0; sticky < (n < 0 ? 1 : 2); sticky++) {
+      if (sticky && n % 5 != 0) {
+        continue;
+      }
+      counting_allocator::Counting mem;
+      size_t base = 0;
+      {
+        RevServer s;
+        s.srv.config.allocator = &mem.allocator;
+        s.memory_may_fail = true;
+        s.Start(true);
+        base = mem.allocations.load();
+        if (n >= 0) {
+          mem.sticky = sticky != 0;
+          mem.fail_at = static_cast<long>(base) + n;
+        }
+        {
+          tls_loopback::Client c;
+          if (s.Serve(c, fx().good)) {
+            served++;
+          } else {
+            refused++;
+          }
+        }
+        if (n < 0) {
+          EXPECT_EQ(served, 1) << "the control fetch is let in";
+          // The fetch's work is the allocations made since the listener was up.
+          window = mem.allocations.load() - base;
+          EXPECT_GT(window, 10u);
+        }
+        mem.fail_at = -1;
+        mem.sticky = false;
+      }
+      EXPECT_EQ(mem.allocations.load(), mem.frees.load())
+          << "allocation " << n << " sticky " << sticky
+          << " [check: fetch-oom-nothing-held]";
+      if (n >= 0 && static_cast<size_t>(n) > window + 20) {
+        n = 4000;
+      }
+    }
+  }
+  EXPECT_GT(refused, 0) << "no refusal reached the fetch";
 }
 
 } // namespace

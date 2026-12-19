@@ -6567,6 +6567,126 @@ plant pha-h2-reset-unwoken src/session/session.c testPha_h2 \
     '        settle(s);
         *changed = 0;'
 
+# S7b review: the HTTP/2 refusal of a post-handshake ask changes what the
+# connection owes the peer, so the driver is woken for it.
+plant pha-h2-reset-unwoken src/session/session.c testPha_h2 \
+  'PhaH2.AnAskMadeOutsideTheHandlerWakesTheDriverForTheReset @ pha-h2-reset-unwoken' \
+    '        settle(s);
+        *changed = 1;' \
+    '        settle(s);
+        *changed = 0;'
+
+# S7b review: a suspended handshake is found on the loop its connection runs
+# on, not on the loop the thread last started a fetch for.
+plant fetch-cancel-own-loop src/server/revocation.c testRevocation_server \
+  'RevocationServer.ACancelFindsTheLoopTheConnectionRunsOnNotTheThreads @ fetch-cancel-own-loop' \
+    '// The loop a connection runs on, read off the connection itself: never from' \
+    'static GCU_Loop * last_loop;
+// The loop a connection runs on, read off the connection itself: never from' \
+    '  GCU_Loop * loop = conn_loop(conn);
+  if (loop == NULL) {' \
+    '  GCU_Loop * loop = conn_loop(conn);
+  last_loop = loop;
+  if (loop == NULL) {' \
+    '  GCU_Loop * loop = conn_loop(conn);
+  LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);' \
+    '  GCU_Loop * loop = last_loop;
+  LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);'
+
+# S7b review: the wiring of the fetcher to its dialer, budget and timer.
+plant fetch-pressed-held src/server/revocation.c testRevocation_server \
+  'RevocationServer.APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer @ fetch-pressed-held' \
+    '  return gnio_budget_pressed(lf->rev->budget) ? 1 : 0;' \
+    '  return gnio_budget_pressed(lf->rev->budget) ? 0 : 0;'
+
+plant fetch-timer-rearmed src/server/revocation.c testRevocation_server \
+  'RevocationServer.APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer @ fetch-timer-rearmed' \
+    '  if (lf->timer_at > next && !lf->timer_cancel_asked) {' \
+    '  if (0 && lf->timer_at > next && !lf->timer_cancel_asked) {'
+
+plant fetch-bytes-bound src/server/revocation.c testRevocation_server \
+  'RevocationServer.TheServerWideBoundOnAnswerBytesHoldsAcrossLoops @ fetch-bytes-bound' \
+    '  if (before > rev->limits.revocation_max_bytes_in_flight ||
+      bytes > rev->limits.revocation_max_bytes_in_flight - before) {' \
+    '  if (before > rev->limits.revocation_max_bytes_in_flight) {'
+
+plant fetch-cancel-reaches-core src/server/revocation.c testRevocation_server \
+  'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-cancel-reaches-core' \
+    '  ghsrv_fetch_cancel(lf->core, now_ms(), &s->slot);
+  gcu_allocator_free(rev->budget_alloc, s);' \
+    '  (void)now_ms();'
+
+plant fetch-close-cancels-dial src/server/revocation.c testRevocation_server \
+  'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-close-cancels-dial' \
+    '  if (d->dial != NULL) {
+    GNIO_Dial * dial = d->dial;' \
+    '  if (0 && d->dial != NULL) {
+    GNIO_Dial * dial = d->dial;'
+
+plant fetch-cancel-closes-connection src/server/revocation.c testRevocation_server \
+  'RevocationServer.AClientThatLeavesMidAnswerClosesTheFetchsConnection @ fetch-cancel-closes-connection' \
+    '  if (d->conn != NULL) {
+    (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);' \
+    '  if (0 && d->conn != NULL) {
+    (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);'
+
+plant fetch-totals-kept src/server/revocation.c testRevocation_server \
+  'RevocationServer.TheTotalsOutliveTheLoopsFetcher @ fetch-totals-kept' \
+    '  rev->totals.answered += st.answered;' \
+    '  rev->totals.answered += 0 * st.answered;'
+
+plant fetch-reload-keeps-fetcher src/server/server.c testRevocation_server \
+  'RevocationServer.AReloadedListenerStillFetches @ fetch-reload-keeps-fetcher' \
+    '  result = ghsrv_listener_reload(
+      r, settings, ghsrv_revocation_fetcher(server->revocation));' \
+    '  result = ghsrv_listener_reload(r, settings, NULL);'
+
+# The two the wiring tests have named since S7b: a URL that is not fetched is
+# skipped, and a certificate with none that is fetched follows the policy.
+plant fetch-skip-ldap src/fetch/fetch.c testRevocation_server \
+  'RevocationServer.NonHttpUrlsAreSkippedAndTheHttpUrlIsUsed @ fetch-skip-ldap' \
+    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {
+      continue;
+    }' \
+    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {
+      break;
+    }'
+
+plant fetch-ldap-only-hard src/server/revocation.c testRevocation_server \
+  'RevocationServer.AnLdapOnlyCertificateFollowsThePolicyAndDialsNothing @ fetch-ldap-only-hard' \
+    '  Susp * s = ctx;
+  (void)gtls_conn_revocation_unavailable(s->tls, index);' \
+    '  Susp * s = ctx;
+  (void)s;
+  (void)index;'
+
+# A dial canceled before it connected is reported by nothing, so its record
+# is freed by the cancel (and the loop's fetcher with it).
+plant fetch-canceled-dial-freed src/server/revocation.c testRevocation_server \
+  'RevocationServer.ABlackholedAddressEndsAtTheUrlClock @ fetch-canceled-dial-freed' \
+    '  d->guard--;
+  dial_settle(d);
+}' \
+    '  d->guard--;
+}'
+
+# S7b review: the OOM arms of the fetcher's wiring give back what they took.
+plant fetch-oom-nothing-held-dial src/server/revocation.c testRevocation_server \
+  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
+    '    dial_unlink(d);
+    gcu_allocator_free(lf->rev->budget_alloc, d);
+    return r == GNIO_ERR_OOM' \
+    '    dial_unlink(d);
+    return r == GNIO_ERR_OOM'
+
+plant fetch-oom-nothing-held-loop src/server/revocation.c testRevocation_server \
+  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
+    '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
+    gcu_allocator_free(rev->budget_alloc, lf);
+    return NULL;' \
+    '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
+    return NULL;'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

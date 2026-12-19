@@ -129,7 +129,6 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
     (void)gcu_atomic_size_fetch_add(&s->internal_errors, 1);
     return GNIO_ERR_INTERNAL;
   }
-  ghsrv_revocation_note_loop(s->revocation, loop);
   GHSRV_DriverConfig c;
   memset(&c, 0, sizeof c);
   c.limits = &s->limits;

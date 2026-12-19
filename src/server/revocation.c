@@ -32,11 +32,11 @@
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/mutex.h>
-#include <ghoti.io/cutil/tls.h>
 
 #include <ghoti.io/net/clock.h>
 #include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/dial.h>
+#include <ghoti.io/net/server.h>
 
 #include <ghoti.io/tls/conn.h>
 
@@ -60,8 +60,6 @@ struct GHSRV_Revocation {
   int have_resolver_config;
   uint16_t resolve_port;
   GNIO_TlsFetcher fetcher;
-  GCU_TLS loop_key;
-  int have_key;
   GCU_Atomic_Size bytes;   ///< Answer bytes being fetched, over every loop.
   GCU_MUTEX_T lock;        ///< Over the dialer and the list of loops.
   GNIO_Dialer * dialer;
@@ -78,6 +76,7 @@ struct Dial {
   GNIO_Conn * conn;     ///< Live from on_open until on_end.
   int closed;           ///< The core closed it: nothing is reported again.
   int in_open;
+  int guard;            ///< A call into the dialer is open: not freed under it.
 };
 
 struct Susp {
@@ -247,7 +246,7 @@ static void dial_unlink(Dial * d) {
 // A dial that has nothing live is freed. The loop's fetcher may be freed with
 // it, so this is called only as the last thing a callback does.
 static void dial_settle(Dial * d) {
-  if (d->dial != NULL || d->conn != NULL || d->in_open) {
+  if (d->dial != NULL || d->conn != NULL || d->in_open || d->guard != 0) {
     return;
   }
   LoopFetch * lf = d->lf;
@@ -278,7 +277,9 @@ static void on_data(GNIO_Conn * conn, void * ctx, const uint8_t * data,
   }
   LoopFetch * lf = d->lf;
   lf_enter(lf);
+  d->guard++;
   ghsrv_fetch_data(lf->core, now_ms(), d->id, data, len);
+  d->guard--;
   lf_leave(lf);
 }
 
@@ -290,7 +291,9 @@ static void on_read_eof(GNIO_Conn * conn, void * ctx) {
   }
   LoopFetch * lf = d->lf;
   lf_enter(lf);
+  d->guard++;
   ghsrv_fetch_eof(lf->core, now_ms(), d->id);
+  d->guard--;
   lf_leave(lf);
 }
 
@@ -305,7 +308,9 @@ static void on_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
     // end after the peer's close was reported is a connection the core has
     // finished with, and finds nothing.
     d->closed = 1;
+    d->guard++;
     ghsrv_fetch_failed(lf->core, now_ms(), d->id);
+    d->guard--;
   }
   dial_settle(d);
   lf_leave(lf);
@@ -325,7 +330,9 @@ static void on_dialed(void * user, GNIO_Dial * dial, GNIO_Result result,
   lf_enter(lf);
   if (result != GNIO_OK && !d->closed) {
     d->closed = 1;
+    d->guard++;
     ghsrv_fetch_failed(lf->core, now_ms(), d->id);
+    d->guard--;
   }
   dial_settle(d);
   lf_leave(lf);
@@ -441,8 +448,12 @@ static void port_close(void * ctx, void * handle) {
   // Nothing is reported after this, so what is still live is ended: a dial
   // not yet told is canceled (its connection, if the connect completed, is
   // ended with it), and a connection is closed. The record is freed when its
-  // last live part has ended, which may be inside these calls or after the
-  // callback that made this one returns.
+  // last live part has ended, which may be inside these calls, after the
+  // callback that made this one returns, or, for a dial canceled before any
+  // connection, here: `net` reports nothing of a canceled dial, so there is
+  // no callback to free the record, and it would stay (and with it the loop's
+  // fetcher) for ever.
+  d->guard++;
   if (d->dial != NULL) {
     GNIO_Dial * dial = d->dial;
     d->dial = NULL;
@@ -451,8 +462,8 @@ static void port_close(void * ctx, void * handle) {
   if (d->conn != NULL) {
     (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);
   }
-  // A close that ends inside a callback of the dial leaves the free to that
-  // callback's own settle.
+  d->guard--;
+  dial_settle(d);
 }
 
 // ---- The fetcher's face on a suspended handshake -----------------------------------
@@ -601,9 +612,16 @@ static LoopFetch * lf_make(GHSRV_Revocation * rev, GCU_Loop * loop) {
   return lf;
 }
 
+// The loop a connection runs on, read off the connection itself: never from
+// the thread, which may run more than one loop.
+static GCU_Loop * conn_loop(const GNIO_Conn * conn) {
+  const GNIO_ConnInfo * info = gnio_conn_info(conn);
+  return info == NULL ? NULL : gnio_loop_cutil(info->loop);
+}
+
 static void fetcher_start(void * ctx, GNIO_Conn * conn, GTLS_Conn * tls) {
   GHSRV_Revocation * rev = ctx;
-  GCU_Loop * loop = rev->have_key ? gcu_tls_get(rev->loop_key) : NULL;
+  GCU_Loop * loop = conn_loop(conn);
   if (loop == NULL) {
     give_up(conn, tls);
     return;
@@ -644,7 +662,7 @@ static void fetcher_start(void * ctx, GNIO_Conn * conn, GTLS_Conn * tls) {
 static void fetcher_cancel(void * ctx, GNIO_Conn * conn, GTLS_Conn * tls) {
   (void)tls;
   GHSRV_Revocation * rev = ctx;
-  GCU_Loop * loop = rev->have_key ? gcu_tls_get(rev->loop_key) : NULL;
+  GCU_Loop * loop = conn_loop(conn);
   LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);
   if (lf == NULL) {
     return;
@@ -692,12 +710,6 @@ GHSRV_Result ghsrv_revocation_create(
     gcu_allocator_free(rev->base, rev);
     return GHSRV_ERR_OOM;
   }
-  if (gcu_tls_create(&rev->loop_key, NULL) != 0) {
-    (void)GCU_MUTEX_DESTROY(rev->lock);
-    gcu_allocator_free(rev->base, rev);
-    return GHSRV_ERR_OOM;
-  }
-  rev->have_key = 1;
   *out = rev;
   return GHSRV_OK;
 }
@@ -709,21 +721,12 @@ void ghsrv_revocation_destroy(GHSRV_Revocation * rev) {
   if (rev->dialer != NULL) {
     (void)gnio_dialer_destroy(rev->dialer, NULL);
   }
-  if (rev->have_key) {
-    (void)gcu_tls_destroy(&rev->loop_key);
-  }
   (void)GCU_MUTEX_DESTROY(rev->lock);
   gcu_allocator_free(rev->base, rev);
 }
 
 const GNIO_TlsFetcher * ghsrv_revocation_fetcher(const GHSRV_Revocation * rev) {
   return rev == NULL ? NULL : &rev->fetcher;
-}
-
-void ghsrv_revocation_note_loop(GHSRV_Revocation * rev, GCU_Loop * loop) {
-  if (rev != NULL && rev->have_key) {
-    (void)gcu_tls_set(rev->loop_key, loop);
-  }
 }
 
 size_t ghsrv_revocation_outstanding(GHSRV_Revocation * rev) {
@@ -765,6 +768,8 @@ GHSRV_RevocationStats ghsrv_revocation_stats(GHSRV_Revocation * rev) {
   GHSRV_RevocationStats st = rev->totals;
   for (const LoopFetch * lf = rev->loops; lf != NULL; lf = lf->next) {
     GHSRV_FetchStats f = ghsrv_fetch_stats(lf->core);
+    st.loops++;
+    st.suspended += lf->nsusp;
     st.dials += f.dials;
     st.shared += f.shared;
     st.answered += f.answered;
