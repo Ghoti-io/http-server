@@ -2305,7 +2305,9 @@ section 9.2.3): the stream is reset `HTTP_1_1_REQUIRED`, and the reset is the
 server's own and not counted against the peer. No text says what a server
 answers a request that needs the question; `HTTP_1_1_REQUIRED` (RFC 9113
 section 7) is chosen by analogy to section 9.2.1, which names it for a feature
-only TLS 1.2 has, and no text says that a client then retries over HTTP/1.1.
+only TLS 1.2 has, and no text says that a client then retries over HTTP/1.1
+(curl, run against the example, was seen to repeat the request on a new
+HTTP/1.1 connection, where the question was asked and answered).
 A request is therefore to ask before it has any side effect: one that did and
 is replayed does it twice.
 

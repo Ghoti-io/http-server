@@ -491,10 +491,19 @@ PLANTS = [
     ("interop-fetch-addr-open", "src/fetch/fetch.c", "crl-address-policy",
      [("    if (family != 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {",
        "    if (family < 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {")]),
+    # The scheme is not enforced: a URL of any scheme is fetched as http, at
+    # the place that picks the URLs and where the fetch keeps its copy.
     ("interop-fetch-nonhttp-dialed", "src/fetch/fetch.c",
      "revocation-non-http-urls",
      [("    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {",
-       "    if (0) {")]),
+       "    char scheme_off[GHSRV_FETCH_URL_MAX + 1];\n"
+       "    if (u->len > GHSRV_FETCH_URL_MAX) {\n      continue;\n    }\n"
+       "    memcpy(scheme_off, u->url, u->len);\n"
+       "    if (u->len > 4) {\n      memcpy(scheme_off, \"http\", 4);\n    }\n"
+       "    if (ghsrv_fetch_url_parse(scheme_off, u->len, &parsed) != GHSRV_OK) {"),
+      ("  memcpy(f->url, u->url, u->len);",
+       "  memcpy(f->url, u->url, u->len);\n"
+       "  if (u->len > 4) {\n    memcpy(f->url, \"http\", 4);\n  }")]),
     ("interop-fetch-answer-dropped-ocsp", "src/fetch/fetch.c",
      "openssl-ocsp-responder",
      [("    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
@@ -518,8 +527,8 @@ PLANTS = [
        "        GTLS_REVOCATION_SOFT;")]),
     # Post-handshake authentication.
     ("interop-pha-record-stale-gnutls", "src/session/pha.c", "gnutls-pha",
-     [("    r->tls = ghsrv_tls_record_retain(record);\n    ghsrv_tls_record_release(old);",
-       "    (void)old;\n    (void)record;")]),
+     [("    GHSRV_TlsRecord * fresh = ghsrv_tls_record_retain(record);\n    GHSRV_TlsRecord * old = gcu_atomic_ptr_exchange(&r->tls, fresh);\n    ghsrv_tls_record_release(old);",
+       "    (void)record;")]),
     ("interop-h2-asks-tls", "src/session/pha.c", "curl-h2-pha",
      [("  if (s->engine->kind == GHSRV_ENGINE_HTTP2) {",
        "  if (0 && s->engine->kind == GHSRV_ENGINE_HTTP2) {")]),
@@ -529,8 +538,8 @@ PLANTS = [
      "s_client-pha", [("    d->tls = fresh;\n  }", "  }")]),
     # The asking request keeps the record it began with.
     ("interop-pha-record-stale", "src/session/pha.c", "s_client-pha",
-     [("    r->tls = ghsrv_tls_record_retain(record);\n    ghsrv_tls_record_release(old);",
-       "    (void)old;\n    (void)record;")]),
+     [("    GHSRV_TlsRecord * fresh = ghsrv_tls_record_retain(record);\n    GHSRV_TlsRecord * old = gcu_atomic_ptr_exchange(&r->tls, fresh);\n    ghsrv_tls_record_release(old);",
+       "    (void)record;")]),
     ("interop-curl-100-dropped", "src/message/message.c", "curl-expect-100",
      [("          !state->no_content) {\n        a = GHSRV_EXPECT_CONTINUE;",
        "          !state->no_content) {\n        a = GHSRV_EXPECT_NONE;")]),
@@ -714,7 +723,7 @@ PLANTS = [
 # a port in use or a peer's timeout would pass for a catch.
 EXPECT = {
     'interop-fetch-addr-open': 'a fetch to loopback was allowed',
-    'interop-fetch-nonhttp-dialed': 'mixed:',
+    'interop-fetch-nonhttp-dialed': 'mixed: /',
     'interop-fetch-answer-dropped-ocsp': 'OCSP good:',
     'interop-fetch-answer-dropped-crl': 'CRL good:',
     'interop-fetch-answer-dropped-gnutls': 'gnutls-cli: a good client',

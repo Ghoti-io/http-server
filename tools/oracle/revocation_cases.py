@@ -306,8 +306,9 @@ def non_http_urls(tree, prefix, app_dir):
         with FetchServer() as fs:
             http = "http://%s:%d/ca.crl" % (LOCAL, fs.port)
             pki(tree, work, [
-                ("mixed", "crlDistributionPoints=URI:ldap://%s/cn=ca,"
-                 "URI:https://%s:1/ca.crl,URI:%s\\n" % (LOCAL, LOCAL, http)),
+                ("mixed", "crlDistributionPoints=URI:ldap://%s:%d/ldap.crl,"
+                 "URI:https://%s:%d/https.crl,URI:%s\\n"
+                 % (LOCAL, fs.port, LOCAL, fs.port, http)),
                 ("ldap", "crlDistributionPoints=URI:ldap://%s/cn=ca\\n"
                  % LOCAL)])
             fs.load(os.path.join(work, "ca.crl.der"))
@@ -317,6 +318,16 @@ def non_http_urls(tree, prefix, app_dir):
                 f = whoami(work, server.port, "mixed")
                 expect_served("mixed", f, client_auth="authenticated",
                               revocation="checked")
+                # The URLs that are not http: name the list server's own
+                # port, so a fetcher that dialed one would be seen to.
+                for path in ("/ldap.crl", "/https.crl"):
+                    if fs.count(path) != 0:
+                        raise Failure("mixed: %s was fetched, though its "
+                                      "scheme is not http (%r)"
+                                      % (path, fs.hits))
+                if fs.count("/ca.crl") < 1:
+                    raise Failure("mixed: the http: URL was never fetched "
+                                  "(%r)" % fs.hits)
                 if whoami(work, server.port, "ldap") is not None:
                     raise Failure("hard: an ldap-only client was served")
             serve(tree, prefix, app_dir, work,
@@ -409,30 +420,33 @@ def curl_h2_pha(tree, prefix, app_dir):
             rc, out, err = peer("curl", work, command)
             if "using HTTP/2" not in err:
                 raise Failure("curl did not speak HTTP/2: %s" % err[-800:])
-            body = os.path.join(work, "body")
-            if os.path.exists(body) and os.path.getsize(body) > 0:
-                raise Failure("curl was given a body on the reset stream")
             if "HTTP_1_1_REQUIRED" not in err and "err 13" not in err:
                 raise Failure("curl: the stream was not reset "
                               "HTTP_1_1_REQUIRED: %s" % err[-1200:])
-            if rc == 0:
+            # What a client does with the reset is the client's: observed,
+            # not required. curl repeats the request on a new HTTP/1.1
+            # connection, where the question can be asked; the body it ends
+            # with must have come from there, never from the reset stream.
+            reset_at = max(err.rfind("HTTP_1_1_REQUIRED"), err.rfind("err 13"))
+            again = err.find("using HTTP/1.x", reset_at)
+            retried = again >= 0 and "Connection #1" in err
+            body = os.path.join(work, "body")
+            has_body = os.path.exists(body) and os.path.getsize(body) > 0
+            if has_body and not retried:
+                raise Failure("curl was given a body on the reset stream")
+            if has_body:
+                with open(body, "rb") as f:
+                    got = f.read(200)
+                if not got.startswith(b"pha=ok"):
+                    raise Failure("curl's repeat over HTTP/1.1 was given %r"
+                                  % got)
+            elif rc == 0:
                 raise Failure("curl ended well on a reset stream")
-            # What a client does with the reset is the client's: observed, not
-            # required. curl is run again with retries on, and what it did is
-            # recorded with its version, so the claim in the documentation
-            # (no text says a client retries) rests on what a client was seen
-            # to do.
-            again = list(command)
-            again[again.index("--retry") + 1] = "3"
-            again.insert(1, "--retry-all-errors")
-            rc2, _out, err2 = peer("curl", work, again)
             _rc, ver, _e = peer("curl", work, ["curl", "--version"])
-            retried = "Will retry" in err2 or "Retrying" in err2
-            proto = "HTTP/1.1" if "using HTTP/1.1" in err2 else "HTTP/2 only"
-            print("curl-h2-pha: observed %s: exit %d, with --retry 3 "
-                  "--retry-all-errors exit %d, retried %s, final protocol %s"
-                  % (ver.split("\n")[0].strip(), rc, rc2,
-                     "yes" if retried else "no", proto))
+            print("curl-h2-pha: observed %s: exit %d, repeated over "
+                  "HTTP/1.1 %s"
+                  % (ver.split("\n")[0].strip(), rc,
+                     "yes" if retried else "no"))
         serve(tree, prefix, app_dir, work,
               tls_args(tree, "--client-ca", os.path.join(work, "ca.pem"),
                        "--pha"), run)
