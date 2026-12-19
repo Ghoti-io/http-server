@@ -78,6 +78,7 @@ static unsigned classify_v4(const uint8_t * a) {
   if (a[0] >= 240 || (a[0] == 192 && a[1] == 0 && a[2] == 0) ||
       (a[0] == 192 && a[1] == 0 && a[2] == 2) ||
       (a[0] == 198 && (a[1] & 0xfe) == 18) ||
+      (a[0] == 192 && a[1] == 88 && a[2] == 99) ||
       (a[0] == 198 && a[1] == 51 && a[2] == 100) ||
       (a[0] == 203 && a[1] == 0 && a[2] == 113)) {
     return GHSRV_ADDR_RESERVED;
@@ -105,6 +106,12 @@ static unsigned classify_v6(const uint8_t * a) {
   if (all_zero(a, 10) && a[10] == 0xff && a[11] == 0xff) {
     return classify_v4(a + 12);
   }
+  // ::ffff:0:a.b.c.d, the IPv4-translated form (RFC 2765, RFC 6145): the
+  // address it carries.
+  if (all_zero(a, 8) && a[8] == 0xff && a[9] == 0xff && a[10] == 0 &&
+      a[11] == 0) {
+    return classify_v4(a + 12);
+  }
   // ::a.b.c.d, the deprecated IPv4-compatible form, is not routable as
   // anything: what it carries if that is special, reserved if it is not.
   if (all_zero(a, 12)) {
@@ -127,6 +134,13 @@ static unsigned classify_v6(const uint8_t * a) {
   }
   if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x00 && a[3] == 0x00) {
     return GHSRV_ADDR_RESERVED;    // 2001::/32, Teredo
+  }
+  if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x00 && a[3] == 0x02 &&
+      a[4] == 0x00 && a[5] == 0x00) {
+    return GHSRV_ADDR_RESERVED;    // 2001:2::/48, benchmarking (RFC 5180)
+  }
+  if (a[0] == 0x3f && a[1] == 0xff && (a[2] & 0xf0) == 0x00) {
+    return GHSRV_ADDR_RESERVED;    // 3fff::/20, documentation (RFC 9637)
   }
   if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x0d && a[3] == 0xb8) {
     return GHSRV_ADDR_RESERVED;    // 2001:db8::/32, documentation
