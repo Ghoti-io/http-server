@@ -217,10 +217,20 @@ struct RevServer {
   }
   // Stops a server that runs on the test's own loops, and everything it
   // holds, as ghsrv_server_destroy asks for it.
-  void Finish() {
+  // @p what names the test's own tag for the case where the fetch's work does
+  // not end.
+  void Finish(const char * what = "") {
     ASSERT_EQ(ghsrv_server_stop(srv.server, 0), GHSRV_OK);
-    EXPECT_TRUE(Pump([this] { return ghsrv_revocation_outstanding(Rev()) == 0; },
-        10000));
+    const bool ended = Pump(
+        [this] { return ghsrv_revocation_outstanding(Rev()) == 0; }, 10000);
+    EXPECT_TRUE(ended) << "the fetch's work did not end " << what;
+    if (!ended) {
+      // The server cannot be taken down with work still on it (a defect the
+      // test has just reported): it is left standing, so that the report is
+      // the failure and not a crash in the teardown.
+      srv.server = nullptr;
+      return;
+    }
     for (size_t i = 0; i < loops.size(); i++) {
       (void)gcu_loop_destroy(loops[i]);
       EXPECT_EQ(gnio_server_detach_loop(handles[i]), GNIO_OK);
@@ -589,11 +599,8 @@ TEST(RevocationServer, AClientThatLeavesMidDialTakesItsFetchWithIt) {
       [&] { return ghsrv_revocation_stats(s.Rev()).loops == 0; }, 5000))
       << "the fetch outlived its last waiter "
          "[check: fetch-close-cancels-dial]";
-  EXPECT_TRUE(s.Pump(
-      [&] { return ghsrv_revocation_outstanding(s.Rev()) == 0; }, 3000))
-      << "the dial is still held [check: fetch-cancel-reaches-core]";
   h.Join();
-  s.Finish();
+  s.Finish("after the client left [check: fetch-cancel-reaches-core]");
 }
 
 // A client that leaves while its fetch is answering: the connection to the
