@@ -347,7 +347,7 @@ in 64 bits, where 32-bit fields cannot overflow.
 | `ws_max_expansion_ratio` | 1,032 | output octets per input octet of one permessage-deflate message, with a slack of 256 octets (over it: Close 1009) | 1,032 is the compressed format's own ceiling (a 258-octet match in two bits), so no valid stream is refused; a lower value refuses a decompression bomb sooner |
 | `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler; a hard cap from the client's acknowledgment of the SETTINGS, because the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE` no larger than it, so a peer within flow control cannot pass it; until then the protocol's 65,535 applies (RFC 9113 sections 6.5.3, 6.9.2), so a cap under it is overrun at most to that, once | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes. Any size is a valid window (RFC 9113 section 6.9.2), so the only floor is that no cap is zero |
 | `h2_max_connection_buffered_bytes` | 4 MiB | HTTP/2 request content buffered for all of a connection's streams and not yet read; at it, connection-level credit is held back until the total falls, so the connection window bounds what arrives past it | sixteen streams filled to their own cap; not below `h2_max_stream_buffered_bytes`, nor 65,535, the window a connection starts with (RFC 9113 section 6.9.2) |
-| `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer | four TLS records of the largest size (16 KiB of plaintext each) |
+| `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer, and more than this arriving closes the connection | four TLS records of the largest size (16 KiB of plaintext each). It narrows RFC 8446 section 4.6.2, under which a client may send any amount of data before it answers: an answer behind more than the bound is never read, and the client is closed at `pha_answer_ms`. A route that takes uploads asks on a request of its own, before the upload, and not on the request that carries it |
 | `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards (RFC 9112 section 9.6) | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read. So a client still uploading more than this after a refusal is closed while it sends, and may see a reset before it reads the refusal; that is the price of the bound, and the first real-socket gate measures what such a client sees |
 | `h1_max_unread_body_bytes` | 64 KiB | HTTP/1.1 request content reported to the application and not yet taken; past it the engine stops reading until some is taken, and its body timers wait | the HTTP/1.1 counterpart of `h2_max_stream_buffered_bytes`, which flow control can lower and HTTP/1.1 cannot, so it is a quarter of that: four 16 KiB reads, enough to keep a reader that keeps up from waiting on the socket. The connection layer holds that content in two buffers, the view a read delivered and what arrived after it; the content in both together is within the bound, and each buffer is grown to at most the bound, so their memory is at most twice it. Bounding the memory itself by the bound would mean freeing and allocating a buffer at every read |
 | `h1_max_drain_bytes` | 64 KiB | request content left unread when its response ends, which the engine reads and discards to keep the connection (RFC 9112 section 9.3); more than this, or chunked content of unknown length, and the connection closes after the response instead | equal to the staged close's discard bound, the other place the server reads to throw away; past it a new connection costs less than reading |
@@ -2202,6 +2202,13 @@ A URL the reader refuses is never dialed and never written into a request,
 so no octet of it can end a line, change the host a request names from the
 host that was dialed, or reach another scheme.
 
+The dialer's own bound on lookups in flight (256 by default) is shared by every
+loop, while the per-loop bound on fetches is 64: with more than four loops
+all fully busy at once, a URL past the lookup bound is refused by the dialer
+with a limit, and the core takes it as that URL failing and tries the next, so
+the check ends as unavailable under the context's mode, never in a hang. A
+fetch that waits for a free slot waits in the core, within its clock.
+
 What the reader does not decide is where a name leads. A name resolves to
 whatever the resolver says when it is dialed, so the decision about
 loopback, private, link-local and metadata addresses is made on the resolved
@@ -2275,7 +2282,10 @@ need one trouble the client for it. The listener offers it with
 request goes on) or `GTLS_CLIENT_AUTH_REQUIRE` (it ends the connection). The
 call is refused with `GHSRV_ERR_UNSUPPORTED` when the client did not offer it,
 the connection is TLS 1.2 or HTTP/2, `GHSRV_ERR_INVALID` when the client is
-already authenticated or a question is open, and `GHSRV_ERR_LIMIT` when `tls`
+already authenticated or a question is open (over HTTP/2 every ask is
+`GHSRV_ERR_UNSUPPORTED`, first, and the stream is reset, whatever the
+connection's state: the connection cannot be asked at all, so the other
+reasons are never reached), and `GHSRV_ERR_LIMIT` when `tls`
 has no room for one more now (the caller may ask again).
 
 While the answer is awaited the session reads the client's octets, up to
@@ -2291,9 +2301,28 @@ and `revocation`, and a request already in progress keeps the one it had,
 which stays valid because the new record holds it. A request that ends before
 the answer leaves the question open and its answer is still read. Under
 HTTP/2 the question is never put to `tls` (RFC 8740 section 3, RFC 9113
-section 9.2.1): the stream is reset `HTTP_1_1_REQUIRED`, which a client that
-wants to be asked retries over HTTP/1.1, and the reset is the server's own and
-not counted against the peer.
+section 9.2.3): the stream is reset `HTTP_1_1_REQUIRED`, and the reset is the
+server's own and not counted against the peer. No text says what a server
+answers a request that needs the question; `HTTP_1_1_REQUIRED` (RFC 9113
+section 7) is chosen by analogy to section 9.2.1, which names it for a feature
+only TLS 1.2 has, and no text says that a client then retries over HTTP/1.1.
+A request is therefore to ask before it has any side effect: one that did and
+is replayed does it twice.
+
+The wait is the server's, not the peer's, so the clocks that count what the peer
+sends do not run in it: a request body in progress has its stall and rate
+clocks stopped while the question is open and started again from the answer
+(the idle and head clocks do not run in a request that is in progress anyway).
+The question's own clock, `pha_answer_ms`, is the bound on the wait. When it
+ends the connection nothing is written to the client but the `close_notify`:
+the asking request has had its response cancelled with it, and the question is
+the reason. The octets held behind the question are parsed only after the
+answer, and are judged under the identity it made: a client that sent a request
+behind the asking one has not yet been told who it is, and a request that
+needed to be judged under the old identity should have been answered first.
+The record is replaced atomically (`ghsrv_request_tls` may be called from any
+thread while the call is outstanding), and the one it replaces stays valid
+for the request's life.
 
 **URLs that are not fetched.** A certificate often lists an `ldap:` URL, and
 sometimes `https:` or `file:`, beside the `http:` URL of the same list or
@@ -2529,6 +2558,27 @@ plant breaks:
   field or the other syntax read, the first value of `X-Forwarded-Proto` taken,
   the scheme of the ending element dropped, a forwarded host put over an
   absolute target, a proxy's connections capped as a client's.
+- **The revocation fetcher's wiring in the server**: a cancel that looks for
+  the loop of the last connection and not of the one that is leaving, and a
+  cancel that never reaches the core; a client that leaves mid-dial leaving its
+  fetch and dial standing, or mid-answer leaving the connection open; a
+  canceled dial never freed, and one freed with memory refused at its start; a
+  pressed budget never retried and a retry that does not move the loop's
+  timer; the server-wide bound on answer bytes taken per loop; the totals of a
+  loop's fetcher dropped with it; a reloaded listener left without its
+  fetcher; an `ldap:` URL ended the fetch and not skipped, and an `ldap:`-only
+  certificate not left to the policy; and, in the allocation sweep, the loop's
+  fetcher and the dial's record not given back when memory is refused.
+- **Post-handshake authentication**: an HTTP/2 stream reset that never wakes
+  the driver; the question's clock never armed, or ending after the deadline
+  and not at it; the wait counted against a request body's clocks; a
+  WebSocket asked a question; `tls`'s answers mapped wrong (a limit, a closed
+  connection, memory, what `net` could not carry); the old record kept after
+  the answer; a pipelined request read before the answer; a refusal that goes
+  on reading; a request that ends before the answer taking the wait with it.
+- **The address policy**: each range of the IPv4 and IPv6 classes, and each
+  form that carries another address (mapped, translated, compatible, NAT64,
+  6to4), taken as the address it carries.
 - **The TLS record**: pointing into the connection's memory.
 - **The echo example**: answering before reading, so a client that sent
   `Expect: 100-continue` is never asked for its content.

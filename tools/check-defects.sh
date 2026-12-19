@@ -6556,17 +6556,6 @@ plant pha-reload-not-swapped src/server/listener.c testPha \
     '  result = from_net(gnio_tls_endpoint_swap(record->endpoint, &b->settings));' \
     '  result = GHSRV_OK;'
 
-
-
-# S7b review: the HTTP/2 refusal of a post-handshake ask changes what the
-# connection owes the peer, so the driver is woken for it.
-plant pha-h2-reset-unwoken src/session/session.c testPha_h2 \
-  'PhaH2.AnAskMadeOutsideTheHandlerWakesTheDriverForTheReset @ pha-h2-reset-unwoken' \
-    '        settle(s);
-        *changed = 1;' \
-    '        settle(s);
-        *changed = 0;'
-
 # S7b review: the HTTP/2 refusal of a post-handshake ask changes what the
 # connection owes the peer, so the driver is woken for it.
 plant pha-h2-reset-unwoken src/session/session.c testPha_h2 \
@@ -6669,143 +6658,6 @@ plant fetch-canceled-dial-freed src/server/revocation.c testRevocation_server \
 }' \
     '  d->guard--;
 }'
-
-# S7b review: the OOM arms of the fetcher's wiring give back what they took.
-plant fetch-oom-nothing-held-dial src/server/revocation.c testRevocation_server \
-  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
-    '    dial_unlink(d);
-    gcu_allocator_free(lf->rev->budget_alloc, d);
-    return r == GNIO_ERR_OOM' \
-    '    dial_unlink(d);
-    return r == GNIO_ERR_OOM'
-
-plant fetch-oom-nothing-held-loop src/server/revocation.c testRevocation_server \
-  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
-    '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
-    gcu_allocator_free(rev->budget_alloc, lf);
-    return NULL;' \
-    '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
-    return NULL;'
-
-# S7b review: the HTTP/2 refusal of a post-handshake ask changes what the
-# connection owes the peer, so the driver is woken for it.
-plant pha-h2-reset-unwoken src/session/session.c testPha_h2 \
-  'PhaH2.AnAskMadeOutsideTheHandlerWakesTheDriverForTheReset @ pha-h2-reset-unwoken' \
-    '        settle(s);
-        *changed = 1;' \
-    '        settle(s);
-        *changed = 0;'
-
-# S7b review: a suspended handshake is found on the loop its connection runs
-# on, not on the loop the thread last started a fetch for.
-plant fetch-cancel-own-loop src/server/revocation.c testRevocation_server \
-  'RevocationServer.ACancelFindsTheLoopTheConnectionRunsOnNotTheThreads @ fetch-cancel-own-loop' \
-    '// The loop a connection runs on, read off the connection itself: never from' \
-    'static GCU_Loop * last_loop;
-// The loop a connection runs on, read off the connection itself: never from' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  if (loop == NULL) {' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  last_loop = loop;
-  if (loop == NULL) {' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);' \
-    '  GCU_Loop * loop = last_loop;
-  LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);'
-
-# S7b review: the wiring of the fetcher to its dialer, budget and timer.
-plant fetch-pressed-held src/server/revocation.c testRevocation_server \
-  'RevocationServer.APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer @ fetch-pressed-held' \
-    '  return gnio_budget_pressed(lf->rev->budget) ? 1 : 0;' \
-    '  return gnio_budget_pressed(lf->rev->budget) ? 0 : 0;'
-
-plant fetch-timer-rearmed src/server/revocation.c testRevocation_server \
-  'RevocationServer.APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer @ fetch-timer-rearmed' \
-    '  if (lf->timer_at > next && !lf->timer_cancel_asked) {' \
-    '  if (0 && lf->timer_at > next && !lf->timer_cancel_asked) {'
-
-plant fetch-bytes-bound src/server/revocation.c testRevocation_server \
-  'RevocationServer.TheServerWideBoundOnAnswerBytesHoldsAcrossLoops @ fetch-bytes-bound' \
-    '  if (before > rev->limits.revocation_max_bytes_in_flight ||
-      bytes > rev->limits.revocation_max_bytes_in_flight - before) {' \
-    '  if (before > rev->limits.revocation_max_bytes_in_flight) {'
-
-plant fetch-cancel-reaches-core src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-cancel-reaches-core' \
-    '  ghsrv_fetch_cancel(lf->core, now_ms(), &s->slot);
-  gcu_allocator_free(rev->budget_alloc, s);' \
-    '  (void)now_ms();'
-
-plant fetch-close-cancels-dial src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-close-cancels-dial' \
-    '  if (d->dial != NULL) {
-    GNIO_Dial * dial = d->dial;' \
-    '  if (0 && d->dial != NULL) {
-    GNIO_Dial * dial = d->dial;'
-
-plant fetch-cancel-closes-connection src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidAnswerClosesTheFetchsConnection @ fetch-cancel-closes-connection' \
-    '  if (d->conn != NULL) {
-    (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);' \
-    '  if (0 && d->conn != NULL) {
-    (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);'
-
-plant fetch-totals-kept src/server/revocation.c testRevocation_server \
-  'RevocationServer.TheTotalsOutliveTheLoopsFetcher @ fetch-totals-kept' \
-    '  rev->totals.answered += st.answered;' \
-    '  rev->totals.answered += 0 * st.answered;'
-
-plant fetch-reload-keeps-fetcher src/server/server.c testRevocation_server \
-  'RevocationServer.AReloadedListenerStillFetches @ fetch-reload-keeps-fetcher' \
-    '  result = ghsrv_listener_reload(
-      r, settings, ghsrv_revocation_fetcher(server->revocation));' \
-    '  result = ghsrv_listener_reload(r, settings, NULL);'
-
-# The two the wiring tests have named since S7b: a URL that is not fetched is
-# skipped, and a certificate with none that is fetched follows the policy.
-plant fetch-skip-ldap src/fetch/fetch.c testRevocation_server \
-  'RevocationServer.NonHttpUrlsAreSkippedAndTheHttpUrlIsUsed @ fetch-skip-ldap' \
-    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {
-      continue;
-    }' \
-    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {
-      break;
-    }'
-
-plant fetch-ldap-only-hard src/server/revocation.c testRevocation_server \
-  'RevocationServer.AnLdapOnlyCertificateFollowsThePolicyAndDialsNothing @ fetch-ldap-only-hard' \
-    '  Susp * s = ctx;
-  (void)gtls_conn_revocation_unavailable(s->tls, index);' \
-    '  Susp * s = ctx;
-  (void)s;
-  (void)index;'
-
-# A dial canceled before it connected is reported by nothing, so its record
-# is freed by the cancel (and the loop's fetcher with it).
-plant fetch-canceled-dial-freed src/server/revocation.c testRevocation_server \
-  'RevocationServer.ABlackholedAddressEndsAtTheUrlClock @ fetch-canceled-dial-freed' \
-    '  d->guard--;
-  dial_settle(d);
-}' \
-    '  d->guard--;
-}'
-
-# S7b review: the OOM arms of the fetcher's wiring give back what they took.
-plant fetch-oom-nothing-held-dial src/server/revocation.c testRevocation_server \
-  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
-    '    dial_unlink(d);
-    gcu_allocator_free(lf->rev->budget_alloc, d);
-    return r == GNIO_ERR_OOM' \
-    '    dial_unlink(d);
-    return r == GNIO_ERR_OOM'
-
-plant fetch-oom-nothing-held-loop src/server/revocation.c testRevocation_server \
-  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
-    '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
-    gcu_allocator_free(rev->budget_alloc, lf);
-    return NULL;' \
-    '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
-    return NULL;'
 
 # S7b review: the PHA wait stops the clocks of a request body in progress.
 plant pha-body-clock-runs src/session/pha.c testPha_session \
@@ -6861,123 +6713,6 @@ plant pha-map-net-io src/driver/driver.c testPha \
     return GHSRV_ERR_INVALID;
   }'
 
-# S7b review: the allocation sweep's accounting sees a record that is not given
-# back (the answer's new record holds the one it replaces).
-plant pha-record-leaked src/driver/driver.c testPha \
-  'Pha.MemoryRefusedAtEveryPointOfAQuestionLeavesNothingHeld @ pha-oom-nothing-held' \
-    '    ghsrv_tls_record_chain(fresh, d->tls);
-    d->tls = fresh;' \
-    '    d->tls = fresh;'
-
-# S7b review: the default bound on what is held behind a question reaches the session.
-plant pha-default-bound-wired src/core/settings.c testPha \
-  'Pha.MoreThanTheDefaultBoundBehindTheQuestionEndsTheConnection @ pha-default-bound-wired' \
-    'X(7, pha_max_buffered_bytes, GHSRV_DEFAULT_PHA_MAX_BUFFERED_BYTES)' \
-    'X(7, pha_max_buffered_bytes, ((size_t)1 << 20))'
-
-# S7b review: the HTTP/2 refusal of a post-handshake ask changes what the
-# connection owes the peer, so the driver is woken for it.
-plant pha-h2-reset-unwoken src/session/session.c testPha_h2 \
-  'PhaH2.AnAskMadeOutsideTheHandlerWakesTheDriverForTheReset @ pha-h2-reset-unwoken' \
-    '        settle(s);
-        *changed = 1;' \
-    '        settle(s);
-        *changed = 0;'
-
-# S7b review: a suspended handshake is found on the loop its connection runs
-# on, not on the loop the thread last started a fetch for.
-plant fetch-cancel-own-loop src/server/revocation.c testRevocation_server \
-  'RevocationServer.ACancelFindsTheLoopTheConnectionRunsOnNotTheThreads @ fetch-cancel-own-loop' \
-    '// The loop a connection runs on, read off the connection itself: never from' \
-    'static GCU_Loop * last_loop;
-// The loop a connection runs on, read off the connection itself: never from' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  if (loop == NULL) {' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  last_loop = loop;
-  if (loop == NULL) {' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);' \
-    '  GCU_Loop * loop = last_loop;
-  LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);'
-
-# S7b review: the wiring of the fetcher to its dialer, budget and timer.
-plant fetch-pressed-held src/server/revocation.c testRevocation_server \
-  'RevocationServer.APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer @ fetch-pressed-held' \
-    '  return gnio_budget_pressed(lf->rev->budget) ? 1 : 0;' \
-    '  return gnio_budget_pressed(lf->rev->budget) ? 0 : 0;'
-
-plant fetch-timer-rearmed src/server/revocation.c testRevocation_server \
-  'RevocationServer.APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer @ fetch-timer-rearmed' \
-    '  if (lf->timer_at > next && !lf->timer_cancel_asked) {' \
-    '  if (0 && lf->timer_at > next && !lf->timer_cancel_asked) {'
-
-plant fetch-bytes-bound src/server/revocation.c testRevocation_server \
-  'RevocationServer.TheServerWideBoundOnAnswerBytesHoldsAcrossLoops @ fetch-bytes-bound' \
-    '  if (before > rev->limits.revocation_max_bytes_in_flight ||
-      bytes > rev->limits.revocation_max_bytes_in_flight - before) {' \
-    '  if (before > rev->limits.revocation_max_bytes_in_flight) {'
-
-plant fetch-cancel-reaches-core src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-cancel-reaches-core' \
-    '  ghsrv_fetch_cancel(lf->core, now_ms(), &s->slot);
-  gcu_allocator_free(rev->budget_alloc, s);' \
-    '  (void)now_ms();'
-
-plant fetch-close-cancels-dial src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-close-cancels-dial' \
-    '  if (d->dial != NULL) {
-    GNIO_Dial * dial = d->dial;' \
-    '  if (0 && d->dial != NULL) {
-    GNIO_Dial * dial = d->dial;'
-
-plant fetch-cancel-closes-connection src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidAnswerClosesTheFetchsConnection @ fetch-cancel-closes-connection' \
-    '  if (d->conn != NULL) {
-    (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);' \
-    '  if (0 && d->conn != NULL) {
-    (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);'
-
-plant fetch-totals-kept src/server/revocation.c testRevocation_server \
-  'RevocationServer.TheTotalsOutliveTheLoopsFetcher @ fetch-totals-kept' \
-    '  rev->totals.answered += st.answered;' \
-    '  rev->totals.answered += 0 * st.answered;'
-
-plant fetch-reload-keeps-fetcher src/server/server.c testRevocation_server \
-  'RevocationServer.AReloadedListenerStillFetches @ fetch-reload-keeps-fetcher' \
-    '  result = ghsrv_listener_reload(
-      r, settings, ghsrv_revocation_fetcher(server->revocation));' \
-    '  result = ghsrv_listener_reload(r, settings, NULL);'
-
-# The two the wiring tests have named since S7b: a URL that is not fetched is
-# skipped, and a certificate with none that is fetched follows the policy.
-plant fetch-skip-ldap src/fetch/fetch.c testRevocation_server \
-  'RevocationServer.NonHttpUrlsAreSkippedAndTheHttpUrlIsUsed @ fetch-skip-ldap' \
-    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {
-      continue;
-    }' \
-    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {
-      break;
-    }'
-
-plant fetch-ldap-only-hard src/server/revocation.c testRevocation_server \
-  'RevocationServer.AnLdapOnlyCertificateFollowsThePolicyAndDialsNothing @ fetch-ldap-only-hard' \
-    '  Susp * s = ctx;
-  (void)gtls_conn_revocation_unavailable(s->tls, index);' \
-    '  Susp * s = ctx;
-  (void)s;
-  (void)index;'
-
-# A dial canceled before it connected is reported by nothing, so its record
-# is freed by the cancel (and the loop's fetcher with it).
-plant fetch-canceled-dial-freed src/server/revocation.c testRevocation_server \
-  'RevocationServer.ABlackholedAddressEndsAtTheUrlClock @ fetch-canceled-dial-freed' \
-    '  d->guard--;
-  dial_settle(d);
-}' \
-    '  d->guard--;
-}'
-
 # S7b review: the OOM arms of the fetcher's wiring give back what they took.
 plant fetch-oom-nothing-held-dial src/server/revocation.c testRevocation_server \
   'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
@@ -6994,60 +6729,6 @@ plant fetch-oom-nothing-held-loop src/server/revocation.c testRevocation_server 
     return NULL;' \
     '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
     return NULL;'
-
-# S7b review: the PHA wait stops the clocks of a request body in progress.
-plant pha-body-clock-runs src/session/pha.c testPha_session \
-  'PhaSession.ARequestBodyInProgressIsNotFailedByTheWait @ pha-body-clock-runs' \
-    '  ghsrv_engine_hold_input(s->engine, t, 1);' \
-    '  (void)t;'
-
-# S7b review: every answer of `net` and `tls` to a post-handshake question is
-# mapped as D-S7-9 says.
-plant pha-map-limit src/driver/driver.c testPha \
-  'Pha.AQuestionPastTheConnectionsCountIsALimit @ pha-limit-mapped' \
-    '  case GTLS_ERR_LIMIT:
-    return GHSRV_ERR_LIMIT;
-  case GTLS_ERR_FAILED:' \
-    '  case GTLS_ERR_LIMIT:
-    return GHSRV_ERR_IO;
-  case GTLS_ERR_FAILED:'
-
-plant pha-map-limit-table src/driver/driver.c testPha \
-  'PhaResult.EveryAnswerIsMapped @ pha-map-limit' \
-    '  case GTLS_ERR_LIMIT:
-    return GHSRV_ERR_LIMIT;
-  case GTLS_ERR_FAILED:' \
-    '  case GTLS_ERR_LIMIT:
-    return GHSRV_ERR_INVALID;
-  case GTLS_ERR_FAILED:'
-
-plant pha-map-closed src/driver/driver.c testPha \
-  'PhaResult.EveryAnswerIsMapped @ pha-map-closed' \
-    '  case GTLS_ERR_FAILED:
-  case GTLS_ERR_CLOSED:
-    return GHSRV_ERR_CANCELLED;' \
-    '  case GTLS_ERR_FAILED:
-    return GHSRV_ERR_CANCELLED;
-  case GTLS_ERR_CLOSED:
-    return GHSRV_ERR_IO;'
-
-plant pha-map-oom src/driver/driver.c testPha \
-  'PhaResult.EveryAnswerIsMapped @ pha-map-oom' \
-    '  case GTLS_ERR_OOM:
-    return GHSRV_ERR_OOM;
-  default:' \
-    '  case GTLS_ERR_OOM:
-    return GHSRV_ERR_IO;
-  default:'
-
-plant pha-map-net-io src/driver/driver.c testPha \
-  'PhaResult.EveryAnswerIsMapped @ pha-map-net-io' \
-    '  if (nr != GNIO_OK) {
-    return GHSRV_ERR_IO;
-  }' \
-    '  if (nr != GNIO_OK) {
-    return GHSRV_ERR_INVALID;
-  }'
 
 # S7b review: the allocation sweep's accounting sees a record that is not given
 # back (the answer's new record holds the one it replaces).
@@ -7072,6 +6753,22 @@ plant pha-default-bound-wired src/core/settings.c testPha \
 # the verdict, so that a failing one printed its red line and the script still
 # exited 0; "no red line in the log" and "the exit status" are two different
 # readings, and this block exists so that the second is the gate.
+# A tag in the tests of the revocation fetcher and post-handshake
+# authentication must have a plant: a tag is a promise that the test is seen to
+# fail, and one nobody planted is a test never seen to. (The tests older than
+# these keep tags too, some without a plant; they are not read here.)
+untagged=''
+for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
+    tests/unit/test_fetch_*.cpp; do
+  [ -f "$f" ] || continue
+  for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
+    grep -q " @ $tag'" "$0" || untagged="$untagged $f:$tag"
+  done
+done
+if [ -n "$untagged" ]; then
+  printf 'check-defects: tags with no plant:%s\n' "$untagged" >&2
+  fail=1
+fi
 expected=$(grep -c '^plant ' "$0")
 if [ "$total" -ne "$expected" ]; then
   printf 'check-defects: %s plant lines in %s, %s of them run: a plant below the verdict, or one that did not run\n' \

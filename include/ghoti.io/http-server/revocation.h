@@ -47,7 +47,8 @@ extern "C" {
  * @brief What an address is, for the policy of where a fetch may connect.
  *
  * One class per address; a public address is none of these. An address that
- * carries another (an IPv4-mapped IPv6 address, NAT64, 6to4) is in the class
+ * carries another (an IPv4-mapped or IPv4-translated IPv6 address, NAT64,
+ * 6to4) is in the class
  * of the one it carries.
  */
 typedef enum GHSRV_FetchAddrClass {
@@ -57,7 +58,7 @@ typedef enum GHSRV_FetchAddrClass {
   GHSRV_ADDR_PRIVATE = 1u << 3,     ///< RFC 1918, 100.64.0.0/10, fc00::/7 and the deprecated site-local.
   GHSRV_ADDR_METADATA = 1u << 4,    ///< A cloud's metadata service (169.254.169.254 and its kin).
   GHSRV_ADDR_MULTICAST = 1u << 5,   ///< 224.0.0.0/4, the limited broadcast and ff00::/8.
-  GHSRV_ADDR_RESERVED = 1u << 6,    ///< 240.0.0.0/4, documentation and benchmarking ranges, Teredo.
+  GHSRV_ADDR_RESERVED = 1u << 6,    ///< 240.0.0.0/4, 192.0.0.0/24, 192.88.99.0/24, documentation and benchmarking ranges (including 2001:2::/48 and 3fff::/20), Teredo.
   GHSRV_ADDR_ALL = 0x7fu            ///< Every class above.
 } GHSRV_FetchAddrClass;
 
@@ -80,8 +81,17 @@ typedef struct GHSRV_FetchAddrPolicy {
  * Runs on the loop of the connection whose certificate named the host, from
  * several loops at once, before the host is looked up. It sees the text of
  * the host and cannot judge where a name leads: that is the address policy's,
- * applied to each address the name resolves to. Return 0 to refuse the URL
- * (the next is tried); non-zero to go on.
+ * applied to each address the name resolves to. The host is as the
+ * certificate wrote it, not normalized: a name keeps its case and an IPv6
+ * address its spelling (an IPv4 address is a dotted quad; the other
+ * spellings of one never reach here), so a list of allowed hosts compares as
+ * it means to, case-insensitively for names (a list of exact names is the
+ * safe shape, and the address policy stays the check on where the name
+ * leads). It is called for
+ * each URL of each check, before the check is joined to one already in
+ * flight and before any per-loop cap is applied, so it may see a host the
+ * check then does not fetch from. Return 0 to refuse the URL (the next is
+ * tried); non-zero to go on.
  */
 typedef int (*GHSRV_FetchAllowFn)(
     void * user, const char * host, size_t len, unsigned port);

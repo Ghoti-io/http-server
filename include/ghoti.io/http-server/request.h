@@ -464,6 +464,16 @@ GHSRV_API GHSRV_Result ghsrv_request_abort(
  * Ask before reading the content: the content of this request is among the
  * octets held back, so a read waits for the answer.
  *
+ * The bound on what is held is a narrowing of RFC 8446 section 4.6.2, which
+ * lets a client send any amount of application data before it answers: a
+ * client that keeps uploading while the question is open has its answer
+ * behind the upload on the one ordered stream, and the server will not read
+ * past `pha_max_buffered_bytes` to reach it. Such a client is closed at the
+ * clock, or when more than the bound arrives. So a route that takes uploads
+ * should not ask on the request that carries one; ask on a request of its
+ * own (a small one, before the upload begins) and let the upload follow on
+ * the identity it made.
+ *
  * The completion reports ::GHSRV_OK when the exchange finished, whatever it
  * found. Read what it found from ::ghsrv_request_tls, which from then on
  * gives this request the record made after the exchange (its
@@ -472,9 +482,11 @@ GHSRV_API GHSRV_Result ghsrv_request_abort(
  * Under ::GTLS_CLIENT_AUTH_REQUEST a client that sends no certificate is
  * ::GTLS_CLIENT_AUTH_DECLINED, still ::GHSRV_OK; under
  * ::GTLS_CLIENT_AUTH_REQUIRE it is refused, the connection ends with a TLS
- * alert, and the call completes ::GHSRV_ERR_CANCELLED. Do not call
- * ::ghsrv_request_tls on this request from another thread while the call is
- * outstanding.
+ * alert, and the call completes ::GHSRV_ERR_CANCELLED. ::ghsrv_request_tls
+ * may be called from any thread while the call is outstanding: it gives the
+ * record the request had before the answer or the one the answer made, and a
+ * pointer it gave earlier stays valid for the life of the request, because
+ * the new record holds the one it replaced.
  *
  * @param request The request.
  * @param mode ::GTLS_CLIENT_AUTH_REQUEST or ::GTLS_CLIENT_AUTH_REQUIRE.
@@ -482,9 +494,11 @@ GHSRV_API GHSRV_Result ghsrv_request_abort(
  * @return ::GHSRV_OK when asked; ::GHSRV_ERR_UNSUPPORTED (on the
  *         connection's thread) for a connection that is not TLS 1.3, a
  *         listener that does not allow it, a client that did not offer it, or
- *         an HTTP/2 connection (RFC 9113 section 9.2.1: the stream is reset
- *         with HTTP_1_1_REQUIRED, and a client that wants to be asked
- *         retries on HTTP/1.1); ::GHSRV_ERR_INVALID for a NULL argument, a
+ *         an HTTP/2 connection (RFC 9113 section 9.2.3 and RFC 8740
+ *         section 3 forbid the question; the stream is reset with
+ *         HTTP_1_1_REQUIRED, which says the request needs HTTP/1.1, and what a
+ *         client does after it is the client's: ask before any side effect,
+ *         because a client may retry the request); ::GHSRV_ERR_INVALID for a NULL argument, a
  *         mode that is neither, a final head already sent, a request still
  *         waiting for an answer to one, or a client already authenticated;
  *         ::GHSRV_ERR_LIMIT when the connection's bound on them is reached

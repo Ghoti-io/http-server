@@ -2532,10 +2532,14 @@ GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms) {
   return GHSRV_OK;
 }
 
-// The stream is ended with HTTP_1_1_REQUIRED, which is the only thing HTTP/2
-// has to say to a request that needs what it forbids (RFC 9113 section
-// 9.2.1). The reset is this server's own and spends none of the peer's
-// budget of resets (end_short).
+// The stream is ended with HTTP_1_1_REQUIRED. HTTP/2 forbids the
+// post-handshake CertificateRequest (RFC 9113 section 9.2.3, RFC 8740 section
+// 3); no text says what to answer a request that needs one. This is the
+// code RFC 9113 section 7 defines for "use HTTP/1.1 for the request", and
+// section 9.2.1 names it for the like case of a feature only TLS 1.2 has
+// (renegotiation): an extension by analogy, not a requirement, and it does not
+// say that a client retries. The reset is this server's own and spends none of
+// the peer's budget of resets (end_short).
 GHSRV_Result ghsrv_h2_http11_required(
     GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
   if (engine == NULL || engine->ops != &ghsrv_h2_server_ops ||
