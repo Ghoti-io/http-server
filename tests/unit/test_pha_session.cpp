@@ -81,7 +81,7 @@ TEST(PhaSession, ReadingContinuesToTheBoundAndStopsAtIt) {
   r.In(std::string(512, 'x'));
   EXPECT_TRUE(ghsrv_session_wants_read(r.s));
   r.In(std::string(512, 'x'));
-  EXPECT_FALSE(ghsrv_session_wants_read(r.s)) << "[check: pha-read-stopped-early]";
+  EXPECT_FALSE(ghsrv_session_wants_read(r.s)) << "[check: pha-read-past-bound]";
   EXPECT_FALSE(ghsrv_session_pha_expired(r.s));
 }
 
@@ -121,14 +121,55 @@ TEST(PhaSession, TheClockCancelsTheCallAndEndsTheConnection) {
   r.Spin();
   ASSERT_EQ(r.starts, 1);
   const uint64_t due = ghsrv_session_next_deadline(r.s);
-  EXPECT_EQ(due, r.now + 200) << "[check: pha-timer-missing]";
-  r.Tick(r.now + 199);
+  const uint64_t start = r.now;
+  EXPECT_EQ(due, start + 200) << "[check: pha-deadline-not-reported]";
+  r.Tick(start + 199);
   EXPECT_FALSE(ghsrv_session_pha_expired(r.s));
-  r.Tick(r.now + 2);
+  // At the deadline itself, not after it.
+  r.Tick(start + 200);
   r.Spin();
   EXPECT_TRUE(ghsrv_session_pha_expired(r.s)) << "[check: pha-clock-ignored]";
   EXPECT_EQ(done.calls.load(), 1);
   EXPECT_EQ(done.result.load(), GHSRV_ERR_CANCELLED);
+}
+
+// A request body in progress keeps no clock of the peer's while the question
+// is open: no octet is given to the protocol, so its stall and rate clocks
+// would run out on a wait that is the server's.
+TEST(PhaSession, ARequestBodyInProgressIsNotFailedByTheWait) {
+  GHSRV_Timeouts t;
+  ghsrv_timeouts_default(&t);
+  t.body_stall_ms = 1000;
+  t.pha_answer_ms = 10000;
+  Rig r(nullptr, &t);
+  Done done;
+  const GHSRV_Completion c = Report(&done);
+  r.on_request = [&](GHSRV_Request * q) {
+    EXPECT_EQ(ghsrv_request_request_client_auth(
+                  q, GTLS_CLIENT_AUTH_REQUEST, &c),
+        GHSRV_OK);
+  };
+  r.In("POST /pha HTTP/1.1\r\nHost: a.test\r\nContent-Length: 10\r\n\r\nabc");
+  r.Spin();
+  ASSERT_EQ(r.starts, 1);
+  const uint64_t base = r.now;
+  r.Tick(base + 5000);
+  r.Spin();
+  EXPECT_EQ(r.Take(), "") << "[check: pha-body-clock-runs]";
+  EXPECT_EQ(ghsrv_session_close_state(r.s), GHSRV_ENGINE_OPEN);
+  EXPECT_FALSE(ghsrv_session_pha_expired(r.s));
+  // The answer comes at +9 s, inside its own clock; the rest of the body
+  // follows, and the stall clock counts from the answer.
+  r.Tick(base + 9000);
+  ghsrv_session_pha_done(r.s, GTLS_CLIENT_AUTH_AUTHENTICATED, nullptr);
+  r.Spin();
+  EXPECT_EQ(done.result.load(), GHSRV_OK);
+  r.Tick(base + 9500);
+  EXPECT_EQ(ghsrv_session_close_state(r.s), GHSRV_ENGINE_OPEN);
+  r.In("defghij");
+  r.Spin();
+  EXPECT_EQ(r.Take(), "");
+  EXPECT_EQ(ghsrv_session_close_state(r.s), GHSRV_ENGINE_OPEN);
 }
 
 TEST(PhaSession, OneQuestionAtATime) {

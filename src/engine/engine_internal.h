@@ -151,6 +151,9 @@ typedef struct GHSRV_EngineOps {
   /** Content of @p left bytes waits for the exchange, none of it offered to
    *  ghsrv_engine_send_body() yet. */
   void (*want_write)(GHSRV_Engine * engine, uint64_t exchange, size_t left);
+  /** The input is held back (@p hold) or let go: the peer is not given the
+   *  time the wait took. NULL where nothing is timed on the input. */
+  void (*hold_input)(GHSRV_Engine * engine, uint64_t now_ms, int hold);
 } GHSRV_EngineOps;
 
 /** @brief An engine: what every protocol shares, then the protocol's own. */
@@ -170,6 +173,9 @@ struct GHSRV_Engine {
   int64_t wall_clock_s;              ///< The calendar time last told.
   /** Invariants of this library found broken; see engine.h. */
   uint64_t internal_errors;
+  /** The input is being held back by the session (::ghsrv_engine_hold_input):
+   *  the clocks of what the peer is sending are not running. */
+  int input_held;
   /** The bytes came over TLS (::ghsrv_engine_set_secure). */
   int secure;
   /** The `Strict-Transport-Security` value to send; NULL for none.
@@ -290,11 +296,22 @@ GHSRV_Result ghsrv_h2_over_budget(
 GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms);
 
 /**
+ * @brief The session holds the peer's octets back (while a question to the
+ *        client is open) or lets them go: the clocks of what the peer is
+ *        sending (an HTTP/1.1 request body's stall and rate floor) do not
+ *        run while they are held, and start again from the release, since the
+ *        wait is the server's and not the peer's.
+ */
+void ghsrv_engine_hold_input(GHSRV_Engine * engine, uint64_t now_ms, int hold);
+
+/**
  * @brief End the exchange's stream with `RST_STREAM(HTTP_1_1_REQUIRED)`: the
  *        request asked for something HTTP/2 forbids (post-handshake
- *        authentication, RFC 9113 section 9.2.1), and the client is to retry
- *        on HTTP/1.1. The reset is the server's own and is not counted
- *        against the peer.
+ *        authentication, RFC 9113 section 9.2.3 and RFC 8740 section 3), and
+ *        the code says the request needs HTTP/1.1 (RFC 9113 section 7). That
+ *        choice is by analogy to section 9.2.1; no text says the client
+ *        retries. The reset is the server's own and is not counted against
+ *        the peer.
  *
  * @return GHSRV_OK; GHSRV_ERR_INVALID for an engine that is not an HTTP/2
  *   server, an earlier time or an unknown exchange; GHSRV_ERR_CANCELLED for

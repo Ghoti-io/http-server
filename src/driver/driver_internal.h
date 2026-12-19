@@ -175,6 +175,15 @@ typedef struct GHSRV_Driver {
 GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
     GNIO_ConnHandler * out_handler, GHSRV_Driver ** out_driver);
 
+/**
+ * @brief The result of a post-handshake question, from what `net` and `tls`
+ *        answered: ::GHSRV_OK; ::GHSRV_ERR_UNSUPPORTED (the client cannot be
+ *        asked); ::GHSRV_ERR_LIMIT (no room for one more now, the caller may
+ *        ask again); ::GHSRV_ERR_CANCELLED (the connection is closed or
+ *        failed); ::GHSRV_ERR_OOM; ::GHSRV_ERR_IO (anything else).
+ */
+GHSRV_Result ghsrv_driver_pha_result(GNIO_Result net, GTLS_Result tls);
+
 /** @brief Free a driver whose connection never started. */
 void ghsrv_driver_discard(GHSRV_Driver * driver);
 

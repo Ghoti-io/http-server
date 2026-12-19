@@ -674,4 +674,5 @@ const GHSRV_EngineOps ghsrv_h1_client_ops = {
     c_exchange_refused,
     NULL,
     NULL,
+    NULL,
 };

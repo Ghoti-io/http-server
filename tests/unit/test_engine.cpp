@@ -342,6 +342,7 @@ const GHSRV_EngineOps kRecording = {
     nullptr,
     nullptr,
     nullptr,
+    nullptr,
 };
 
 GHSRV_Engine * MakeRecorded(

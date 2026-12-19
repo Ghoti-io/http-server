@@ -61,6 +61,7 @@ struct Rig {
   bool has_origin_hook = false;
   GHSRV_Limits limits;
   GHSRV_Timeouts timeouts;
+  int pha_starts = 0;
   std::vector<GHSRV_Request *> hooked;
   std::vector<GHSRV_Request *> ordinary;
   std::deque<Got> reads;
@@ -102,6 +103,11 @@ struct Rig {
       return static_cast<bool>(static_cast<Rig *>(u)->allow_origin);
     };
     c.ws_user = this;
+    c.pha_start = [](void * u, GTLS_ClientAuthMode) {
+      static_cast<Rig *>(u)->pha_starts++;
+      return GHSRV_OK;
+    };
+    c.pha_user = this;
     c.now_ms = [](void * u) { return static_cast<Rig *>(u)->now; };
     c.unix_s = [](void *) { return kWall; };
     c.clock_user = this;
@@ -240,6 +246,22 @@ TEST(WsSession, TheSwitchIsWrittenWithTheAcceptKeyAndTheAcceptReportsIt) {
   EXPECT_EQ(t.accepted.result, GHSRV_OK);
   EXPECT_EQ(t.accepted.status, 101u);
   EXPECT_EQ(ghsrv_session_close_state(t.s), GHSRV_ENGINE_OPEN);
+}
+
+// A WebSocket is not a request that can be asked about a client certificate:
+// the connection no longer carries HTTP, and the question would be answered
+// in the middle of frames. The request-level refusal of an accepted
+// WebSocket's calls answers first; the session's own check behind it is the
+// second line.
+TEST(WsSession, AnAcceptedWebSocketCannotAskForAClientCertificate) {
+  Rig t;
+  t.Make();
+  t.Open();
+  ASSERT_EQ(t.hooked.size(), 1u);
+  EXPECT_NE(ghsrv_request_request_client_auth(
+                t.hooked[0], GTLS_CLIENT_AUTH_REQUEST, nullptr),
+      GHSRV_OK);
+  EXPECT_EQ(t.pha_starts, 0);
 }
 
 TEST(WsSession, OctetsAfterTheRequestAreTheWebSocketsAndNeverTheParsers) {

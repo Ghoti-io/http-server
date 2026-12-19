@@ -384,7 +384,7 @@ static void head_check(void * user, const GHSRV_RequestHead * head,
 // Gives a request what the connection knows of it, before the handler runs.
 static int prepare(void * user, GHSRV_Request * r) {
   GHSRV_Driver * d = (GHSRV_Driver *)user;
-  r->tls = ghsrv_tls_record_retain(d->tls);
+  gcu_atomic_ptr_store(&r->tls, ghsrv_tls_record_retain(d->tls));
   const GHSRV_Forwarded * f = &d->forwarded;
   r->client_source = f->source;
   if (f->source == GHSRV_CLIENT_DIRECT) {
@@ -408,8 +408,43 @@ static int prepare(void * user, GHSRV_Request * r) {
 
 // ---- Post-handshake authentication -------------------------------------------------
 
-// The session's question to the client (session.c, pha.c): what `tls` says,
-// as the result of the request's call.
+// What `net` and `tls` say to the question, as the result of the request's
+// call: the connection was cut or ended (cancelled), memory ran out, `net`
+// could not carry the question (an I/O failure), the client cannot be asked
+// (unsupported), or `tls` has no room for one more now (a limit, which the
+// caller may ask again).
+GHSRV_Result ghsrv_driver_pha_result(GNIO_Result nr, GTLS_Result tr) {
+  if (nr == GNIO_ERR_CANCELLED) {
+    return GHSRV_ERR_CANCELLED;
+  }
+  if (nr == GNIO_ERR_OOM) {
+    return GHSRV_ERR_OOM;
+  }
+  if (nr != GNIO_OK) {
+    return GHSRV_ERR_IO;
+  }
+  switch (tr) {
+  case GTLS_OK:
+    return GHSRV_OK;
+  case GTLS_ERR_UNSUPPORTED:
+  case GTLS_ERR_INVALID:
+    // The client did not offer it, the connection is TLS 1.2 or h2, or the
+    // listener's context does not allow it. A question still open, and a
+    // client already authenticated, were answered by the caller.
+    return GHSRV_ERR_UNSUPPORTED;
+  case GTLS_ERR_LIMIT:
+    return GHSRV_ERR_LIMIT;
+  case GTLS_ERR_FAILED:
+  case GTLS_ERR_CLOSED:
+    return GHSRV_ERR_CANCELLED;
+  case GTLS_ERR_OOM:
+    return GHSRV_ERR_OOM;
+  default:
+    return GHSRV_ERR_IO;
+  }
+}
+
+// The session's question to the client (session.c, pha.c).
 static GHSRV_Result pha_start(void * user, GTLS_ClientAuthMode mode) {
   GHSRV_Driver * d = (GHSRV_Driver *)user;
   if (d->ended || d->conn == NULL) {
@@ -423,31 +458,7 @@ static GHSRV_Result pha_start(void * user, GTLS_ClientAuthMode mode) {
   }
   GTLS_Result tr = GTLS_OK;
   GNIO_Result nr = gnio_conn_tls_request_client_auth(d->conn, mode, &tr);
-  if (nr == GNIO_ERR_CANCELLED) {
-    return GHSRV_ERR_CANCELLED;
-  }
-  if (nr != GNIO_OK) {
-    return GHSRV_ERR_INVALID;
-  }
-  switch (tr) {
-  case GTLS_OK:
-    return GHSRV_OK;
-  case GTLS_ERR_UNSUPPORTED:
-  case GTLS_ERR_INVALID:
-    // The client did not offer it, the connection is TLS 1.2 or h2, or the
-    // listener's context does not allow it. A question still open, and a
-    // client already authenticated, were answered above.
-    return GHSRV_ERR_UNSUPPORTED;
-  case GTLS_ERR_LIMIT:
-    return GHSRV_ERR_LIMIT;
-  case GTLS_ERR_FAILED:
-  case GTLS_ERR_CLOSED:
-    return GHSRV_ERR_CANCELLED;
-  case GTLS_ERR_OOM:
-    return GHSRV_ERR_OOM;
-  default:
-    return GHSRV_ERR_IO;
-  }
+  return ghsrv_driver_pha_result(nr, tr);
 }
 
 // ---- The connection's callbacks ---------------------------------------------------

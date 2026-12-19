@@ -32,10 +32,13 @@
  * octets are the next request's: read_events() reads them only once the
  * answer has been taken.
  *
- * **The clock.** `pha_answer_ms` runs from the question being written. The
- * connection's other clocks need no pause: the asking request is in
- * progress, so no idle or head clock runs, and no octet reaches the protocol
- * to start a body clock.
+ * **The clocks.** `pha_answer_ms` runs from the question being written. The
+ * connection's idle and head clocks need no pause: the asking request is in
+ * progress, so none of them runs. A request body in progress has its stall and
+ * rate clocks, which count the octets the protocol is given; none is given
+ * while the answer is awaited, so they are stopped for the wait
+ * (ghsrv_engine_hold_input) and start again from the answer, and the peer is
+ * not failed for a wait that is the server's.
  *
  * **An end the connection does not survive** (the clock, or more octets held
  * than the bound) cancels the asking call and request and leaves the driver
@@ -63,10 +66,11 @@ GHSRV_Result ghsrv_sess_pha_begin(
     return GHSRV_ERR_UNSUPPORTED;
   }
   if (s->engine->kind == GHSRV_ENGINE_HTTP2) {
-    // HTTP/2 forbids it, and `tls` is not asked (RFC 9113 section 9.2.1,
-    // RFC 8740 section 3): the stream is reset HTTP_1_1_REQUIRED, which tells
-    // a client that wants to be asked to retry on HTTP/1.1, and the request
-    // is over. The reset is the server's own, not the peer's.
+    // HTTP/2 forbids it, and `tls` is not asked (RFC 9113 section 9.2.3,
+    // RFC 8740 section 3): the stream is reset HTTP_1_1_REQUIRED, the code
+    // that says a request needs HTTP/1.1 (RFC 9113 section 7; a choice by
+    // analogy to section 9.2.1, which no text requires), and the request is
+    // over. The reset is the server's own, not the peer's.
     if (ghsrv_h2_http11_required(s->engine, ghsrv_sess_now(s), r->exchange) ==
         GHSRV_OK) {
       r->cancelled = 1;
@@ -85,6 +89,9 @@ GHSRV_Result ghsrv_sess_pha_begin(
   s->pha_request = r;
   s->pha_call = c;
   r->pha = c;
+  // The octets held are not the peer's to be timed for: a request body in
+  // progress has its stall and rate clocks stopped until the answer.
+  ghsrv_engine_hold_input(s->engine, t, 1);
   return GHSRV_OK;
 }
 
@@ -99,6 +106,7 @@ static GHSRV_Call * clear(GHSRV_Session * s) {
   s->pha_request = NULL;
   s->pha_call = NULL;
   s->pha_pending = 0;
+  ghsrv_engine_hold_input(s->engine, ghsrv_sess_now(s), 0);
   return c;
 }
 
@@ -122,8 +130,8 @@ void ghsrv_session_pha_done(GHSRV_Session * s, GTLS_ClientAuthStatus status,
   if (r != NULL) {
     // The asking request reads the record made after the exchange. The one
     // it held stays valid, because the new one holds it.
-    GHSRV_TlsRecord * old = r->tls;
-    r->tls = ghsrv_tls_record_retain(record);
+    GHSRV_TlsRecord * fresh = ghsrv_tls_record_retain(record);
+    GHSRV_TlsRecord * old = gcu_atomic_ptr_exchange(&r->tls, fresh);
     ghsrv_tls_record_release(old);
   }
   GHSRV_Call * c = clear(s);

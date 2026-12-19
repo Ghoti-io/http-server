@@ -1171,7 +1171,8 @@ static void on_end(H1 * h, GHSRV_EngineEvent * ev) {
 // ---- Timers -----------------------------------------------------------------
 
 static int body_timing(const H1 * h) {
-  if (h->e->close_state != GHSRV_ENGINE_OPEN || !h->body_on) {
+  if (h->e->close_state != GHSRV_ENGINE_OPEN || !h->body_on ||
+      h->e->input_held) {
     return 0;
   }
   if (h->rd == H1_READ_DISCARD) {
@@ -2252,6 +2253,16 @@ void ghsrv_h1_upgraded_end(
   }
 }
 
+// The session holds the client's octets back for a question it has asked: the
+// body's clocks are not the peer's for the wait, so they stop, and start again
+// from the release, as they do after the application catches up.
+static void h1_hold_input(GHSRV_Engine * e, uint64_t now_ms, int hold) {
+  H1 * h = state_of(e);
+  if (!hold && h->body_on) {
+    body_timers_restart(h, now_ms);
+  }
+}
+
 static size_t h1_unread_bound(const GHSRV_Engine * e) {
   return e->limits.h1_max_unread_body_bytes;
 }
@@ -2281,4 +2292,5 @@ const GHSRV_EngineOps ghsrv_h1_server_ops = {
     ghsrv_h1_out_of_memory,
     NULL,
     NULL,
+    h1_hold_input,
 };

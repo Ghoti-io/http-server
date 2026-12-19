@@ -52,7 +52,7 @@ static void request_free(GHSRV_Request * r) {
   gcu_allocator_free(a, r->trailers);
   gcu_allocator_free(a, r->ws_subprotocol);
   gcu_allocator_free(a, r->client_node);
-  ghsrv_tls_record_release(r->tls);
+  ghsrv_tls_record_release(gcu_atomic_ptr_load(&r->tls));
   gcu_allocator_free(a, r);
   // Last, once nothing of the request is left: the count is what lets a
   // server be destroyed, and the allocator with it.
@@ -382,7 +382,9 @@ GHSRV_Result ghsrv_request_client(
 }
 
 const GHSRV_TlsInfo * ghsrv_request_tls(const GHSRV_Request * request) {
-  return request == NULL ? NULL : ghsrv_tls_record_info(request->tls);
+  return request == NULL
+      ? NULL
+      : ghsrv_tls_record_info(gcu_atomic_ptr_load(&request->tls));
 }
 
 const char * ghsrv_request_scheme(const GHSRV_Request * request) {

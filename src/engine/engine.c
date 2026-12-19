@@ -232,6 +232,19 @@ GHSRV_EngineCloseState ghsrv_engine_close_state(
   return engine == NULL ? GHSRV_ENGINE_ABORTED : engine->close_state;
 }
 
+void ghsrv_engine_hold_input(GHSRV_Engine * engine, uint64_t now_ms, int hold) {
+  if (engine == NULL || engine->ops == NULL || (engine->input_held != 0) == (hold != 0)) {
+    return;
+  }
+  engine->input_held = hold != 0;
+  if (now_ms < engine->now_ms) {
+    now_ms = engine->now_ms;
+  }
+  if (engine->ops->hold_input != NULL) {
+    engine->ops->hold_input(engine, now_ms, hold);
+  }
+}
+
 GHSRV_Result ghsrv_engine_set_secure(GHSRV_Engine * engine, int secure) {
   if (engine == NULL) {
     return GHSRV_ERR_INVALID;

@@ -174,8 +174,14 @@ struct GHSRV_Request {
   int client_has_port;       ///< And a port with it.
   GCU_Socket_Address client;
   char * client_node;        ///< The identifier as written; NULL for none.
-  /** The connection's TLS, referenced; NULL in the clear. */
-  GHSRV_TlsRecord * tls;
+  /**
+   * The connection's TLS (a GHSRV_TlsRecord *), referenced; NULL in the
+   * clear. Replaced, on the connection's thread, when a post-handshake answer
+   * is taken, and read from any thread by ghsrv_request_tls(), so it is
+   * atomic; what a reader got stays valid because the new record holds the
+   * one it replaced.
+   */
+  GCU_Atomic_Ptr tls;
   /** Lowered when the request is freed; NULL for none. */
   GCU_Atomic_Size * live_count;
   /**

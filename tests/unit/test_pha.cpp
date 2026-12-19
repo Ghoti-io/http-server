@@ -10,6 +10,9 @@
  */
 
 #include "tls_loopback.h"
+#include "counting_allocator.h"
+
+#include "../../src/driver/driver_internal.h"
 
 #include <atomic>
 #include <chrono>
@@ -326,6 +329,124 @@ TEST(Pha, AStopWithAnAnswerPendingEndsTheConnectionAndCancelsTheCall) {
   s.WaitDone();
   EXPECT_EQ(s.done_calls.load(), 1);
   EXPECT_EQ(s.done.load(), GHSRV_ERR_CANCELLED);
+}
+
+// The default bound, through the real connection: more than 64 KiB of
+// requests sent behind the question, before the client answers, ends the
+// connection (RFC 8446 section 4.6.2 lets a client send more; the server does
+// not read past its bound to find the answer), and the asking call is
+// cancelled.
+TEST(Pha, MoreThanTheDefaultBoundBehindTheQuestionEndsTheConnection) {
+  PhaServer s;
+  s.srv.Start(&s.config);
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port, WithCertificate()));
+  std::string burst = s.Get("/pha");
+  const std::string filler = s.Get("/fill-" + std::string(1000, 'x'));
+  while (burst.size() < (80u << 10)) {
+    burst += filler;
+  }
+  ASSERT_TRUE(c.Send(burst));
+  // The asking request is answered or the connection is gone; either way the
+  // question's call has ended, and not as an answer.
+  (void)c.ReadResponses(1);
+  s.WaitDone();
+  EXPECT_EQ(s.done.load(), GHSRV_ERR_CANCELLED)
+      << "[check: pha-default-bound-wired]";
+}
+
+// Memory that runs out while a route asks for a certificate: each allocation
+// from the question on is refused in turn, once. The client may be answered or
+// closed; nothing may hang, and every block given out must come back.
+TEST(Pha, MemoryRefusedAtEveryPointOfAQuestionLeavesNothingHeld) {
+  size_t window = 0;
+  int refused = 0;
+  for (long n = -1; n < 3000; n++) {
+    counting_allocator::Counting mem;
+    {
+      PhaServer s;
+      s.srv.config.allocator = &mem.allocator;
+      s.mode = GTLS_CLIENT_AUTH_REQUEST;
+      s.srv.Start(&s.config);
+      Offer o = WithCertificate();
+      tls_loopback::Client c;
+      ASSERT_TRUE(c.Connect(s.srv.port, o));
+      const size_t base = mem.allocations.load();
+      if (n >= 0) {
+        mem.fail_at = static_cast<long>(base) + n;
+      }
+      ASSERT_TRUE(c.Send(s.Get("/pha")));
+      if (c.ReadResponses(1)) {
+        if (n < 0) {
+          EXPECT_EQ(s.done.load(), GHSRV_OK);
+        }
+      } else {
+        refused++;
+      }
+      if (n < 0) {
+        window = mem.allocations.load() - base;
+        EXPECT_GT(window, 5u);
+      }
+      mem.fail_at = -1;
+    }
+    EXPECT_EQ(mem.allocations.load(), mem.frees.load())
+        << "allocation " << n << " [check: pha-oom-nothing-held]";
+    if (n >= 0 && static_cast<size_t>(n) > window + 20) {
+      break;
+    }
+  }
+  EXPECT_GT(refused, 0) << "no refusal reached the question";
+}
+
+// What `tls` refuses for want of room, the handler is told as a limit, which
+// it may ask again after: the connection's count of questions is spent.
+TEST(Pha, AQuestionPastTheConnectionsCountIsALimit) {
+  PhaServer s;
+  s.mode = GTLS_CLIENT_AUTH_REQUEST;
+  GTLS_Limits limits;
+  gtls_limits_default(&limits);
+  limits.max_post_handshake_auth = 1;
+  s.tls.config.limits = &limits;
+  s.srv.Start(&s.config);
+  Offer o;
+  o.post_handshake_auth = true;
+  o.versions = GTLS_VERSION_TLS13;
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port, o));
+  ASSERT_TRUE(c.Send(s.Get("/pha")));
+  ASSERT_TRUE(c.ReadResponses(1));
+  EXPECT_EQ(s.asked.load(), GHSRV_OK);
+  EXPECT_EQ(s.Find("/pha", true).auth, GTLS_CLIENT_AUTH_DECLINED);
+  ASSERT_TRUE(c.Send(s.Get("/pha")));
+  ASSERT_TRUE(c.ReadResponses(2));
+  EXPECT_EQ(s.asked.load(), GHSRV_ERR_LIMIT) << "[check: pha-limit-mapped]";
+}
+
+// Every answer of `net` and `tls` to the question, and what the handler is
+// told for it.
+TEST(PhaResult, EveryAnswerIsMapped) {
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_OK, GTLS_OK), GHSRV_OK);
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_OK, GTLS_ERR_UNSUPPORTED),
+      GHSRV_ERR_UNSUPPORTED);
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_OK, GTLS_ERR_INVALID),
+      GHSRV_ERR_UNSUPPORTED);
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_OK, GTLS_ERR_LIMIT), GHSRV_ERR_LIMIT)
+      << "[check: pha-map-limit]";
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_OK, GTLS_ERR_FAILED),
+      GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_OK, GTLS_ERR_CLOSED),
+      GHSRV_ERR_CANCELLED)
+      << "[check: pha-map-closed]";
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_OK, GTLS_ERR_OOM), GHSRV_ERR_OOM)
+      << "[check: pha-map-oom]";
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_OK, GTLS_ERR_IO), GHSRV_ERR_IO);
+  // `net` could not carry it.
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_ERR_CANCELLED, GTLS_OK),
+      GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_ERR_OOM, GTLS_OK), GHSRV_ERR_OOM);
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_ERR_IO, GTLS_OK), GHSRV_ERR_IO);
+  EXPECT_EQ(ghsrv_driver_pha_result(GNIO_ERR_INVALID, GTLS_OK), GHSRV_ERR_IO)
+      << "[check: pha-map-net-io]";
 }
 
 } // namespace
