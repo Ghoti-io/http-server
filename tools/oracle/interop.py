@@ -48,6 +48,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import types
 import tempfile
 import time
 
@@ -887,19 +888,50 @@ def run_plants(tree, prefix, app_dir, only=None, http_tree=None):
     for name in common.drift_is_caught():
         print("interop-plants: interop-pin-drift-%s: a drifted pin PASSED" % name)
         bad.append("interop-pin-drift-" + name)
-    # interop-pin-skipped: a check that leaves a peer's pin out must be seen
-    # to miss that peer's drift, for each peer, or the drift check above
-    # would not notice a pin that is never asked.
+    # interop-pin-skipped: the pin check with one peer left out of its loop
+    # passes that peer's drifted pin, and the real check refuses it: so a pin
+    # that is never asked would be seen.
     if only is None or "interop-pin-skipped" in only:
-        for name in sorted(common.pins()):
-            def skipping(pinned, skipped=name):
-                return common.check_pins(
-                    {k: v for k, v in pinned.items() if k != skipped})
-            if name not in common.drift_is_caught(skipping):
-                print("interop-plants: interop-pin-skipped: a pin of %s that "
-                      "is never asked was not seen" % name)
+        # The plant is in the check's own source: a copy of common.py whose
+        # check_pins skips the peer, not a wrapper written here.
+        anchor = ("for name, (image, version) in "
+                  "sorted((pinned or pins()).items()):\n")
+        with open(common.__file__) as f:
+            source = f.read()
+        if source.count(anchor) != 1:
+            print("interop-plants: interop-pin-skipped: the anchor in "
+                  "check_pins is gone")
+            bad.append("interop-pin-skipped-anchor")
+            source = None
+        for name, (image, version) in sorted(common.pins().items()):
+            if source is None:
+                break
+            planted = types.ModuleType("common_planted")
+            planted.__file__ = common.__file__
+            exec(compile(source.replace(
+                anchor, anchor + "        if name == %r:\n            "
+                "continue\n" % name, 1), common.__file__, "exec"),
+                planted.__dict__)
+            drifted = {name: (image, version + "-drifted")}
+            # The planted check passes the drifted pin, which is the defect;
+            # the real one refuses it, and the drift check is what must say so.
+            try:
+                planted.check_pins(drifted)
+            except Exception:    # its own Failure class: any refusal
+                print("interop-plants: interop-pin-skipped: the planted check "
+                      "still asked for %s" % name)
+                bad.append("interop-pin-skipped-plant-" + name)
+                continue
+            try:
+                common.check_pins(drifted)
+                print("interop-plants: interop-pin-skipped: the real check "
+                      "passed a drifted %s" % name)
                 bad.append("interop-pin-skipped-" + name)
-        print("interop-plants: interop-pin-skipped: caught for every peer")
+            except common.Failure:
+                pass
+        print("interop-plants: interop-pin-skipped: a pin left out of the "
+              "check is passed drifted by the planted copy and refused by "
+              "the real one, for every peer")
     for name, path, case, edits in PLANTS:
         if only is not None and name not in only:
             continue

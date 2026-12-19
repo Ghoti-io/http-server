@@ -33,7 +33,8 @@
  *                 [--forwarded forwarded|x-forwarded] [--gateway]
  *                 [--authority-port N]... [--ws-origin ORIGIN]
  *                 [--pha] [--pha-mode request|require]
- *                 [--revocation-fetch] [--revocation-hard] [--revocation-store]
+ *                 [--revocation-fetch | --revocation-nonce]
+ *                 [--revocation-hard] [--revocation-store]
  *                 [--revocation-allow-host HOST]...
  *                 [--revocation-allow-class loopback|private|link-local]...
  *
@@ -62,7 +63,8 @@
  * (`--revocation-hard` refuses one that could not be checked, and the default
  * accepts it and says so in `/whoami`'s `revocation` line);
  * `--revocation-fetch` lets the server fetch the lists and responses the
- * certificate names, `--revocation-store` keeps what it fetched for the
+ * certificate names (`--revocation-nonce` does too, and every OCSP request it
+ * makes carries a nonce), `--revocation-store` keeps what it fetched for the
  * connections after, `--revocation-allow-host` (repeatable) limits a fetch to
  * the hosts named, and `--revocation-allow-class` (repeatable) lets one go to
  * loopback, private or link-local addresses, which it never does otherwise.
@@ -148,6 +150,7 @@ typedef struct Tls {
   const char * client_ca;
   int pha;                       // post-handshake authentication offered
   int revocation_fetch;          // fetch what a client's chain names
+  int revocation_nonce;          // and every OCSP request carries a nonce
   int revocation_hard;           // refuse what could not be checked
   int revocation_store;          // keep what is fetched
   GCERT_RevocationStore * store;
@@ -301,7 +304,8 @@ static int load_tls(Tls * t) {
   }
   t->config.post_handshake_auth = t->pha;
   if (t->revocation_fetch) {
-    t->config.revocation_fetch = GTLS_REVOCATION_FETCH_ON;
+    t->config.revocation_fetch = t->revocation_nonce
+        ? GTLS_REVOCATION_FETCH_NONCE : GTLS_REVOCATION_FETCH_ON;
   }
   if (t->revocation_fetch || t->revocation_store) {
     t->config.revocation_mode =
@@ -413,6 +417,11 @@ int main(int argc, char ** argv) {
       tls.revocation_fetch = 1;
       continue;
     }
+    if (strcmp(a, "--revocation-nonce") == 0) {
+      tls.revocation_fetch = 1;
+      tls.revocation_nonce = 1;
+      continue;
+    }
     if (strcmp(a, "--revocation-hard") == 0) {
       tls.revocation_hard = 1;
       continue;
@@ -510,7 +519,8 @@ int main(int argc, char ** argv) {
           "[--forwarded forwarded|x-forwarded] [--gateway] "
           "[--authority-port N]... [--ws-origin ORIGIN] [--ws-raised] [--no-ws] [--log-closes] "
           "[--pha] [--pha-mode request|require] "
-          "[--revocation-fetch] [--revocation-hard] [--revocation-store] "
+          "[--revocation-fetch | --revocation-nonce] [--revocation-hard] "
+          "[--revocation-store] "
           "[--revocation-allow-host HOST]... "
           "[--revocation-allow-class loopback|private|link-local]...\n",
           argv[0]);

@@ -21,12 +21,19 @@ peer for the echo example's revocation fetcher. It runs on the harness's host
     /status500.crl   500
     /empty.crl       200 with no body
 
+It is Python's standard library and is not pinned to a version: it writes every
+header it sends and reads nothing but the request line, so what it answers does
+not depend on the interpreter, and each case is judged by the counts below and
+by what the example served. The interpreter's version is printed when the
+server starts, so an observation carries it.
+
 `hits` maps each path to how many times it was asked for, and `starts` to how
 many of those connections were opened.
 """
 
 import http.server
 import os
+import platform
 import threading
 import time
 
@@ -106,6 +113,8 @@ class FetchServer:
             return self.hits.get(path, 0)
 
     def __enter__(self):
+        print("fetch-server: Python %s, http.server" % platform.python_version(),
+              flush=True)
         self.thread.start()
         return self
 

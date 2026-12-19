@@ -240,13 +240,22 @@ def crl_pathologies(tree, prefix, app_dir):
                                   client_auth="authenticated")
                     if f.get("revocation") == "checked":
                         raise Failure("soft %s: reported as checked" % p)
+                    # A server that never fetches serves the same client
+                    # unchecked: only the hit shows the pathology was met.
+                    if fs.count(p) < 1:
+                        raise Failure("soft %s: the server never asked for it"
+                                      % p)
             serve(tree, prefix, app_dir, work,
                   fetch_args(tree, work, hard=False), soft)
 
             def hard(server):
                 for i, p in enumerate(PATHOLOGIES):
+                    before = fs.count(p)
                     if whoami(work, server.port, "p%d" % i) is not None:
                         raise Failure("hard %s: the client was served" % p)
+                    if fs.count(p) <= before:
+                        raise Failure("hard %s: refused without asking for it"
+                                      % p)
             serve(tree, prefix, app_dir, work,
                   fetch_args(tree, work, hard=True), hard)
             if fs.count("/ca.crl") != 0:
@@ -271,6 +280,20 @@ def crl_address_policy(tree, prefix, app_dir):
                     raise Failure("loopback was dialed under the default policy")
             serve(tree, prefix, app_dir, work,
                   fetch_args(tree, work, hard=True, allow_loopback=False), run)
+
+            def allowed(server):
+                # The same list, the same client, the address allowed: the
+                # fetch is made and the client is served on its answer. A
+                # server that never fetches fails here, not above.
+                f = whoami(work, server.port, "good")
+                expect_served("loopback allowed", f,
+                              client_auth="authenticated",
+                              revocation="checked")
+                if fs.count("/ca.crl") < 1:
+                    raise Failure("loopback was allowed and never dialed")
+            serve(tree, prefix, app_dir, work,
+                  fetch_args(tree, work, hard=True, allow_loopback=True),
+                  allowed)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -372,7 +395,7 @@ def gnutls_pha(tree, prefix, app_dir):
 
 def curl_h2_pha(tree, prefix, app_dir):
     """Over HTTP/2 the example never asks: the stream is reset
-    HTTP_1_1_REQUIRED (RFC 8740, RFC 9113 section 9.2.1)."""
+    HTTP_1_1_REQUIRED (RFC 8740 section 3, RFC 9113 sections 7 and 9.2.3)."""
     work = workdir(tree)
     try:
         pki(tree, work, [("good", "")])
@@ -383,12 +406,33 @@ def curl_h2_pha(tree, prefix, app_dir):
                        "toy.test:%d:%s" % (server.port, LOCAL), "--max-time",
                        "30", "--retry", "0", "-o", "body",
                        "https://toy.test:%d/pha" % server.port]
-            _rc, out, err = peer("curl", work, command)
-            if "using HTTP/2" not in err and "HTTP/2" not in err:
+            rc, out, err = peer("curl", work, command)
+            if "using HTTP/2" not in err:
                 raise Failure("curl did not speak HTTP/2: %s" % err[-800:])
+            body = os.path.join(work, "body")
+            if os.path.exists(body) and os.path.getsize(body) > 0:
+                raise Failure("curl was given a body on the reset stream")
             if "HTTP_1_1_REQUIRED" not in err and "err 13" not in err:
                 raise Failure("curl: the stream was not reset "
                               "HTTP_1_1_REQUIRED: %s" % err[-1200:])
+            if rc == 0:
+                raise Failure("curl ended well on a reset stream")
+            # What a client does with the reset is the client's: observed, not
+            # required. curl is run again with retries on, and what it did is
+            # recorded with its version, so the claim in the documentation
+            # (no text says a client retries) rests on what a client was seen
+            # to do.
+            again = list(command)
+            again[again.index("--retry") + 1] = "3"
+            again.insert(1, "--retry-all-errors")
+            rc2, _out, err2 = peer("curl", work, again)
+            _rc, ver, _e = peer("curl", work, ["curl", "--version"])
+            retried = "Will retry" in err2 or "Retrying" in err2
+            proto = "HTTP/1.1" if "using HTTP/1.1" in err2 else "HTTP/2 only"
+            print("curl-h2-pha: observed %s: exit %d, with --retry 3 "
+                  "--retry-all-errors exit %d, retried %s, final protocol %s"
+                  % (ver.split("\n")[0].strip(), rc, rc2,
+                     "yes" if retried else "no", proto))
         serve(tree, prefix, app_dir, work,
               tls_args(tree, "--client-ca", os.path.join(work, "ca.pem"),
                        "--pha"), run)
