@@ -2346,7 +2346,10 @@ supplies, and it is told the time.
 - A want's URLs are tried in order, at most eight for one want, each with
   its own clock (`revocation_url_ms`, from the moment the want is attached to
   that URL's fetch, so a want that joins a fetch already running has the
-  whole of it and not what the first waiter has left); a suspension has
+  whole of it and not what the first waiter has left, once the connection is
+  made: the server's dialer ends a dial at `revocation_url_ms` from the
+  moment it began, whoever has joined it since, and the URL then fails for
+  every want on it); a suspension has
   `revocation_fetch_ms` in all. At that time every want still
   open is made unavailable and the handshake resumes. The handshake is
   never resumed with a want open.

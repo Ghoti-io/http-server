@@ -867,6 +867,55 @@ TEST(RevocationServer, ABlackholedAddressEndsAtTheUrlClock) {
   s.Finish();
 }
 
+// The dialer's own clock: a dial is ended at the URL clock of the fetch that
+// began it, whoever has joined it since. A second client joins the first one's
+// dial to a blackholed address halfway through the URL's time. The dial ends
+// at the first client's URL clock, so the second client's URL fails with it
+// and both go on to the next URL together; a dial left to the joiner's clock
+// alone would hold the second client a joiner's offset longer on each URL.
+TEST(RevocationServer, ADialIsEndedByTheClockOfTheFetchThatMadeIt) {
+  responder::Blackhole hole;
+  ASSERT_TRUE(hole.Start());
+  RevServer s;
+  s.dial_port = hole.port;
+  constexpr int kUrlMs = 800;
+  constexpr int kJoinMs = 400;
+  s.srv.config.timeouts.revocation_url_ms = kUrlMs;
+  s.srv.config.timeouts.revocation_fetch_ms = 10000;
+  s.UseOwnLoops(1);
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  std::atomic<int> first{-1};
+  std::atomic<int> second{-1};
+  std::thread a([&] {
+    tls_loopback::Client c;
+    first = s.Serve(c, fx().good) ? 1 : 0;
+  });
+  ASSERT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).dials >= 1; }, 15000));
+  const auto begin = std::chrono::steady_clock::now();
+  s.Pump([] { return false; }, kJoinMs);
+  std::thread b([&] {
+    tls_loopback::Client c;
+    second = s.Serve(c, fx().good) ? 1 : 0;
+  });
+  EXPECT_TRUE(s.Pump(
+      [&] { return first.load() >= 0 && second.load() >= 0; }, 15000));
+  const auto took = std::chrono::steady_clock::now() - begin;
+  a.join();
+  b.join();
+  EXPECT_EQ(first.load(), 1);
+  EXPECT_EQ(second.load(), 1);
+  // Two URLs, each cut at the clock of the dial that began it: both clients
+  // are served 2 * kUrlMs after that dial began. The joiner's own clock on
+  // each URL would end them kJoinMs later (2 * kUrlMs + kJoinMs); the bound
+  // is halfway between.
+  EXPECT_LT(took, std::chrono::milliseconds(2 * kUrlMs + kJoinMs / 2))
+      << "[check: fetch-dial-unbounded]";
+  EXPECT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).loops == 0; }, 5000));
+  s.Finish();
+}
+
 // Memory that runs out while a fetch is made. The allocation after the server
 // is listening are refused in turn, once each and then from one on, and the
 // client is let in or not; what must hold in every case is that nothing hangs,

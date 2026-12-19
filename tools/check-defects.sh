@@ -6661,6 +6661,13 @@ plant fetch-canceled-dial-freed src/server/revocation.c testRevocation_server \
     '  d->guard--;
 }'
 
+# The dialer's own clock: a dial ends at the URL clock of the fetch that made
+# it, so a client that joined it late does not extend it.
+plant fetch-dial-unbounded src/server/revocation.c testRevocation_server \
+  'RevocationServer.ADialIsEndedByTheClockOfTheFetchThatMadeIt @ fetch-dial-unbounded' \
+    '      dc.timeouts.dial_ms = rev->timeouts.revocation_url_ms;' \
+    '      dc.timeouts.dial_ms = 3600000;'
+
 # S7b review: the PHA wait stops the clocks of a request body in progress.
 plant pha-body-clock-runs src/session/pha.c testPha_session \
   'PhaSession.ARequestBodyInProgressIsNotFailedByTheWait @ pha-body-clock-runs' \
