@@ -1538,8 +1538,10 @@ plant accept-oom-counts-a-connection src/server/server.c testBudget_pressure \
 plant session-wakes-inside-its-own-frames src/session/session.c testDriver \
   'H1Socket.SyncEndInsideAHandlerWaitsForTheOutermostCall @ sync-end-under-handler' \
     '  enter(s);
-  GHSRV_Result result = perform(s, c);' \
-    '  GHSRV_Result result = perform(s, c);
+  int changed = 0;
+  GHSRV_Result result = perform(s, c, &changed);' \
+    '  int changed = 0;
+  GHSRV_Result result = perform(s, c, &changed);
   enter(s);'
 
 # The drain deadline saturated to UINT64_MAX, which the engine refuses as
@@ -6494,10 +6496,10 @@ plant pha-refused-again src/server/listener.c testListener \
 
 plant pha-record-stale src/session/pha.c testPha \
   'Pha.AnAnswerAuthenticatesTheClientAndTheAskingRequestReadsIt @ pha-record-stale' \
-    '    r->tls = ghsrv_tls_record_retain(record);
+    '    GHSRV_TlsRecord * fresh = ghsrv_tls_record_retain(record);
+    GHSRV_TlsRecord * old = gcu_atomic_ptr_exchange(&r->tls, fresh);
     ghsrv_tls_record_release(old);' \
-    '    (void)old;
-    (void)record;'
+    '    (void)record;'
 
 plant pha-pipelined-old-identity src/driver/driver.c testPha \
   'Pha.ARequestPipelinedBehindIsJudgedUnderTheNewIdentity @ pha-pipelined-old-identity' \
