@@ -1746,6 +1746,11 @@ plant h2-session-write-per-frame src/session/session.c testSession \
     s->in_len += len;
   }
   enter(s);
+  if (s->pha_pending && s->in_len > s->engine->limits.pha_max_buffered_bytes) {
+    // More held behind the question than the bound: the connection is closed
+    // rather than the held octets given to the protocol early.
+    ghsrv_sess_pha_fail(s);
+  }
   settle(s);
   leave(s);' \
   '  enter(s);
@@ -2657,8 +2662,8 @@ plant quoted-pair-kept src/forwarded/forwarded.c testForwarded \
 # A reload that forgets the hooks' protocols.
 plant reload-drops-hooks src/server/listener.c testTls \
   'TlsHook.AReloadKeepsTheProtocols @ reload-keeps-hooks' \
-    '      record->hooks, record->hook_count, record->allocator);' \
-    '      NULL, 0, record->allocator);'
+    '      record->hooks, record->hook_count, fetcher, record->allocator);' \
+    '      NULL, 0, fetcher, record->allocator);'
 
 # A reload that frees the settings the endpoint now reads.
 plant reload-frees-current src/server/listener.c testTls \
