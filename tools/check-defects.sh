@@ -7754,6 +7754,115 @@ plant early-listen-replay src/early/gate.c testEarly_listener \
     '  case GHSRV_EARLY_STORE_SEEN:
     return 1;'
 
+# A request that must wait dispatched before the handshake.
+plant early-fuzz-unsafe src/session/session.c fuzz-replay early-unsafe \
+    '  if (r->held) {
+    // Nothing is said' \
+    '  if (r->held && early.mark == GHSRV_EARLY_NONE) {
+    // Nothing is said'
+
+# A request run early and not told so.
+plant early-fuzz-unmarked src/session/session.c fuzz-replay early-unmarked \
+    '  r->early = early.mark;' \
+    '  r->early = GHSRV_EARLY_NONE;'
+
+# Held requests handed over at every completion.
+plant early-fuzz-twice src/session/session.c fuzz-replay early-twice \
+    '    s->config.handler(r, s->config.handler_user);' \
+    '    s->config.handler(r, s->config.handler_user);
+    s->config.handler(r, s->config.handler_user);'
+
+# A ticket taken twice.
+plant early-fuzz-store-twice src/early/store.c fuzz-replay early-store-twice \
+    '  } else if (holds(store, id)) {' \
+    '  } else if (holds(store, id) && 0) {'
+
+# The store grown past its capacity.
+plant early-fuzz-store-cap src/early/store.c fuzz-replay early-store-cap \
+    '  } else if (store->count >= store->max || !grow(store)) {' \
+    '  } else if (!grow(store)) {' \
+    '  if (room > s->max) {
+    room = s->max;
+  }
+' \
+    ''
+
+# A held request never given back.
+plant early-fuzz-leak src/session/session.c fuzz-replay early-leak \
+    '    // No handler was given the other reference.
+    ghsrv_request_release(r);' \
+    '    // No handler was given the other reference.'
+
+# A window whose requests have no TLS record.
+plant early-driver-identity src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AResumedClientIdentityIsOnAnEarlyRequest @ early-driver-identity' \
+    '    } else if (read_tls(d, conn)) {
+      d->early_window = 1;' \
+    '    } else if (d->has_cert == 0) {
+      d->early_window = 1;'
+
+# A held request let past the certificate check.
+plant early-driver-misdirected src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AnEarlyRequestForAnotherNameIs421 @ early-driver-misdirected' \
+    '  if (!ghsrv_authority_served(' \
+    '  if (!d->early_window && !ghsrv_authority_served('
+
+# An unsafe request run for a replayed flight.
+plant early-replay-safe-only src/early/policy.c testEarly_driver \
+  'EarlyDriver.AReplayedFlightRunsOnlyWhatIsSafe @ early-replay-safe-only' \
+    '    d.action = GHSRV_EARLY_HOLD;' \
+    '    d.action = GHSRV_EARLY_DISPATCH;'
+
+# A refusal for pressure taken anyway.
+plant early-pressed-refused src/early/gate.c testEarly_driver \
+  'EarlyDriver.APressedServerRefusesAndTheResendIsServed @ early-pressed-refused' \
+    '    count(g->pressure);
+    return 0;' \
+    '    count(g->pressure);
+    return 1;'
+
+# A held request the bound does not count.
+plant early-held-bound src/engine/h2.c testEarly_session \
+  'EarlySession.HeldRequestsAreWithinTheDispatchBound @ early-held-bound' \
+    '  if (h->stream_count >= h->e->limits.h2_max_dispatched_streams) {' \
+    '  if (h->stream_count > h->e->limits.h2_max_dispatched_streams) {' \
+    '  cl->max_concurrent_streams = (uint32_t)l->h2_max_dispatched_streams;' \
+    '  cl->max_concurrent_streams = (uint32_t)l->h2_max_dispatched_streams + 1u;' \
+    '  cl->max_streams = (uint32_t)l->h2_max_dispatched_streams;' \
+    '  cl->max_streams = (uint32_t)l->h2_max_dispatched_streams + 1u;'
+
+# A 425 counted as a refusal.
+plant early-425-many src/engine/h2.c testEarly_session \
+  'EarlySession.ManyTooEarlyAnswersDoNotEndTheConnection @ early-425-many' \
+    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+        0);' \
+    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+        1);'
+
+# A client told nothing when its request cannot be made.
+plant early-oom-outcome src/session/session.c testEarly_session \
+  'EarlySession.EveryAllocationFailingEndsInAKnownWay @ early-oom-outcome' \
+    '    // memory, as the engine tells it when the engine itself is.
+    out_of_memory(s, NULL, ev->exchange);
+' \
+    '    // memory, as the engine tells it when the engine itself is.
+'
+
+# A request kept when the session goes.
+plant early-oom-leak src/session/session.c testEarly_session \
+  'EarlySession.EveryAllocationFailingEndsInAKnownWay @ early-oom-leak' \
+    '    ghsrv_request_library_release(r);
+    ghsrv_request_release(r);
+    count(s->config.early_refused);' \
+    '    ghsrv_request_library_release(r);
+    count(s->config.early_refused);'
+
+# A ticket given more than the listener allows.
+plant early-listen-allowance src/server/listener.c testEarly_listener \
+  'EarlyListener.TicketsCarryTheListenersAllowance @ early-listen-allowance' \
+    '      b->config.max_early_data = max_early;' \
+    '      b->config.max_early_data = 16384;'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

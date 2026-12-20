@@ -355,7 +355,8 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
 .PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core fuzz-h1_engine \
 	fuzz-run-h1_engine fuzz-h2_engine fuzz-run-h2_engine fuzz-forwarded \
-	fuzz-run-forwarded fuzz-ws_engine fuzz-run-ws_engine fuzz-fetch fuzz-run-fetch fuzz-replay
+	fuzz-run-forwarded fuzz-ws_engine fuzz-run-ws_engine fuzz-fetch fuzz-run-fetch \
+	fuzz-early fuzz-run-early fuzz-replay
 
 watch: ## Watch sources and rebuild
 	@while true; do \
@@ -801,8 +802,9 @@ $(eval $(call fuzz-rule,fuzz_h2_engine,h2_engine))
 $(eval $(call fuzz-rule,fuzz_forwarded,forwarded))
 $(eval $(call fuzz-rule,fuzz_ws_engine,ws_engine))
 $(eval $(call fuzz-rule,fuzz_fetch,fetch))
+$(eval $(call fuzz-rule,fuzz_early,early))
 
-fuzz: fuzz-run-core fuzz-run-h1_engine fuzz-run-h2_engine fuzz-run-forwarded fuzz-run-ws_engine fuzz-run-fetch ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+fuzz: fuzz-run-core fuzz-run-h1_engine fuzz-run-h2_engine fuzz-run-forwarded fuzz-run-ws_engine fuzz-run-fetch fuzz-run-early ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
 
 fuzz-clean: ## Remove the fuzz build (keeps the corpus)
 	-@rm -rf $(FUZZ_DIR)

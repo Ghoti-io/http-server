@@ -508,6 +508,18 @@ TEST(EarlyListener, OneStoreServesEveryListenerAndReload) {
   s.srv.server = nullptr;
 }
 
+// Tickets carry the listener's allowance, not the default.
+TEST(EarlyListener, TicketsCarryTheListenersAllowance) {
+  Served s;
+  s.t.c.early_data.max_bytes = 64;
+  s.srv.Start();
+  GTLS_Session * session = SessionFrom(s.Listen());
+  GTLS_SessionInfo info{};
+  ASSERT_EQ(gtls_session_info(session, &info), GTLS_OK);
+  EXPECT_EQ(info.max_early_data, 64u) << "[check: early-listen-allowance]";
+  gtls_session_free(session);
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {

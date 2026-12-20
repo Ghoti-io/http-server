@@ -32,6 +32,7 @@
 #include <ghoti.io/http-server/http-server.h>
 
 #include "../../src/driver/driver_internal.h"
+#include "../../src/early/gate.h"
 #include "../../src/request/request_internal.h"
 #include "../../src/server/listener.h"
 #include "../h2_rig.h"
@@ -766,6 +767,105 @@ TEST(EarlyDriver, AnH2ConnectionBeginsInTheWindow) {
   EXPECT_FALSE(reader.Sections(1).empty());
   EXPECT_FALSE(reader.Sections(3).empty());
   EXPECT_EQ(Count(rig.internal), 0u);
+}
+
+// ---- Combinations ----------------------------------------------------------
+
+// The identity a ticket carries is the early request's.
+TEST(EarlyDriver, AResumedClientIdentityIsOnAnEarlyRequest) {
+  Endpoint ep(true);
+  GTLS_Session * session = SessionFor(ep, "http/1.1");
+  Rig rig(ep);
+  rig.Start();
+  Client c("http/1.1", session, true);
+  c.Early(Request("/safe"));
+  rig.Send(c);
+  ASSERT_EQ(rig.got.size(), 1u);
+  const GHSRV_TlsInfo * info = ghsrv_request_tls(rig.got[0]);
+  ASSERT_NE(info, nullptr) << "[check: early-driver-identity]";
+  EXPECT_EQ(info->client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED);
+  EXPECT_EQ(info->client_chain.resumed, 1);
+  EXPECT_GE(info->client_chain.count, 1u);
+  Answer(rig.got[0]);
+  rig.Exchange(c);
+  gtls_session_free(session);
+}
+
+// A name the certificate does not cover is refused before anything is asked of
+// the application, early or not.
+TEST(EarlyDriver, AnEarlyRequestForAnotherNameIs421) {
+  Fixture f;
+  Rig rig(f.ep);
+  rig.Start();
+  Client c("http/1.1", f.session);
+  c.Early("GET /safe HTTP/1.1\r\nHost: rsa.test\r\n\r\n");
+  rig.Send(c);
+  rig.Exchange(c);
+  EXPECT_TRUE(rig.got.empty()) << "[check: early-driver-misdirected]";
+  EXPECT_TRUE(Has(c.got, " 421 ")) << c.got;
+  EXPECT_EQ(Count(rig.run), 0u);
+}
+
+// The first flight of a connection, sent to a second server that has taken
+// nothing: only what is safe runs, and the connection ends unfinished.
+TEST(EarlyDriver, AReplayedFlightRunsOnlyWhatIsSafe) {
+  Fixture f;
+  std::string flight;
+  {
+    Rig rig(f.ep);
+    rig.on_request = Answer;
+    rig.Start();
+    Client c("http/1.1", f.session);
+    c.Early(Request("/safe") + Request("/pay"));
+    const unsigned char * out = nullptr;
+    size_t len = 0;
+    ASSERT_EQ(gtls_conn_stream_output(c.conn, &out, &len), GTLS_OK);
+    flight.assign(reinterpret_cast<const char *>(out), len);
+    rig.Send(c);
+    rig.Exchange(c);
+    ASSERT_EQ(rig.got.size(), 2u);
+  }
+  Rig replayed(f.ep);
+  replayed.on_request = Answer;
+  replayed.Start();
+  ASSERT_EQ(gnio_script_send(replayed.script,
+                reinterpret_cast<const uint8_t *>(flight.data()),
+                flight.size()),
+      GNIO_OK);
+  replayed.Run();
+  ASSERT_EQ(replayed.got.size(), 1u) << "[check: early-replay-safe-only]";
+  EXPECT_EQ(replayed.got[0]->early, GHSRV_EARLY_BEFORE_HANDSHAKE);
+  // Whoever replays it cannot finish the handshake, and its time runs out.
+  replayed.Pass(600000);
+  EXPECT_TRUE(replayed.Ended());
+  EXPECT_EQ(replayed.got.size(), 1u);
+}
+
+// A loaded server refuses early data whole, and serves the request sent again.
+TEST(EarlyDriver, APressedServerRefusesAndTheResendIsServed) {
+  Fixture f;
+  GCU_Atomic_Size pressure;
+  gcu_atomic_size_init(&pressure, 0);
+  GHSRV_EarlyGate gate{};
+  gate.pressed = [](void *) { return 1; };
+  gate.pressure = &pressure;
+  const GTLS_AntiReplayFn keep = f.ep.decide;
+  f.ep.decide = ghsrv_early_gate;
+  f.ep.decide_user = &gate;
+  Rig rig(f.ep);
+  rig.on_request = Answer;
+  rig.Start();
+  Client c("http/1.1", f.session);
+  c.Early(Request("/safe"));
+  rig.Send(c);
+  rig.Exchange(c);
+  f.ep.decide = keep;
+  EXPECT_TRUE(rig.got.empty()) << "[check: early-pressed-refused]";
+  EXPECT_EQ(Count(pressure), 1u);
+  EXPECT_EQ(Count(rig.rejected), 1u);
+  c.Write(Request("/safe"));
+  rig.Exchange(c);
+  EXPECT_EQ(rig.got.size(), 1u);
 }
 
 }  // namespace

@@ -483,6 +483,95 @@ TEST(EarlySession, WhatFollowsDiscardedEarlyContentIsNotEarly) {
       << "[check: early-mark-mixed]";
 }
 
+// Held requests are dispatched exchanges: the connection's bound counts them,
+// so early data cannot queue more than it allows.
+TEST(EarlySession, HeldRequestsAreWithinTheDispatchBound) {
+  Rig r(GHSRV_ENGINE_HTTP2);
+  r.Make();
+  std::string early = Preface();
+  for (uint32_t i = 0; i < 101; i++) {
+    early += H2Get(1 + 2 * i, "/pay");
+  }
+  r.Early(early);
+  EXPECT_EQ(Count(r.live), 100u);
+  EXPECT_EQ(r.reader.reset(201), 7) << "[check: early-held-bound]";
+  r.Done();
+  EXPECT_EQ(r.got.size(), 100u);
+}
+
+// Traffic a gateway took early may all be refused: each costs its 425, and the
+// connection lives.
+TEST(EarlySession, ManyTooEarlyAnswersDoNotEndTheConnection) {
+  Rig r(GHSRV_ENGINE_HTTP2);
+  r.Make(false);
+  r.In(Preface());
+  for (uint32_t i = 0; i < 10000; i++) {
+    r.In(H2Get(1 + 2 * i, "/pay", {{"early-data", "1"}}));
+  }
+  EXPECT_EQ(Count(r.refused), 10000u);
+  EXPECT_EQ(r.Status(19999), "425") << "[check: early-425-many]";
+  EXPECT_TRUE(r.reader.Of(GHTTP_H2_GOAWAY, 0).empty());
+}
+
+// Every allocation of an early request's whole life, failed in turn: an unsafe
+// handler never runs before the handshake and never twice, a client that was
+// not served is told something, and nothing is left held.
+TEST(EarlySession, EveryAllocationFailingEndsInAKnownWay) {
+  for (GHSRV_EngineKind kind :
+      {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    for (const char * path : {"/pay", "/safe", "/refuse"}) {
+      bool failed = true;
+      for (long at = 0; failed && at < 200; at++) {
+        Rig r(kind);
+        r.Make();
+        const std::string bytes = kind == GHSRV_ENGINE_HTTP1
+            ? Request(path)
+            : Preface() + H2Get(1, path);
+        r.memory.fail_at = static_cast<long>(r.memory.allocations.load()) + at;
+        // Octets the session could not take end the connection.
+        const GHSRV_Result took =
+            ghsrv_session_early_input(r.s, Rig::Bytes(bytes), bytes.size());
+        r.Take();
+        if (std::string(path) == "/pay") {
+          ASSERT_TRUE(r.paths.empty()) << at;
+        }
+        r.Done();
+        // An application whose answer cannot be queued is told so.
+        bool app_told = false;
+        for (GHSRV_Request * q : r.got) {
+          GHSRV_ResponseHead head{};
+          head.status = 200;
+          app_told =
+              ghsrv_request_respond(q, &head, 1, nullptr) != GHSRV_OK;
+          r.Spin();
+          r.Take();
+        }
+        failed = r.memory.fail_at.load() < 0;
+        ASSERT_LE(r.paths.size(), 1u) << at;
+        if (std::string(path) == "/refuse") {
+          ASSERT_TRUE(r.paths.empty()) << at;
+        }
+        const bool answered = kind == GHSRV_ENGINE_HTTP1
+            ? r.out.find("HTTP/1.1 ") != std::string::npos
+            : !r.reader.Of(GHTTP_H2_HEADERS, 1).empty() ||
+                r.reader.reset(1) >= 0 ||
+                !r.reader.Of(GHTTP_H2_GOAWAY, 0).empty();
+        const bool closing = took != GHSRV_OK || r.s->closed != 0;
+        ASSERT_TRUE(answered || closing || app_told)
+            << "[check: early-oom-outcome] " << kind << " " << path << " " << at << " took=" << took << " paths=" << r.paths.size()
+            << " out=" << r.out.size() << " deadline=" << ghsrv_session_next_deadline(r.s)
+            << " reading=" << ghsrv_session_wants_read(r.s) << " live=" << Count(r.live)
+            << " frames=" << [&] { std::string f; for (int t = 0; t < 10; t++) f += " t" + std::to_string(t) + ":" + std::to_string(r.reader.Of(t).size()); return f; }();
+        r.Destroy();
+        ASSERT_EQ(Count(r.live), 0u) << at;
+        ASSERT_EQ(r.memory.in_use.load(), 0u)
+            << "[check: early-oom-leak] " << at;
+      }
+      EXPECT_FALSE(failed) << "the sweep did not reach the end";
+    }
+  }
+}
+
 TEST(EarlySession, EarlyOctetsCannotFollowOthers) {
   Rig r;
   r.Make();
