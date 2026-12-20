@@ -104,8 +104,9 @@ the same copy with one byte changed and fails unless that is refused; without
 | RFC 6066 | `server_name`, by which the identity served is chosen, and the stapled certificate status a status store gives |
 | RFC 7301 | ALPN, which selects HTTP/2 or HTTP/1.1 over TLS |
 | RFC 7627 | the extended master secret, which a TLS 1.2 client must offer |
-| RFC 8470 | early data in HTTP, `Early-Data` and 425 |
+| RFC 8470 | early data in HTTP: per-resource handling (section 3), the `Early-Data` field (5.1), 425 (5.2), gateways and consistency across instances (6) |
 | RFC 8446 | TLS 1.3, whose post-handshake authentication (section 4.6.2) is what `pha_answer_ms` and `pha_max_buffered_bytes` bound, and whose early data (section 4.2.10) can be replayed (section 8), which RFC 8470 answers in HTTP |
+| RFC 9846 | TLS 1.3 as revised, which obsoletes RFC 8446 and renumbers it: early data (sections 2.3 and 4.3.10), `EndOfEarlyData` (4.6), the allowance a ticket carries (4.7.1), and replay (8, 8.1 to 8.3, appendix F.5) |
 | RFC 8740 | HTTP/2 with TLS 1.3: post-handshake authentication is not used under HTTP/2 |
 | RFC 8737 | the TLS-ALPN-01 challenge: its answer is a certificate chosen by ALPN, which `tls` cannot yet do, so a protocol hook alone cannot give it |
 | RFC 9325 | recommendations for TLS, among them HSTS support and ticket-key handling |
