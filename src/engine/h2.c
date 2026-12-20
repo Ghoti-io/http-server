@@ -202,7 +202,11 @@ typedef struct H2 {
   int block; ///< It is a header block.
   uint64_t begun_at;
   uint64_t begun_time;
-  int begun_early; ///< Its first octet arrived as early data.
+  /** What was begun and not finished when the last early octet was read, by
+   *  where it starts in the input. It is the one thing read after the
+   *  handshake that has early octets. */
+  int early_unit;
+  uint64_t early_unit_at;
   /** The clocks on the connection's own writing: what waits for the
    *  transport, or for the connection's window. */
   int sending;
@@ -1075,7 +1079,6 @@ static void note_pending(H2 * h) {
     h->begun = 1;
     h->begun_at = p.offset;
     h->begun_time = h->e->now_ms;
-    h->begun_early = h->e->input_early;
   }
   h->block = p.type == GHTTP_H2_PENDING_HEADER_BLOCK;
   if (p.type == GHTTP_H2_PENDING_FRAME && p.frame_type == GHTTP_H2_DATA &&
@@ -1723,8 +1726,8 @@ static void on_request(
   }
   restate(h, s);
   // Early if any octet of the field block was: the bytes being read are, or
-  // the block that they complete began so.
-  h->e->head_early = h->e->input_early || (h->begun && h->begun_early);
+  // this block is the one the early octets ended inside.
+  h->e->head_early = h->e->input_early || h->early_unit;
   ev->type = GHSRV_ENGINE_EVENT_HEAD;
   ev->exchange = id;
   ev->request = head;
@@ -1892,6 +1895,20 @@ static void on_codec_event(
   }
 }
 
+// Keeps the mark of what the early octets ended inside: set by what an early
+// call leaves unfinished, and cleared once an ordinary one has finished it.
+static void track_early_unit(H2 * h) {
+  GHTTP_H2Pending p;
+  const int pending = ghttp_h2_conn_pending(h->codec, &p) == GHTTP_OK &&
+      p.type != GHTTP_H2_PENDING_NONE;
+  if (h->e->input_early) {
+    h->early_unit = pending;
+    h->early_unit_at = pending ? p.offset : 0;
+  } else if (!pending || p.offset != h->early_unit_at) {
+    h->early_unit = 0;
+  }
+}
+
 static GHSRV_Result h2_feed(GHSRV_Engine * e, uint64_t now_ms,
     const uint8_t * data, size_t len, size_t * out_consumed,
     GHSRV_EngineEvent * ev) {
@@ -1910,17 +1927,31 @@ static GHSRV_Result h2_feed(GHSRV_Engine * e, uint64_t now_ms,
   while (e->close_state == GHSRV_ENGINE_OPEN) {
     size_t n = 0;
     GHTTP_H2Event cev;
-    GHTTP_Result r = ghttp_h2_conn_feed(h->codec,
-        used < len ? data + used : NULL, len - used, &n, &cev);
+    // What the early octets ended inside is finished an octet at a time, so
+    // that an event of it cannot be taken for one of what follows.
+    const size_t most = h->early_unit && !e->input_early && used < len
+        ? 1
+        : len - used;
+    GHTTP_Result r = ghttp_h2_conn_feed(
+        h->codec, used < len ? data + used : NULL, most, &n, &cev);
     used += n;
     if (r != GHTTP_OK) {
       staged_close(h);
       break;
     }
     if (cev.type == GHTTP_H2_EVENT_NEED_MORE) {
+      if (h->early_unit || e->input_early) {
+        track_early_unit(h);
+      }
+      if (n > 0 && used < len) {
+        continue;
+      }
       break;
     }
     on_codec_event(h, &cev, ev);
+    if (h->early_unit || e->input_early) {
+      track_early_unit(h);
+    }
     if (codec_failed(h)) {
       staged_close(h);
       if (ev->type != GHSRV_ENGINE_EVENT_NONE) {

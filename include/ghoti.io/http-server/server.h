@@ -306,8 +306,13 @@ typedef struct GHSRV_ListenerConfig {
 /** @brief What early data has done since the server was made. No count
  *         carries any octet of a request. */
 typedef struct GHSRV_EarlyStats {
-  /** Connections whose early data was offered and accepted, and offered and
-   *  rejected. */
+  /**
+   * Connections whose early data was accepted, counted when its first octet
+   * arrives, so that one that never completes its handshake (a replay, or a
+   * client that stops) is counted; one that sent none is counted when its
+   * handshake completes. And connections whose offer was rejected, counted
+   * when their handshake completes.
+   */
   uint64_t accepted;
   uint64_t rejected;
   /** Offers the store refused: the ticket's early data already taken, the

@@ -4563,6 +4563,20 @@ TEST(H2Writers, NothingQueuedClearsTheWait) {
       << "[check: h2-want-zero-kept]";
 }
 
+// A CONNECT has a tunnel to follow its head, so its 425 resets the stream
+// (RFC 9113 section 8.1).
+TEST(H2TooEarly, AConnectIsReset) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, {{":method", "CONNECT"}, {":authority", "a:443"}}, false));
+  ASSERT_EQ(ghsrv_h2_too_early(r.e, r.now, 1), GHSRV_OK);
+  r.Drain();
+  r.Settle();
+  EXPECT_EQ(Status(r, 1), "425");
+  EXPECT_EQ(r.reset(1), GHTTP_H2_NO_ERROR)
+      << "[check: early-425-h2-connect]";
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

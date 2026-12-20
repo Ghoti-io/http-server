@@ -4687,7 +4687,8 @@ plant ws-upgrade-http10-session src/message/ws_message.c testWs_session \
 
 plant ws-a8-fin-dropped src/session/session_ws.c testWs_session \
   'WsSession.ACloseAndTheFinTogetherInTheBufferAreNotDropped @ a8-fin-dropped' \
-    'if (s->ws_upgraded && s->input_ended && s->in_len == 0 &&
+    'if (!s->early_window && s->ws_upgraded && s->input_ended &&
+        s->in_len == 0 &&
         !wc->input_end_sent && ghsrv_ws_wants_read(ws)) {' \
     'if (s->ws_upgraded && s->input_ended && !wc->input_end_sent) {'
 
@@ -4818,7 +4819,8 @@ plant ws-tunnel-body-cap src/engine/h2.c testWs_session_h2 \
 
 plant ws-a8-h2-end-dropped src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.AFinWithTheCloseInTheBufferIsNotAOneThousandSix @ a8-h2' \
-    '    if (wc->peer_ended && wc->in_len == 0 && !wc->input_end_sent &&
+    '    if (!s->early_window && wc->peer_ended && wc->in_len == 0 &&
+        !wc->input_end_sent &&
         ghsrv_ws_wants_read(ws)) {
       wc->input_end_sent = 1;' \
     '    if (wc->peer_ended && !wc->input_end_sent) {
@@ -4826,8 +4828,8 @@ plant ws-a8-h2-end-dropped src/session/session_ws.c testWs_session_h2 \
 
 plant ws-h2-peer-end-ignored src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.AClientThatEndsItsHalfFirstIsA1006AndTheStreamIsReset @ h2-peer-end-ignored' \
-    'if (wc->peer_ended && wc->in_len == 0 && !wc->input_end_sent &&' \
-    'if (0 && wc->in_len == 0 && !wc->input_end_sent &&'
+    'if (!s->early_window && wc->peer_ended && wc->in_len == 0 &&' \
+    'if (0 && wc->in_len == 0 &&'
 
 plant ws-goaway-no-1001 src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2.AGoawayFromTheClientClosesTheTunnelsWith1001 @ goaway-1001' \
@@ -4928,8 +4930,8 @@ plant ws-sock-h2-end-wait-reset-missing src/engine/h2.c testWs_server_h2 \
 
 plant ws-sock-h2-peer-end-ignored src/session/session_ws.c testWs_server_h2 \
   'WsH2.AClientThatEndsItsHalfFirst @ h2-sock-peer-end-first' \
-    'if (wc->peer_ended && wc->in_len == 0 && !wc->input_end_sent &&' \
-    'if (0 && wc->in_len == 0 && !wc->input_end_sent &&'
+    'if (!s->early_window && wc->peer_ended && wc->in_len == 0 &&' \
+    'if (0 && wc->in_len == 0 &&'
 
 plant ws-sock-h2-goaway-no-1001 src/session/session_ws.c testWs_server_h2 \
   'WsH2.AGoawayFromTheClient @ h2-sock-goaway-1001' \
@@ -7016,14 +7018,10 @@ plant early-425-no-hsts src/engine/h1.c testH1_engine \
 plant early-425-no-drain src/engine/h1.c testH1_engine \
   'H1TooEarly.ContentStillToComeIsDiscarded @ early-425-drains' \
     '  h->x.closing = closing;
-  if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
-      !h->x.st.content_complete) {
-    body_timers_start(h);' \
+  // Which also times' \
     '  h->x.closing = closing;
   h->x.st.content_complete = 1;
-  if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
-      !h->x.st.content_complete) {
-    body_timers_start(h);'
+  // Which also times'
 
 # A connection kept that cannot be.
 plant early-425-never-closes src/engine/h1.c testH1_engine \
@@ -7224,7 +7222,7 @@ plant early-partial-unmarked src/engine/h1.c testEarly_session \
 # A field block that began early forgotten.
 plant early-partial-unmarked-h2 src/engine/h2.c testEarly_session \
   'EarlySession.AnH2FieldBlockWithAnyOctetEarlyIsEarly @ early-mark-h2-partial' \
-    'h->e->input_early || (h->begun && h->begun_early);' \
+    'h->e->input_early || h->early_unit;' \
     'h->e->input_early;'
 
 # Every request after an early one marked.
@@ -7305,9 +7303,8 @@ plant early-held-ws-ended src/session/session.c testEarly_session \
 # What a held tunnel's stream carried dropped.
 plant early-held-tunnel-lost src/session/session.c testEarly_session \
   'EarlySession.AHeldTunnelKeepsWhatItsStreamCarried @ early-held-tunnel-octets' \
-    '    (void)ghsrv_sessws_on_body(s, r, &ev);
-    r = find(s, exchange);' \
-    '    r = find(s, exchange);'
+    '    const int taken = ghsrv_sessws_on_body(s, r, &ev);' \
+    '    const int taken = 1;'
 
 # The tunnel bound not asked again at release.
 plant early-held-ws-full src/session/session.c testEarly_session \
@@ -7371,7 +7368,8 @@ plant early-record-not-remade src/driver/driver.c testEarly_driver \
 # The handshake counted by the session's timers.
 plant early-clock-not-frozen src/driver/driver.c testEarly_driver \
   'EarlyDriver.TheSessionsClockStandsStillInTheWindow @ early-clock-frozen' \
-    '  return (d->early_window ? d->window_start_ms : real_ms(d)) - d->frozen_ms;' \
+    '  return ghsrv_driver_session_ms(
+      real_ms(d), d->early_window, d->window_start_ms, d->frozen_ms);' \
     '  return real_ms(d);'
 
 # The window's time given back at its end.
@@ -7384,8 +7382,8 @@ plant early-clock-jumps-after src/driver/driver.c testEarly_driver \
 # The clock still standing after the window.
 plant early-clock-frozen-after src/driver/driver.c testEarly_driver \
   'EarlyDriver.ATimerRunsOnAfterTheWindow @ early-clock-runs-on' \
-    '  return (d->early_window ? d->window_start_ms : real_ms(d)) - d->frozen_ms;' \
-    '  return (d->window_start_ms != 0 ? d->window_start_ms : real_ms(d)) - d->frozen_ms;'
+    'real_ms(d), d->early_window, d->window_start_ms, d->frozen_ms);' \
+    'real_ms(d), d->window_start_ms != 0, d->window_start_ms, d->frozen_ms);'
 
 # A session deadline set on the connection's clock as it is.
 plant early-clock-deadline-unshifted src/driver/driver.c testEarly_driver \
@@ -7892,7 +7890,83 @@ plant echo-early-count-mixed examples/echo.h testEarly_server \
     '    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_UNSAFE], 1);' \
     '    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_SAFE], 1);'
 
-# ---- What a peer that reads nothing can make a server hold ----------------------
+# ---- Early data: what two reviews of it found ------------------------------
+
+# A held upgrade's content dropped at its release.
+plant early-held-upgrade-content src/session/session.c testEarly_session \
+  'EarlySession.AHeldUpgradeKeepsItsContent @ early-held-upgrade-content' \
+    '    if (!taken && r != NULL) {' \
+    '    if (!taken && r != NULL && 0) {'
+
+# The frame the boundary cut finished in the same read as what follows it.
+plant early-mark-h2-stale src/engine/h2.c testEarly_session \
+  'EarlySession.AnH2RequestAfterAFrameTheBoundaryCutIsNotEarly @ early-mark-h2-stale' \
+    '    const size_t most = h->early_unit && !e->input_early && used < len' \
+    '    const size_t most = 0 && used < len'
+
+# The block the boundary cut forgotten.
+plant early-mark-h2-split-unmarked src/engine/h2.c testEarly_session \
+  'EarlySession.AnH2RequestTheBoundaryCutsIsEarlyAndTheNextIsNot @ early-mark-h2-split' \
+    'h->e->input_early || h->early_unit;' \
+    'h->e->input_early;'
+
+# An empty line taken for the request's first octet.
+plant early-mark-h1-empty-line src/engine/h1.c testEarly_session \
+  'EarlySession.AnEmptyLineInEarlyDataDoesNotMarkTheRequestAfterIt @ early-mark-h1-empty-line' \
+    '        if (data[i] != '\''\r'\'' && data[i] != '\''\n'\'') {' \
+    '        if (1) {'
+
+# A request after an empty line never early.
+plant early-mark-h1-after-line src/engine/h1.c testEarly_session \
+  'EarlySession.AnEmptyLineInEarlyDataDoesNotMarkTheRequestAfterIt @ early-mark-h1-after-line' \
+    '          h->head_early = e->input_early;' \
+    '          h->head_early = e->input_early && i == used_total;'
+
+# An HTTP/1.1 tunnel read in the window.
+plant early-ws-held-h1 src/session/session_ws.c testEarly_session \
+  'EarlySession.TunnelOctetsAreReadOnlyOnceTheHandshakeHasCompleted @ early-ws-held-h1' \
+    'if (!s->early_window && s->ws_upgraded && ghsrv_ws_wants_read(ws) &&' \
+    'if (s->ws_upgraded && ghsrv_ws_wants_read(ws) &&'
+
+# An HTTP/2 tunnel read in the window.
+plant early-ws-held-h2 src/session/session_ws.c testEarly_session \
+  'EarlySession.TunnelOctetsAreReadOnlyOnceTheHandshakeHasCompleted @ early-ws-held-h2' \
+    'if (!s->early_window && ghsrv_ws_wants_read(ws) &&' \
+    'if (ghsrv_ws_wants_read(ws) &&'
+
+# What a tunnel was given in the window never read.
+plant early-ws-never-released src/session/session.c testEarly_session \
+  'EarlySession.TunnelOctetsAreReadOnlyOnceTheHandshakeHasCompleted @ early-ws-released' \
+    '  ghsrv_sessws_window_ended(s);
+' \
+    ''
+
+# An HTTP/1.1 tunnel's end read in the window.
+plant early-ws-end-h1 src/session/session_ws.c testEarly_session \
+  'EarlySession.ATunnelsEndIsReadOnlyOnceTheHandshakeHasCompleted @ early-ws-end-h1' \
+    'if (!s->early_window && s->ws_upgraded && s->input_ended &&' \
+    'if (s->ws_upgraded && s->input_ended &&'
+
+# An HTTP/2 tunnel's end read in the window.
+plant early-ws-end-h2 src/session/session_ws.c testEarly_session \
+  'EarlySession.ATunnelsEndIsReadOnlyOnceTheHandshakeHasCompleted @ early-ws-end-h2' \
+    'if (!s->early_window && wc->peer_ended && wc->in_len == 0 &&' \
+    'if (wc->peer_ended && wc->in_len == 0 &&'
+
+# A handler's answer during release reading the next request.
+plant early-release-reentry src/session/session.c testEarly_session \
+  'EarlySession.AReleasedRequestsAnswerDoesNotReenterTheHandler @ early-release-reentry' \
+    '    // As from inside the reading loop: a handler'\''s calls queue.
+    s->reading = 1;' \
+    '    // As from inside the reading loop: a handler'\''s calls queue.
+    s->reading = 0;'
+
+# A question kept after its request ended.
+plant early-pha-ended src/session/pha.c testEarly_session \
+  'EarlySession.AQuestionWhoseRequestEndedInTheWindowIsNeverPut @ early-pha-ended' \
+    '  s->pha_deferred = 0;
+  ghsrv_engine_hold_input' \
+    '  ghsrv_engine_hold_input'
 
 # A request begun whatever waits to be written.
 plant early-h1-backpressure src/engine/h1.c testEarly_session \
@@ -7916,17 +7990,297 @@ plant h1-output-full-feed src/engine/h1.c testH1_engine \
 
 # The codec's output left unbounded.
 plant early-h2-output-bound src/engine/h2.c testEarly_session \
-  'EarlySession.AnH2PeerThatReadsNothingIsBoundedByTheCodec @ early-h2-output-bound' \
-    '  cl->max_buffered_bytes = output > SIZE_MAX - H2_OUTPUT_SLACK
-      ? SIZE_MAX
-      : output + H2_OUTPUT_SLACK;' \
-    '  cl->max_buffered_bytes = output > 0 ? SIZE_MAX : 0;'
+  'EarlySession.AnH2PeerThatReadsNothingHasTheHeadsHeld @ early-h2-output-bound' \
+    '  return output_waiting(h) < h->e->limits.output_max_bytes;' \
+    '  return output_waiting(h) < SIZE_MAX;'
 
 # A WebSocket message queued however much waits.
 plant early-ws-output-bound src/engine/ws.c testEarly_session \
   'EarlySession.AWebSocketPeerThatReadsNothingIsNotReadOn @ early-ws-output-bound' \
-    'ghttp_ws_conn_output_size(ws->c) < ws->output_max' \
-    'ghttp_ws_conn_output_size(ws->c) < SIZE_MAX'
+    'if (ghttp_ws_conn_output_size(ws->c) >= ws->output_max) {' \
+    'if (ghttp_ws_conn_output_size(ws->c) >= SIZE_MAX) {' \
+    '      && ghttp_ws_conn_output_size(ws->c) < ws->output_max;' \
+    '      && ghttp_ws_conn_output_size(ws->c) < SIZE_MAX;'
+
+# A 425 during a stop keeping the connection.
+plant early-425-draining src/engine/h1.c testH1_engine \
+  'H1TooEarly.ADrainingConnectionsAnswerSaysClose @ early-425-draining' \
+    '  const int closing = h->x.request_close || h->draining ||
+      expect == GHSRV_EXPECT_CLOSE_AFTER' \
+    '  const int closing = h->x.request_close ||
+      expect == GHSRV_EXPECT_CLOSE_AFTER'
+
+# A 425 written under no write clock.
+plant early-425-write-clock src/engine/h1.c testH1_engine \
+  'H1TooEarly.ItsWriteIsTimedAsAnyResponses @ early-425-write-clock' \
+    '  output_started(h, before);
+  h->x.closing = closing;
+  // Which also times' \
+    '  h->x.closing = closing;
+  // Which also times'
+
+# An early CONNECT's 425 leaving its stream open.
+plant early-425-h2-connect src/engine/h2.c testH2_engine \
+  'H2TooEarly.AConnectIsReset @ early-425-h2-connect' \
+    'answer(h, s->id, 425, s->st.content_complete && !s->is_connect,' \
+    'answer(h, s->id, 425, s->st.content_complete,'
+
+# A replay recorded again.
+plant early-replay-storm src/early/store.c testEarly_store \
+  'EarlyStore.AReplayStormTakesNoMemory @ early-replay-storm' \
+    '  } else if (holds(store, id)) {' \
+    '  } else if (holds(store, id) && (store->count >= store->max || !grow(store) ||
+                                     (record(store, id, now), 1))) {'
+
+# Tickets told apart by their first octets.
+plant early-store-whole-id src/early/store.c testEarly_store \
+  'EarlyStore.TicketsAlikeInTheirFirstOctetsAreTwoTickets @ early-store-whole-id' \
+    'memcmp(s->entries[i].id, id, GHSRV_EARLY_ID_BYTES) == 0' \
+    'memcmp(s->entries[i].id, id, 16) == 0'
+
+# Pressure counted for an offer that is not HTTP's.
+plant early-over-budget-counted src/early/gate.c testEarly_listener \
+  'EarlyGate.APressedServerCountsOnlyWhatItWouldHaveTaken @ early-over-budget-counted' \
+    '  if (!is_http(offer->alpn, offer->alpn_len)) {
+    return 0;' \
+    '  if (!is_http(offer->alpn, offer->alpn_len)) {
+    if (g->pressed(g->user)) {
+      count(g->pressure);
+    }
+    return 0;'
+
+# Settings without a context taken to have ticket keys.
+plant early-config-no-context src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-no-context' \
+    'if (keys && (c == NULL || c->ticket_key_count == 0)) {' \
+    'if (keys && c != NULL && c->ticket_key_count == 0) {'
+
+# The application's replay check not the gate's.
+plant early-server-check src/server/server.c testEarly_listener \
+  'EarlyListener.TheSharedCheckAndTheRequestCountsAreTheServers @ early-server-check' \
+    '  gate->replay_check = config->early_data.replay_check;' \
+    '  gate->replay_check = NULL;'
+
+# The check given no user data.
+plant early-server-check-user src/server/server.c testEarly_listener \
+  'EarlyListener.TheSharedCheckAndTheRequestCountsAreTheServers @ early-server-check-user' \
+    '  gate->replay_user = config->early_data.replay_user;' \
+    '  gate->replay_user = NULL;'
+
+# Accepted offers counted as rejected.
+plant early-server-accepted src/server/server.c testEarly_listener \
+  'EarlyListener.TheSharedCheckAndTheRequestCountsAreTheServers @ early-server-accepted' \
+    '  c.hooks.early_accepted = &s->early_accepted;' \
+    '  c.hooks.early_accepted = &s->early_rejected;'
+
+# Requests run early counted as deferred.
+plant early-server-run-count src/server/server.c testEarly_listener \
+  'EarlyListener.TheSharedCheckAndTheRequestCountsAreTheServers @ early-server-run-count' \
+    '  c.hooks.early_run = &s->early_run;' \
+    '  c.hooks.early_run = &s->early_deferred;'
+
+# Deferred requests not reported.
+plant early-server-deferred-count src/server/server.c testEarly_listener \
+  'EarlyListener.TheSharedCheckAndTheRequestCountsAreTheServers @ early-server-deferred-count' \
+    '  st.early.requests_deferred = gcu_atomic_size_load(&server->early_deferred);' \
+    '  st.early.requests_deferred = 0;'
+
+# 425s not reported.
+plant early-server-too-early-count src/server/server.c testEarly_listener \
+  'EarlyListener.TheSharedCheckAndTheRequestCountsAreTheServers @ early-server-too-early-count' \
+    '  st.early.requests_too_early = gcu_atomic_size_load(&server->early_too_early);' \
+    '  st.early.requests_too_early = 0;'
+
+# Rejected offers not counted.
+plant early-server-rejected src/server/server.c testEarly_listener \
+  'EarlyListener.TheSharedCheckAndTheRequestCountsAreTheServers @ early-server-rejected' \
+    '  c.hooks.early_rejected = &s->early_rejected;' \
+    '  c.hooks.early_rejected = NULL;'
+
+# The store made at a size that is not the server's.
+plant early-server-store-limit src/server/server.c testEarly_listener \
+  'EarlyListener.TheServersStoreTakesItsLimitsAndCountsEachRefusal @ early-server-store-limit' \
+    '        server->limits.early_store_max_entries,
+' \
+    '        1024,
+'
+
+# The server's gate never pressed.
+plant early-server-pressed src/server/server.c testEarly_listener \
+  'EarlyListener.TheServersStoreTakesItsLimitsAndCountsEachRefusal @ early-server-pressed' \
+    '// What a listener with early data decides with.' \
+    'static int never(void * user) {
+  (void)user;
+  return 0;
+}
+
+// What a listener with early data decides with.' \
+    '  gate->pressed = pressed;' \
+    '  gate->pressed = never;'
+
+# Clock refusals reported from another counter.
+plant early-server-clock-count src/server/server.c testEarly_listener \
+  'EarlyListener.TheServersStoreTakesItsLimitsAndCountsEachRefusal @ early-server-clock-count' \
+    '  st.early.clock_refusals = gcu_atomic_size_load(&server->early_clock);' \
+    '  st.early.clock_refusals = gcu_atomic_size_load(&server->early_startup);'
+
+# The store not given back with the server.
+plant early-server-store-freed src/server/server.c testEarly_listener \
+  'EarlyListener.TheServersStoreTakesItsLimitsAndCountsEachRefusal @ early-server-store-freed' \
+    '  ghsrv_early_store_destroy(server->early_store);
+' \
+    ''
+
+# An adopted socket given what is not yet offered.
+plant early-adopt-unsupported src/server/server.c testEarly_listener \
+  'EarlyListener.AnAdoptedSocketRefusesEarlyDataToo @ early-adopt-unsupported' \
+    'const ListenOn on = {NULL, native, family};
+  return listen_on(
+      server, &on, config, ghsrv_listener_check, out_listener);' \
+    'const ListenOn on = {NULL, native, family};
+  return listen_on(
+      server, &on, config, ghsrv_listener_check_config, out_listener);'
+
+# No client address in the window.
+plant early-proxy-address src/driver/driver.c testEarly_listener \
+  'EarlyListener.EarlyDataFollowsAProxyLine @ early-proxy-address' \
+    '  if (d->has_addresses) {
+    sc.peer' \
+    '  if (d->has_addresses && !d->early_window) {
+    sc.peer'
+
+# A cleartext HTTP/2 connection not asking the classifier.
+plant early-server-h2c src/driver/driver.c testEarly_server \
+  'EarlyServer.AGatewaysEarlyDataOverCleartextH2IsJudged @ early-server-h2c' \
+    '  sc.early_classify = d->config.early_classify;' \
+    '  sc.early_classify = d->prefaced == GHTTP_H2_PREFACE_SIZE
+      ? NULL
+      : d->config.early_classify;'
+
+# `Early-Data` read only from a listed proxy.
+plant early-field-from-listed-only src/driver/driver.c testEarly_server \
+  'EarlyServer.TheClassifierDecidesAndTheCountsFollow @ early-server-mark' \
+    '  r->client_source = f->source;
+' \
+    '  if (!d->from_proxy) {
+    GHSRV_Field * fields = (GHSRV_Field *)r->head.fields;
+    for (size_t i = 0; i < r->head.field_count; i++) {
+      if (fields[i].name_len == 10 && (fields[i].name[0] | 32) == '\''e'\'' &&
+          (fields[i].name[6] | 32) == '\''d'\'') {
+        fields[i].name_len = 9;
+      }
+    }
+  }
+  r->client_source = f->source;
+'
+
+# Early data counted only by a handshake that completes.
+plant early-stalled-counted src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AStalledClientHoldsItsEarlyDataUntilTheHandshakeTimesOut @ early-stalled-counted' \
+    '  if (!d->early_counted) {
+    d->early_counted = 1;' \
+    '  if (0) {
+    d->early_counted = 1;'
+
+# Early bytes that could not be kept dropped.
+plant early-driver-oom-input src/driver/driver.c testEarly_driver \
+  'EarlyDriver.EveryAllocationRefusedInTurnIsSeen @ early-driver-oom-input' \
+    '    if (ghsrv_session_early_input(d->session, data, len) != GHSRV_OK) {
+      (void)gone(d, gnio_conn_close(conn, GNIO_END_OOM));
+    } else {
+      flush(d);
+    }' \
+    '    (void)ghsrv_session_early_input(d->session, data, len);
+    flush(d);'
+
+# A record that could not be made passed over.
+plant early-driver-oom-record src/driver/driver.c testEarly_driver \
+  'EarlyDriver.EveryAllocationRefusedInTurnIsSeen @ early-driver-oom-record' \
+    '  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &fresh);
+  if (r != GHSRV_OK) {
+    if (r != GHSRV_ERR_OOM) {
+      internal_error(d);
+    }
+    (void)gone(d, gnio_conn_close(conn,
+                      r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
+    return;
+  }
+  ghsrv_tls_record_chain(fresh, d->tls);
+  d->tls = fresh;
+  apply_stop(d);' \
+    '  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &fresh);
+  if (r == GHSRV_OK) {
+    ghsrv_tls_record_chain(fresh, d->tls);
+    d->tls = fresh;
+  }
+  apply_stop(d);'
+
+# Only the first held request given the handshake's record.
+plant early-driver-record-all src/session/session.c testEarly_driver \
+  'EarlyDriver.EveryHeldRequestReadsTheHandshakesRecord @ early-driver-record-all' \
+    '      release_held(s, r);
+    }' \
+    '      release_held(s, r);
+      record = NULL;
+    }'
+
+# The handshake counted by the content's timer.
+plant early-clock-not-frozen-content src/driver/driver.c testEarly_driver \
+  'EarlyDriver.ASlowHandshakeSpendsNoContentOrStreamTimer @ early-clock-frozen-content' \
+    '  return ghsrv_driver_session_ms(
+      real_ms(d), d->early_window, d->window_start_ms, d->frozen_ms);' \
+    '  return real_ms(d);'
+
+# `--early-store-max` dropped.
+plant echo-early-store-max examples/echo_early.h testEarly_server \
+  'EarlyServer.TheEchoOptionsAreApplied @ echo-early-store-max' \
+    '    server->limits.early_store_max_entries = (size_t)o->store_max;' \
+    '    (void)server;'
+
+# `--early-bytes` not the allowance.
+plant echo-early-bytes examples/echo_early.h testEarly_server \
+  'EarlyServer.TheEchoOptionsAreApplied @ echo-early-bytes' \
+    '    listener->early_data.max_bytes = (uint32_t)o->bytes;
+' \
+    ''
+
+# `--early-window` dropped.
+plant echo-early-window examples/echo_early.h testEarly_server \
+  'EarlyServer.TheEchoOptionsAreApplied @ echo-early-window' \
+    '  tls->ticket_age_window = (uint32_t)o->window;' \
+    '  tls->ticket_age_window = 0;'
+
+# A ticket key file of any length taken.
+plant echo-ticket-key-length examples/echo_early.h testEarly_server \
+  'EarlyServer.TheEchoTicketKeyFileIsReadOctetForOctet @ echo-ticket-key-length' \
+    'n != sizeof octets - 1' \
+    'n < 48 - 1'
+
+# The secret read from the name's octets.
+plant echo-ticket-key-octets examples/echo_early.h testEarly_server \
+  'EarlyServer.TheEchoTicketKeyFileIsReadOctetForOctet @ echo-ticket-key-octets' \
+    '  memcpy(key->key, octets + sizeof key->name, sizeof key->key);' \
+    '  memcpy(key->key, octets, sizeof key->key);'
+
+# The session's clock running in the window.
+plant early-fuzz-time src/driver/driver_internal.h fuzz-replay \
+  early-time \
+    '  return (in_window ? window_start : real) - frozen;' \
+    '  (void)in_window;
+  (void)window_start;
+  return real - frozen;'
+
+# A held request answered before the handshake.
+plant early-fuzz-output src/session/session.c fuzz-replay \
+  early-output \
+    '    count(s->config.early_deferred);
+    return;' \
+    '    count(s->config.early_deferred);
+    GHSRV_ResponseHead ok = {0};
+    ok.status = 200;
+    (void)ghsrv_engine_respond(
+        s->engine, ghsrv_sess_now(s), r->exchange, &ok, 1);
+    return;'
 
 # ---- The verdict: the last thing in this file ------------------------------------
 #

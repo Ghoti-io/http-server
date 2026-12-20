@@ -103,6 +103,7 @@
 #include <ghoti.io/certificate/trust.h>
 
 #include "echo.h"
+#include "echo_early.h"
 #include "echo_ws.h"
 
 #include <stdio.h>
@@ -164,8 +165,7 @@ typedef struct Tls {
   int revocation_nonce;          // and every OCSP request carries a nonce
   int revocation_hard;           // refuse what could not be checked
   int revocation_store;          // keep what is fetched
-  const char * ticket_key_file;  // 48 octets that seal session tickets
-  uint32_t age_window;           // of a ticket's reported age; 0: default
+  EchoEarlyOptions early;        // TLS 1.3 early data
   GTLS_TicketKey ticket_key;
   GCERT_RevocationStore * store;
   GNIO_TlsRef * store_ref;
@@ -325,23 +325,13 @@ static int load_tls(Tls * t) {
     t->config.revocation_mode =
         t->revocation_hard ? GTLS_REVOCATION_HARD : GTLS_REVOCATION_SOFT;
   }
-  t->config.ticket_age_window = t->age_window;
-  if (t->ticket_key_file != NULL) {
-    GTLS_TicketKey * key = &t->ticket_key;
-    size_t len = 0;
-    char * octets = read_file(t->ticket_key_file, &len);
-    if (octets == NULL || len != sizeof key->name + sizeof key->key) {
+  if (t->early.key_file != NULL) {
+    if (!echo_ticket_key(t->early.key_file, &t->ticket_key)) {
       fprintf(stderr, "echo_server: %s does not hold a ticket key\n",
-          t->ticket_key_file);
-      free(octets);
+          t->early.key_file);
       return 0;
     }
-    memcpy(key->name, octets, sizeof key->name);
-    memcpy(key->key, octets + sizeof key->name, sizeof key->key);
-    free(octets);
-    key->not_before = 0;
-    key->not_after = INT64_MAX;
-    t->config.ticket_keys = key;
+    t->config.ticket_keys = &t->ticket_key;
     t->config.ticket_key_count = 1;
   }
   if (t->revocation_store) {
@@ -405,9 +395,6 @@ int main(int argc, char ** argv) {
   uint64_t per_address = 0;
   uint64_t write_stall_ms = 0;
   uint64_t idle_ms = 0;
-  uint64_t early_bytes = 0;
-  uint64_t early_store_max = 0;
-  uint64_t early_window = 0;
   EchoConfig echo;
   echo.generate = 0;
   echo.pha_mode = GTLS_CLIENT_AUTH_REQUEST;
@@ -466,7 +453,10 @@ int main(int argc, char ** argv) {
       tls.revocation_store = 1;
       continue;
     }
-    if (strcmp(a, "--cert") == 0 && ok) {
+    const int early = echo_early_option(&tls.early, a, v);
+    if (early != 0) {
+      ok = early > 0;
+    } else if (strcmp(a, "--cert") == 0 && ok) {
       ok = tls.count < MAX_IDENTITIES;
       if (ok) {
         tls.id[tls.count++].cert_file = v;
@@ -482,17 +472,6 @@ int main(int argc, char ** argv) {
         Identity * id = &tls.id[tls.count - 1];
         id->names[id->name_count++] = v;
       }
-    } else if (strcmp(a, "--early-bytes") == 0 && ok) {
-      ok = number(v, &early_bytes) && early_bytes > 0 &&
-          early_bytes <= UINT32_MAX;
-    } else if (strcmp(a, "--early-store-max") == 0 && ok) {
-      ok = number(v, &early_store_max) && early_store_max > 0 &&
-          early_store_max <= SIZE_MAX;
-    } else if (strcmp(a, "--early-window") == 0 && ok) {
-      ok = number(v, &early_window) && early_window > 0 &&
-          early_window <= UINT32_MAX;
-    } else if (strcmp(a, "--ticket-key") == 0 && ok) {
-      tls.ticket_key_file = v;
     } else if (strcmp(a, "--idle-ms") == 0 && ok) {
       ok = number(v, &idle_ms) && idle_ms > 0 && idle_ms <= UINT32_MAX;
     } else if (strcmp(a, "--client-ca") == 0 && ok) {
@@ -595,14 +574,6 @@ int main(int argc, char ** argv) {
   config.handler = echo_handler;
   config.handler_user = &echo;
   config.early_classify = echo_early_classify;
-  if (early_store_max > 0) {
-    config.limits.early_store_max_entries = (size_t)early_store_max;
-  }
-  if (early_bytes > 0) {
-    listen.early_data.enabled = true;
-    listen.early_data.max_bytes = (uint32_t)early_bytes;
-    tls.age_window = (uint32_t)early_window;
-  }
   if (ws_raised) {
     // The WebSocket caps lifted for the whole-message cases of a conformance
     // suite: 32 MiB a message and a frame, and room for the fragments and
@@ -649,6 +620,7 @@ int main(int argc, char ** argv) {
     listen.tls = &tls.settings;
     listen.revocation_store = tls.store_ref;
   }
+  echo_early_apply(&tls.early, &config, &listen, &tls.config);
   // What a fetch may be asked to go to: nothing but public addresses unless
   // classes are named, and only the hosts named when any are.
   config.revocation_fetch.address_policy.allow = address_classes;

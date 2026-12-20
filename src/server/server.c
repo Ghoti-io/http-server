@@ -417,6 +417,13 @@ static GHSRV_Result early_gate(GHSRV_Server * server,
   return result;
 }
 
+GHSRV_EarlyStore * ghsrv_server_early_store(GHSRV_Server * server) {
+  (void)GCU_MUTEX_LOCK(server->lock);
+  GHSRV_EarlyStore * store = server->early_store;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return store;
+}
+
 // Makes the record and listens; the configuration has been checked.
 static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
     const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener) {

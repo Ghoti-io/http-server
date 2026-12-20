@@ -29,6 +29,8 @@
 #include <gtest/gtest.h>
 
 #include "../../examples/echo.h"
+#include "../../examples/echo_early.h"
+#include "../h2_rig.h"
 #include "../loopback.h"
 
 #include <atomic>
@@ -168,6 +170,99 @@ TEST(EarlyServer, TheEchoRoutesSayWhatRanAndHow) {
   got = get("/early/count", true);
   EXPECT_TRUE(has(got, "safe=1\nunsafe=2\nrefuse=1\n"))
       << "[check: echo-early-count] " << got;
+}
+
+// The echo server's options for early data reach the settings they name.
+TEST(EarlyServer, TheEchoOptionsAreApplied) {
+  EchoEarlyOptions o{};
+  EXPECT_EQ(echo_early_option(&o, "--port", "1"), 0);
+  for (const char * flag :
+      {"--early-bytes", "--early-store-max", "--early-window"}) {
+    EXPECT_EQ(echo_early_option(&o, flag, "0"), -1) << flag;
+    EXPECT_EQ(echo_early_option(&o, flag, "x"), -1) << flag;
+    EXPECT_EQ(echo_early_option(&o, flag, nullptr), -1) << flag;
+  }
+  EXPECT_EQ(echo_early_option(&o, "--early-bytes", "4294967296"), -1);
+  EXPECT_EQ(echo_early_option(&o, "--early-bytes", "100"), 1);
+  EXPECT_EQ(echo_early_option(&o, "--early-store-max", "7"), 1);
+  EXPECT_EQ(echo_early_option(&o, "--early-window", "3"), 1);
+  GHSRV_ServerConfig server;
+  ghsrv_server_config_default(&server);
+  GHSRV_ListenerConfig listener;
+  ghsrv_listener_config_default(&listener);
+  GTLS_ContextConfig tls;
+  gtls_context_config_default(&tls);
+  echo_early_apply(&o, &server, &listener, &tls);
+  EXPECT_EQ(server.limits.early_store_max_entries, 7u)
+      << "[check: echo-early-store-max]";
+  EXPECT_TRUE(listener.early_data.enabled);
+  EXPECT_EQ(listener.early_data.max_bytes, 100u)
+      << "[check: echo-early-bytes]";
+  EXPECT_EQ(tls.ticket_age_window, 3u) << "[check: echo-early-window]";
+}
+
+TEST(EarlyServer, TheEchoTicketKeyFileIsReadOctetForOctet) {
+  const std::string path = ::testing::TempDir() + "ghsrv_ticket_key";
+  auto write = [&](size_t n) {
+    FILE * f = std::fopen(path.c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+    for (size_t i = 0; i < n; i++) {
+      std::fputc(static_cast<int>(i + 1), f);
+    }
+    std::fclose(f);
+  };
+  GTLS_TicketKey key{};
+  for (size_t n : {size_t{0}, size_t{47}, size_t{49}}) {
+    write(n);
+    EXPECT_EQ(echo_ticket_key(path.c_str(), &key), 0)
+        << n << " [check: echo-ticket-key-length]";
+  }
+  write(48);
+  ASSERT_EQ(echo_ticket_key(path.c_str(), &key), 1);
+  EXPECT_EQ(key.name[0], 1);
+  EXPECT_EQ(key.name[15], 16);
+  EXPECT_EQ(key.key[0], 17) << "[check: echo-ticket-key-octets]";
+  EXPECT_EQ(key.key[31], 48);
+  EXPECT_EQ(key.not_after, INT64_MAX);
+  std::remove(path.c_str());
+  EXPECT_EQ(echo_ticket_key(path.c_str(), &key), 0);
+}
+
+// A gateway that speaks HTTP/2 in the clear is heard as any other.
+TEST(EarlyServer, AGatewaysEarlyDataOverCleartextH2IsJudged) {
+  loopback::Server srv;
+  EchoConfig echo{};
+  srv.config.early_classify = echo_early_classify;
+  srv.on_request = [&echo](GHSRV_Request * r) { echo_handler(r, &echo); };
+  GHSRV_ListenerConfig lc;
+  ghsrv_listener_config_default(&lc);
+  lc.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+  srv.Start(&lc);
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  const h2rig::Fields early = {{"early-data", "1"}};
+  ASSERT_TRUE(c.Send(h2rig::Preface() + h2rig::SettingsAck() +
+      h2rig::Headers(1, h2rig::Get(early, "/early/safe")) +
+      h2rig::Headers(3, h2rig::Get(early, "/early/unsafe"))));
+  h2rig::Reader wire;
+  size_t taken = 0;
+  auto status = [&](uint32_t stream) {
+    for (const h2rig::Fields & section : wire.Sections(stream)) {
+      for (const auto & f : section) {
+        if (f.first == ":status") {
+          return f.second;
+        }
+      }
+    }
+    return std::string();
+  };
+  ASSERT_TRUE(c.ReadUntil([&](const std::string & s) {
+    wire.Add(s.substr(taken));
+    taken = s.size();
+    return !status(1).empty() && !status(3).empty();
+  }));
+  EXPECT_EQ(status(1), "200") << "[check: early-server-h2c]";
+  EXPECT_EQ(status(3), "425");
 }
 
 }  // namespace

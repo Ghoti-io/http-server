@@ -51,6 +51,14 @@
  * of the last one while the WebSocket is open closes it with 1011, so code
  * that wants a clean close calls ::ghsrv_ws_close first.
  *
+ * **Early data.** A handshake that arrived as TLS early data reaches
+ * `upgrade` as any early request does (`request.h`,
+ * ::GHSRV_EarlyClassifier), and ::ghsrv_request_early says how it stood.
+ * Nothing the client sent on the tunnel as early data is delivered before the
+ * handshake has completed, whatever the request was classified, because early
+ * data can be replayed (RFC 9846 section 8). So every message an application
+ * reads is one a completed handshake vouches for.
+ *
  * **Threads.** The calls here may be made from any thread, as the request
  * calls of `request.h` may, under the same rules: made away from the
  * connection's loop thread, a call is queued to it and returns ::GHSRV_OK

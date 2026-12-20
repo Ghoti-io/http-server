@@ -982,8 +982,10 @@ static int pump_conn(GHSRV_Session * s, GHSRV_WsConn * wc) {
   for (int round = 0; round < 256; round++) {
     int did = 0;
     uint64_t t = ghsrv_sess_now(s);
-    // The peer's octets, as far as the engine reads.
-    if (s->ws_upgraded && ghsrv_ws_wants_read(ws) &&
+    // The peer's octets, as far as the engine reads. Those that arrived as
+    // early data can be a replay's, and are kept until the handshake has
+    // completed (RFC 8470 section 3).
+    if (!s->early_window && s->ws_upgraded && ghsrv_ws_wants_read(ws) &&
         (s->in_len > 0 || ghsrv_ws_pending(ws))) {
       const int had = ghsrv_ws_has_delivery(ws);
       size_t used = 0;
@@ -1001,7 +1003,8 @@ static int pump_conn(GHSRV_Session * s, GHSRV_WsConn * wc) {
     // The peer's end of stream, once everything it sent has been given to the
     // engine and the engine is reading: a Close among the octets held must
     // not be lost for a 1006.
-    if (s->ws_upgraded && s->input_ended && s->in_len == 0 &&
+    if (!s->early_window && s->ws_upgraded && s->input_ended &&
+        s->in_len == 0 &&
         !wc->input_end_sent && ghsrv_ws_wants_read(ws)) {
       wc->input_end_sent = 1;
       ghsrv_ws_input_ended(ws, t);
@@ -1057,7 +1060,10 @@ static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
   for (int round = 0; round < 256; round++) {
     int did = 0;
     uint64_t t = ghsrv_sess_now(s);
-    if (ghsrv_ws_wants_read(ws) && (wc->in_len > 0 || ghsrv_ws_pending(ws))) {
+    // As HTTP/1.1's: nothing of the tunnel's is decoded before the handshake
+    // has completed.
+    if (!s->early_window && ghsrv_ws_wants_read(ws) &&
+        (wc->in_len > 0 || ghsrv_ws_pending(ws))) {
       const int had = ghsrv_ws_has_delivery(ws);
       size_t used = 0;
       (void)ghsrv_ws_feed(ws, t,
@@ -1075,7 +1081,8 @@ static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
     did |= send_queue(wc);
     // The client's end of its half, once all it sent is in the engine and the
     // engine is reading: a Close among the octets held must not be lost.
-    if (wc->peer_ended && wc->in_len == 0 && !wc->input_end_sent &&
+    if (!s->early_window && wc->peer_ended && wc->in_len == 0 &&
+        !wc->input_end_sent &&
         ghsrv_ws_wants_read(ws)) {
       wc->input_end_sent = 1;
       ghsrv_ws_peer_half_closed(ws, t);
@@ -1113,6 +1120,12 @@ int ghsrv_sessws_pump(GHSRV_Session * s) {
     moved |= pump_h2(s, wc);
   }
   return moved;
+}
+
+void ghsrv_sessws_window_ended(GHSRV_Session * s) {
+  for (size_t i = 0; i < s->wtun_n; i++) {
+    mark_dirty(s->wtun[i]);
+  }
 }
 
 int ghsrv_sessws_owns(const GHSRV_Session * s, uint64_t exchange) {

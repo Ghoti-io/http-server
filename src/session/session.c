@@ -489,8 +489,14 @@ static void release_held(GHSRV_Session * s, GHSRV_Request * r) {
     ev.data = r->body;
     ev.len = r->body_len;
     r->body_len = 0;
-    (void)ghsrv_sessws_on_body(s, r, &ev);
+    const int taken = ghsrv_sessws_on_body(s, r, &ev);
     r = find(s, exchange);
+    // An HTTP/1.1 upgrade not yet accepted leaves the content to the
+    // application, which it still holds.
+    if (!taken && r != NULL) {
+      r->body_len = ev.len;
+      to_deliver(s, r);
+    }
   }
   if (r != NULL && !r->cancelled && r->ws != NULL && ended) {
     (void)ghsrv_sessws_on_end(s, r);
@@ -1168,6 +1174,8 @@ void ghsrv_session_handshake_done(
   // over.
   settle(s);
   s->early_window = 0;
+  // Tunnels accepted in the window have their octets still to be read.
+  ghsrv_sessws_window_ended(s);
   if (!s->closed && !s->pha_failed) {
     ghsrv_sess_pha_start_deferred(s);
     // As from inside the reading loop: a handler's calls queue.

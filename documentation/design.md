@@ -545,8 +545,10 @@ consumed. What one connection can make it hold is that much, one response head
 and trailer section, and the request in hand. A head already begun is finished
 and timed as before; the write clocks bound a peer that never reads. HTTP/2
 cannot stop reading, since the peer's WINDOW_UPDATE and RST_STREAM frames
-arrive behind anything it sends; there the codec bounds what is queued and ends
-the connection past it (`ENHANCE_YOUR_CALM`). A WebSocket's replies are
+arrive behind anything it sends. There no response head or content is queued
+while `output_max_bytes` waits to be written, so what is held is a head for each
+exchange, and `h2_max_dispatched_streams` bounds those; the codec's own bound on
+its queue ends a connection past it. A WebSocket's replies are
 bounded by its engine: it decodes no more while a message is with the
 application, queues data only below `output_max_bytes`, and answers Pings
 within its control-frame budget.
@@ -2613,6 +2615,22 @@ plant breaks:
   session could not be made never freed, and an accept that could not make
   its driver left counted as a connection, so the server is never
   destroyed.
+
+- **Early data**: a held upgrade's content dropped at its release; a request
+  marked early by what was read before it (the frame or empty line the early
+  octets ended in) or a split one not marked; a tunnel's octets or its end read
+  before the handshake, or never; a held request's answer reading the next one;
+  a question kept after its request; a request begun, or asked for, with the
+  output full, and either engine's output left unbounded; a replay recorded
+  again; tickets told apart by part of their identifier; each thing the server
+  gives the gate and each count it keeps, taken from another or lost; the
+  store not sized by the server or not given back; an adopted socket, a
+  cleartext HTTP/2 connection or a request behind a `PROXY` line treated
+  otherwise; `Early-Data` believed only from a listed proxy; early bytes that
+  could not be kept, or a record that could not be made, passed over; the
+  handshake counted by a timer; a `425` under no clock, keeping a draining
+  connection, or leaving a CONNECT's stream open; and each of the echo
+  server's early data options dropped.
 
 ## Conventions the code will follow
 

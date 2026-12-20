@@ -33,13 +33,13 @@
  * | op | operands | does |
  * | --- | --- | --- |
  * | 0 | n, then n bytes | the client sends them: early until the handshake completes |
- * | 1 | p | a request: its path by bits 0-1, an `Early-Data` field by bit 2, content by bit 3 |
+ * | 1 | p | a request: its path by bits 0-1, an `Early-Data` field by bit 2, content by bit 3, `Expect: 100-continue` by bit 4 |
  * | 2 | | the handshake completes |
  * | 3 | | the connection ends |
  * | 4 | x | answer a request the application holds |
  * | 5 | i, t | the store is asked for ticket i, t seconds later (signed) |
  * | 6 | s | (HTTP/2) the client resets a stream |
- * | 7 | p | the server's memory is pressed, or is not |
+ * | 7 | p | the server's memory is pressed, or is not (bit 0), and a tenth of a second per unit of bits 1-7 passes |
  *
  * These hold, or the harness prints `invariant: <name>` and aborts:
  *
@@ -51,11 +51,16 @@
  * - `early-store-twice`: no ticket is taken twice within the time it is kept;
  * - `early-leak`: once the session is gone, no request is counted and no byte
  *   is held;
- * - `early-bound`: what the session holds stays under a fixed bound.
+ * - `early-bound`: what the session holds stays under a fixed bound;
+ * - `early-time`: the clock the session is told, made as the driver makes it,
+ *   stands still until the handshake completes and never goes back;
+ * - `early-output`: before the handshake completes no more 200 or 100
+ *   responses are written than the application has given.
  */
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include "../../src/driver/driver_internal.h"
 #include "../../src/early/store.h"
 #include "../../src/request/request_internal.h"
 #include "../../src/session/session_internal.h"
@@ -101,6 +106,67 @@ struct Input {
   }
 };
 
+// Counts the 200 and 100 sections of the HTTP/2 frames written. (The rig's
+// own reader is the unit tests': it fails through GoogleTest.)
+struct Statuses {
+  std::string wire;
+  std::string block;
+  GHTTP_HpackDecoder * hpack = nullptr;
+  size_t acted = 0;
+
+  ~Statuses() {
+    ghttp_hpack_decoder_destroy(hpack);
+  }
+
+  void Add(const std::string & bytes) {
+    wire += bytes;
+    while (wire.size() >= 9) {
+      const size_t len =
+          (static_cast<size_t>(static_cast<uint8_t>(wire[0])) << 16) |
+          (static_cast<size_t>(static_cast<uint8_t>(wire[1])) << 8) |
+          static_cast<uint8_t>(wire[2]);
+      if (wire.size() < 9 + len) {
+        return;
+      }
+      const uint8_t type = static_cast<uint8_t>(wire[3]);
+      const uint8_t flags = static_cast<uint8_t>(wire[4]);
+      if (type == GHTTP_H2_HEADERS || type == GHTTP_H2_CONTINUATION) {
+        block += wire.substr(9, len);
+        if (flags & GHTTP_H2_FLAG_END_HEADERS) {
+          Decode();
+        }
+      }
+      wire.erase(0, 9 + len);
+    }
+  }
+
+  void Decode() {
+    if (hpack == nullptr) {
+      GHTTP_HpackLimits limits;
+      ghttp_hpack_limits_default(&limits);
+      if (ghttp_hpack_decoder_create(nullptr, &limits, 4096, &hpack) !=
+          GHTTP_OK) {
+        Broken("harness");
+      }
+    }
+    GHTTP_Headers * h = nullptr;
+    if (ghttp_headers_create(nullptr, &h) != GHTTP_OK ||
+        ghttp_hpack_decode(hpack, block.data(), block.size(), h) != GHTTP_OK) {
+      Broken("harness");
+    }
+    for (size_t i = 0; i < ghttp_headers_count(h); i++) {
+      GHTTP_Field field;
+      if (ghttp_headers_at(h, i, &field) == GHTTP_OK &&
+          std::string(field.name, field.name_len) == ":status") {
+        const std::string value(field.value, field.value_len);
+        acted += value == "200" || value == "100" ? 1 : 0;
+      }
+    }
+    ghttp_headers_destroy(h);
+    block.clear();
+  }
+};
+
 struct App {
   counting_allocator::Counting memory;
   GCU_Loop * loop = nullptr;
@@ -119,13 +185,56 @@ struct App {
   bool pressed = false;
   uint32_t stream = 1;
   bool preface = false;
+  // The driver's clock: the connection's, and what was spent in the window.
+  uint64_t real = 1000000;
+  uint64_t frozen = 0;
+  uint64_t told = 0;
+  Statuses statuses;
+  std::string out;
+  size_t answered = 0;
+
+  uint64_t Clock() {
+    const uint64_t now =
+        ghsrv_driver_session_ms(real, window && !done, 1000000, frozen);
+    if (now < told || (window && !done && now != 1000000)) {
+      Broken("early-time");
+    }
+    told = now;
+    return now;
+  }
+
+  // What has been written in the window that says a request was acted on.
+  size_t Acted() {
+    size_t n = 0;
+    if (!h2) {
+      for (const char * line : {"HTTP/1.1 200 ", "HTTP/1.1 100 "}) {
+        for (size_t at = out.find(line); at != std::string::npos;
+             at = out.find(line, at + 1)) {
+          n++;
+        }
+      }
+      return n;
+    }
+    n = statuses.acted;
+    return n;
+  }
 
   void Drain() {
     for (int i = 0; i < 32 && s != nullptr; i++) {
       size_t n = 0;
-      (void)ghsrv_session_output(s, &n);
+      const uint8_t * p = ghsrv_session_output(s, &n);
       if (n == 0) {
         break;
+      }
+      if (window && !done) {
+        const std::string bytes(reinterpret_cast<const char *>(p), n);
+        out += bytes;
+        if (h2) {
+          statuses.Add(bytes);
+        }
+        if (Acted() > answered) {
+          Broken("early-output");
+        }
       }
       (void)ghsrv_session_output_consume(s, n);
     }
@@ -154,11 +263,14 @@ struct App {
     const std::string path = paths[pick & 3];
     const bool field = (pick & 4) != 0;
     const bool content = (pick & 8) != 0;
+    const bool expect = (pick & 16) != 0 && content;
     if (!h2) {
       Send(std::string(content ? "POST " : "GET ") + path +
           " HTTP/1.1\r\nHost: example.com\r\n" +
           (field ? "Early-Data: 1\r\n" : "") +
-          (content ? "Content-Length: 3\r\n\r\nabc" : "\r\n"));
+          (expect ? "Expect: 100-continue\r\n" : "") +
+          (content ? "Content-Length: 3\r\n\r\n" : "\r\n") +
+          (content && !expect ? "abc" : ""));
       return;
     }
     if (!preface) {
@@ -169,7 +281,10 @@ struct App {
     if (field) {
       extra.push_back({"early-data", "1"});
     }
-    if (content) {
+    if (expect) {
+      extra.push_back({"expect", "100-continue"});
+      Send(h2rig::Headers(stream, h2rig::Post(extra, path), false));
+    } else if (content) {
       Send(h2rig::Headers(stream, h2rig::Post(extra, path), false) +
           h2rig::Data(stream, "abc", true));
     } else {
@@ -201,7 +316,9 @@ struct App {
     GHSRV_Request * r = held[pick % held.size()];
     GHSRV_ResponseHead head{};
     head.status = 200;
-    (void)ghsrv_request_respond(r, &head, 1, nullptr);
+    if (ghsrv_request_respond(r, &head, 1, nullptr) == GHSRV_OK) {
+      answered++;
+    }
   }
 
   void End() {
@@ -255,7 +372,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   c.early_deferred = &app.deferred;
   c.early_run = &app.run;
   c.early_refused = &app.refused;
-  c.now_ms = [](void *) { return uint64_t{1000000}; };
+  c.now_ms = [](void * u) { return static_cast<App *>(u)->Clock(); };
+  c.clock_user = &app;
   if (ghsrv_session_create(&c, &app.s) != GHSRV_OK) {
     Broken("harness");
   }
@@ -283,7 +401,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
       app.Request(in.Byte());
       break;
     case 2:
-      if (app.s != nullptr && app.window) {
+      if (app.s != nullptr && app.window && !app.done) {
+        app.frozen += app.real - 1000000;
         app.done = true;
         ghsrv_session_handshake_done(app.s, nullptr);
       }
@@ -315,9 +434,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     case 6:
       app.Send(h2rig::Rst(1 + 2 * (in.Byte() % 16u), 8));
       break;
-    default:
-      app.pressed = (in.Byte() & 1) != 0;
+    default: {
+      const uint8_t p = in.Byte();
+      app.pressed = (p & 1) != 0;
+      app.real += 100u * (p >> 1);
+      // The driver sets no deadline until the handshake has completed.
+      if (app.s != nullptr && (!app.window || app.done)) {
+        (void)ghsrv_session_tick(app.s);
+      } else if (app.s != nullptr) {
+        (void)app.Clock();
+      }
       break;
+    }
     }
     app.Drain();
   }

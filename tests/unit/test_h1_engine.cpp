@@ -2135,6 +2135,30 @@ TEST(H1TooEarly, RefusesWhatIsNotAnUnansweredExchange) {
       << "[check: early-425-after-head]";
 }
 
+// During a stop the connection goes, and the 425 says so.
+TEST(H1TooEarly, ADrainingConnectionsAnswerSaysClose) {
+  Conn c;
+  c.Feed(kGet);
+  ASSERT_EQ(ghsrv_engine_shutdown(c.e, c.now, kStart + 5000), GHSRV_OK);
+  ASSERT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_OK);
+  EXPECT_TRUE(Has(c.Out(), "Connection: close\r\n"))
+      << "[check: early-425-draining]";
+}
+
+// Content the 425 leaves unread is discarded on a clock, and no second answer
+// follows.
+TEST(H1TooEarly, ContentThatStallsAfterTheAnswerIsTimed) {
+  Conn c;
+  c.Feed("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n1234");
+  ASSERT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_OK);
+  EXPECT_NE(ghsrv_engine_next_deadline(c.e), GHSRV_DEADLINE_NONE)
+      << "the discarding has no clock";
+  std::vector<Event> evs;
+  TickThrough(c, kStart + 10000000, &evs);
+  EXPECT_FALSE(Has(c.Out(), "408"));
+  EXPECT_NE(c.State(), GHSRV_ENGINE_OPEN) << "[check: early-425-stall-ends]";
+}
+
 // While as much output waits as the engine holds, the next request of a
 // pipeline is neither asked for nor taken.
 TEST(H1Backpressure, NoRequestIsBegunWhileTheOutputIsFull) {
@@ -2163,6 +2187,20 @@ TEST(H1Backpressure, NoRequestIsBegunWhileTheOutputIsFull) {
                 c.e, c.now, next.data(), next.size(), &used, &ev),
       GHSRV_OK);
   EXPECT_EQ(ev.type, GHSRV_ENGINE_EVENT_HEAD);
+}
+
+// The 425 is written under the same clock as any response.
+TEST(H1TooEarly, ItsWriteIsTimedAsAnyResponses) {
+  Conn refused;
+  refused.Feed(kGet);
+  ASSERT_EQ(ghsrv_h1_too_early(refused.e, refused.now, 1), GHSRV_OK);
+  Conn answered;
+  auto evs = answered.Feed(kGet);
+  ASSERT_FALSE(evs.empty());
+  ASSERT_EQ(answered.Respond(evs[0].exchange, 200, 1), GHSRV_OK);
+  EXPECT_EQ(ghsrv_engine_next_deadline(refused.e),
+      ghsrv_engine_next_deadline(answered.e))
+      << "[check: early-425-write-clock]";
 }
 
 int main(int argc, char ** argv) {

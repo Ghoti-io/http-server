@@ -728,7 +728,6 @@ TEST(EarlySession, AHeldTunnelIsRefusedWhenTheyAreFullAtRelease) {
   r.Make();
   r.Early(Preface() + Headers(1, Connect("/later"), false));
   ASSERT_TRUE(r.hooked.empty());
-  const std::string kClose("\x88\x80\x00\x00\x00\x00", 6);
   for (uint32_t stream : {3u, 5u}) {
     r.Early(Headers(stream, Connect("/safe"), false));
     ASSERT_EQ(r.hooked.size(), (stream - 1) / 2) << stream;
@@ -737,7 +736,8 @@ TEST(EarlySession, AHeldTunnelIsRefusedWhenTheyAreFullAtRelease) {
         GHSRV_OK);
     r.Spin();
     r.Take();
-    r.Early(Data(stream, kClose, true));
+    // The stream goes; the application has not let go of the tunnel.
+    ASSERT_EQ(ghsrv_request_abort(r.hooked.back(), nullptr), GHSRV_OK);
     r.Spin();
     r.Take();
   }
@@ -745,6 +745,278 @@ TEST(EarlySession, AHeldTunnelIsRefusedWhenTheyAreFullAtRelease) {
   EXPECT_EQ(r.hooked.size(), 2u) << "[check: early-held-ws-full]";
   // Refused as a request over budget is (REFUSED_STREAM).
   EXPECT_EQ(r.reader.reset(1), 7);
+}
+
+// ---- What a held upgrade keeps ---------------------------------------------
+
+struct Content {
+  std::string data;
+  int end = 0;
+};
+
+void OnContent(GHSRV_Request *, GHSRV_Result, const uint8_t * p, size_t n,
+    int end, void * u) {
+  Content * c = static_cast<Content *>(u);
+  c->end = end;
+  c->data.append(reinterpret_cast<const char *>(p), n);
+}
+
+// The content of an upgrade not yet accepted is the application's, whether
+// its head waited for the handshake or not.
+TEST(EarlySession, AHeldUpgradeKeepsItsContent) {
+  const std::string upgrade =
+      "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\nContent-Length: 5\r\n\r\nhello";
+  for (bool early : {false, true}) {
+    Rig r;
+    r.Make(early);
+    if (early) {
+      r.Early(upgrade);
+      r.Done();
+    } else {
+      r.In(upgrade);
+    }
+    ASSERT_EQ(r.hooked.size(), 1u);
+    Content c;
+    ASSERT_EQ(ghsrv_request_read(r.hooked[0], OnContent, &c, nullptr),
+        GHSRV_OK);
+    r.Spin();
+    EXPECT_EQ(c.data, "hello")
+        << early << " [check: early-held-upgrade-content]";
+    EXPECT_EQ(c.end, 1) << early;
+  }
+}
+
+// ---- What a request's mark does not take from its neighbors ----------------
+
+// The early octets end inside a frame that is no request; what follows the
+// handshake, the rest of that frame and a request, is not early.
+TEST(EarlySession, AnH2RequestAfterAFrameTheBoundaryCutIsNotEarly) {
+  // A frame of no known type: the codec reports nothing for it, and would
+  // read straight on into the request.
+  const std::string other = h2rig::MakeFrame(0xbb, 0, 0, "abcdefgh");
+  for (size_t cut = 1; cut < other.size(); cut++) {
+    Rig r(GHSRV_ENGINE_HTTP2);
+    r.Make();
+    r.Early(Preface() + other.substr(0, cut));
+    r.Done();
+    r.In(other.substr(cut) + H2Get(1, "/late") + H2Get(3, "/later"));
+    ASSERT_EQ(r.got.size(), 2u) << cut;
+    EXPECT_EQ(r.got[0]->early, GHSRV_EARLY_NONE)
+        << cut << " [check: early-mark-h2-stale]";
+    EXPECT_EQ(r.got[1]->early, GHSRV_EARLY_NONE) << cut;
+  }
+}
+
+// A request's frame cut by the boundary anywhere is early, and the one behind
+// it is not.
+TEST(EarlySession, AnH2RequestTheBoundaryCutsIsEarlyAndTheNextIsNot) {
+  const std::string first = H2Get(1, "/pay");
+  for (size_t cut = 1; cut < first.size(); cut++) {
+    Rig r(GHSRV_ENGINE_HTTP2);
+    r.Make();
+    r.Early(Preface() + first.substr(0, cut));
+    r.Done();
+    r.In(first.substr(cut) + H2Get(3, "/late"));
+    ASSERT_EQ(r.got.size(), 2u) << cut;
+    EXPECT_EQ(r.got[0]->early, GHSRV_EARLY_DEFERRED)
+        << cut << " [check: early-mark-h2-split]";
+    EXPECT_EQ(r.got[1]->early, GHSRV_EARLY_NONE)
+        << cut << "";
+  }
+}
+
+// An empty line a client sends before its request is no part of it.
+TEST(EarlySession, AnEmptyLineInEarlyDataDoesNotMarkTheRequestAfterIt) {
+  const std::string lines = "\r\n\r\n";
+  for (size_t cut = 1; cut <= lines.size(); cut++) {
+    Rig r;
+    r.Make();
+    r.Early(lines.substr(0, cut));
+    r.Done();
+    r.In(lines.substr(cut) + Request("/pay"));
+    ASSERT_EQ(r.got.size(), 1u) << cut;
+    EXPECT_EQ(r.got[0]->early, GHSRV_EARLY_NONE)
+        << cut << " [check: early-mark-h1-empty-line]";
+  }
+  // With the request's first octet early, the line before it changes nothing.
+  Rig r;
+  r.Make();
+  r.Early("\r\nG");
+  r.Done();
+  r.In(Request("/pay").substr(1));
+  ASSERT_EQ(r.got.size(), 1u);
+  EXPECT_EQ(r.got[0]->early, GHSRV_EARLY_DEFERRED)
+      << "[check: early-mark-h1-after-line]";
+}
+
+// ---- Tunnels in the window --------------------------------------------------
+
+struct Ws {
+  std::vector<std::string> messages;
+  int closes = 0;
+  int pending = 0;
+};
+
+void OnWs(GHSRV_Request * q, GHSRV_Result result, const GHSRV_WsEvent * ev,
+    void * u) {
+  Ws * w = static_cast<Ws *>(u);
+  if (result != GHSRV_OK || ev == nullptr) {
+    return;
+  }
+  if (ev->type == GHSRV_WS_EV_CLOSE) {
+    w->closes++;
+    return;
+  }
+  w->messages.emplace_back(reinterpret_cast<const char *>(ev->data), ev->len);
+  (void)ghsrv_ws_read(q, OnWs, u, nullptr);
+}
+
+void OnAccept(GHSRV_Request * q, GHSRV_Result result, unsigned, void * u) {
+  if (result == GHSRV_OK) {
+    (void)ghsrv_ws_read(q, OnWs, u, nullptr);
+  }
+}
+
+const std::string kText("\x81\x83\x00\x00\x00\x00pay", 9);
+
+// A tunnel accepted in the window opens; what came on it as early data is read
+// once the handshake has completed, since until then it may be a replay.
+TEST(EarlySession, TunnelOctetsAreReadOnlyOnceTheHandshakeHasCompleted) {
+  for (bool h2 : {false, true}) {
+    Rig r(h2 ? GHSRV_ENGINE_HTTP2 : GHSRV_ENGINE_HTTP1);
+    r.Make();
+    Ws w;
+    if (h2) {
+      r.Early(Preface() + Headers(1, Connect("/safe/chat"), false) +
+          Data(1, kText + kPing));
+    } else {
+      r.Early(Upgrade("/safe/chat") + kText + kPing);
+    }
+    ASSERT_EQ(r.hooked.size(), 1u) << h2;
+    ASSERT_EQ(ghsrv_ws_accept(r.hooked[0], nullptr, OnAccept, &w, nullptr),
+        GHSRV_OK);
+    r.Spin();
+    r.Take();
+    r.Spin();
+    if (h2) {
+      EXPECT_TRUE(w.messages.empty()) << "[check: early-ws-held-h2]";
+    } else {
+      EXPECT_TRUE(w.messages.empty()) << "[check: early-ws-held-h1]";
+    }
+    const size_t before = r.out.size();
+    r.Done();
+    r.Spin();
+    r.Take();
+    ASSERT_EQ(w.messages.size(), 1u)
+        << h2 << " [check: early-ws-released]";
+    EXPECT_EQ(w.messages[0], "pay");
+    // The Ping behind it was not answered before either.
+    EXPECT_GT(r.out.size(), before) << h2;
+  }
+}
+
+// Nor is the end of the client's half.
+TEST(EarlySession, ATunnelsEndIsReadOnlyOnceTheHandshakeHasCompleted) {
+  for (bool h2 : {false, true}) {
+    Rig r(h2 ? GHSRV_ENGINE_HTTP2 : GHSRV_ENGINE_HTTP1);
+    r.Make();
+    Ws w;
+    if (h2) {
+      r.Early(Preface() + Headers(1, Connect("/safe/chat"), false));
+    } else {
+      r.Early(Upgrade("/safe/chat"));
+    }
+    ASSERT_EQ(r.hooked.size(), 1u) << h2;
+    ASSERT_EQ(ghsrv_ws_accept(r.hooked[0], nullptr, OnAccept, &w, nullptr),
+        GHSRV_OK);
+    r.Spin();
+    r.Take();
+    if (h2) {
+      r.Early(Data(1, "", true));
+    } else {
+      ASSERT_EQ(ghsrv_session_input_end(r.s), GHSRV_OK);
+    }
+    r.Spin();
+    r.Take();
+    r.Spin();
+    if (h2) {
+      EXPECT_EQ(w.closes, 0) << "[check: early-ws-end-h2]";
+    } else {
+      EXPECT_EQ(w.closes, 0) << "[check: early-ws-end-h1]";
+    }
+    r.Done();
+    r.Spin();
+    r.Take();
+    r.Spin();
+    EXPECT_EQ(w.closes, 1) << h2;
+  }
+}
+
+// ---- Release ----------------------------------------------------------------
+
+// A handler that answers as it is released is not re-entered by the request
+// behind it.
+TEST(EarlySession, AReleasedRequestsAnswerDoesNotReenterTheHandler) {
+  Rig r;
+  r.Make();
+  int depth = 0;
+  int deepest = 0;
+  r.on_request = [&](GHSRV_Request * q) {
+    depth++;
+    deepest = depth > deepest ? depth : deepest;
+    GHSRV_ResponseHead head{};
+    head.status = 200;
+    EXPECT_EQ(ghsrv_request_respond(q, &head, 1, nullptr), GHSRV_OK);
+    depth--;
+  };
+  r.Early(Request("/pay") + Request("/safe") + Request("/safe2"));
+  r.Done();
+  EXPECT_EQ(r.got.size(), 3u);
+  EXPECT_EQ(deepest, 1) << "[check: early-release-reentry]";
+}
+
+// A question whose request ended before it could be put is never put.
+TEST(EarlySession, AQuestionWhoseRequestEndedInTheWindowIsNeverPut) {
+  Rig r;
+  r.Make();
+  r.on_request = [](GHSRV_Request * q) {
+    EXPECT_EQ(ghsrv_request_request_client_auth(
+                  q, GTLS_CLIENT_AUTH_REQUIRE, nullptr),
+        GHSRV_OK);
+    GHSRV_ResponseHead head{};
+    head.status = 200;
+    EXPECT_EQ(ghsrv_request_respond(q, &head, 1, nullptr), GHSRV_OK);
+  };
+  r.Early(Request("/safe"));
+  r.Spin();
+  r.Take();
+  r.Done();
+  EXPECT_EQ(r.starts, 0) << "[check: early-pha-ended]";
+}
+
+// `Early-Data` in a trailer section is not read: the request was classified on
+// its head, and is not early for it (RFC 8470 section 5.1).
+TEST(EarlySession, EarlyDataInATrailerSectionIsNotRead) {
+  {
+    Rig r;
+    r.Make(false);
+    r.In("POST /pay HTTP/1.1\r\nHost: example.com\r\n"
+         "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n"
+         "Early-Data: 1\r\n\r\n");
+    ASSERT_EQ(r.got.size(), 1u);
+    EXPECT_EQ(r.got[0]->early, GHSRV_EARLY_NONE);
+    EXPECT_TRUE(r.asked.empty());
+  }
+  Rig r(GHSRV_ENGINE_HTTP2);
+  r.Make(false);
+  r.In(Preface() + Headers(1, Post({}, "/pay"), false) + Data(1, "abc") +
+      Headers(1, {{"early-data", "1"}}, true));
+  ASSERT_EQ(r.got.size(), 1u);
+  EXPECT_EQ(r.got[0]->early, GHSRV_EARLY_NONE);
+  EXPECT_TRUE(r.asked.empty());
 }
 
 // ---- What a client that reads nothing can make the session hold -------------
@@ -799,19 +1071,29 @@ TEST(EarlySession, PipelinedRequestsWaitForTheirAnswersToBeTaken) {
   }
 }
 
-// HTTP/2 reads on, and the codec ends a connection whose peer has it queue
-// past its bound.
-TEST(EarlySession, AnH2PeerThatReadsNothingIsBoundedByTheCodec) {
+// HTTP/2 reads on, since the frames that would let it write come behind what
+// the peer sends; it holds a response head back while the output is full. The
+// bound on exchanges is raised out of the way, so that this one is met.
+TEST(EarlySession, AnH2PeerThatReadsNothingHasTheHeadsHeld) {
   Rig r(GHSRV_ENGINE_HTTP2);
   r.limits.output_max_bytes = 4096;
+  r.limits.h2_max_dispatched_streams = 4000;
   r.Make(false);
+  // Each answer carries 2,000 octets of its own, which no compression folds.
+  int answered = 0;
   r.on_request = [&](GHSRV_Request * q) {
-    Answer200(q);
+    std::string value = std::to_string(answered++) + std::string(2000, 'f');
+    const GHSRV_Field fill = {"x-fill", 6, value.data(), value.size()};
+    GHSRV_ResponseHead head{};
+    head.status = 200;
+    head.fields = &fill;
+    head.field_count = 1;
+    (void)ghsrv_request_respond(q, &head, 1, nullptr);
     ghsrv_request_release(q);
     r.got.pop_back();
   };
   std::string many = Preface();
-  for (uint32_t i = 0; i < 60000; i++) {
+  for (uint32_t i = 0; i < 2000; i++) {
     many += H2Get(1 + 2 * i, "/pay");
   }
   ASSERT_EQ(
@@ -819,9 +1101,10 @@ TEST(EarlySession, AnH2PeerThatReadsNothingIsBoundedByTheCodec) {
   r.Spin();
   size_t n = 0;
   (void)ghsrv_session_output(r.s, &n);
-  // The codec's own default, or the output limit, and 256 KiB past it.
-  EXPECT_LT(n, size_t{2} << 20) << "[check: early-h2-output-bound]";
-  EXPECT_NE(ghsrv_session_close_state(r.s), GHSRV_ENGINE_OPEN);
+  EXPECT_EQ(answered, 2000);
+  // The output limit, and at most the one head that filled it.
+  EXPECT_LT(n, size_t{8192}) << "[check: early-h2-output-bound]";
+  EXPECT_EQ(ghsrv_session_close_state(r.s), GHSRV_ENGINE_OPEN);
 }
 
 // A WebSocket whose application sends each message back to a peer that takes

@@ -84,7 +84,8 @@ static uint64_t real_ms(const GHSRV_Driver * d) {
 // the early window, and still while in it.
 static uint64_t clock_ms(void * user) {
   const GHSRV_Driver * d = (const GHSRV_Driver *)user;
-  return (d->early_window ? d->window_start_ms : real_ms(d)) - d->frozen_ms;
+  return ghsrv_driver_session_ms(
+      real_ms(d), d->early_window, d->window_start_ms, d->frozen_ms);
 }
 
 static int64_t clock_unix(void * user) {
@@ -723,10 +724,11 @@ static void end_early_window(GHSRV_Driver * d, GNIO_Conn * conn) {
 }
 
 // What became of a TLS client's offer of early data, known once the handshake
-// has completed.
+// has completed; an offer already counted as accepted, by its first octets, is
+// not counted again.
 static void count_early_offer(const GHSRV_Driver * d, const GNIO_Conn * conn) {
   GTLS_EarlyStatus status = GTLS_EARLY_NONE;
-  if (!gnio_conn_is_tls(conn)) {
+  if (!gnio_conn_is_tls(conn) || d->early_counted) {
     return;
   }
   // A rejected offer answers with an error and the status set.
@@ -802,6 +804,14 @@ static void on_early_data(
     GNIO_Conn * conn, void * ctx, const uint8_t * data, size_t len) {
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
   enter(d);
+  // Counted by the first of them, so that a handshake that never completes,
+  // whose requests may have run all the same, is counted too.
+  if (!d->early_counted) {
+    d->early_counted = 1;
+    if (d->config.hooks.early_accepted != NULL) {
+      (void)gcu_atomic_size_fetch_add(d->config.hooks.early_accepted, 1);
+    }
+  }
   if (d->is_hook) {
     if (d->hook.on_early_data != NULL) {
       d->hook.on_early_data(conn, d->hook_ctx, data, len);

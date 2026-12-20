@@ -179,6 +179,8 @@ typedef struct H1 {
   uint64_t idle_start;
   uint64_t head_start;
   int head_early;    ///< The head being read began in early data.
+  int head_octet;    ///< An octet of the request itself has arrived, after
+                     ///< any empty lines before it.
   GHSRV_Rate body;           ///< The request content's clocks (rate.c).
   int body_on;               ///< The body timers run for this exchange.
   GHSRV_Rate wr;             ///< What is written: the last progress, or output's start.
@@ -1456,9 +1458,8 @@ static GHSRV_Result h1_feed(GHSRV_Engine * e, uint64_t now_ms,
       return GHSRV_OK;
     }
     h->rd = H1_READ_HEAD;
-    // Early bytes come before all others, so a head has some only if its
-    // first octet is one.
-    h->head_early = e->input_early;
+    h->head_early = 0;
+    h->head_octet = 0;
     h->head_start = now_ms;
     h->prefix_len = 0;
     h->line_part = 0;
@@ -1485,6 +1486,15 @@ static GHSRV_Result h1_feed(GHSRV_Engine * e, uint64_t now_ms,
     GHTTP_Event cev = GHTTP_EVENT_NEED_MORE;
     if (h->rd == H1_READ_HEAD) {
       keep_prefix(h, data + used_total, cap - used_total);
+      // Early bytes come before all others, so a request has some only if its
+      // first octet is one. The empty lines a client may send before it (RFC
+      // 9112 section 2.2) are no part of it.
+      for (size_t i = used_total; !h->head_octet && i < cap; i++) {
+        if (data[i] != '\r' && data[i] != '\n') {
+          h->head_octet = 1;
+          h->head_early = e->input_early;
+        }
+      }
     }
     GHTTP_Result r = ghttp_parser_feed(
         h->parser, data + used_total, cap - used_total, &used, &cev);
@@ -2190,12 +2200,8 @@ GHSRV_Result ghsrv_h1_too_early(
   ghsrv_rate_set_grace(&h->wr, engine->now_ms,
       engine->timeouts.write_rate_grace_ms);
   output_started(h, before);
-  h->x.st.response_started = 1;
   h->x.closing = closing;
-  if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
-      !h->x.st.content_complete) {
-    body_timers_start(h);
-  }
+  // Which also times what is left of the content to be discarded.
   response_done(h);
   return GHSRV_OK;
 }

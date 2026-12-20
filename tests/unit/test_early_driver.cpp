@@ -35,6 +35,7 @@
 #include "../../src/early/gate.h"
 #include "../../src/request/request_internal.h"
 #include "../../src/server/listener.h"
+#include "../counting_allocator.h"
 #include "../h2_rig.h"
 #include "../tls_loopback.h"
 
@@ -199,6 +200,7 @@ struct Rig {
   uint64_t drain_at = 0;
   GNIO_EndReason end_reason = GNIO_END_OPEN;
   GNIO_ConnHandler wrapped{};
+  const GHSRV_Allocator * allocator = nullptr; // the driver's; NULL default
 
   explicit Rig(Endpoint & e) : ep(e) {
     ghsrv_limits_default(&limits);
@@ -263,6 +265,7 @@ struct Rig {
     };
     c.handler_user = this;
     c.listener = &listener;
+    c.allocator = allocator;
     c.early_classify = [](void *, const GHSRV_RequestHead * head) {
       return std::string(head->target, head->target_len).rfind("/safe", 0) == 0
           ? GHSRV_EARLY_SAFE
@@ -279,7 +282,11 @@ struct Rig {
     c.hooks.early_refused = &refused;
     c.hooks.early_accepted = &accepted;
     c.hooks.early_rejected = &rejected;
-    ASSERT_EQ(ghsrv_driver_create(&c, &wrapped, &d), GHSRV_OK);
+    const GHSRV_Result made = ghsrv_driver_create(&c, &wrapped, &d);
+    if (made == GHSRV_ERR_OOM && allocator != nullptr) {
+      return;
+    }
+    ASSERT_EQ(made, GHSRV_OK);
     static const GNIO_ConnHandler t = Trampoline();
     ASSERT_EQ(gnio_conn_create(nullptr, &net_limits,
                   gnio_script_transport(script), gnio_virtual_clock_clock(vc),
@@ -866,6 +873,154 @@ TEST(EarlyDriver, APressedServerRefusesAndTheResendIsServed) {
   c.Write(Request("/safe"));
   rig.Exchange(c);
   EXPECT_EQ(rig.got.size(), 1u);
+}
+
+// A client that sends its whole allowance and then nothing holds no more
+// than that, until the handshake's time runs out.
+TEST(EarlyDriver, AStalledClientHoldsItsEarlyDataUntilTheHandshakeTimesOut) {
+  Fixture f;
+  counting_allocator::Counting memory;
+  {
+    Rig rig(f.ep);
+    rig.allocator = &memory.allocator;
+    rig.Start();
+    Client c("http/1.1", f.session);
+    c.Early("POST /safe HTTP/1.1\r\nHost: toy.test\r\n"
+            "Content-Length: 100000\r\n\r\n" +
+        std::string(16000, 'x'));
+    rig.Send(c);
+    ASSERT_EQ(rig.got.size(), 1u);
+    // The content once, the request and the session's own.
+    EXPECT_LT(memory.peak.load(), 128u << 10);
+    // The client says no more, and the server writes nothing to it.
+    rig.Pass(600000);
+    EXPECT_TRUE(rig.Ended());
+    EXPECT_EQ(Count(rig.accepted), 1u)
+        << "[check: early-stalled-counted]";
+  }
+  EXPECT_EQ(memory.in_use.load(), 0u);
+}
+
+// ---- Allocation failure ----------------------------------------------------
+
+// Whatever allocation of a connection with early data fails, its requests are
+// served whole, or refused, or the connection ends: none is dropped quietly,
+// and none reads the record of a handshake that had not completed.
+TEST(EarlyDriver, EveryAllocationRefusedInTurnIsSeen) {
+  Fixture f;
+  size_t clean = 0;
+  for (long n = 0; clean == 0 && n < 4000; n++) {
+    counting_allocator::Counting memory;
+    memory.fail_at = n;
+    {
+      Rig rig(f.ep);
+      rig.allocator = &memory.allocator;
+      // A response the handler itself could not make is one it was told of.
+      int told = 0;
+      rig.on_request = [&told](GHSRV_Request * r) {
+        GHSRV_ResponseHead head{};
+        head.status = 200;
+        told += ghsrv_request_respond(r, &head, 1, nullptr) != GHSRV_OK;
+      };
+      rig.Start();
+      if (rig.d == nullptr) {
+        continue;
+      }
+      Client c("http/1.1", f.session);
+      c.Early(Request("/safe") + Request("/pay"));
+      rig.Send(c);
+      rig.Exchange(c);
+      const size_t first = c.got.find("200 OK");
+      const bool both = first != std::string::npos &&
+          c.got.find("200 OK", first + 1) != std::string::npos;
+      EXPECT_TRUE(rig.Ended() || both || told > 0 || Has(c.got, " 503 ") ||
+          Has(c.got, "Connection: close"))
+          << n << " " << c.got << " [check: early-driver-oom-input]";
+      if (!rig.Ended() && rig.got.size() == 2) {
+        const GHSRV_TlsInfo * before = ghsrv_request_tls(rig.got[0]);
+        const GHSRV_TlsInfo * after = ghsrv_request_tls(rig.got[1]);
+        EXPECT_TRUE(before != nullptr && after != nullptr && before != after)
+            << n << " [check: early-driver-oom-record]";
+      }
+      // Still set: the run made no such allocation.
+      if (memory.fail_at.load() >= 0) {
+        clean = static_cast<size_t>(n);
+      }
+    }
+    EXPECT_EQ(memory.in_use.load(), 0u) << n;
+  }
+  EXPECT_GT(clean, 5u) << "the sweep did not reach the end";
+}
+
+// Every request held for the handshake reads its whole record.
+TEST(EarlyDriver, EveryHeldRequestReadsTheHandshakesRecord) {
+  Fixture f("h2");
+  Rig rig(f.ep);
+  rig.Start();
+  Client c("h2", f.session);
+  h2rig::Fields safe = h2rig::Get({}, "/safe");
+  safe[1].second = "https";
+  safe[2].second = "toy.test";
+  h2rig::Fields pay = safe;
+  pay[3].second = "/pay";
+  c.Early(h2rig::Preface() + h2rig::Headers(1, safe) +
+      h2rig::Headers(3, pay) + h2rig::Headers(5, pay));
+  rig.Send(c);
+  rig.Exchange(c);
+  ASSERT_EQ(rig.got.size(), 3u);
+  const GHSRV_TlsInfo * window = ghsrv_request_tls(rig.got[0]);
+  const GHSRV_TlsInfo * one = ghsrv_request_tls(rig.got[1]);
+  EXPECT_NE(window, one);
+  EXPECT_EQ(ghsrv_request_tls(rig.got[2]), one)
+      << "[check: early-driver-record-all]";
+  for (GHSRV_Request * r : rig.got) {
+    Answer(r);
+  }
+  rig.Exchange(c);
+}
+
+// The handshake's time is no timer's: not the content's, and not a stream's.
+TEST(EarlyDriver, ASlowHandshakeSpendsNoContentOrStreamTimer) {
+  for (const std::string protocol : {"http/1.1", "h2"}) {
+    Fixture f(protocol);
+    Rig rig(f.ep);
+    rig.timeouts.body_stall_ms = 2000;
+    rig.Start();
+    Client c(protocol, f.session);
+    std::string rest;
+    if (protocol == "h2") {
+      h2rig::Fields post = h2rig::Post({}, "/safe");
+      post[1].second = "https";
+      post[2].second = "toy.test";
+      c.Early(h2rig::Preface() + h2rig::Headers(1, post, false));
+      rest = h2rig::Data(1, "abc", true);
+    } else {
+      c.Early("POST /safe HTTP/1.1\r\nHost: toy.test\r\n"
+              "Content-Length: 3\r\n\r\n");
+      rest = "abc";
+    }
+    rig.Send(c);
+    ASSERT_EQ(rig.got.size(), 1u);
+    int ended = 0;
+    ASSERT_EQ(ghsrv_request_read(
+                  rig.got[0],
+                  [](GHSRV_Request *, GHSRV_Result result, const uint8_t *,
+                      size_t, int end, void * u) {
+                    if (result == GHSRV_OK && end) {
+                      *static_cast<int *>(u) = 1;
+                    }
+                  },
+                  &ended, nullptr),
+        GHSRV_OK);
+    rig.Pass(5000);
+    rig.Exchange(c);
+    rig.Pass(1000);
+    c.Write(rest);
+    rig.Exchange(c);
+    EXPECT_EQ(ended, 1) << protocol << " [check: early-clock-frozen-content]";
+    Answer(rig.got[0]);
+    rig.Exchange(c);
+  }
 }
 
 }  // namespace

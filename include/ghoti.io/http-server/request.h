@@ -200,9 +200,19 @@ typedef enum {
    * early (the `Early-Data` field) cannot be made safe by waiting, and is
    * answered 425 (Too Early). The answer when nothing is classified. */
   GHSRV_EARLY_DEFER = 0,
-  /** Acting on it, and on a replay of it, does no harm: run it now. */
+  /**
+   * Acting on it, and on a replay of it, does no harm: run it now. It speaks
+   * for the request, not for what follows it: a WebSocket accepted this way is
+   * opened before the handshake completes, and what the client sent on its
+   * tunnel as early data is read only once it has (`websocket.h`).
+   */
   GHSRV_EARLY_SAFE = 1,
-  /** Not in early data at all: 425 (Too Early), for the client to retry. */
+  /**
+   * Not acted on before the handshake completes: 425 (Too Early), for the
+   * client to retry. A request only partly early, whose head is complete once
+   * the handshake is, has been waited for already and is handed over, marked
+   * ::GHSRV_EARLY_DEFERRED, without this being asked (RFC 8470 section 3).
+   */
   GHSRV_EARLY_REFUSE = 2
 } GHSRV_EarlyClass;
 

@@ -34,10 +34,14 @@
 #include <ghoti.io/http-server/http-server.h>
 
 #include "../../src/early/gate.h"
+#include "../../src/early/store.h"
 #include "../../src/server/listener.h"
+#include "../counting_allocator.h"
 #include "../loopback.h"
 #include "../tls_loopback.h"
 
+#include <ghoti.io/cutil/allocator.h>
+#include <ghoti.io/net/budget.h>
 #include <ghoti.io/tls/session.h>
 
 #include <atomic>
@@ -199,6 +203,14 @@ struct Tls {
   }
 };
 
+// An offer that is not HTTP's is not one the pressure is asked about.
+TEST(EarlyGate, APressedServerCountsOnlyWhatItWouldHaveTaken) {
+  Gate g;
+  g.loaded = true;
+  EXPECT_EQ(g.Ask(1, "x-hook"), 0);
+  EXPECT_EQ(Count(g.pressure), 0u) << "[check: early-over-budget-counted]";
+}
+
 TEST(EarlyListener, AListenerWhoseTicketsCouldCarryItIsAccepted) {
   Tls t;
   GHSRV_Result r = GHSRV_ERR_INTERNAL;
@@ -239,6 +251,13 @@ TEST(EarlyListener, AListenerWhoseTicketsCouldNotIsRefused) {
     t.tls.config.versions = GTLS_VERSION_TLS12;
     EXPECT_EQ(t.Problem(), "early data is TLS 1.3 only")
         << "[check: early-config-versions]";
+  }
+  {
+    Tls t;
+    t.tls.settings.config = nullptr;
+    EXPECT_EQ(t.Problem(&r), "early data needs ticket keys")
+        << "[check: early-config-no-context]";
+    EXPECT_EQ(r, GHSRV_ERR_INVALID);
   }
   const std::string range =
       "early_data.max_bytes is from 1 to the TLS limit on early data";
@@ -321,8 +340,12 @@ struct Peer {
   std::string first_flight;
   size_t fed = 0;
 
+  // `connected` runs between the TCP connection and its first flight;
+  // `prefix` goes ahead of that flight.
   Peer(uint16_t port, const GTLS_Session * session,
-      const std::string & early = "") {
+      const std::string & early = "",
+      const std::function<void()> & connected = nullptr,
+      const std::string & prefix = "") {
     gtls_context_config_default(&config);
     config.role = GTLS_ROLE_CLIENT;
     config.trust = tls_files::pki().trust;
@@ -342,6 +365,12 @@ struct Peer {
       EXPECT_EQ(n, early.size());
     }
     EXPECT_TRUE(sock.Connect(port));
+    if (connected) {
+      connected();
+    }
+    if (!prefix.empty()) {
+      EXPECT_TRUE(sock.Send(prefix));
+    }
     first_flight = Flush();
   }
   ~Peer() {
@@ -517,6 +546,234 @@ TEST(EarlyListener, TicketsCarryTheListenersAllowance) {
   GTLS_SessionInfo info{};
   ASSERT_EQ(gtls_session_info(session, &info), GTLS_OK);
   EXPECT_EQ(info.max_early_data, 64u) << "[check: early-listen-allowance]";
+  gtls_session_free(session);
+}
+
+// ---- What the server gives its gate, and what it counts ---------------------
+
+// Waits for a count the server's threads keep.
+bool Reaches(const std::function<uint64_t()> & count, uint64_t n) {
+  for (int i = 0; i < 2000 && count() < n; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return count() == n;
+}
+
+std::string Get(const std::string & path, const std::string & extra = "") {
+  return "GET " + path + " HTTP/1.1\r\nHost: toy.test\r\n" + extra + "\r\n";
+}
+
+void SendOrdinary(Peer & p, const std::string & bytes) {
+  ASSERT_TRUE(p.Until([&] { return gtls_conn_is_connected(p.conn) != 0; }));
+  size_t n = 0;
+  ASSERT_EQ(
+      gtls_conn_write(p.conn, bytes.data(), bytes.size(), &n), GTLS_OK);
+  p.Flush();
+}
+
+struct Shared {
+  std::atomic<int> allow{1};
+  std::atomic<int> asked{0};
+};
+
+// The application's own anti-replay check is asked, with its user data, and
+// what it lets through is counted by how it was served.
+TEST(EarlyListener, TheSharedCheckAndTheRequestCountsAreTheServers) {
+  Served s;
+  Shared shared;
+  s.t.c.early_data.replay_check = [](void * u, const GTLS_EarlyOffer *) {
+    Shared * sh = static_cast<Shared *>(u);
+    if (sh == nullptr) {
+      return 1;
+    }
+    sh->asked++;
+    return sh->allow.load();
+  };
+  s.t.c.early_data.replay_user = &shared;
+  s.srv.config.early_classify = [](void *, const GHSRV_RequestHead * head) {
+    return std::string(head->target, head->target_len) == "/safe"
+        ? GHSRV_EARLY_SAFE
+        : GHSRV_EARLY_DEFER;
+  };
+  s.srv.Start();
+  const uint16_t port = s.Listen();
+  GTLS_Session * session = SessionFrom(port);
+  {
+    Peer p(port, session,
+        Get("/safe") + Get("/safe") + Get("/pay") +
+            Get("/pay", "Early-Data: 1\r\n"));
+    ASSERT_TRUE(
+        p.Until([&] { return loopback::HasResponses(p.got, 4); }))
+        << p.got << " [check: early-server-check]";
+  }
+  EXPECT_EQ(shared.asked.load(), 1) << "[check: early-server-check-user]";
+  GHSRV_EarlyStats st = s.Stats();
+  EXPECT_EQ(st.accepted, 1u) << "[check: early-server-accepted]";
+  EXPECT_EQ(st.rejected, 0u);
+  EXPECT_EQ(st.requests_run_early, 2u) << "[check: early-server-run-count]";
+  EXPECT_EQ(st.requests_deferred, 1u)
+      << "[check: early-server-deferred-count]";
+  EXPECT_EQ(st.requests_too_early, 1u)
+      << "[check: early-server-too-early-count]";
+  EXPECT_EQ(st.store_entries, 0u);
+
+  shared.allow = 0;
+  Peer p(port, session, Get("/safe"));
+  SendOrdinary(p, Get("/safe"));
+  ASSERT_TRUE(p.Response());
+  EXPECT_EQ(shared.asked.load(), 2);
+  EXPECT_TRUE(Reaches([&] { return s.Stats().rejected; }, 1))
+      << "[check: early-server-rejected]";
+  EXPECT_EQ(s.Stats().accepted, 1u);
+  gtls_session_free(session);
+}
+
+// The server's store takes the server's limit, is shut to a ticket while the
+// budget is pressed or the clock is behind what it has forgotten, counts each
+// refusal as what it was, and is given back with the server.
+TEST(EarlyListener, TheServersStoreTakesItsLimitsAndCountsEachRefusal) {
+  counting_allocator::Counting memory;
+  {
+    Served s;
+    s.t.tls.config.ticket_age_window = 1;
+    s.srv.config.allocator = &memory.allocator;
+    s.srv.config.limits.early_store_max_entries = 1;
+    s.srv.config.net_limits.budget_bytes = 16u << 20;
+    s.srv.Start();
+    const uint16_t port = s.Listen();
+    GTLS_Session * one = SessionFrom(port);
+    GTLS_Session * two = SessionFrom(port);
+    GTLS_Session * three = SessionFrom(port);
+    GTLS_Session * four = SessionFrom(port);
+    // A new store takes nothing for two windows and two seconds.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    {
+      Peer p(port, one, Get("/safe"));
+      ASSERT_TRUE(p.Response());
+    }
+    EXPECT_EQ(s.Stats().accepted, 1u);
+    EXPECT_EQ(s.Stats().store_entries, 1u);
+    {
+      Peer p(port, two, Get("/safe"));
+      SendOrdinary(p, Get("/safe"));
+      ASSERT_TRUE(p.Response());
+    }
+    EXPECT_EQ(s.Stats().store_full_refusals, 1u)
+        << "[check: early-server-store-limit]";
+    EXPECT_EQ(s.Stats().pressure_refusals, 0u);
+    EXPECT_EQ(s.Stats().clock_refusals, 0u);
+
+    GNIO_Budget * budget = gnio_server_budget(ghsrv_server_net(s.srv.server));
+    const GNIO_Allocator * from = gnio_budget_allocator(budget);
+    std::vector<void *> blocks;
+    {
+      Peer p(port, three, Get("/safe"), [&] {
+        ASSERT_TRUE(
+            Reaches([&] { return s.srv.Stats().connections; }, 1));
+        while (!gnio_budget_pressed(budget) && blocks.size() < 1024) {
+          void * block = gcu_allocator_malloc(from, 64u << 10);
+          ASSERT_NE(block, nullptr);
+          blocks.push_back(block);
+        }
+        ASSERT_TRUE(gnio_budget_pressed(budget));
+      });
+      const bool refused = Reaches(
+          [&] { return s.Stats().pressure_refusals; }, 1);
+      for (void * block : blocks) {
+        gcu_allocator_free(from, block);
+      }
+      EXPECT_TRUE(refused) << "[check: early-server-pressed]";
+      SendOrdinary(p, Get("/safe"));
+      ASSERT_TRUE(p.Response());
+    }
+    EXPECT_EQ(s.Stats().store_full_refusals, 1u);
+    EXPECT_EQ(s.Stats().clock_refusals, 0u);
+
+    // A first use far ahead, then forgotten: every offer before it is from a
+    // clock set back.
+    GHSRV_EarlyStore * store = ghsrv_server_early_store(s.srv.server);
+    ASSERT_NE(store, nullptr);
+    const uint8_t a[32] = {1};
+    const uint8_t b[32] = {2};
+    const int64_t ahead = Unix() + 1000;
+    // The entry held now has expired by then, so there is room.
+    ASSERT_EQ(ghsrv_early_store_accept(store, a, ahead),
+        GHSRV_EARLY_STORE_ACCEPTED);
+    ASSERT_EQ(ghsrv_early_store_accept(store, b, ahead + 100),
+        GHSRV_EARLY_STORE_ACCEPTED);
+    {
+      Peer p(port, four, Get("/safe"));
+      SendOrdinary(p, Get("/safe"));
+      ASSERT_TRUE(p.Response());
+    }
+    EXPECT_EQ(s.Stats().clock_refusals, 1u)
+        << "[check: early-server-clock-count]";
+    EXPECT_EQ(s.Stats().pressure_refusals, 1u);
+    EXPECT_EQ(s.Stats().store_full_refusals, 1u);
+    EXPECT_EQ(s.Stats().replays_refused, 0u);
+    EXPECT_EQ(s.Stats().startup_refusals, 0u);
+    EXPECT_TRUE(Reaches([&] { return s.Stats().rejected; }, 3));
+    for (GTLS_Session * session : {one, two, three, four}) {
+      gtls_session_free(session);
+    }
+  }
+  EXPECT_EQ(memory.in_use.load(), 0u) << "[check: early-server-store-freed]";
+}
+
+// A socket handed to the server is refused early data as an address is.
+TEST(EarlyListener, AnAdoptedSocketRefusesEarlyDataToo) {
+  Served s;
+  s.srv.Start();
+  GNIO_Listener * l = nullptr;
+  EXPECT_EQ(ghsrv_server_adopt_listener(s.srv.server,
+                static_cast<GCU_Socket_Native>(-1), GCU_SOCKET_IPV4, &s.t.c,
+                &l),
+      GHSRV_ERR_UNSUPPORTED)
+      << "[check: early-adopt-unsupported]";
+}
+
+// Behind the PROXY protocol: the address is the line's, and early data is
+// taken after it.
+TEST(EarlyListener, EarlyDataFollowsAProxyLine) {
+  Served s;
+  s.t.tls.config.ticket_age_window = 1;
+  s.t.c.net.proxy_protocol = true;
+  GNIO_AddressPrefix source{};
+  ASSERT_EQ(gcu_socket_address_parse(&source.address, "127.0.0.0", 0),
+      GCU_SOCKET_OK);
+  source.bits = 8;
+  s.t.c.net.proxy_sources = &source;
+  s.t.c.net.proxy_source_count = 1;
+  s.t.c.early_data.replay_check = [](void *, const GTLS_EarlyOffer *) {
+    return 1;
+  };
+  std::atomic<int> port_seen{0};
+  s.srv.Start();
+  s.srv.on_request = [&](GHSRV_Request * r) {
+    (ghsrv_request_early(r) == GHSRV_EARLY_NONE ? s.ordinary : s.early)++;
+    GHSRV_ClientInfo who{};
+    port_seen = ghsrv_request_client(r, &who) == GHSRV_OK && who.has_address
+        ? who.address.port
+        : -1;
+    GHSRV_ResponseHead head{};
+    head.status = 200;
+    head.declares_length = 1;
+    EXPECT_EQ(ghsrv_request_respond(r, &head, 1, nullptr), GHSRV_OK);
+    ghsrv_request_release(r);
+  };
+  const uint16_t port = s.Listen();
+  const std::string line = "PROXY TCP4 192.0.2.7 127.0.0.1 4321 443\r\n";
+  GTLS_Session * session = nullptr;
+  {
+    Peer p(port, nullptr, "", nullptr, line);
+    SendOrdinary(p, Get("/safe"));
+    ASSERT_TRUE(p.Response());
+    ASSERT_EQ(gtls_conn_session(p.conn, 0, &session), GTLS_OK);
+  }
+  Peer p(port, session, Get("/safe"), nullptr, line);
+  ASSERT_TRUE(p.Response());
+  EXPECT_EQ(s.early.load(), 1);
+  EXPECT_EQ(port_seen.load(), 4321) << "[check: early-proxy-address]";
   gtls_session_free(session);
 }
 

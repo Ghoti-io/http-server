@@ -114,6 +114,12 @@ GHSRV_Result ghsrv_server_listen_unbuilt(GHSRV_Server * server,
     GNIO_Listener ** out_listener);
 
 /**
+ * @brief The server's store of the tickets whose early data it has taken;
+ *        NULL until a listener needs one.
+ */
+struct GHSRV_EarlyStore * ghsrv_server_early_store(GHSRV_Server * server);
+
+/**
  * @brief Make a record from a configuration ::ghsrv_listener_check accepted.
  *
  * @param config The configuration.

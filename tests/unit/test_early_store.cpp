@@ -377,10 +377,10 @@ TEST(EarlyStore, NeverTakesATicketAgainWhileItsClientHelloIsFresh) {
 // However many threads offer one ticket at once, one of them takes it.
 TEST(EarlyStore, ThreadsTakeEachTicketOnce) {
   Store s(100000);
-  constexpr uint32_t kIds = 2000;
+  constexpr uint32_t kIds = 1000;
   std::vector<std::atomic<int>> taken(kIds);
   std::vector<std::thread> threads;
-  for (int t = 0; t < 8; t++) {
+  for (int t = 0; t < 64; t++) {
     threads.emplace_back([&] {
       for (uint32_t i = 0; i < kIds; i++) {
         if (s.At(i, kOpen) == GHSRV_EARLY_STORE_ACCEPTED) {
@@ -395,6 +395,34 @@ TEST(EarlyStore, ThreadsTakeEachTicketOnce) {
   for (uint32_t i = 0; i < kIds; i++) {
     ASSERT_EQ(taken[i].load(), 1) << i;
   }
+}
+
+// Ten thousand replays of one ticket: one entry, and not an octet more.
+TEST(EarlyStore, AReplayStormTakesNoMemory) {
+  Rationed ration;
+  Store s(100000, 10, &ration.a);
+  ASSERT_EQ(s.At(1, kOpen), GHSRV_EARLY_STORE_ACCEPTED);
+  const long held = ration.out;
+  ration.left = 0; // and nothing more is to be had
+  for (int i = 0; i < 10000; i++) {
+    ASSERT_EQ(s.At(1, kOpen), GHSRV_EARLY_STORE_SEEN)
+        << i;
+  }
+  EXPECT_EQ(s.size(), 1u) << "[check: early-replay-storm]";
+  EXPECT_EQ(ration.out, held);
+}
+
+// The whole identifier is compared.
+TEST(EarlyStore, TicketsAlikeInTheirFirstOctetsAreTwoTickets) {
+  Store s;
+  Id a{};
+  Id b{};
+  b[31] = 1;
+  EXPECT_EQ(ghsrv_early_store_accept(s.s, a.data(), kOpen),
+      GHSRV_EARLY_STORE_ACCEPTED);
+  EXPECT_EQ(ghsrv_early_store_accept(s.s, b.data(), kOpen),
+      GHSRV_EARLY_STORE_ACCEPTED)
+      << "[check: early-store-whole-id]";
 }
 
 int main(int argc, char ** argv) {

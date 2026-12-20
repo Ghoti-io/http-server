@@ -154,6 +154,10 @@ int ghsrv_sessws_poll(GHSRV_Session * s);
 /** HTTP/2: a stop reached the connection: every open tunnel is told. */
 void ghsrv_sessws_shutdown_tunnels(GHSRV_Session * s, uint64_t deadline_ms);
 
+/** The early window is over: every tunnel is looked at, since what it was
+ *  given in the window has not been decoded. */
+void ghsrv_sessws_window_ended(GHSRV_Session * s);
+
 /** For the tests: tunnels looked at so far. */
 uint64_t ghsrv_sessws_test_visits(const GHSRV_Session * s);
 

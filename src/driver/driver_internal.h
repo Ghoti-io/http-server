@@ -181,8 +181,19 @@ typedef struct GHSRV_Driver {
   int early_window;           ///< Early data came; `on_open` has not.
   uint64_t window_start_ms;   ///< When it did, on the connection's clock.
   uint64_t frozen_ms;         ///< What the session's clock is behind it.
+  int early_counted;          ///< The offer of early data has been counted.
   uint64_t ticks;             ///< Session ticks, for the tests.
 } GHSRV_Driver;
+
+/**
+ * The time a driver tells its session: the connection's clock less what was
+ * spent in early windows, and, in one, the window's start, so that no timer
+ * of the session counts a handshake.
+ */
+static inline uint64_t ghsrv_driver_session_ms(
+    uint64_t real, int in_window, uint64_t window_start, uint64_t frozen) {
+  return (in_window ? window_start : real) - frozen;
+}
 
 /**
  * @brief Make a driver, and the callbacks to give the connection with it as
