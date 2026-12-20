@@ -43,10 +43,18 @@ rm -rf "$WORK/lib/tools/oracle"
 
 # The stand-in for make. FAKE_MODE=pass succeeds at everything; FAKE_MODE=fail
 # fails the plant's run, naming every `[check: tag]` in the tests, as a
-# program that failed that assertion would.
+# program that failed that assertion would, or for a fuzz replay every
+# invariant the harnesses name.
 cat > "$WORK/fakemake" <<'FAKE'
 #!/bin/sh
 case "$*" in
+  *fuzz-replay*)
+    # The control copy, which nothing is planted in, passes.
+    if [ "${FAKE_MODE:-pass}" = fail ] && [ "${PWD##*/}" != control ]; then
+      sed -n 's/.*Broken("\([a-z0-9-]*\)").*/invariant: \1/p' tests/fuzz/*.cpp
+      exit 1
+    fi
+    ;;
   *TEST_EXECUTABLES*)
     if [ "${FAKE_MODE:-pass}" = fail ]; then
       grep -oh '\[check: [A-Za-z0-9_.-]*\]' tests/*.h tests/unit/*.cpp
