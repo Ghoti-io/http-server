@@ -1143,8 +1143,7 @@ TEST(TlsAlpn, ASingleKeyThatIsNotRsaNarrowsH2) {
 
 TEST(TlsListen, AntiReplayAloneIsRefused) {
   ServerTls tls;
-  tls.config.anti_replay = [](void *, const unsigned char[32], int64_t,
-                               uint32_t) { return 0; };
+  tls.config.anti_replay = [](void *, const GTLS_EarlyOffer *) -> int { return 0; };
   GHSRV_ListenerConfig config;
   ghsrv_listener_config_default(&config);
   config.tls = &tls.settings;
