@@ -52,6 +52,7 @@
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/socket.h>
 
+#include "../early/policy.h"
 #include "../engine/engine_internal.h"
 #include "../request/request_internal.h"
 
@@ -142,6 +143,15 @@ typedef struct GHSRV_SessionConfig {
    */
   GHSRV_Result (*pha_start)(void * pha_user, GTLS_ClientAuthMode mode);
   void * pha_user;
+  /** What the application says of a request that arrived early; NULL means
+   *  nothing is safe (early/policy.h). */
+  GHSRV_EarlyClassifier early_classify;
+  void * early_user;
+  /** The server's counts of early requests held for the handshake, handed
+   *  over before it, and answered 425; NULL for none. */
+  GCU_Atomic_Size * early_deferred;
+  GCU_Atomic_Size * early_run;
+  GCU_Atomic_Size * early_refused;
   /** The server's counts of WebSockets open and ever opened; NULL for none. */
   GCU_Atomic_Size * ws_open;
   GCU_Atomic_Size * ws_accepted;
@@ -205,6 +215,17 @@ struct GHSRV_Session {
   int pha_pending;
   uint64_t pha_deadline;
   int pha_failed;
+  /** Early data. The octets at the front of the unread input that arrived
+   *  early; they precede every other. */
+  size_t early_left;
+  /** Ordinary input has been given: no early octets can follow. */
+  int past_early;
+  /** The handshake has not completed: a request may be held. */
+  int early_window;
+  /** A request asked for post-handshake authentication in that time: it is
+   *  put to the client when the handshake completes, in this mode. */
+  int pha_deferred;
+  GTLS_ClientAuthMode pha_mode;
 };
 
 typedef struct GHSRV_Session GHSRV_Session;
@@ -228,6 +249,25 @@ void ghsrv_session_destroy(GHSRV_Session * session);
  *         held. */
 GHSRV_Result ghsrv_session_input(
     GHSRV_Session * session, const uint8_t * data, size_t len);
+
+/**
+ * The peer's octets that arrived as TLS early data, all of which come before
+ * any ::ghsrv_session_input() is given: ::GHSRV_ERR_INVALID once an ordinary
+ * octet is held. A request with any of them is early (RFC 8470).
+ */
+GHSRV_Result ghsrv_session_early_input(
+    GHSRV_Session * session, const uint8_t * data, size_t len);
+
+/** The session was made before the handshake completed, for early data: what
+ *  arrives early may be held for it. Called before the first of it. */
+void ghsrv_session_early_window(GHSRV_Session * session);
+
+/** The handshake has completed: a post-handshake question asked before it is
+ *  put to the client, and every held request is handed over, in the order it
+ *  arrived, reading @p record (NULL leaves what it had). Nothing without a
+ *  window open. */
+void ghsrv_session_handshake_done(
+    GHSRV_Session * session, struct GHSRV_TlsRecord * record);
 
 /** @brief The peer has closed its sending side. */
 GHSRV_Result ghsrv_session_input_end(GHSRV_Session * session);

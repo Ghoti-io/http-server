@@ -48,6 +48,13 @@
  * cannot have more handlers running than the bound allows. Every call on it
  * reports ::GHSRV_ERR_CANCELLED meanwhile.
  *
+ * **Early data.** Octets that arrived early are kept apart at the front of
+ * the unread input and fed to the engine by themselves, so that the engine can
+ * say of each head whether any of it was early. What the application says of
+ * such a request decides whether its handler runs at once, waits for the
+ * handshake (the request is *held*: it has its place and its content is
+ * buffered, but no handler has seen it) or never (425).
+ *
  * **Cost.** What the engine reports is found among the requests by its
  * exchange, and only the requests something happened to are looked at again.
  *
@@ -68,6 +75,7 @@
 #include "session_internal.h"
 #include "session_private.h"
 
+#include "../driver/tls_info.h"
 #include "../engine/engine_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
@@ -205,7 +213,13 @@ static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
   unlink_request(s, r);
   r->response_ended = 1;
   fail_waiting(r, r->cancelled ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID);
+  const int held = r->held;
+  r->held = 0;
   ghsrv_request_library_release(r);
+  if (held) {
+    // No handler was given the other reference.
+    ghsrv_request_release(r);
+  }
 }
 
 // A canceled request is never read again, and the application may hold it for
@@ -324,6 +338,39 @@ static void refuse_over_budget(GHSRV_Session * s, uint64_t exchange) {
   }
 }
 
+static void count(GCU_Atomic_Size * counter) {
+  if (counter != NULL) {
+    (void)gcu_atomic_size_fetch_add(counter, 1);
+  }
+}
+
+// Gives a request to its handler, or a WebSocket handshake to its hook.
+static void hand_over(GHSRV_Session * s, GHSRV_Request * r) {
+  const uint64_t exchange = r->exchange;
+  if (ghsrv_sessws_wants(s, &r->head)) {
+    if (!ghsrv_sessws_attach(s, r)) {
+      out_of_memory(s, r, exchange);
+      // The hook never had it: the application's reference is dropped here.
+      ghsrv_request_release(r);
+      return;
+    }
+    s->config.ws_upgrade(r, s->config.ws_user);
+  } else {
+    s->config.handler(r, s->config.handler_user);
+  }
+  // A handler that returned with no final response sent has not refused the
+  // content, so a client waiting for 100 (Continue) is told to send it now
+  // rather than when the content is first read (RFC 9110 section 10.1.1).
+  // The request is found again: the handler may have ended it already.
+  r = find(s, exchange);
+  if (r != NULL && !r->cancelled && !r->head_sent && !r->content_wanted &&
+      r->ws == NULL) {
+    if (ghsrv_engine_consume(s->engine, now(s), exchange, 0) == GHSRV_OK) {
+      r->content_wanted = 1;
+    }
+  }
+}
+
 static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   // A server whose budget is pressed starts no new exchange: the memory left
   // goes to those under way, whose finishing frees it.
@@ -369,34 +416,84 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     out_of_memory(s, NULL, refused);
     return;
   }
+  // Every refusal the engine and the budget make has been made: only now is
+  // the application asked about a request that arrived early (RFC 8470
+  // section 3).
+  const uint64_t exchange = ev->exchange;
+  const GHSRV_EarlyDecision early = ghsrv_early_policy(&r->head,
+      s->engine->head_early, !s->early_window, s->config.early_classify,
+      s->config.early_user);
+  if (early.action == GHSRV_EARLY_TOO_EARLY) {
+    ghsrv_request_library_release(r);
+    ghsrv_request_release(r);
+    count(s->config.early_refused);
+    if (s->engine->ops->too_early(s->engine, now(s), exchange) != GHSRV_OK) {
+      (void)ghsrv_engine_fail(s->engine, now(s), exchange);
+    }
+    return;
+  }
+  r->early = early.mark;
+  r->held = early.action == GHSRV_EARLY_HOLD;
   if (s->config.requests_live != NULL) {
     r->live_count = s->config.requests_live;
     (void)gcu_atomic_size_fetch_add(r->live_count, 1);
   }
   r->unseen = &s->unseen;
   live_add(s, r);
-  const uint64_t exchange = ev->exchange;
-  if (ghsrv_sessws_wants(s, ev->request)) {
-    if (!ghsrv_sessws_attach(s, r)) {
-      out_of_memory(s, r, exchange);
-      // The hook never had it: the application's reference is dropped here.
-      ghsrv_request_release(r);
-      return;
-    }
-    s->config.ws_upgrade(r, s->config.ws_user);
-  } else {
-    s->config.handler(r, s->config.handler_user);
+  if (r->held) {
+    // Nothing is said of its content yet, 100 (Continue) included.
+    count(s->config.early_deferred);
+    return;
   }
-  // A handler that returned with no final response sent has not refused the
-  // content, so a client waiting for 100 (Continue) is told to send it now
-  // rather than when the content is first read (RFC 9110 section 10.1.1).
-  // The request is found again: the handler may have ended it already.
-  r = find(s, exchange);
-  if (r != NULL && !r->cancelled && !r->head_sent && !r->content_wanted &&
-      r->ws == NULL) {
-    if (ghsrv_engine_consume(s->engine, now(s), exchange, 0) == GHSRV_OK) {
-      r->content_wanted = 1;
+  if (early.mark == GHSRV_EARLY_BEFORE_HANDSHAKE) {
+    count(s->config.early_run);
+  }
+  hand_over(s, r);
+}
+
+// The first held request after the exchange @p after; NULL when there is none.
+static GHSRV_Request * next_held(GHSRV_Session * s, uint64_t after) {
+  for (size_t i = live_index(s, after + 1); i < s->live_count; i++) {
+    if (s->live[i]->held) {
+      return s->live[i];
     }
+  }
+  return NULL;
+}
+
+// Hands over one request that waited for the handshake.
+static void release_held(GHSRV_Session * s, GHSRV_Request * r) {
+  const uint64_t exchange = r->exchange;
+  const int ws = ghsrv_sessws_wants(s, &r->head);
+  if (ws && ghsrv_sessws_full(s)) {
+    // Left held: the engine's cancel drops it.
+    refuse_over_budget(s, exchange);
+    return;
+  }
+  r->held = 0;
+  // Attaching says of a CONNECT that it has no content, so what the peer had
+  // done is read first.
+  const int ended = r->content_end;
+  hand_over(s, r);
+  // What a WebSocket handshake's stream carried arrived before there was a
+  // tunnel to give it to.
+  r = find(s, exchange);
+  if (!ws || r == NULL || r->cancelled || r->ws == NULL) {
+    return;
+  }
+  GHSRV_EngineEvent ev;
+  memset(&ev, 0, sizeof ev);
+  ev.exchange = exchange;
+  if (r->body_len > 0) {
+    ev.type = GHSRV_ENGINE_EVENT_BODY;
+    ev.data = r->body;
+    ev.len = r->body_len;
+    r->body_len = 0;
+    (void)ghsrv_sessws_on_body(s, r, &ev);
+    r = find(s, exchange);
+  }
+  if (r != NULL && !r->cancelled && r->ws != NULL && ended) {
+    (void)ghsrv_sessws_on_end(s, r);
   }
 }
 
@@ -486,7 +583,9 @@ static void handle(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     if (ghsrv_sessws_carrier_gone(s, ev->exchange)) {
       break;
     }
-    if (r != NULL && s->engine->ops->next_writer != NULL) {
+    // A held request has no application to wait for: it is dropped, never
+    // handed over.
+    if (r != NULL && !r->held && s->engine->ops->next_writer != NULL) {
       cancel_and_keep(s, r);
       break;
     }
@@ -525,6 +624,10 @@ static void read_events(GHSRV_Session * s) {
     }
     GHSRV_EngineEvent ev;
     size_t used = 0;
+    // What arrived early is offered by itself, so that the engine knows which
+    // it was.
+    const int early = s->early_left > 0;
+    const size_t offered = early ? s->early_left : s->in_len;
     if (s->ws_upgraded) {
       // The octets are the WebSocket's; the engine only reports what its
       // own clocks and close have to say.
@@ -537,8 +640,9 @@ static void read_events(GHSRV_Session * s) {
       }
       continue;
     }
+    s->engine->input_early = early;
     if (ghsrv_engine_feed(s->engine, now(s),
-            s->in_len > 0 ? s->in + s->in_at : NULL, s->in_len, &used,
+            offered > 0 ? s->in + s->in_at : NULL, offered, &used,
             &ev) != GHSRV_OK) {
       break;
     }
@@ -547,13 +651,15 @@ static void read_events(GHSRV_Session * s) {
       // handled; nothing below reads them.
       handle(s, &ev);
       ghsrv_sess_input_take(&s->in_at, &s->in_len, used);
+      s->early_left -= used < s->early_left ? used : s->early_left;
     } else {
       handle(s, &ev);
     }
     if (s->closed) {
       break;
     }
-    if (ev.type != GHSRV_ENGINE_EVENT_NONE) {
+    if (ev.type != GHSRV_ENGINE_EVENT_NONE ||
+        (early && used > 0 && s->early_left == 0 && s->in_len > 0)) {
       continue;
     }
     if (s->ws_upgraded || s->in_len > 0 || !s->input_ended || s->finished) {
@@ -1025,11 +1131,69 @@ void ghsrv_session_destroy(GHSRV_Session * s) {
   gcu_allocator_free(s->allocator, s);
 }
 
+GHSRV_Result ghsrv_session_early_input(
+    GHSRV_Session * s, const uint8_t * data, size_t len) {
+  if (s == NULL || (data == NULL && len > 0) || s->past_early) {
+    return GHSRV_ERR_INVALID;
+  }
+  ghsrv_sess_input_compact(s, s->in, &s->in_at, s->in_len);
+  if (!grow(s->allocator, &s->in, &s->in_cap, s->in_at + s->in_len + len,
+          SIZE_MAX)) {
+    return GHSRV_ERR_OOM;
+  }
+  if (len > 0) {
+    memcpy(s->in + s->in_at + s->in_len, data, len);
+    s->in_len += len;
+    s->early_left += len;
+  }
+  enter(s);
+  settle(s);
+  leave(s);
+  return GHSRV_OK;
+}
+
+void ghsrv_session_early_window(GHSRV_Session * s) {
+  if (s != NULL) {
+    s->early_window = 1;
+  }
+}
+
+void ghsrv_session_handshake_done(
+    GHSRV_Session * s, struct GHSRV_TlsRecord * record) {
+  if (s == NULL || !s->early_window) {
+    return;
+  }
+  enter(s);
+  // Whatever ended an exchange is read first, so that nothing ended is handed
+  // over.
+  settle(s);
+  s->early_window = 0;
+  if (!s->closed && !s->pha_failed) {
+    ghsrv_sess_pha_start_deferred(s);
+    // As from inside the reading loop: a handler's calls queue.
+    s->reading = 1;
+    uint64_t after = 0;
+    GHSRV_Request * r;
+    while (!s->closed && (r = next_held(s, after)) != NULL) {
+      after = r->exchange;
+      if (record != NULL) {
+        ghsrv_tls_record_release(gcu_atomic_ptr_exchange(
+            &r->tls, ghsrv_tls_record_retain(record)));
+      }
+      release_held(s, r);
+    }
+    s->reading = 0;
+  }
+  settle(s);
+  leave(s);
+}
+
 GHSRV_Result ghsrv_session_input(
     GHSRV_Session * s, const uint8_t * data, size_t len) {
   if (s == NULL || (data == NULL && len > 0)) {
     return GHSRV_ERR_INVALID;
   }
+  s->past_early |= len > 0;
   ghsrv_sess_input_compact(s, s->in, &s->in_at, s->in_len);
   if (!grow(s->allocator, &s->in, &s->in_cap, s->in_at + s->in_len + len,
           SIZE_MAX)) {

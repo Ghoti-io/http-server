@@ -3838,8 +3838,20 @@ plant h2-refusals-uncounted src/engine/h2.c testH2_engine \
   return ghttp_h2_conn_reset_stream(h->codec, id, code);'
 plant h2-refused-after-response src/engine/h2.c testH2_engine \
     'H2Refusals.ARequestThatCannotBeCarriedIsRefused @ h2-refused-after-response' \
-    '  if (s == NULL || s->cancelled || s->responded) {' \
-    '  if (s == NULL || s->cancelled) {'
+    '  if (s == NULL || s->cancelled || s->responded) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  tell_time(h, now_ms);
+  if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
+    // A CONNECT' \
+    '  if (s == NULL || s->cancelled) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  tell_time(h, now_ms);
+  if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
+    // A CONNECT'
 
 plant h2-refused-connect-left-open src/engine/h2.c testH2_engine \
     'H2Refusals.AConnectAnsweredAfterItsHeadIsNotLeftOpen @ h2-refused-connect-left-open' \
@@ -7096,6 +7108,208 @@ plant early-425-h2-after-head src/engine/h2.c testH2_engine \
   tell_time(h, now_ms);
   if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
     // RFC 8470'
+
+# An unsafe request run before the handshake.
+plant early-unsafe-before-handshake src/session/session.c testEarly_session \
+  'EarlySession.AnUnsafeRequestWaitsForTheHandshake @ early-held-before' \
+    '  if (r->held) {
+    // Nothing is said' \
+    '  if (r->held && early.mark == GHSRV_EARLY_NONE) {
+    // Nothing is said'
+
+# A held request the server does not count.
+plant early-held-uncounted src/session/session.c testEarly_session \
+  'EarlySession.AnUnsafeRequestWaitsForTheHandshake @ early-held-counted' \
+    '  if (s->config.requests_live != NULL) {
+    r->live_count' \
+    '  if (!r->held && s->config.requests_live != NULL) {
+    r->live_count'
+
+# A held request never handed over.
+plant early-held-never-released src/session/session.c testEarly_session \
+  'EarlySession.AnUnsafeRequestWaitsForTheHandshake @ early-held-released' \
+    '  r->held = 0;
+  // Attaching' \
+    '  if (r->held) {
+    return;
+  }
+  // Attaching'
+
+# A held request handed over at every completion.
+plant early-held-dispatched-twice src/session/session.c testEarly_session \
+  'EarlySession.AnUnsafeRequestWaitsForTheHandshake @ early-held-twice' \
+    '  if (s == NULL || !s->early_window) {
+    return;' \
+    '  if (s == NULL) {
+    return;' \
+    '  r->held = 0;
+  // Attaching' \
+    '  // Attaching'
+
+# A held request handed over by a connection that failed.
+plant early-held-dispatched-on-fail src/session/session.c testEarly_session \
+  'EarlySession.AHandshakeThatFailsDispatchesNothingHeld @ early-held-failed' \
+    '    // No handler was given the other reference.
+    ghsrv_request_release(r);' \
+    '    s->config.handler(r, s->config.handler_user);'
+
+# A dropped held request never freed.
+plant early-held-leaked src/session/session.c testEarly_session \
+  'EarlySession.AHandshakeThatFailsDispatchesNothingHeld @ early-held-leak' \
+    '    // No handler was given the other reference.
+    ghsrv_request_release(r);' \
+    '    // No handler was given the other reference.'
+
+# Held requests handed over newest first.
+plant early-held-out-of-order src/session/session.c testEarly_session \
+  'EarlySession.HeldStreamsAreReleasedInArrivalOrder @ early-held-order' \
+    '  for (size_t i = live_index(s, after + 1); i < s->live_count; i++) {
+    if (s->live[i]->held) {' \
+    '  for (size_t i = s->live_count; i-- > 0;) {
+    if (s->live[i]->held && s->live[i]->exchange != after) {'
+
+# A held request told to send its content.
+plant early-held-100 src/session/session.c testEarly_session \
+  'EarlySession.AHeldRequestIsNotToldToContinue @ early-held-no-100' \
+    '    count(s->config.early_deferred);
+    return;' \
+    '    count(s->config.early_deferred);
+    (void)ghsrv_engine_consume(s->engine, now(s), exchange, 0);
+    return;'
+
+# A request refused too early is not counted.
+plant early-425-uncounted src/session/session.c testEarly_session \
+  'EarlySession.ARefusedResourceIsAnswered425 @ early-held-425-count' \
+    '    count(s->config.early_refused);
+' \
+    ''
+
+# A request refused too early is left in place.
+plant early-425-not-answered src/session/session.c testEarly_session \
+  'EarlySession.ARefusedResourceIsAnswered425 @ early-held-425' \
+    '    if (s->engine->ops->too_early(s->engine, now(s), exchange) != GHSRV_OK) {' \
+    '    if (s->engine->ops->out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {'
+
+# Nothing forwarded is refused without a window.
+plant early-held-forwarded src/session/session.c testEarly_session \
+  'EarlySession.AForwardedEarlyRequestIsNeverHeld @ early-held-forwarded' \
+    '  const GHSRV_EarlyDecision early = ghsrv_early_policy(&r->head,' \
+    '  const GHSRV_EarlyDecision early = !s->early_window && !s->engine->head_early
+      ? (GHSRV_EarlyDecision){GHSRV_EARLY_DISPATCH, GHSRV_EARLY_NONE}
+      : ghsrv_early_policy(&r->head,'
+
+# The application asked before the budget has refused.
+plant early-classify-before-refusals src/session/session.c testEarly_session \
+  'EarlySession.TheBudgetRefusesBeforeTheClassifierIsAsked @ early-held-pressed-unasked' \
+    'static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
+' \
+    'static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
+  if (s->config.early_classify != NULL) {
+    (void)s->config.early_classify(s->config.early_user, ev->request);
+  }
+'
+
+# Only a head that began early is early over HTTP/1.1.
+plant early-partial-unmarked src/engine/h1.c testEarly_session \
+  'EarlySession.AHeadWithAnyOctetEarlyIsEarly @ early-mark-partial' \
+    '  h->e->head_early = h->head_early;
+' \
+    '  h->e->head_early = h->head_early && h->e->input_early;
+'
+
+# A field block that began early forgotten.
+plant early-partial-unmarked-h2 src/engine/h2.c testEarly_session \
+  'EarlySession.AnH2FieldBlockWithAnyOctetEarlyIsEarly @ early-mark-h2-partial' \
+    'h->e->input_early || (h->begun && h->begun_early);' \
+    'h->e->input_early;'
+
+# Every request after an early one marked.
+plant early-mark-sticky src/session/session.c testEarly_session \
+  'EarlySession.ARequestAfterTheEarlyOnesIsNotMarked @ early-mark-after' \
+    '    s->engine->input_early = early;
+' \
+    '    s->engine->input_early |= early;
+'
+
+# Early and later octets fed to the engine together.
+plant early-mark-mixed src/session/session.c testEarly_session \
+  'EarlySession.WhatFollowsDiscardedEarlyContentIsNotEarly @ early-mark-mixed' \
+    '    const size_t offered = early ? s->early_left : s->in_len;' \
+    '    const size_t offered = s->in_len;'
+
+# Early octets taken after ordinary ones.
+plant early-mark-order src/session/session.c testEarly_session \
+  'EarlySession.EarlyOctetsCannotFollowOthers @ early-mark-order' \
+    '  s->past_early |= len > 0;
+' \
+    ''
+
+# The client asked before the handshake is done.
+plant early-pha-in-window src/session/pha.c testEarly_session \
+  'EarlySession.AskingTheClientWaitsForTheHandshake @ early-pha-early' \
+    '  if (!s->early_window) {
+    GHSRV_Result k' \
+    '  {
+    GHSRV_Result k'
+
+# A question held for the handshake never put.
+plant early-pha-never-asked src/session/session.c testEarly_session \
+  'EarlySession.AskingTheClientWaitsForTheHandshake @ early-pha-asked' \
+    '    ghsrv_sess_pha_start_deferred(s);
+' \
+    ''
+
+# The client's time running from the request.
+plant early-pha-clock src/session/pha.c testEarly_session \
+  'EarlySession.AskingTheClientWaitsForTheHandshake @ early-pha-deadline' \
+    '  s->pha_deferred = 0;
+  s->pha_deadline = answer_by(s, ghsrv_sess_now(s));' \
+    '  s->pha_deferred = 0;
+  s->pha_deadline = answer_by(s, 0);'
+
+# A question that could not be put left waiting.
+plant early-pha-refusal-lost src/session/pha.c testEarly_session \
+  'EarlySession.AQuestionThatCannotBeAskedIsReported @ early-pha-refused' \
+    '    if (c != NULL) {
+      ghsrv_call_complete(c, k);
+    }
+    return;
+  }
+  s->pha_deferred' \
+    '    (void)c;
+    return;
+  }
+  s->pha_deferred'
+
+# A question put for a request that is gone.
+plant early-pha-gone src/session/pha.c testEarly_session \
+  'EarlySession.AQuestionNeverPutIsNotWaitedFor @ early-pha-gone' \
+    '    // Never put to the client, so there is no answer to wait for.
+    (void)clear(s);
+' \
+    ''
+
+# A held WebSocket handshake's end read as the tunnel's.
+plant early-held-ws-ended src/session/session.c testEarly_session \
+  'EarlySession.AHeldTunnelKeepsWhatItsStreamCarried @ early-held-tunnel-open' \
+    '  const int ended = r->content_end;
+  hand_over(s, r);' \
+    '  hand_over(s, r);
+  r = find(s, exchange);
+  const int ended = r != NULL && r->content_end;'
+
+# What a held tunnel's stream carried dropped.
+plant early-held-tunnel-lost src/session/session.c testEarly_session \
+  'EarlySession.AHeldTunnelKeepsWhatItsStreamCarried @ early-held-tunnel-octets' \
+    '    (void)ghsrv_sessws_on_body(s, r, &ev);
+    r = find(s, exchange);' \
+    '    r = find(s, exchange);'
+
+# The tunnel bound not asked again at release.
+plant early-held-ws-full src/session/session.c testEarly_session \
+  'EarlySession.AHeldTunnelIsRefusedWhenTheyAreFullAtRelease @ early-held-ws-full' \
+    '  if (ws && ghsrv_sessws_full(s)) {' \
+    '  if (0) {'
 
 # ---- The verdict: the last thing in this file ------------------------------------
 #

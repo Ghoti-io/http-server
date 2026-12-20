@@ -178,6 +178,7 @@ typedef struct H1 {
   // Timers: each a start, measured against the clock.
   uint64_t idle_start;
   uint64_t head_start;
+  int head_early;    ///< The head being read began in early data.
   GHSRV_Rate body;           ///< The request content's clocks (rate.c).
   int body_on;               ///< The body timers run for this exchange.
   GHSRV_Rate wr;             ///< What is written: the last progress, or output's start.
@@ -1026,6 +1027,7 @@ static int agree_host(H1 * h) {
 static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
   const GHTTP_Request * req = ghttp_parser_request(h->parser);
   GHTTP_Framing framing = ghttp_parser_framing(h->parser);
+  h->e->head_early = h->head_early;
   memset(&h->x, 0, sizeof h->x);
   h->x.st.head_byte_seen = 1;
   h->x.version_minor = (unsigned)ghttp_request_version(req);
@@ -1446,6 +1448,9 @@ static GHSRV_Result h1_feed(GHSRV_Engine * e, uint64_t now_ms,
       return GHSRV_OK;
     }
     h->rd = H1_READ_HEAD;
+    // Early bytes come before all others, so a head has some only if its
+    // first octet is one.
+    h->head_early = e->input_early;
     h->head_start = now_ms;
     h->prefix_len = 0;
     h->line_part = 0;

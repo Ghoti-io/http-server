@@ -201,6 +201,11 @@ struct GHSRV_Engine {
    *  SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441) and no other time. Fixed at
    *  create, because the setting is the connection's first frame. */
   int ws_enabled;
+  /** The bytes of the next ::ghsrv_engine_feed arrived as TLS early data; the
+   *  session's, which never mixes them with others in one call. */
+  int input_early;
+  /** An octet of the head last reported arrived as early data. */
+  int head_early;
 };
 
 /**

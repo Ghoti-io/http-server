@@ -53,6 +53,12 @@
 
 // ---- Starting ---------------------------------------------------------------------
 
+// When the client's answer is due for a question asked at @p t.
+static uint64_t answer_by(const GHSRV_Session * s, uint64_t t) {
+  const uint64_t span = s->engine->timeouts.pha_answer_ms;
+  return span > UINT64_MAX - t ? UINT64_MAX : t + span;
+}
+
 GHSRV_Result ghsrv_sess_pha_begin(
     GHSRV_Session * s, GHSRV_Request * r, GHSRV_Call * c) {
   if (c->pha_mode != GTLS_CLIENT_AUTH_REQUEST &&
@@ -78,13 +84,18 @@ GHSRV_Result ghsrv_sess_pha_begin(
     }
     return GHSRV_ERR_UNSUPPORTED;
   }
-  GHSRV_Result k = s->config.pha_start(s->config.pha_user, c->pha_mode);
-  if (k != GHSRV_OK) {
-    return k;
+  if (!s->early_window) {
+    GHSRV_Result k = s->config.pha_start(s->config.pha_user, c->pha_mode);
+    if (k != GHSRV_OK) {
+      return k;
+    }
   }
   uint64_t t = ghsrv_sess_now(s);
-  const uint64_t span = s->engine->timeouts.pha_answer_ms;
-  s->pha_deadline = span > UINT64_MAX - t ? UINT64_MAX : t + span;
+  // Asked before the handshake has completed, it waits for that: `tls` can
+  // ask nothing until then, and the client's time starts when it is asked.
+  s->pha_deferred = s->early_window;
+  s->pha_mode = c->pha_mode;
+  s->pha_deadline = s->pha_deferred ? GHSRV_DEADLINE_NONE : answer_by(s, t);
   s->pha_pending = 1;
   s->pha_request = r;
   s->pha_call = c;
@@ -106,8 +117,25 @@ static GHSRV_Call * clear(GHSRV_Session * s) {
   s->pha_request = NULL;
   s->pha_call = NULL;
   s->pha_pending = 0;
+  s->pha_deferred = 0;
   ghsrv_engine_hold_input(s->engine, ghsrv_sess_now(s), 0);
   return c;
+}
+
+void ghsrv_sess_pha_start_deferred(GHSRV_Session * s) {
+  if (!s->pha_deferred) {
+    return;
+  }
+  const GHSRV_Result k = s->config.pha_start(s->config.pha_user, s->pha_mode);
+  if (k != GHSRV_OK) {
+    GHSRV_Call * c = clear(s);
+    if (c != NULL) {
+      ghsrv_call_complete(c, k);
+    }
+    return;
+  }
+  s->pha_deferred = 0;
+  s->pha_deadline = answer_by(s, ghsrv_sess_now(s));
 }
 
 void ghsrv_session_pha_done(GHSRV_Session * s, GTLS_ClientAuthStatus status,
@@ -176,6 +204,10 @@ void ghsrv_sess_pha_gone(GHSRV_Session * s, GHSRV_Request * r) {
   r->pha = NULL;
   s->pha_request = NULL;
   s->pha_call = NULL;
+  if (s->pha_deferred) {
+    // Never put to the client, so there is no answer to wait for.
+    (void)clear(s);
+  }
   if (c != NULL) {
     ghsrv_call_complete(c, GHSRV_ERR_CANCELLED);
   }

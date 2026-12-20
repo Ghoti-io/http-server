@@ -200,6 +200,10 @@ struct GHSRV_Request {
   int response_ended;        ///< Ended, failed or aborted.
   int content_wanted;        ///< A read has been asked for.
   int content_end;           ///< The peer's content is complete.
+  /** Arrived early and waiting for the handshake: its handler has not run,
+   *  and the handler's reference is the session's to drop. */
+  int held;
+  GHSRV_EarlyMark early;     ///< How it stood to early data when handed over.
   uint8_t * body;            ///< Content arrived and not yet delivered.
   size_t body_len;
   size_t body_cap;

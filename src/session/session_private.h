@@ -54,6 +54,9 @@ GHSRV_Result ghsrv_sess_pha_begin(
     GHSRV_Session * s, GHSRV_Request * r, GHSRV_Call * c);
 /** The clock of the wait; non-zero when it ended the wait. */
 int ghsrv_sess_pha_tick(GHSRV_Session * s);
+/** The handshake has completed: a question asked before it is put to the
+ *  client now, its time running from now. */
+void ghsrv_sess_pha_start_deferred(GHSRV_Session * s);
 /** The request is gone: its call, if it holds the wait, is canceled and the
  *  wait ends. */
 void ghsrv_sess_pha_gone(GHSRV_Session * s, GHSRV_Request * r);

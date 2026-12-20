@@ -202,6 +202,7 @@ typedef struct H2 {
   int block; ///< It is a header block.
   uint64_t begun_at;
   uint64_t begun_time;
+  int begun_early; ///< Its first octet arrived as early data.
   /** The clocks on the connection's own writing: what waits for the
    *  transport, or for the connection's window. */
   int sending;
@@ -1074,6 +1075,7 @@ static void note_pending(H2 * h) {
     h->begun = 1;
     h->begun_at = p.offset;
     h->begun_time = h->e->now_ms;
+    h->begun_early = h->e->input_early;
   }
   h->block = p.type == GHTTP_H2_PENDING_HEADER_BLOCK;
   if (p.type == GHTTP_H2_PENDING_FRAME && p.frame_type == GHTTP_H2_DATA &&
@@ -1720,6 +1722,9 @@ static void on_request(
     s->end_pending = 1;
   }
   restate(h, s);
+  // Early if any octet of the field block was: the bytes being read are, or
+  // the block that they complete began so.
+  h->e->head_early = h->e->input_early || (h->begun && h->begun_early);
   ev->type = GHSRV_ENGINE_EVENT_HEAD;
   ev->exchange = id;
   ev->request = head;
