@@ -49,6 +49,7 @@ struct Store {
   explicit Store(size_t max = 1000, uint32_t window = 10,
       const GHSRV_Allocator * a = nullptr) {
     EXPECT_EQ(ghsrv_early_store_create(
+                  a ? a : ghsrv_allocator_default(),
                   a ? a : ghsrv_allocator_default(), max, window, kMade, &s),
         GHSRV_OK);
   }
@@ -266,7 +267,7 @@ TEST(EarlyStore, MemoryRefusedAtAnyPointRefusesTheOffer) {
     r.left = budget;
     GHSRV_EarlyStore * s = nullptr;
     const GHSRV_Result made =
-        ghsrv_early_store_create(&r.a, 1000, 10, kMade, &s);
+        ghsrv_early_store_create(&r.a, &r.a, 1000, 10, kMade, &s);
     if (made != GHSRV_OK) {
       EXPECT_EQ(made, GHSRV_ERR_OOM);
       EXPECT_EQ(s, nullptr);
@@ -296,13 +297,42 @@ TEST(EarlyStore, MemoryRefusedAtAnyPointRefusesTheOffer) {
   }
 }
 
+// Giving its memory back forgets the entries, so what they refused is refused
+// still: the store is as new, counted from the latest of them.
+TEST(EarlyStore, AQuiescedStoreHoldsNothingAndTakesNothingItForgot) {
+  Rationed r;
+  r.left = 1000;
+  GHSRV_EarlyStore * s = nullptr;
+  ASSERT_EQ(ghsrv_early_store_create(
+                ghsrv_allocator_default(), &r.a, 10, 10, kMade, &s),
+      GHSRV_OK);
+  EXPECT_EQ(r.out, 0);
+  const Id a = Make(1);
+  const Id b = Make(2);
+  ASSERT_EQ(ghsrv_early_store_accept(s, a.data(), kOpen),
+      GHSRV_EARLY_STORE_ACCEPTED);
+  ASSERT_EQ(ghsrv_early_store_accept(s, b.data(), kOpen + 5),
+      GHSRV_EARLY_STORE_ACCEPTED);
+  ghsrv_early_store_quiesce(s);
+  EXPECT_EQ(r.out, 0) << "[check: early-quiesce-holds]";
+  EXPECT_EQ(ghsrv_early_store_entries(s), 0u);
+  EXPECT_EQ(ghsrv_early_store_accept(s, b.data(), kOpen + 5 + kR - 1),
+      GHSRV_EARLY_STORE_STARTUP)
+      << "[check: early-quiesce-forgot]";
+  EXPECT_EQ(ghsrv_early_store_accept(s, b.data(), kOpen + 5 + kR),
+      GHSRV_EARLY_STORE_ACCEPTED);
+  ghsrv_early_store_destroy(s);
+  EXPECT_EQ(r.out, 0);
+}
+
 TEST(EarlyStore, CreateRefusesWhatItCannotHold) {
   GHSRV_EarlyStore * s = nullptr;
   const GHSRV_Allocator * a = ghsrv_allocator_default();
-  EXPECT_EQ(ghsrv_early_store_create(a, 0, 10, 0, &s), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_early_store_create(a, (size_t{1} << 24) + 1, 10, 0, &s),
+  EXPECT_EQ(ghsrv_early_store_create(a, a, 0, 10, 0, &s), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_early_store_create(
+                a, a, (size_t{1} << 24) + 1, 10, 0, &s),
       GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_early_store_create(a, 1, 10, 0, nullptr), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_early_store_create(a, a, 1, 10, 0, nullptr), GHSRV_ERR_INVALID);
   EXPECT_EQ(s, nullptr);
   ghsrv_early_store_destroy(nullptr);
 }

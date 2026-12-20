@@ -1483,14 +1483,14 @@ TEST(TlsReload, ARefusedReloadChangesNothing) {
   s.Start();
   EXPECT_EQ(ghsrv_server_reload_tls(
                 s.srv.server, s.srv.listener, &next.settings),
-      GHSRV_ERR_UNSUPPORTED)
-      << "[check: reload-checked]";
+      GHSRV_ERR_INVALID);
   const char * alpn[1] = {"http/1.1"};
   listed.settings.alpn = alpn;
   listed.settings.alpn_count = 1;
   EXPECT_EQ(ghsrv_server_reload_tls(
                 s.srv.server, s.srv.listener, &listed.settings),
-      GHSRV_ERR_INVALID);
+      GHSRV_ERR_INVALID)
+      << "[check: reload-checked]";
   tls_loopback::Client c;
   EXPECT_TRUE(c.Connect(s.srv.port));
 }

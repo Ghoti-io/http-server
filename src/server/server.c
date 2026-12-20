@@ -39,6 +39,7 @@
 #include <ghoti.io/net/clock.h>
 
 #include <string.h>
+#include <time.h>
 
 struct GHSRV_Server {
   GNIO_Server * net;
@@ -61,6 +62,9 @@ struct GHSRV_Server {
   GHSRV_EarlyClassifier early_classify;
   void * early_user;
   /** ::GHSRV_EarlyStats, less the store's gauge. */
+  /** The tickets whose early data has been taken; NULL until a listener
+   *  takes any. The server's lock guards the pointer. */
+  GHSRV_EarlyStore * early_store;
   GCU_Atomic_Size early_accepted;
   GCU_Atomic_Size early_rejected;
   GCU_Atomic_Size early_replays;
@@ -381,13 +385,54 @@ typedef struct ListenOn {
   GCU_Socket_Family family;
 } ListenOn;
 
+// What a listener with early data decides with. The store is the server's,
+// made for the first listener that needs one and kept until the server goes:
+// no listener's closing or reload forgets what it has taken.
+static GHSRV_Result early_gate(GHSRV_Server * server,
+    const GHSRV_ListenerConfig * config, GHSRV_EarlyGate * gate) {
+  gate->replay_check = config->early_data.replay_check;
+  gate->replay_user = config->early_data.replay_user;
+  gate->pressed = pressed;
+  gate->user = server;
+  gate->replays = &server->early_replays;
+  gate->full = &server->early_full;
+  gate->startup = &server->early_startup;
+  gate->clock = &server->early_clock;
+  gate->pressure = &server->early_pressure;
+  if (gate->replay_check != NULL) {
+    return GHSRV_OK;
+  }
+  GHSRV_Result result = GHSRV_OK;
+  (void)GCU_MUTEX_LOCK(server->lock);
+  if (server->early_store == NULL) {
+    // The clock `net` gives `tls`, which stamps each offer.
+    result = ghsrv_early_store_create(server->base,
+        gnio_budget_allocator(gnio_server_budget(server->net)),
+        server->limits.early_store_max_entries,
+        config->tls->config != NULL ? config->tls->config->ticket_age_window : 0,
+        (int64_t)time(NULL), &server->early_store);
+  }
+  gate->store = server->early_store;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return result;
+}
+
 // Makes the record and listens; the configuration has been checked.
 static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
     const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener) {
   GHSRV_ListenerRecord * record = NULL;
+  GHSRV_EarlyGate gate;
+  memset(&gate, 0, sizeof gate);
+  if (config->early_data.enabled) {
+    GHSRV_Result made = early_gate(server, config, &gate);
+    if (made != GHSRV_OK) {
+      return made;
+    }
+  }
   GHSRV_Result result = ghsrv_listener_create(config, server->base,
       gnio_budget_allocator(gnio_server_budget(server->net)),
-      ghsrv_revocation_fetcher(server->revocation), &record);
+      ghsrv_revocation_fetcher(server->revocation),
+      config->early_data.enabled ? &gate : NULL, &record);
   if (result != GHSRV_OK) {
     return result;
   }
@@ -421,15 +466,19 @@ static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
   return GHSRV_OK;
 }
 
+typedef GHSRV_Result (*ListenerCheck)(
+    const GHSRV_ListenerConfig * config, const char ** why);
+
 static GHSRV_Result listen_on(GHSRV_Server * server, const ListenOn * on,
-    const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener) {
+    const GHSRV_ListenerConfig * config, ListenerCheck check,
+    GNIO_Listener ** out_listener) {
   GHSRV_ListenerConfig defaults;
   if (config == NULL) {
     ghsrv_listener_config_default(&defaults);
     config = &defaults;
   }
   const char * why = NULL;
-  GHSRV_Result result = ghsrv_listener_check(config, &why);
+  GHSRV_Result result = check(config, &why);
   if (result != GHSRV_OK) {
     return result;
   }
@@ -453,7 +502,19 @@ GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
     return GHSRV_ERR_INVALID;
   }
   const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
-  return listen_on(server, &on, config, out_listener);
+  return listen_on(
+      server, &on, config, ghsrv_listener_check, out_listener);
+}
+
+GHSRV_Result ghsrv_server_listen_unbuilt(GHSRV_Server * server,
+    const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
+    GNIO_Listener ** out_listener) {
+  if (server == NULL || address == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
+  return listen_on(
+      server, &on, config, ghsrv_listener_check_config, out_listener);
 }
 
 GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
@@ -463,7 +524,8 @@ GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
     return GHSRV_ERR_INVALID;
   }
   const ListenOn on = {NULL, native, family};
-  return listen_on(server, &on, config, out_listener);
+  return listen_on(
+      server, &on, config, ghsrv_listener_check, out_listener);
 }
 
 // Takes this server's record of a TLS listener for a reload or a rotation:
@@ -610,6 +672,12 @@ GHSRV_Result ghsrv_server_destroy(
     // dial still being released is something held.
     n = ghsrv_revocation_quiesce(server->revocation);
   }
+  if (n == 0 && server->early_store != NULL) {
+    // Its entries are the budget's memory too. Should the destroy be
+    // refused, the store is as new and refuses for as long as they would
+    // have mattered.
+    ghsrv_early_store_quiesce(server->early_store);
+  }
   if (n == 0) {
     n = held(server);
   }
@@ -643,6 +711,7 @@ GHSRV_Result ghsrv_server_destroy(
     ghsrv_listener_free(l);
     l = next;
   }
+  ghsrv_early_store_destroy(server->early_store);
   ghsrv_revocation_destroy(server->revocation);
   (void)GCU_MUTEX_DESTROY(server->lock);
   gcu_allocator_free(server->base, server);
@@ -671,6 +740,11 @@ GHSRV_Result ghsrv_server_stats(
   st.early.startup_refusals = gcu_atomic_size_load(&server->early_startup);
   st.early.clock_refusals = gcu_atomic_size_load(&server->early_clock);
   st.early.pressure_refusals = gcu_atomic_size_load(&server->early_pressure);
+  (void)GCU_MUTEX_LOCK(server->lock);
+  GHSRV_EarlyStore * const store = server->early_store;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  st.early.store_entries =
+      store != NULL ? ghsrv_early_store_entries(store) : 0;
   st.early.requests_deferred = gcu_atomic_size_load(&server->early_deferred);
   st.early.requests_run_early = gcu_atomic_size_load(&server->early_run);
   st.early.requests_too_early = gcu_atomic_size_load(&server->early_too_early);

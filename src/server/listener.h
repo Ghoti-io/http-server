@@ -44,6 +44,7 @@
 #include <ghoti.io/net/server.h>
 #include <ghoti.io/net/tls.h>
 
+#include "../early/gate.h"
 #include "../engine/engine_internal.h"
 
 #include <stddef.h>
@@ -80,6 +81,10 @@ typedef struct GHSRV_ListenerRecord {
   size_t users;
   GHSRV_TlsBlock * block;             ///< The settings current; NULL: clear.
   GNIO_TlsEndpoint * endpoint;        ///< NULL in the clear.
+  /** The allowance tickets carry; 0 for a listener without early data. Set
+   *  at creation, never changed. */
+  uint32_t early_max_bytes;
+  GHSRV_EarlyGate early;              ///< What decides an offer of it.
 } GHSRV_ListenerRecord;
 
 /**
@@ -94,6 +99,21 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
     const char ** out_why);
 
 /**
+ * @brief ::ghsrv_listener_check without the refusal of what is not yet
+ *        offered to a caller: early data.
+ */
+GHSRV_Result ghsrv_listener_check_config(const GHSRV_ListenerConfig * config,
+    const char ** out_why);
+
+/**
+ * @brief ::ghsrv_server_listen for a listener with early data, which the
+ *        public call does not yet take.
+ */
+GHSRV_Result ghsrv_server_listen_unbuilt(GHSRV_Server * server,
+    const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
+    GNIO_Listener ** out_listener);
+
+/**
  * @brief Make a record from a configuration ::ghsrv_listener_check accepted.
  *
  * @param config The configuration.
@@ -101,12 +121,15 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
  * @param budget The TLS endpoint's: the server's budget allocator.
  * @param fetcher The server's revocation fetcher, given to the settings that
  *        ask for evidence to be fetched; NULL when there is none.
+ * @param early What decides an offer of early data; NULL when the listener
+ *        has none.
  * @param out_record Receives the record.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID; ::GHSRV_ERR_OOM.
  */
 GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
     const GHSRV_Allocator * allocator, const GNIO_Allocator * budget,
-    const GNIO_TlsFetcher * fetcher, GHSRV_ListenerRecord ** out_record);
+    const GNIO_TlsFetcher * fetcher, const GHSRV_EarlyGate * early,
+    GHSRV_ListenerRecord ** out_record);
 
 /** @brief Serve new connections with new settings; see
  *         ::ghsrv_server_reload_tls. */

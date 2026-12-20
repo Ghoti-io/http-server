@@ -49,7 +49,8 @@ typedef struct {
 } Entry;
 
 struct GHSRV_EarlyStore {
-  const GHSRV_Allocator * allocator;
+  const GHSRV_Allocator * base;      ///< The store itself.
+  const GHSRV_Allocator * allocator; ///< Its entries.
   GCU_MUTEX_T lock;
   size_t max;       /**< The most entries. */
   size_t count;     /**< Held now. */
@@ -227,21 +228,23 @@ static void record(GHSRV_EarlyStore * s, const uint8_t * id, int64_t now) {
   s->count++;
 }
 
-GHSRV_Result ghsrv_early_store_create(const GHSRV_Allocator * allocator,
+GHSRV_Result ghsrv_early_store_create(const GHSRV_Allocator * base,
+    const GHSRV_Allocator * allocator,
     size_t max_entries, uint32_t window_s, int64_t now,
     GHSRV_EarlyStore ** out_store) {
   if (out_store == NULL || max_entries == 0 ||
       max_entries > GHSRV_EARLY_STORE_MAX) {
     return GHSRV_ERR_INVALID;
   }
-  GHSRV_EarlyStore * s = gcu_allocator_calloc(allocator, 1, sizeof *s);
+  GHSRV_EarlyStore * s = gcu_allocator_calloc(base, 1, sizeof *s);
   if (s == NULL) {
     return GHSRV_ERR_OOM;
   }
   if (GCU_MUTEX_CREATE(s->lock) != 0) {
-    gcu_allocator_free(allocator, s);
+    gcu_allocator_free(base, s);
     return GHSRV_ERR_OOM;
   }
+  s->base = base;
   s->allocator = allocator;
   s->max = max_entries;
   s->free_head = NONE;
@@ -260,7 +263,30 @@ void ghsrv_early_store_destroy(GHSRV_EarlyStore * store) {
   gcu_allocator_free(store->allocator, store->entries);
   gcu_allocator_free(store->allocator, store->heads);
   gcu_allocator_free(store->allocator, store->heap);
-  gcu_allocator_free(store->allocator, store);
+  gcu_allocator_free(store->base, store);
+}
+
+void ghsrv_early_store_quiesce(GHSRV_EarlyStore * store) {
+  GCU_MUTEX_LOCK(store->lock);
+  for (size_t i = 0; i < store->count; i++) {
+    const int64_t first = store->entries[store->heap[i]].first;
+    if (first > store->forgotten) {
+      store->forgotten = first;
+    }
+  }
+  store->created = store->forgotten;
+  gcu_allocator_free(store->allocator, store->entries);
+  gcu_allocator_free(store->allocator, store->heads);
+  gcu_allocator_free(store->allocator, store->heap);
+  store->entries = NULL;
+  store->heads = NULL;
+  store->heap = NULL;
+  store->count = 0;
+  store->room = 0;
+  store->buckets = 0;
+  store->used = 0;
+  store->free_head = NONE;
+  GCU_MUTEX_UNLOCK(store->lock);
 }
 
 void ghsrv_early_store_window(GHSRV_EarlyStore * store, uint32_t window_s) {

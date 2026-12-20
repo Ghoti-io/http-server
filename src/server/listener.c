@@ -34,6 +34,7 @@
 #include <ghoti.io/certificate/x509.h>
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/tls/context.h>
+#include <ghoti.io/tls/core.h>
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -148,8 +149,8 @@ static GHSRV_Result check_tls(const GNIO_TlsSettings * s, unsigned protocols,
     return GHSRV_OK; // `net` refuses it, with its own sentence.
   }
   if (c->max_early_data != 0 || c->anti_replay != NULL) {
-    *why = "early data is not built yet";
-    return GHSRV_ERR_UNSUPPORTED;
+    *why = "early data is set with `early_data`";
+    return GHSRV_ERR_INVALID;
   }
   // HTTP/2 that cannot be served is refused only where it is all that is
   // served; beside HTTP/1.1, or a hook, it is left out of what is offered.
@@ -168,11 +169,44 @@ static void check_start(void * ctx, GNIO_Conn * conn, GTLS_Conn * tls) {
 }
 static const GNIO_TlsFetcher check_fetcher = {NULL, check_start, check_start};
 
+// Why no ticket of these settings could carry early data; NULL when one
+// could. @p keys is non-zero where the ticket keys must be named: a reload may
+// leave them to the endpoint, which keeps the ones it has.
+static const char * early_problem(
+    const GNIO_TlsSettings * s, uint32_t max_bytes, int keys) {
+  if (s == NULL) {
+    return "early data needs TLS";
+  }
+  const GTLS_ContextConfig * c = s->config;
+  if (keys && (c == NULL || c->ticket_key_count == 0)) {
+    return "early data needs ticket keys";
+  }
+  if (c == NULL) {
+    return NULL;
+  }
+  if (c->ticket_count == 0) {
+    return "early data needs session tickets, and ticket_count is 0";
+  }
+  if (c->versions != 0 && (c->versions & GTLS_VERSION_TLS13) == 0) {
+    return "early data is TLS 1.3 only";
+  }
+  GTLS_Limits defaults;
+  gtls_limits_default(&defaults);
+  const uint32_t most = c->limits != NULL && c->limits->max_early_data_bytes != 0
+      ? c->limits->max_early_data_bytes
+      : defaults.max_early_data_bytes;
+  if (max_bytes == 0 || max_bytes > most) {
+    return "early_data.max_bytes is from 1 to the TLS limit on early data";
+  }
+  return NULL;
+}
+
 // The settings as `net` is given them: the caller's, with the ALPN list of
 // the protocols and hooks, in the server's order of preference.
 static GHSRV_TlsBlock * block_create(const GNIO_TlsSettings * s,
     unsigned protocols, const GHSRV_ProtocolHook * hooks, size_t hook_count,
-    const GNIO_TlsFetcher * fetcher, const GHSRV_Allocator * a) {
+    const GNIO_TlsFetcher * fetcher, const GHSRV_EarlyGate * early,
+    uint32_t max_early, const GHSRV_Allocator * a) {
   if (hook_count > (SIZE_MAX - sizeof(GHSRV_TlsBlock)) / sizeof(char *) - 3) {
     return NULL;
   }
@@ -208,6 +242,12 @@ static GHSRV_TlsBlock * block_create(const GNIO_TlsSettings * s,
       b->tls13_only[0] = "h2";
       b->config.alpn_tls13_only = b->tls13_only;
       b->config.alpn_tls13_only_count = 1;
+    }
+    if (max_early != 0) {
+      b->config.max_early_data = max_early;
+      b->config.anti_replay = ghsrv_early_gate;
+      // Only read: the gate is not written through this.
+      b->config.anti_replay_user = (void *)early;
     }
     b->settings.config = &b->config;
   }
@@ -336,6 +376,16 @@ static const char * config_problem(const GHSRV_ListenerConfig * c) {
 
 GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
     const char ** out_why) {
+  GHSRV_Result r = ghsrv_listener_check_config(config, out_why);
+  if (r == GHSRV_OK && config->early_data.enabled) {
+    *out_why = "early data is not built yet";
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  return r;
+}
+
+GHSRV_Result ghsrv_listener_check_config(const GHSRV_ListenerConfig * config,
+    const char ** out_why) {
   *out_why = NULL;
   if (config == NULL) {
     *out_why = "no configuration";
@@ -347,8 +397,10 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
   }
   GHSRV_Result r = check_hooks(config, out_why);
   if (r == GHSRV_OK && config->early_data.enabled) {
-    *out_why = "early data is not built yet";
-    return GHSRV_ERR_UNSUPPORTED;
+    *out_why = early_problem(config->tls, config->early_data.max_bytes, 1);
+    if (*out_why != NULL) {
+      return GHSRV_ERR_INVALID;
+    }
   }
   if (r != GHSRV_OK || config->tls == NULL) {
     return r;
@@ -360,8 +412,10 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
   const GHSRV_Allocator * a = ghsrv_allocator_default();
   // Only to be asked about: the settings are judged as they will be given,
   // with the server's fetcher in them.
+  const GHSRV_EarlyGate none = {0};
   GHSRV_TlsBlock * b = block_create(config->tls, config->protocols,
-      config->hooks, config->hook_count, &check_fetcher, a);
+      config->hooks, config->hook_count, &check_fetcher, &none,
+      config->early_data.enabled ? config->early_data.max_bytes : 0, a);
   if (b == NULL) {
     *out_why = "out of memory while checking the TLS settings";
     return GHSRV_ERR_OOM;
@@ -407,6 +461,17 @@ static int copy_hooks(GHSRV_ListenerRecord * r, const GHSRV_ListenerConfig * c) 
   return 1;
 }
 
+// The store keeps what it takes for the largest window of any settings that
+// have served: before they serve, so that nothing is taken under a window it
+// does not yet know of.
+static void keep_window(
+    const GHSRV_ListenerRecord * r, const GNIO_TlsSettings * s) {
+  if (r->early.store != NULL) {
+    ghsrv_early_store_window(r->early.store,
+        s->config != NULL ? s->config->ticket_age_window : 0);
+  }
+}
+
 static GHSRV_Result from_net(GNIO_Result r) {
   switch (r) {
   case GNIO_OK:
@@ -424,7 +489,8 @@ static GHSRV_Result from_net(GNIO_Result r) {
 
 GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
     const GHSRV_Allocator * allocator, const GNIO_Allocator * budget,
-    const GNIO_TlsFetcher * fetcher, GHSRV_ListenerRecord ** out_record) {
+    const GNIO_TlsFetcher * fetcher, const GHSRV_EarlyGate * early,
+    GHSRV_ListenerRecord ** out_record) {
   GHSRV_ListenerRecord * r =
       gcu_allocator_calloc(allocator, 1, sizeof *r);
   if (r == NULL) {
@@ -450,9 +516,18 @@ GHSRV_Result ghsrv_listener_create(const GHSRV_ListenerConfig * config,
         config->hsts.include_subdomains ? "; includeSubDomains" : "");
   }
   GHSRV_Result result = failed ? GHSRV_ERR_OOM : GHSRV_OK;
+  if (result == GHSRV_OK && config->early_data.enabled) {
+    if (early == NULL || config->tls == NULL) {
+      result = GHSRV_ERR_INVALID;
+    } else {
+      r->early = *early;
+      r->early_max_bytes = config->early_data.max_bytes;
+      keep_window(r, config->tls);
+    }
+  }
   if (result == GHSRV_OK && config->tls != NULL) {
     r->block = block_create(config->tls, r->protocols, r->hooks,
-        r->hook_count, fetcher, allocator);
+        r->hook_count, fetcher, &r->early, r->early_max_bytes, allocator);
     if (r->block == NULL) {
       result = GHSRV_ERR_OOM;
     } else {
@@ -482,8 +557,16 @@ GHSRV_Result ghsrv_listener_reload(GHSRV_ListenerRecord * record,
   if (result != GHSRV_OK) {
     return result;
   }
+  if (record->early_max_bytes != 0) {
+    why = early_problem(settings, record->early_max_bytes, 0);
+    if (why != NULL) {
+      return GHSRV_ERR_INVALID;
+    }
+    keep_window(record, settings);
+  }
   GHSRV_TlsBlock * b = block_create(settings, record->protocols,
-      record->hooks, record->hook_count, fetcher, record->allocator);
+      record->hooks, record->hook_count, fetcher, &record->early,
+      record->early_max_bytes, record->allocator);
   if (b == NULL) {
     return GHSRV_ERR_OOM;
   }

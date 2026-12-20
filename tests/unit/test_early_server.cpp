@@ -124,23 +124,15 @@ TEST(EarlyServer, WithoutAClassifierAnEarlyRequestIs425) {
   EXPECT_EQ(srv.Stats().early.requests_too_early, 1u);
 }
 
-// A listener cannot turn early data on yet.
-TEST(EarlyServer, EnablingEarlyDataIsUnsupported) {
+// Off unless asked for, and a cleartext listener cannot be asked.
+TEST(EarlyServer, EarlyDataIsOffAndNeedsTls) {
   GHSRV_ListenerConfig lc;
   ghsrv_listener_config_default(&lc);
   EXPECT_FALSE(lc.early_data.enabled);
   EXPECT_EQ(lc.early_data.max_bytes, 16384u) << "[check: early-config-default]";
   EXPECT_EQ(lc.early_data.replay_check, nullptr);
   lc.early_data.enabled = true;
-  EXPECT_NE(ghsrv_listener_config_problem(&lc), nullptr)
-      << "[check: early-config-unsupported]";
-  loopback::Server srv;
-  srv.Start();
-  GCU_Socket_Address a;
-  ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
-      GCU_SOCKET_OK);
-  EXPECT_EQ(ghsrv_server_listen(srv.server, &a, &lc, nullptr),
-      GHSRV_ERR_UNSUPPORTED);
+  EXPECT_NE(ghsrv_listener_config_problem(&lc), nullptr);
 }
 
 }  // namespace

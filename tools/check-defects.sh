@@ -2121,7 +2121,7 @@ plant h2-narrowing-dropped src/server/listener.c testTls \
 
 # Early data accepted with nothing built to take it.
 plant early-data-accepted src/server/listener.c testListener \
-  'ListenerConfig.EarlyDataAndPostHandshakeAuthAreNotBuilt @ early-data-refused' \
+  'ListenerConfig.EarlyDataIsSetWithItsOwnField @ early-data-refused' \
     '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
     '  if (c->anti_replay != NULL) {'
 
@@ -2131,9 +2131,9 @@ plant reload-unchecked src/server/listener.c testTls \
     '  if (result != GHSRV_OK) {
     return result;
   }
-  GHSRV_TlsBlock * b' \
+  if (record->early_max_bytes != 0) {' \
     '  (void)result;
-  GHSRV_TlsBlock * b'
+  if (record->early_max_bytes != 0) {'
 
 # A client with no ALPN served HTTP/1.1 by an HTTP/2-only listener.
 plant h2only-serves-h1 src/server/dispatch.c testTls \
@@ -2677,8 +2677,8 @@ plant quoted-pair-kept src/forwarded/forwarded.c testForwarded \
 # A reload that forgets the hooks' protocols.
 plant reload-drops-hooks src/server/listener.c testTls \
   'TlsHook.AReloadKeepsTheProtocols @ reload-keeps-hooks' \
-    '      record->hooks, record->hook_count, fetcher, record->allocator);' \
-    '      NULL, 0, fetcher, record->allocator);'
+    '      record->hooks, record->hook_count, fetcher, &record->early,' \
+    '      NULL, 0, fetcher, &record->early,'
 
 # A reload that frees the settings the endpoint now reads.
 plant reload-frees-current src/server/listener.c testTls \
@@ -7502,6 +7502,93 @@ plant early-config-default src/server/server.c testEarly_server \
 ' \
     ''
 
+# HTTP/1.1 left out of what is taken early.
+plant early-alpn-http11 src/early/gate.c testEarly_listener \
+  'EarlyGate.OnlyHttpIsTakenEarly @ early-alpn-http11' \
+    '{"h2", "http/1.1", "http/1.0"}' \
+    '{"h2", "h2", "http/1.0"}'
+
+# Any protocol taken early.
+plant early-alpn-ignored src/early/gate.c testEarly_listener \
+  'EarlyGate.OnlyHttpIsTakenEarly @ early-alpn-other' \
+    '  if (!is_http(offer->alpn, offer->alpn_len)) {' \
+    '  if (!is_http(offer->alpn, offer->alpn_len) && offer->size == 0) {'
+
+# Memory pressure not asked.
+plant early-over-budget src/early/gate.c testEarly_listener \
+  'EarlyGate.APressedServerRefusesAndRecordsNothing @ early-over-budget' \
+    '  if (g->pressed(g->user)) {' \
+    '  if (g->pressed(g->user) && offer->size == 0) {'
+
+# A pressed server records what it refuses.
+plant early-over-budget-recorded src/early/gate.c testEarly_listener \
+  'EarlyGate.APressedServerRefusesAndRecordsNothing @ early-over-budget-recorded' \
+    '    count(g->pressure);
+    return 0;' \
+    '    count(g->pressure);
+    if (g->store != NULL) {
+      (void)ghsrv_early_store_accept(g->store, offer->ticket_id, offer->now);
+    }
+    return 0;'
+
+# The application's check passed over.
+plant early-check-unasked src/early/gate.c testEarly_listener \
+  'EarlyGate.ASharedCheckReplacesTheStore @ early-check-asked' \
+    '    return g->replay_check(g->replay_user, offer) == 1;' \
+    '    return 0 * g->replay_check(g->replay_user, offer);'
+
+# Any answer but zero taken as yes.
+plant early-check-any src/early/gate.c testEarly_listener \
+  'EarlyGate.ASharedCheckReplacesTheStore @ early-check-only-one' \
+    '    return g->replay_check(g->replay_user, offer) == 1;' \
+    '    return g->replay_check(g->replay_user, offer) != 0;'
+
+# The check asked before the protocol is.
+plant early-check-before-alpn src/early/gate.c testEarly_listener \
+  'EarlyGate.ASharedCheckReplacesTheStore @ early-check-alpn' \
+    '  if (!is_http(offer->alpn, offer->alpn_len)) {' \
+    '  if (!is_http(offer->alpn, offer->alpn_len) && g->replay_check == NULL) {'
+
+# The check asked before the pressure is.
+plant early-check-before-pressure src/early/gate.c testEarly_listener \
+  'EarlyGate.ASharedCheckReplacesTheStore @ early-check-pressed' \
+    '  if (g->pressed(g->user)) {' \
+    '  if (g->replay_check == NULL && g->pressed(g->user)) {'
+
+# A startup refusal not counted.
+plant early-check-startup-count src/early/gate.c testEarly_listener \
+  'EarlyGate.EachReasonOfTheStoreIsCounted @ early-check-startup-count' \
+    '    count(g->startup);
+' \
+    ''
+
+# A replay not counted.
+plant early-check-replay-count src/early/gate.c testEarly_listener \
+  'EarlyGate.EachReasonOfTheStoreIsCounted @ early-check-replay-count' \
+    '    count(g->replays);
+' \
+    ''
+
+# A full store not counted.
+plant early-check-full-count src/early/gate.c testEarly_listener \
+  'EarlyGate.EachReasonOfTheStoreIsCounted @ early-check-full-count' \
+    '    count(g->full);
+' \
+    ''
+
+# A clock set back not counted.
+plant early-check-clock-count src/early/gate.c testEarly_listener \
+  'EarlyGate.EachReasonOfTheStoreIsCounted @ early-check-clock-count' \
+    '    count(g->clock);
+' \
+    ''
+
+# A fit listener refused.
+plant early-config-accepted src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldCarryItIsAccepted @ early-config-accepted' \
+    '  if (max_bytes == 0 || max_bytes > most) {' \
+    '  if (max_bytes == 0 || max_bytes >= most) {'
+
 # Early data enabled and silently taken.
 plant early-config-unsupported-lost src/server/listener.c testEarly_listener \
   'EarlyListener.AListenerWhoseTicketsCouldCarryItIsAccepted @ early-config-unsupported' \
@@ -7510,11 +7597,162 @@ plant early-config-unsupported-lost src/server/listener.c testEarly_listener \
     '  if (r != GHSRV_OK && config->early_data.enabled) {
     *out_why = "early data is not built yet";'
 
-# Early data enabled and silently left off.
-plant early-config-unsupported-lost src/server/listener.c testEarly_server \
-  'EarlyServer.EnablingEarlyDataIsUnsupported @ early-config-unsupported' \
-    '  if (r == GHSRV_OK && config->early_data.enabled) {' \
-    '  if (0) {'
+# Early data taken on a cleartext listener.
+plant early-config-cleartext src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-cleartext' \
+    '  if (s == NULL) {
+    return "early data needs TLS";' \
+    '  if (s == NULL && max_bytes == 0) {
+    return "early data needs TLS";' \
+    '  const GTLS_ContextConfig * c = s->config;
+  if (keys &&' \
+    '  if (s == NULL) {
+    return NULL;
+  }
+  const GTLS_ContextConfig * c = s->config;
+  if (keys &&'
+
+# No ticket keys asked of a new listener.
+plant early-config-keys src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-keys' \
+    '  if (keys && (c == NULL || c->ticket_key_count == 0)) {' \
+    '  if (keys && c == NULL) {'
+
+# A listener that sends no tickets taken.
+plant early-config-tickets src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-tickets' \
+    '  if (c->ticket_count == 0) {' \
+    '  if (c->ticket_count > 100000u) {'
+
+# A listener without TLS 1.3 taken.
+plant early-config-versions src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-versions' \
+    '  if (c->versions != 0 && (c->versions & GTLS_VERSION_TLS13) == 0) {' \
+    '  if (c->versions == 0 && (c->versions & GTLS_VERSION_TLS13) == 0 && keys > 1) {'
+
+# An allowance of nothing taken.
+plant early-config-none src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-none' \
+    '  if (max_bytes == 0 || max_bytes > most) {' \
+    '  if (max_bytes > most) {'
+
+# An allowance over the default limit taken.
+plant early-config-over src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-over' \
+    '  if (max_bytes == 0 || max_bytes > most) {' \
+    '  if (max_bytes == 0 || max_bytes > most + 1) {'
+
+# The settings' own limit passed over.
+plant early-config-limit src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-limit' \
+    '      ? c->limits->max_early_data_bytes
+' \
+    '      ? defaults.max_early_data_bytes
+'
+
+# A caller's own allowance let through.
+plant early-config-caller src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-caller' \
+    '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
+    '  if (c->anti_replay != NULL) {'
+
+# A listener's window not told to the store.
+plant early-listener-window src/server/listener.c testEarly_listener \
+  'EarlyListener.AReloadIsCheckedAndItsWindowKept @ early-listener-window' \
+    '      keep_window(r, config->tls);
+' \
+    ''
+
+# A reload's window not told to the store.
+plant early-reload-window src/server/listener.c testEarly_listener \
+  'EarlyListener.AReloadIsCheckedAndItsWindowKept @ early-reload-window' \
+    '    keep_window(record, settings);
+' \
+    ''
+
+# A reload that must name the keys.
+plant early-reload-keys src/server/listener.c testEarly_listener \
+  'EarlyListener.AReloadIsCheckedAndItsWindowKept @ early-reload-keys' \
+    '    why = early_problem(settings, record->early_max_bytes, 0);' \
+    '    why = early_problem(settings, record->early_max_bytes, 1);'
+
+# A reload not checked for early data.
+plant early-reload-checked src/server/listener.c testEarly_listener \
+  'EarlyListener.AReloadIsCheckedAndItsWindowKept @ early-reload-checked' \
+    '    if (why != NULL) {
+      return GHSRV_ERR_INVALID;
+    }
+    keep_window' \
+    '    if (why == NULL) {
+      (void)why;
+    }
+    keep_window'
+
+# A new store that takes at once.
+plant early-listen-startup src/early/store.c testEarly_listener \
+  'EarlyListener.OneStoreServesEveryListenerAndReload @ early-listen-startup' \
+    '  s->forgotten = now;
+  s->created = now;' \
+    '  s->forgotten = 0;
+  s->created = now;'
+
+# A listener with no allowance in its tickets.
+plant early-listen-accepted src/server/listener.c testEarly_listener \
+  'EarlyListener.OneStoreServesEveryListenerAndReload @ early-listen-accepted' \
+    '      b->config.max_early_data = max_early;
+      b->config.anti_replay = ghsrv_early_gate;' \
+    '      b->config.anti_replay = NULL;'
+
+# A store per listener.
+plant early-store-per-listener src/server/server.c testEarly_listener \
+  'EarlyListener.OneStoreServesEveryListenerAndReload @ early-listen-shared' \
+    '  if (server->early_store == NULL) {
+    // The clock' \
+    '  if (server->early_store == NULL || gate->user == server) {
+    // The clock'
+
+# A reload that drops early data.
+plant early-reload-drops-early src/server/listener.c testEarly_listener \
+  'EarlyListener.OneStoreServesEveryListenerAndReload @ early-listen-reload' \
+    '      record->hooks, record->hook_count, fetcher, &record->early,
+      record->early_max_bytes, record->allocator);' \
+    '      record->hooks, record->hook_count, fetcher, &record->early, 0,
+      record->allocator);'
+
+# A server that will not go while the store holds entries.
+plant early-destroy-holds-store src/server/server.c testEarly_listener \
+  'EarlyListener.OneStoreServesEveryListenerAndReload @ early-listen-destroy' \
+    '    ghsrv_early_store_quiesce(server->early_store);
+' \
+    ''
+
+# Quiescing that keeps its memory.
+plant early-quiesce-holds src/early/store.c testEarly_store \
+  'EarlyStore.AQuiescedStoreHoldsNothingAndTakesNothingItForgot @ early-quiesce-holds' \
+    '  gcu_allocator_free(store->allocator, store->heap);
+  store->entries = NULL;' \
+    '  store->entries = NULL;'
+
+# Quiescing that forgets without remembering when.
+plant early-quiesce-forgot src/early/store.c testEarly_store \
+  'EarlyStore.AQuiescedStoreHoldsNothingAndTakesNothingItForgot @ early-quiesce-forgot' \
+    '      store->forgotten = first;
+    }
+  }
+  store->created' \
+    '      (void)first;
+    }
+  }
+  store->created'
+
+# A replay taken over the wire.
+plant early-listen-replay src/early/gate.c testEarly_listener \
+  'EarlyListener.OneStoreServesEveryListenerAndReload @ early-listen-replay' \
+    '  case GHSRV_EARLY_STORE_SEEN:
+    count(g->replays);
+    break;' \
+    '  case GHSRV_EARLY_STORE_SEEN:
+    return 1;'
 
 # ---- The verdict: the last thing in this file ------------------------------------
 #

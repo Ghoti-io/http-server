@@ -1,0 +1,516 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * A listener with early data: what decides an offer of it, what configuration
+ * is refused, and, over sockets with a `tls` client that resumes a session,
+ * the server's one anti-replay store across listeners and reloads.
+ *
+ * A caller cannot yet enable early data, so these listen through the internal
+ * call that takes it.
+ */
+
+#include <gtest/gtest.h>
+
+#include <ghoti.io/http-server/http-server.h>
+
+#include "../../src/early/gate.h"
+#include "../../src/server/listener.h"
+#include "../loopback.h"
+#include "../tls_loopback.h"
+
+#include <ghoti.io/tls/session.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int64_t Unix() {
+  return static_cast<int64_t>(std::time(nullptr));
+}
+
+// ---- The gate -------------------------------------------------------------------
+
+constexpr int64_t kMade = 1000;
+
+struct Gate {
+  GHSRV_EarlyStore * store = nullptr;
+  GCU_Atomic_Size replays, full, startup, clock, pressure;
+  GHSRV_EarlyGate g{};
+  bool loaded = false;
+  explicit Gate(size_t max = 8) {
+    const GHSRV_Allocator * a = ghsrv_allocator_default();
+    EXPECT_EQ(
+        ghsrv_early_store_create(a, a, max, 10, kMade, &store), GHSRV_OK);
+    for (GCU_Atomic_Size * c :
+        {&replays, &full, &startup, &clock, &pressure}) {
+      gcu_atomic_size_init(c, 0);
+    }
+    g.store = store;
+    g.pressed = [](void * u) { return static_cast<Gate *>(u)->loaded ? 1 : 0; };
+    g.user = this;
+    g.replays = &replays;
+    g.full = &full;
+    g.startup = &startup;
+    g.clock = &clock;
+    g.pressure = &pressure;
+  }
+  ~Gate() { ghsrv_early_store_destroy(store); }
+  int Ask(int n, const char * alpn, int64_t now = kMade + 100) {
+    GTLS_EarlyOffer o{};
+    o.size = sizeof o;
+    o.ticket_id[0] = static_cast<uint8_t>(n);
+    o.now = now;
+    o.alpn = reinterpret_cast<const unsigned char *>(alpn);
+    o.alpn_len = alpn == nullptr ? 0 : std::strlen(alpn);
+    return ghsrv_early_gate(&g, &o);
+  }
+};
+
+size_t Count(GCU_Atomic_Size & c) {
+  return gcu_atomic_size_load(&c);
+}
+
+TEST(EarlyGate, OnlyHttpIsTakenEarly) {
+  Gate g;
+  EXPECT_EQ(g.Ask(1, "h2"), 1);
+  EXPECT_EQ(g.Ask(2, "http/1.1"), 1) << "[check: early-alpn-http11]";
+  EXPECT_EQ(g.Ask(3, "http/1.0"), 1);
+  for (const char * other : {"x-hook", "h2c", "h", "http/1.10",
+           static_cast<const char *>(nullptr)}) {
+    EXPECT_EQ(g.Ask(4, other), 0) << "[check: early-alpn-other]";
+  }
+  // Nothing of a refusal was recorded.
+  EXPECT_EQ(ghsrv_early_store_entries(g.store), 3u);
+}
+
+TEST(EarlyGate, APressedServerRefusesAndRecordsNothing) {
+  Gate g;
+  g.loaded = true;
+  EXPECT_EQ(g.Ask(1, "h2"), 0) << "[check: early-over-budget]";
+  EXPECT_EQ(Count(g.pressure), 1u);
+  EXPECT_EQ(ghsrv_early_store_entries(g.store), 0u)
+      << "[check: early-over-budget-recorded]";
+  g.loaded = false;
+  EXPECT_EQ(g.Ask(1, "h2"), 1);
+}
+
+struct Check {
+  int answer = 1;
+  int asked = 0;
+  GTLS_EarlyOffer last{};
+};
+
+TEST(EarlyGate, ASharedCheckReplacesTheStore) {
+  Gate g;
+  Check c;
+  g.g.store = nullptr;
+  g.g.replay_check = [](void * u, const GTLS_EarlyOffer * o) {
+    Check * c = static_cast<Check *>(u);
+    c->asked++;
+    c->last = *o;
+    return c->answer;
+  };
+  g.g.replay_user = &c;
+  EXPECT_EQ(g.Ask(7, "h2"), 1) << "[check: early-check-asked]";
+  EXPECT_EQ(c.last.ticket_id[0], 7);
+  for (int answer : {0, 2, -1}) {
+    c.answer = answer;
+    EXPECT_EQ(g.Ask(7, "h2"), 0) << "[check: early-check-only-one]";
+  }
+  EXPECT_EQ(c.asked, 4);
+  // What refuses before the store refuses before the check.
+  c.answer = 1;
+  EXPECT_EQ(g.Ask(7, "x-hook"), 0) << "[check: early-check-alpn]";
+  g.loaded = true;
+  EXPECT_EQ(g.Ask(7, "h2"), 0) << "[check: early-check-pressed]";
+  EXPECT_EQ(c.asked, 4);
+}
+
+TEST(EarlyGate, EachReasonOfTheStoreIsCounted) {
+  Gate g(1);
+  EXPECT_EQ(g.Ask(1, "h2", kMade + 1), 0);
+  EXPECT_EQ(Count(g.startup), 1u) << "[check: early-check-startup-count]";
+  EXPECT_EQ(g.Ask(1, "h2", kMade + 100), 1);
+  EXPECT_EQ(g.Ask(1, "h2", kMade + 100), 0);
+  EXPECT_EQ(Count(g.replays), 1u) << "[check: early-check-replay-count]";
+  EXPECT_EQ(g.Ask(2, "h2", kMade + 100), 0);
+  EXPECT_EQ(Count(g.full), 1u) << "[check: early-check-full-count]";
+  // The first is forgotten, and then the clock is set back.
+  EXPECT_EQ(g.Ask(2, "h2", kMade + 200), 1);
+  EXPECT_EQ(g.Ask(1, "h2", kMade + 110), 0);
+  EXPECT_EQ(Count(g.clock), 1u) << "[check: early-check-clock-count]";
+}
+
+// ---- Configuration --------------------------------------------------------------
+
+struct Tls {
+  tls_loopback::ServerTls tls;
+  GTLS_TicketKey key{};
+  uint16_t ports[1] = {443};
+  GHSRV_ListenerConfig c;
+  Tls() {
+    tls.Only(0);
+    std::memset(&key, 7, sizeof key);
+    key.not_before = Unix() - 10;
+    key.not_after = Unix() + 3600;
+    tls.config.ticket_keys = &key;
+    tls.config.ticket_key_count = 1;
+    ghsrv_listener_config_default(&c);
+    c.tls = &tls.settings;
+    c.authority_ports = ports;
+    c.authority_port_count = 1;
+    c.early_data.enabled = true;
+  }
+  // What the check says once what is not yet offered is set aside.
+  std::string Problem(GHSRV_Result * out = nullptr) {
+    const char * why = nullptr;
+    const GHSRV_Result r = ghsrv_listener_check_config(&c, &why);
+    if (out != nullptr) {
+      *out = r;
+    }
+    return why == nullptr ? "" : why;
+  }
+};
+
+TEST(EarlyListener, AListenerWhoseTicketsCouldCarryItIsAccepted) {
+  Tls t;
+  GHSRV_Result r = GHSRV_ERR_INTERNAL;
+  EXPECT_EQ(t.Problem(&r), "") << "[check: early-config-accepted]";
+  EXPECT_EQ(r, GHSRV_OK);
+  const char * why = nullptr;
+  EXPECT_EQ(ghsrv_listener_check(&t.c, &why), GHSRV_ERR_UNSUPPORTED)
+      << "[check: early-config-unsupported]";
+}
+
+TEST(EarlyListener, AListenerWhoseTicketsCouldNotIsRefused) {
+  GHSRV_Result r = GHSRV_OK;
+  {
+    Tls t;
+    t.c.tls = nullptr;
+    t.c.authority_port_count = 0;
+    EXPECT_EQ(t.Problem(&r), "early data needs TLS")
+        << "[check: early-config-cleartext]";
+    EXPECT_EQ(r, GHSRV_ERR_INVALID);
+  }
+  {
+    Tls t;
+    t.tls.config.ticket_keys = nullptr;
+    t.tls.config.ticket_key_count = 0;
+    EXPECT_EQ(t.Problem(&r), "early data needs ticket keys")
+        << "[check: early-config-keys]";
+    EXPECT_EQ(r, GHSRV_ERR_INVALID);
+  }
+  {
+    Tls t;
+    t.tls.config.ticket_count = 0;
+    EXPECT_EQ(t.Problem(),
+        "early data needs session tickets, and ticket_count is 0")
+        << "[check: early-config-tickets]";
+  }
+  {
+    Tls t;
+    t.tls.config.versions = GTLS_VERSION_TLS12;
+    EXPECT_EQ(t.Problem(), "early data is TLS 1.3 only")
+        << "[check: early-config-versions]";
+  }
+  const std::string range =
+      "early_data.max_bytes is from 1 to the TLS limit on early data";
+  {
+    Tls t;
+    t.c.early_data.max_bytes = 0;
+    EXPECT_EQ(t.Problem(), range) << "[check: early-config-none]";
+    t.c.early_data.max_bytes = 16385;
+    EXPECT_EQ(t.Problem(), range) << "[check: early-config-over]";
+    t.c.early_data.max_bytes = 16384;
+    EXPECT_EQ(t.Problem(), "");
+    GTLS_Limits limits;
+    gtls_limits_default(&limits);
+    limits.max_early_data_bytes = 100;
+    t.tls.config.limits = &limits;
+    t.c.early_data.max_bytes = 101;
+    EXPECT_EQ(t.Problem(), range) << "[check: early-config-limit]";
+    t.c.early_data.max_bytes = 100;
+    EXPECT_EQ(t.Problem(), "");
+  }
+  {
+    // The server's to set, from `early_data`.
+    Tls t;
+    t.tls.config.max_early_data = 100;
+    EXPECT_EQ(t.Problem(&r), "early data is set with `early_data`")
+        << "[check: early-config-caller]";
+    EXPECT_EQ(r, GHSRV_ERR_INVALID);
+  }
+}
+
+// The record of a listener, made as the server makes it.
+struct Record {
+  Gate gate;
+  GHSRV_ListenerRecord * r = nullptr;
+  explicit Record(Tls & t) {
+    EXPECT_EQ(ghsrv_listener_create(&t.c, ghsrv_allocator_default(),
+                  ghsrv_allocator_default(), nullptr, &gate.g, &r),
+        GHSRV_OK);
+  }
+  ~Record() { ghsrv_listener_free(r); }
+};
+
+TEST(EarlyListener, AReloadIsCheckedAndItsWindowKept) {
+  Tls t;
+  t.tls.config.ticket_age_window = 20;
+  Record rec(t);
+  // The store was made with a window of 10: the listener's is the larger, and
+  // so is what it is kept for, 42 seconds.
+  EXPECT_EQ(ghsrv_early_store_accept(
+                rec.gate.store, t.key.key, kMade + 30),
+      GHSRV_EARLY_STORE_STARTUP)
+      << "[check: early-listener-window]";
+  t.tls.config.ticket_age_window = 40;
+  ASSERT_EQ(ghsrv_listener_reload(rec.r, &t.tls.settings, nullptr), GHSRV_OK);
+  EXPECT_EQ(ghsrv_early_store_accept(
+                rec.gate.store, t.key.key, kMade + 60),
+      GHSRV_EARLY_STORE_STARTUP)
+      << "[check: early-reload-window]";
+  // New settings must still be able to carry it; the keys are the endpoint's.
+  t.tls.config.ticket_keys = nullptr;
+  t.tls.config.ticket_key_count = 0;
+  EXPECT_EQ(ghsrv_listener_reload(rec.r, &t.tls.settings, nullptr), GHSRV_OK)
+      << "[check: early-reload-keys]";
+  t.tls.config.ticket_count = 0;
+  EXPECT_EQ(ghsrv_listener_reload(rec.r, &t.tls.settings, nullptr),
+      GHSRV_ERR_INVALID)
+      << "[check: early-reload-checked]";
+}
+
+// ---- Over sockets ----------------------------------------------------------------
+
+// A `tls` client on a socket, stepped by hand.
+struct Peer {
+  loopback::Client sock;
+  GTLS_ContextConfig config;
+  GTLS_Context * context = nullptr;
+  GTLS_Conn * conn = nullptr;
+  const char * alpn[1] = {"http/1.1"};
+  std::string got;
+  std::string first_flight;
+  size_t fed = 0;
+
+  Peer(uint16_t port, const GTLS_Session * session,
+      const std::string & early = "") {
+    gtls_context_config_default(&config);
+    config.role = GTLS_ROLE_CLIENT;
+    config.trust = tls_files::pki().trust;
+    config.max_early_data = 16384;
+    config.alpn = alpn;
+    config.alpn_count = 1;
+    EXPECT_EQ(gtls_context_new(nullptr, &config, &context), GTLS_OK);
+    EXPECT_EQ(gtls_conn_new(context, "toy.test", 8, &conn), GTLS_OK);
+    if (session != nullptr) {
+      EXPECT_EQ(gtls_conn_set_session(conn, session, Unix()), GTLS_OK);
+    }
+    EXPECT_EQ(gtls_conn_start(conn), GTLS_OK);
+    if (!early.empty()) {
+      size_t n = 0;
+      EXPECT_EQ(gtls_conn_write_early(conn, early.data(), early.size(), &n),
+          GTLS_OK);
+      EXPECT_EQ(n, early.size());
+    }
+    EXPECT_TRUE(sock.Connect(port));
+    first_flight = Flush();
+  }
+  ~Peer() {
+    gtls_conn_free(conn);
+    gtls_context_free(context);
+  }
+  std::string Flush() {
+    const unsigned char * out = nullptr;
+    size_t len = 0;
+    EXPECT_EQ(gtls_conn_stream_output(conn, &out, &len), GTLS_OK);
+    std::string sent(reinterpret_cast<const char *>(out), len);
+    if (len > 0) {
+      EXPECT_TRUE(sock.Send(sent));
+      EXPECT_EQ(gtls_conn_stream_consume(conn, len), GTLS_OK);
+    }
+    return sent;
+  }
+  // Reads and answers until @p done.
+  bool Until(const std::function<bool()> & done) {
+    for (int i = 0; i < 200; i++) {
+      while (fed < sock.got.size()) {
+        size_t used = 0;
+        (void)gtls_conn_stream_feed(conn,
+            reinterpret_cast<const uint8_t *>(sock.got.data()) + fed,
+            sock.got.size() - fed, Unix(), &used);
+        for (;;) {
+          char buf[4096];
+          size_t n = 0;
+          if (gtls_conn_read(conn, buf, sizeof buf, &n) != GTLS_OK || n == 0) {
+            break;
+          }
+          got.append(buf, n);
+        }
+        if (used == 0) {
+          break;
+        }
+        fed += used;
+      }
+      Flush();
+      if (done()) {
+        return true;
+      }
+      if (sock.ReadSome(5000) != loopback::End::kData) {
+        return false;
+      }
+    }
+    return false;
+  }
+  bool Response() {
+    return Until([this] { return loopback::HasResponses(got, 1); });
+  }
+};
+
+std::string Request() {
+  return "GET /safe HTTP/1.1\r\nHost: toy.test\r\n\r\n";
+}
+
+struct Served {
+  Tls t;
+  std::atomic<int> early{0};
+  std::atomic<int> ordinary{0};
+  loopback::Server srv;
+
+  Served() {
+    srv.config.early_classify = [](void *, const GHSRV_RequestHead *) {
+      return GHSRV_EARLY_SAFE;
+    };
+    srv.on_request = [this](GHSRV_Request * r) {
+      (ghsrv_request_early(r) == GHSRV_EARLY_NONE ? ordinary : early)++;
+      GHSRV_ResponseHead head{};
+      head.status = 200;
+      head.declares_length = 1;
+      EXPECT_EQ(ghsrv_request_respond(r, &head, 1, nullptr), GHSRV_OK);
+      ghsrv_request_release(r);
+    };
+    t.c.protocols = GHSRV_PROTOCOL_HTTP1;
+  }
+  uint16_t Listen(GNIO_Listener ** out = nullptr) {
+    GCU_Socket_Address a;
+    EXPECT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
+        GCU_SOCKET_OK);
+    GNIO_Listener * l = nullptr;
+    EXPECT_EQ(ghsrv_server_listen_unbuilt(srv.server, &a, &t.c, &l), GHSRV_OK);
+    GCU_Socket_Address bound;
+    EXPECT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+    if (out != nullptr) {
+      *out = l;
+    }
+    return bound.port;
+  }
+  GHSRV_EarlyStats Stats() { return srv.Stats().early; }
+};
+
+GTLS_Session * SessionFrom(uint16_t port) {
+  Peer p(port, nullptr);
+  EXPECT_TRUE(p.Until([&] { return gtls_conn_is_connected(p.conn) != 0; }));
+  size_t n = 0;
+  EXPECT_EQ(gtls_conn_write(
+                p.conn, Request().data(), Request().size(), &n),
+      GTLS_OK);
+  p.Flush();
+  EXPECT_TRUE(p.Response());
+  GTLS_Session * s = nullptr;
+  EXPECT_EQ(gtls_conn_session(p.conn, 0, &s), GTLS_OK);
+  return s;
+}
+
+// The first flight of one connection, sent again on another: read until the
+// server has answered it, by which time it has decided.
+void Replay(uint16_t port, const std::string & flight) {
+  loopback::Client again;
+  ASSERT_TRUE(again.Connect(port));
+  ASSERT_TRUE(again.Send(flight));
+  ASSERT_EQ(again.ReadSome(5000), loopback::End::kData);
+}
+
+TEST(EarlyListener, OneStoreServesEveryListenerAndReload) {
+  Served s;
+  // A window of one second: what is taken is kept for four, and a new store
+  // takes nothing for as long.
+  s.t.tls.config.ticket_age_window = 1;
+  s.srv.Start();
+  GNIO_Listener * first = nullptr;
+  const uint16_t a = s.Listen(&first);
+
+  GTLS_Session * session = SessionFrom(a);
+  {
+    Peer p(a, session, Request());
+    ASSERT_TRUE(p.Until([&] { return gtls_conn_is_connected(p.conn) != 0; }));
+  }
+  gtls_session_free(session);
+  EXPECT_EQ(s.Stats().startup_refusals, 1u) << "[check: early-listen-startup]";
+  EXPECT_EQ(s.early.load(), 0);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+  session = SessionFrom(a);
+  Peer p(a, session, Request());
+  ASSERT_TRUE(p.Response()) << "[check: early-listen-accepted]";
+  EXPECT_EQ(s.early.load(), 1);
+  EXPECT_EQ(s.Stats().accepted, 1u);
+  EXPECT_EQ(s.Stats().store_entries, 1u);
+
+  Replay(a, p.first_flight);
+  EXPECT_EQ(s.Stats().replays_refused, 1u) << "[check: early-listen-replay]";
+
+  // A listener made now asks the same store, which has been taking all along.
+  const uint16_t b = s.Listen();
+  Replay(b, p.first_flight);
+  EXPECT_EQ(s.Stats().replays_refused, 2u) << "[check: early-listen-shared]";
+
+  ASSERT_EQ(ghsrv_server_reload_tls(s.srv.server, first, &s.t.tls.settings),
+      GHSRV_OK);
+  Replay(a, p.first_flight);
+  EXPECT_EQ(s.Stats().replays_refused, 3u) << "[check: early-listen-reload]";
+  EXPECT_EQ(s.early.load(), 1);
+  EXPECT_EQ(s.Stats().startup_refusals, 1u);
+  gtls_session_free(session);
+
+  // What the store holds is given back with the server.
+  s.srv.StopAndJoin();
+  size_t outstanding = 0;
+  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding), GHSRV_OK)
+      << "[check: early-listen-destroy] " << outstanding;
+  s.srv.server = nullptr;
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

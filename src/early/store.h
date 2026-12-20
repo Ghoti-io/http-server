@@ -77,9 +77,12 @@ typedef enum {
  * A store of at most @p max_entries (1 to ::GHSRV_EARLY_STORE_MAX), for a
  * first window of @p window_s seconds (0: the default `tls` takes for 0), made
  * at the Unix second @p now. Memory is taken from @p allocator as entries
- * arrive. ::GHSRV_ERR_OOM, with nothing made, when it gives none.
+ * arrive; the store itself is taken from @p base, so that a store with nothing
+ * in it holds nothing of @p allocator. ::GHSRV_ERR_OOM, with nothing made,
+ * when @p base gives none.
  */
-GHSRV_Result ghsrv_early_store_create(const GHSRV_Allocator * allocator,
+GHSRV_Result ghsrv_early_store_create(const GHSRV_Allocator * base,
+    const GHSRV_Allocator * allocator,
     size_t max_entries, uint32_t window_s, int64_t now,
     GHSRV_EarlyStore ** out_store);
 
@@ -96,6 +99,13 @@ void ghsrv_early_store_window(GHSRV_EarlyStore * store, uint32_t window_s);
  */
 GHSRV_EarlyVerdict ghsrv_early_store_accept(GHSRV_EarlyStore * store,
     const uint8_t id[GHSRV_EARLY_ID_BYTES], int64_t now);
+
+/**
+ * Forgets every entry and gives back the memory they took, leaving a store as
+ * new: it takes no early data until R has passed from the latest first use it
+ * forgot.
+ */
+void ghsrv_early_store_quiesce(GHSRV_EarlyStore * store);
 
 /** The entries held now. */
 size_t ghsrv_early_store_entries(GHSRV_EarlyStore * store);

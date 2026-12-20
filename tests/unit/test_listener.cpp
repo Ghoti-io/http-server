@@ -154,10 +154,12 @@ TEST(ListenerConfig, WhatTlsOrNetRefuseIsRefused) {
   EXPECT_FALSE(d.Accepted());
 }
 
-TEST(ListenerConfig, EarlyDataIsNotBuilt) {
+TEST(ListenerConfig, EarlyDataIsSetWithItsOwnField) {
   Config c;
   c.tls.config.max_early_data = 1000;
-  EXPECT_EQ(Listen(c.c), GHSRV_ERR_UNSUPPORTED)
+  EXPECT_EQ(Listen(c.c), GHSRV_ERR_INVALID);
+  // The server's own refusal, not the one `tls` would make of half a pair.
+  EXPECT_EQ(c.Problem(), "early data is set with `early_data`")
       << "[check: early-data-refused]";
 }
 
