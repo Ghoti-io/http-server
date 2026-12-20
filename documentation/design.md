@@ -357,6 +357,7 @@ in 64 bits, where 32-bit fields cannot overflow.
 | `revocation_max_crl_bytes` | 8 MiB | one CRL | room for about two hundred thousand revoked certificates at some forty bytes an entry |
 | `revocation_max_fetches_per_loop` | 64 | revocation fetches in progress on one event loop; a further one waits for a slot within its own deadline | bounds the sockets and memory the fetcher holds per loop |
 | `revocation_max_response_head_bytes` | 8 KiB | the head (status line and fields) of an answerer's response; a longer head fails that URL and the next is tried | a responder's head is a few hundred octets; the answerer is a host a certificate named, so the head is read under a bound of its own. At least 1 KiB and at most 64 KiB |
+| `early_store_max_entries` | 65,536 | tickets whose early data the server's anti-replay store remembers at once (at it: early data is refused and the handshake goes on) | each entry is a ticket identifier and a time, so the default is a few mebibytes of the budget at its fullest and takes some thousands of new resumptions a second for the retention time; a full store never forgets to make room, because a forgotten ticket is a replay accepted (RFC 9846 section 8). At most 2^24 |
 
 `_validate()` also requires `h2_max_dispatched_streams` at most 2^31-1 (the
 streams a connection can name, RFC 9113 section 5.1.1);
@@ -367,7 +368,8 @@ nor 65,535; `ws_max_frame_payload` not above
 at most 2^32-1 (the codec counts them in 32 bits); and
 `revocation_max_crl_bytes` not above `revocation_max_bytes_in_flight` (a CRL
 larger than everything allowed in flight could never be held); and
-`revocation_max_response_head_bytes` from 1 KiB to 64 KiB.
+`revocation_max_response_head_bytes` from 1 KiB to 64 KiB; and
+`early_store_max_entries` at most 2^24.
 
 **What one HTTP/2 connection can hold**, with the defaults, when its peer does
 its worst:

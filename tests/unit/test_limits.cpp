@@ -29,7 +29,7 @@ struct Field {
 // added to it fails the size assertion until it is listed here with its
 // default, and the distinctness assertion catches a field listed twice in
 // place of one left out.
-constexpr std::array<Field, 20> kFields = {{
+constexpr std::array<Field, 21> kFields = {{
     {&GHSRV_Limits::body_max_bytes, "body_max_bytes", size_t{8} << 20},
     {&GHSRV_Limits::h2_max_dispatched_streams, "h2_max_dispatched_streams",
         100},
@@ -66,6 +66,8 @@ constexpr std::array<Field, 20> kFields = {{
     {&GHSRV_Limits::ws_max_expansion_ratio, "ws_max_expansion_ratio", 1032},
     {&GHSRV_Limits::revocation_max_response_head_bytes,
         "revocation_max_response_head_bytes", size_t{8} << 10},
+    {&GHSRV_Limits::early_store_max_entries, "early_store_max_entries",
+        65536},
 }};
 static_assert(kFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
     "GHSRV_Limits changed: list every field in kFields with its default");
@@ -168,7 +170,20 @@ TEST(Limits, ValidateAcceptsEveryFieldAtTheMaximum) {
   l.ws_max_fragments = UINT32_MAX;
   l.ws_max_control_per_interval = UINT32_MAX;
   l.revocation_max_response_head_bytes = GHSRV_REVOCATION_HEAD_MAX;
+  l.early_store_max_entries = size_t{1} << 24;
   EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+}
+
+// The early-data store holds from one entry to 2^24.
+TEST(Limits, ValidateBoundsTheEarlyStore) {
+  GHSRV_Limits l = Defaults();
+  l.early_store_max_entries = 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+  l.early_store_max_entries = size_t{1} << 24;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_OK);
+  l.early_store_max_entries = (size_t{1} << 24) + 1;
+  EXPECT_EQ(ghsrv_limits_validate(&l), GHSRV_ERR_INVALID)
+      << "[check: early-store-cap]";
 }
 
 // The WebSocket codec refuses a frame cap above the message cap.

@@ -6753,6 +6753,14 @@ plant pha-default-bound-wired src/core/settings.c testPha \
     'X(7, pha_max_buffered_bytes, GHSRV_DEFAULT_PHA_MAX_BUFFERED_BYTES)' \
     'X(7, pha_max_buffered_bytes, ((size_t)1 << 20))'
 
+# ---- TLS early data ----------------------------------------------------------------
+
+# A store larger than 2^24 entries accepted.
+plant early-store-cap src/core/settings.c testLimits \
+  'Limits.ValidateBoundsTheEarlyStore @ early-store-cap' \
+    'limits->early_store_max_entries > GHSRV_EARLY_STORE_MAX' \
+    'limits->early_store_max_entries > SIZE_MAX'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

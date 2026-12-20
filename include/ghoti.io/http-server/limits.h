@@ -225,6 +225,15 @@ typedef struct GHSRV_Limits {
    * ::GHSRV_REVOCATION_HEAD_MAX, which ::ghsrv_limits_validate checks.
    */
   size_t revocation_max_response_head_bytes;
+  /**
+   * TLS early data: the entries the server's anti-replay store holds at
+   * once, one for each ticket whose early data it has accepted and can still
+   * be asked about (RFC 9846 sections 8 and 8.2). A full store refuses early
+   * data rather than forget a ticket it has recorded, and the handshake goes
+   * on without it. At most ::GHSRV_EARLY_STORE_MAX, which
+   * ::ghsrv_limits_validate checks.
+   */
+  size_t early_store_max_entries;
 } GHSRV_Limits;
 
 /** Default for GHSRV_Limits::body_max_bytes: 8 MiB. */
@@ -267,6 +276,10 @@ typedef struct GHSRV_Limits {
 #define GHSRV_REVOCATION_HEAD_MIN ((size_t)1 << 10)
 /** The most GHSRV_Limits::revocation_max_response_head_bytes: 64 KiB. */
 #define GHSRV_REVOCATION_HEAD_MAX ((size_t)64 << 10)
+/** Default for GHSRV_Limits::early_store_max_entries: 65,536. */
+#define GHSRV_DEFAULT_EARLY_STORE_MAX_ENTRIES ((size_t)65536)
+/** The most GHSRV_Limits::early_store_max_entries: 2^24. */
+#define GHSRV_EARLY_STORE_MAX ((size_t)1 << 24)
 /** Default for GHSRV_Limits::h1_max_unread_body_bytes: 64 KiB. */
 #define GHSRV_DEFAULT_H1_MAX_UNREAD_BODY_BYTES ((size_t)64 << 10)
 /** Default for GHSRV_Limits::h1_max_drain_bytes: 64 KiB. */
@@ -290,7 +303,8 @@ GHSRV_API void ghsrv_limits_default(GHSRV_Limits * limits);
  *         connection buffer below the stream buffer or below 65,535, for a
  *         WebSocket frame cap above the message cap, or for a CRL cap above
  *         the revocation bytes in flight, or a revocation response head cap
- *         outside ::GHSRV_REVOCATION_HEAD_MIN to ::GHSRV_REVOCATION_HEAD_MAX.
+ *         outside ::GHSRV_REVOCATION_HEAD_MIN to ::GHSRV_REVOCATION_HEAD_MAX,
+ *         or an early-data store above ::GHSRV_EARLY_STORE_MAX entries.
  */
 GHSRV_API GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits);
 

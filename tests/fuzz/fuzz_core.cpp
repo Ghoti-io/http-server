@@ -45,7 +45,7 @@ namespace {
 // The fields of each struct in declaration order, so that the decoding below
 // and the rules check every field. The size assertions fail when a field is
 // added to a struct and not here.
-constexpr std::array<size_t GHSRV_Limits::*, 20> kLimitFields = {
+constexpr std::array<size_t GHSRV_Limits::*, 21> kLimitFields = {
     &GHSRV_Limits::body_max_bytes,
     &GHSRV_Limits::h2_max_dispatched_streams,
     &GHSRV_Limits::ws_max_message_bytes,
@@ -66,6 +66,7 @@ constexpr std::array<size_t GHSRV_Limits::*, 20> kLimitFields = {
     &GHSRV_Limits::ws_max_control_per_interval,
     &GHSRV_Limits::ws_max_expansion_ratio,
     &GHSRV_Limits::revocation_max_response_head_bytes,
+    &GHSRV_Limits::early_store_max_entries,
 };
 static_assert(kLimitFields.size() * sizeof(size_t) == sizeof(GHSRV_Limits),
     "a GHSRV_Limits field is missing");
@@ -131,7 +132,8 @@ bool LimitsAreValid(const GHSRV_Limits & l) {
       l.output_max_bytes <= SIZE_MAX / 4 &&
       l.revocation_max_crl_bytes <= l.revocation_max_bytes_in_flight &&
       l.revocation_max_response_head_bytes >= 1024 &&
-      l.revocation_max_response_head_bytes <= 65536;
+      l.revocation_max_response_head_bytes <= 65536 &&
+      l.early_store_max_entries <= (size_t{1} << 24);
 }
 
 // The rules timeouts.h states, in 64 bits as it says.

@@ -69,7 +69,8 @@
       GHSRV_DEFAULT_WS_MAX_CONTROL_PER_INTERVAL)                             \
   X(18, ws_max_expansion_ratio, GHSRV_DEFAULT_WS_MAX_EXPANSION_RATIO)        \
   X(19, revocation_max_response_head_bytes,                                  \
-      GHSRV_DEFAULT_REVOCATION_MAX_RESPONSE_HEAD_BYTES)
+      GHSRV_DEFAULT_REVOCATION_MAX_RESPONSE_HEAD_BYTES)                      \
+  X(20, early_store_max_entries, GHSRV_DEFAULT_EARLY_STORE_MAX_ENTRIES)
 
 #define GHSRV_TIMEOUTS_FIELDS(X)                                             \
   X(0, h1_head_ms, GHSRV_DEFAULT_H1_HEAD_MS)                                 \
@@ -178,6 +179,11 @@ GHSRV_Result ghsrv_limits_validate(const GHSRV_Limits * limits) {
   // the certificate chose.
   if (limits->revocation_max_response_head_bytes < GHSRV_REVOCATION_HEAD_MIN ||
       limits->revocation_max_response_head_bytes > GHSRV_REVOCATION_HEAD_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  // The store's table is sized from this, so the bound also keeps that
+  // size from wrapping.
+  if (limits->early_store_max_entries > GHSRV_EARLY_STORE_MAX) {
     return GHSRV_ERR_INVALID;
   }
   return GHSRV_OK;
