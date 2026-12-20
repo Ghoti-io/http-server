@@ -747,6 +747,130 @@ TEST(EarlySession, AHeldTunnelIsRefusedWhenTheyAreFullAtRelease) {
   EXPECT_EQ(r.reader.reset(1), 7);
 }
 
+// ---- What a client that reads nothing can make the session hold -------------
+
+void Answer200(GHSRV_Request * q) {
+  GHSRV_ResponseHead head{};
+  head.status = 200;
+  (void)ghsrv_request_respond(q, &head, 1, nullptr);
+}
+
+size_t Occurrences(const std::string & s, const std::string & part) {
+  size_t n = 0;
+  for (size_t at = s.find(part); at != std::string::npos;
+       at = s.find(part, at + 1)) {
+    n++;
+  }
+  return n;
+}
+
+// Pipelined requests over HTTP/1.1, each answered at once, and nothing takes
+// the answers: the next request is not read until they are taken, and then
+// every one is answered.
+TEST(EarlySession, PipelinedRequestsWaitForTheirAnswersToBeTaken) {
+  constexpr size_t kRequests = 2000;
+  for (bool refused : {false, true}) {
+    Rig r;
+    r.limits.output_max_bytes = 4096;
+    r.Make(false);
+    r.on_request = [&](GHSRV_Request * q) {
+      Answer200(q);
+      ghsrv_request_release(q);
+      r.got.pop_back();
+    };
+    std::string many;
+    for (size_t i = 0; i < kRequests; i++) {
+      many += Request("/pay", refused ? "Early-Data: 1\r\n" : "");
+    }
+    ASSERT_EQ(ghsrv_session_input(r.s, Rig::Bytes(many), many.size()),
+        GHSRV_OK);
+    r.Spin();
+    size_t n = 0;
+    (void)ghsrv_session_output(r.s, &n);
+    EXPECT_LT(n, 4096u + 512) << refused << " [check: early-h1-backpressure]";
+    EXPECT_FALSE(ghsrv_session_wants_read(r.s))
+        << refused << "";
+    // What it holds is its input and that much output: no request each.
+    EXPECT_LT(r.memory.in_use.load(), 2 * many.size() + 32768) << refused;
+    r.Take();
+    EXPECT_EQ(Occurrences(r.out, "HTTP/1.1 "), kRequests)
+        << refused << "";
+    EXPECT_TRUE(ghsrv_session_wants_read(r.s)) << refused;
+  }
+}
+
+// HTTP/2 reads on, and the codec ends a connection whose peer has it queue
+// past its bound.
+TEST(EarlySession, AnH2PeerThatReadsNothingIsBoundedByTheCodec) {
+  Rig r(GHSRV_ENGINE_HTTP2);
+  r.limits.output_max_bytes = 4096;
+  r.Make(false);
+  r.on_request = [&](GHSRV_Request * q) {
+    Answer200(q);
+    ghsrv_request_release(q);
+    r.got.pop_back();
+  };
+  std::string many = Preface();
+  for (uint32_t i = 0; i < 60000; i++) {
+    many += H2Get(1 + 2 * i, "/pay");
+  }
+  ASSERT_EQ(
+      ghsrv_session_input(r.s, Rig::Bytes(many), many.size()), GHSRV_OK);
+  r.Spin();
+  size_t n = 0;
+  (void)ghsrv_session_output(r.s, &n);
+  // The codec's own default, or the output limit, and 256 KiB past it.
+  EXPECT_LT(n, size_t{2} << 20) << "[check: early-h2-output-bound]";
+  EXPECT_NE(ghsrv_session_close_state(r.s), GHSRV_ENGINE_OPEN);
+}
+
+// A WebSocket whose application sends each message back to a peer that takes
+// nothing: it stops reading, and holds no more than its bound.
+void OnEcho(GHSRV_Request * q, GHSRV_Result result, const GHSRV_WsEvent * ev,
+    void * u) {
+  if (result != GHSRV_OK || ev == nullptr ||
+      ev->type != GHSRV_WS_EV_MESSAGE) {
+    return;
+  }
+  (void)ghsrv_ws_send(q, false, ev->data, ev->len, true, nullptr);
+  (void)ghsrv_ws_read(q, OnEcho, u, nullptr);
+}
+
+void OnEchoAccept(GHSRV_Request * q, GHSRV_Result result, unsigned, void * u) {
+  if (result == GHSRV_OK) {
+    (void)ghsrv_ws_read(q, OnEcho, u, nullptr);
+  }
+}
+
+TEST(EarlySession, AWebSocketPeerThatReadsNothingIsNotReadOn) {
+  Rig r;
+  r.limits.output_max_bytes = 4096;
+  r.Make(false);
+  r.In(Upgrade("/chat"));
+  ASSERT_EQ(r.hooked.size(), 1u);
+  ASSERT_EQ(
+      ghsrv_ws_accept(r.hooked[0], nullptr, OnEchoAccept, nullptr, nullptr),
+      GHSRV_OK);
+  r.Spin();
+  r.Take();
+  // 2,000 messages of 100 octets, masked with zeros.
+  std::string one("\x81\xe4\x00\x00\x00\x00", 6);
+  one += std::string(100, 'm');
+  std::string many;
+  for (int i = 0; i < 2000; i++) {
+    many += one;
+  }
+  ASSERT_EQ(
+      ghsrv_session_input(r.s, Rig::Bytes(many), many.size()), GHSRV_OK);
+  for (int i = 0; i < 4; i++) {
+    r.Spin();
+  }
+  size_t n = 0;
+  (void)ghsrv_session_output(r.s, &n);
+  EXPECT_LT(n, 4096u + 512) << "[check: early-ws-output-bound]";
+  EXPECT_FALSE(ghsrv_session_wants_read(r.s));
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {

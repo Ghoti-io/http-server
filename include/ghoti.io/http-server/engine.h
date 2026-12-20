@@ -464,8 +464,10 @@ GHSRV_API GHSRV_Result ghsrv_engine_finish(
  * @brief Whether the engine would take bytes from the peer now.
  *
  * Zero while it holds back, such as an HTTP/1.1 engine with a response
- * outstanding; the driver then stops reading (keeping only the bounded read
- * that sees the peer close).
+ * outstanding, or with GHSRV_Limits::output_max_bytes of output not yet
+ * taken, at which it begins no further request; the driver then stops
+ * reading (keeping only the bounded read that sees the peer close). Feed it
+ * again after ::ghsrv_engine_output_consume.
  *
  * @param engine The engine.
  * @return Non-zero to read; 0 not to, and for NULL.

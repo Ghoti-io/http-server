@@ -7892,6 +7892,42 @@ plant echo-early-count-mixed examples/echo.h testEarly_server \
     '    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_UNSAFE], 1);' \
     '    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_SAFE], 1);'
 
+# ---- What a peer that reads nothing can make a server hold ----------------------
+
+# A request begun whatever waits to be written.
+plant early-h1-backpressure src/engine/h1.c testEarly_session \
+  'EarlySession.PipelinedRequestsWaitForTheirAnswersToBeTaken @ early-h1-backpressure' \
+    '    if (len == 0 || output_full(h)) {' \
+    '    if (len == 0) {'
+
+# An idle connection with a full output asking for more.
+plant h1-output-full-read src/engine/h1.c testH1_engine \
+  'H1Backpressure.NoRequestIsBegunWhileTheOutputIsFull @ h1-output-full-read' \
+    '  case H1_READ_IDLE:
+    return !output_full(h);' \
+    '  case H1_READ_IDLE:
+    return 1;'
+
+# A request taken with the output full.
+plant h1-output-full-feed src/engine/h1.c testH1_engine \
+  'H1Backpressure.NoRequestIsBegunWhileTheOutputIsFull @ h1-output-full-feed' \
+    '    if (len == 0 || output_full(h)) {' \
+    '    if (len == 0) {'
+
+# The codec's output left unbounded.
+plant early-h2-output-bound src/engine/h2.c testEarly_session \
+  'EarlySession.AnH2PeerThatReadsNothingIsBoundedByTheCodec @ early-h2-output-bound' \
+    '  cl->max_buffered_bytes = output > SIZE_MAX - H2_OUTPUT_SLACK
+      ? SIZE_MAX
+      : output + H2_OUTPUT_SLACK;' \
+    '  cl->max_buffered_bytes = output > 0 ? SIZE_MAX : 0;'
+
+# A WebSocket message queued however much waits.
+plant early-ws-output-bound src/engine/ws.c testEarly_session \
+  'EarlySession.AWebSocketPeerThatReadsNothingIsNotReadOn @ early-ws-output-bound' \
+    'ghttp_ws_conn_output_size(ws->c) < ws->output_max' \
+    'ghttp_ws_conn_output_size(ws->c) < SIZE_MAX'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

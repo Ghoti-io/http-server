@@ -328,6 +328,11 @@ static void output_started(H1 * h, size_t before) {
   }
 }
 
+// As much waits to be written as the engine holds for the peer.
+static int output_full(const H1 * h) {
+  return h->out_len >= h->e->limits.output_max_bytes;
+}
+
 static void output_discard(H1 * h) {
   h->out_off = 0;
   h->out_len = 0;
@@ -1444,7 +1449,10 @@ static GHSRV_Result h1_feed(GHSRV_Engine * e, uint64_t now_ms,
   case H1_READ_STOPPED:
     return GHSRV_OK;
   case H1_READ_IDLE:
-    if (len == 0) {
+    // A request is not begun while the responses before it wait to be
+    // written: a client that sends and does not read would otherwise have the
+    // server hold an answer for every request it can send.
+    if (len == 0 || output_full(h)) {
       return GHSRV_OK;
     }
     h->rd = H1_READ_HEAD;
@@ -1636,6 +1644,7 @@ static int h1_wants_read(const GHSRV_Engine * e) {
   }
   switch (h->rd) {
   case H1_READ_IDLE:
+    return !output_full(h);
   case H1_READ_HEAD:
   case H1_READ_DISCARD:
     return 1;

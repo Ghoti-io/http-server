@@ -534,7 +534,24 @@ configured with this library's content cap, and writes responses itself. It
 reads one request at a time: the next request in a pipeline is read only once
 the response before it has ended, so responses go out in order without the
 engine holding more than one exchange (RFC 9112 section 9.3.2; the parallel
-processing that section allows is not done). Choices the RFCs leave open, and
+processing that section allows is not done).
+
+**Backpressure.** One exchange at a time does not bound the output: a client
+that pipelines requests answered at once, and reads nothing, would have an
+answer to each of them held. So the engine begins no request while
+`output_max_bytes` waits to be written, says so through
+`ghsrv_engine_wants_read`, and takes the next one once the output has been
+consumed. What one connection can make it hold is that much, one response head
+and trailer section, and the request in hand. A head already begun is finished
+and timed as before; the write clocks bound a peer that never reads. HTTP/2
+cannot stop reading, since the peer's WINDOW_UPDATE and RST_STREAM frames
+arrive behind anything it sends; there the codec bounds what is queued and ends
+the connection past it (`ENHANCE_YOUR_CALM`). A WebSocket's replies are
+bounded by its engine: it decodes no more while a message is with the
+application, queues data only below `output_max_bytes`, and answers Pings
+within its control-frame budget.
+
+Choices the RFCs leave open, and
 the reasons:
 
 - **Response heads are written here, not by the codec's writer.** The

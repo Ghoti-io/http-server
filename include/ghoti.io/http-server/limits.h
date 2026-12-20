@@ -184,6 +184,12 @@ typedef struct GHSRV_Limits {
    * HTTP/2 engine takes content only while the output is under it, at most
    * 16 KiB for one stream in one call, and may pass it by 1 KiB of content
    * rather than cut a smaller frame. An
+   * HTTP/1.1 engine reads no further request while this much waits, so a
+   * client that pipelines requests and reads nothing is made to wait rather
+   * than have an answer to each held; an HTTP/2 engine reads on, since the
+   * peer's flow control arrives behind what it sends, and ends a connection
+   * whose peer has it queue this much and 256 KiB more (or the codec's own
+   * default and 256 KiB, where that is larger). An
    * HTTP/1.1 engine also keeps 256 bytes free above whatever it holds, for
    * the responses it writes itself (a refusal, 503 for want of memory above
    * all), so that one never waits on an allocation.

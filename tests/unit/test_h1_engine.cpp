@@ -1032,9 +1032,10 @@ TEST(H1Internal, ARefusalWithoutItsRuleIs500AndClose) {
 }
 
 // The room kept for the engine's own responses is kept above a full output:
-// with the output exactly at its bound (65,536 bytes, a whole response the
-// peer has not read) and no memory at all, the next request's want of memory
-// is still answered 503, and the connection closed.
+// with the output one octet short of its bound (65,536 bytes; a whole
+// response the peer has not read, and at the bound itself no request is
+// begun) and no memory at all, the next request's want of memory is still
+// answered 503, and the connection closed.
 TEST(H1Refusal, The503IsWrittenWhenTheOutputIsFull) {
   const size_t bound = 65536;
   // The head's own length, with a five-digit Content-Length.
@@ -1045,7 +1046,7 @@ TEST(H1Refusal, The503IsWrittenWhenTheOutputIsFull) {
     ASSERT_EQ(probe.Respond(1, 200, 0, {}, 1, 65000), GHSRV_OK);
     head_len = probe.Out().size();
   }
-  const size_t n = bound - head_len;
+  const size_t n = bound - head_len - 1;
   Failing f;
   f.allocator = {&f, FMalloc, FCalloc, FRealloc, FFree};
   {
@@ -1057,12 +1058,12 @@ TEST(H1Refusal, The503IsWrittenWhenTheOutputIsFull) {
     ASSERT_EQ(took, n);
     size_t waiting = 0;
     ghsrv_engine_output(c.e, &waiting);
-    ASSERT_EQ(waiting, bound);
+    ASSERT_EQ(waiting, bound - 1);
     f.fail = true;
     c.Feed(ManyFields(60));
     std::string out = c.Out();
     f.fail = false;
-    EXPECT_EQ(out.size() > bound ? StatusLine(out.substr(bound)) : "",
+    EXPECT_EQ(out.size() > bound ? StatusLine(out.substr(bound - 1)) : "",
         "HTTP/1.1 503 Service Unavailable");
     EXPECT_TRUE(Has(out, "Connection: close\r\n"));
     EXPECT_EQ(c.State(), GHSRV_ENGINE_WRITE_DONE);
@@ -2132,6 +2133,36 @@ TEST(H1TooEarly, RefusesWhatIsNotAnUnansweredExchange) {
   ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
   EXPECT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_ERR_INVALID)
       << "[check: early-425-after-head]";
+}
+
+// While as much output waits as the engine holds, the next request of a
+// pipeline is neither asked for nor taken.
+TEST(H1Backpressure, NoRequestIsBegunWhileTheOutputIsFull) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  limits.output_max_bytes = 64;
+  Conn c(&limits);
+  c.Feed(kGet);
+  ASSERT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_OK);
+  size_t n = 0;
+  (void)ghsrv_engine_output(c.e, &n);
+  ASSERT_GE(n, 64u);
+  EXPECT_FALSE(ghsrv_engine_wants_read(c.e))
+      << "[check: h1-output-full-read]";
+  const std::string next(kGet);
+  size_t used = 99;
+  GHSRV_EngineEvent ev;
+  ASSERT_EQ(ghsrv_engine_feed(
+                c.e, c.now, next.data(), next.size(), &used, &ev),
+      GHSRV_OK);
+  EXPECT_EQ(used, 0u) << "[check: h1-output-full-feed]";
+  EXPECT_EQ(ev.type, GHSRV_ENGINE_EVENT_NONE);
+  ASSERT_EQ(ghsrv_engine_output_consume(c.e, c.now, n), GHSRV_OK);
+  EXPECT_TRUE(ghsrv_engine_wants_read(c.e));
+  ASSERT_EQ(ghsrv_engine_feed(
+                c.e, c.now, next.data(), next.size(), &used, &ev),
+      GHSRV_OK);
+  EXPECT_EQ(ev.type, GHSRV_ENGINE_EVENT_HEAD);
 }
 
 int main(int argc, char ** argv) {
