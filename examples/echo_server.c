@@ -33,6 +33,8 @@
  *                 [--forwarded forwarded|x-forwarded] [--gateway]
  *                 [--authority-port N]... [--ws-origin ORIGIN]
  *                 [--pha] [--pha-mode request|require]
+ *                 [--early-bytes N] [--early-store-max N] [--early-window S]
+ *                 [--ticket-key FILE]
  *                 [--revocation-fetch | --revocation-nonce]
  *                 [--revocation-hard] [--revocation-store]
  *                 [--revocation-allow-host HOST]...
@@ -77,7 +79,16 @@
  * (repeatable) lists the ports a request over TLS may name, instead of the
  * one it connected to. `--ws-origin ORIGIN` is the one cross-origin
  * WebSocket origin `/ws/origin` allows; the WebSocket routes are in
- * echo_ws.h.
+ * echo_ws.h. `--early-bytes N` takes up to N bytes of TLS 1.3 early data
+ * and `--ticket-key FILE` seals the session tickets it arrives with: the file
+ * holds 48 octets, a 16-octet key name and then a 32-octet secret, from the
+ * system's random generator, and servers given the same file resume each
+ * other's tickets. `--early-store-max N` bounds the tickets remembered against
+ * replays, and `--early-window S` sets the seconds a ticket's reported age may
+ * be off. A library that does not yet offer early data refuses `--early-bytes` at
+ * start and says so. Which targets may run early is echo_early_classify's to
+ * say, and a request marked `Early-Data` by a gateway is judged by it with or
+ * without these options.
  */
 
 // sigwait and the signal sets are POSIX, outside ISO C.
@@ -153,6 +164,9 @@ typedef struct Tls {
   int revocation_nonce;          // and every OCSP request carries a nonce
   int revocation_hard;           // refuse what could not be checked
   int revocation_store;          // keep what is fetched
+  const char * ticket_key_file;  // 48 octets that seal session tickets
+  uint32_t age_window;           // of a ticket's reported age; 0: default
+  GTLS_TicketKey ticket_key;
   GCERT_RevocationStore * store;
   GNIO_TlsRef * store_ref;
   GTLS_Identity identities[MAX_IDENTITIES];
@@ -311,6 +325,25 @@ static int load_tls(Tls * t) {
     t->config.revocation_mode =
         t->revocation_hard ? GTLS_REVOCATION_HARD : GTLS_REVOCATION_SOFT;
   }
+  t->config.ticket_age_window = t->age_window;
+  if (t->ticket_key_file != NULL) {
+    GTLS_TicketKey * key = &t->ticket_key;
+    size_t len = 0;
+    char * octets = read_file(t->ticket_key_file, &len);
+    if (octets == NULL || len != sizeof key->name + sizeof key->key) {
+      fprintf(stderr, "echo_server: %s does not hold a ticket key\n",
+          t->ticket_key_file);
+      free(octets);
+      return 0;
+    }
+    memcpy(key->name, octets, sizeof key->name);
+    memcpy(key->key, octets + sizeof key->name, sizeof key->key);
+    free(octets);
+    key->not_before = 0;
+    key->not_after = INT64_MAX;
+    t->config.ticket_keys = key;
+    t->config.ticket_key_count = 1;
+  }
   if (t->revocation_store) {
     if (gcert_revstore_new(NULL, NULL, &t->store) != GCERT_OK ||
         gnio_tls_ref_create(NULL, t->store, store_released, NULL,
@@ -372,6 +405,9 @@ int main(int argc, char ** argv) {
   uint64_t per_address = 0;
   uint64_t write_stall_ms = 0;
   uint64_t idle_ms = 0;
+  uint64_t early_bytes = 0;
+  uint64_t early_store_max = 0;
+  uint64_t early_window = 0;
   EchoConfig echo;
   echo.generate = 0;
   echo.pha_mode = GTLS_CLIENT_AUTH_REQUEST;
@@ -446,6 +482,17 @@ int main(int argc, char ** argv) {
         Identity * id = &tls.id[tls.count - 1];
         id->names[id->name_count++] = v;
       }
+    } else if (strcmp(a, "--early-bytes") == 0 && ok) {
+      ok = number(v, &early_bytes) && early_bytes > 0 &&
+          early_bytes <= UINT32_MAX;
+    } else if (strcmp(a, "--early-store-max") == 0 && ok) {
+      ok = number(v, &early_store_max) && early_store_max > 0 &&
+          early_store_max <= SIZE_MAX;
+    } else if (strcmp(a, "--early-window") == 0 && ok) {
+      ok = number(v, &early_window) && early_window > 0 &&
+          early_window <= UINT32_MAX;
+    } else if (strcmp(a, "--ticket-key") == 0 && ok) {
+      tls.ticket_key_file = v;
     } else if (strcmp(a, "--idle-ms") == 0 && ok) {
       ok = number(v, &idle_ms) && idle_ms > 0 && idle_ms <= UINT32_MAX;
     } else if (strcmp(a, "--client-ca") == 0 && ok) {
@@ -519,6 +566,8 @@ int main(int argc, char ** argv) {
           "[--forwarded forwarded|x-forwarded] [--gateway] "
           "[--authority-port N]... [--ws-origin ORIGIN] [--ws-raised] [--no-ws] [--log-closes] "
           "[--pha] [--pha-mode request|require] "
+          "[--early-bytes N] [--early-store-max N] [--early-window S] "
+          "[--ticket-key FILE] "
           "[--revocation-fetch | --revocation-nonce] [--revocation-hard] "
           "[--revocation-store] "
           "[--revocation-allow-host HOST]... "
@@ -545,6 +594,15 @@ int main(int argc, char ** argv) {
   ghsrv_server_config_default(&config);
   config.handler = echo_handler;
   config.handler_user = &echo;
+  config.early_classify = echo_early_classify;
+  if (early_store_max > 0) {
+    config.limits.early_store_max_entries = (size_t)early_store_max;
+  }
+  if (early_bytes > 0) {
+    listen.early_data.enabled = true;
+    listen.early_data.max_bytes = (uint32_t)early_bytes;
+    tls.age_window = (uint32_t)early_window;
+  }
   if (ws_raised) {
     // The WebSocket caps lifted for the whole-message cases of a conformance
     // suite: 32 MiB a message and a frame, and room for the fragments and

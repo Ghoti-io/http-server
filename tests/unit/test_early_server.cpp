@@ -28,6 +28,7 @@
 
 #include <gtest/gtest.h>
 
+#include "../../examples/echo.h"
 #include "../loopback.h"
 
 #include <atomic>
@@ -133,6 +134,40 @@ TEST(EarlyServer, EarlyDataIsOffAndNeedsTls) {
   EXPECT_EQ(lc.early_data.replay_check, nullptr);
   lc.early_data.enabled = true;
   EXPECT_NE(ghsrv_listener_config_problem(&lc), nullptr);
+}
+
+// The echo example's routes: which may run early, what each says and how
+// often each ran. Requests are early here by a gateway's field.
+TEST(EarlyServer, TheEchoRoutesSayWhatRanAndHow) {
+  loopback::Server srv;
+  EchoConfig echo{};
+  srv.config.early_classify = echo_early_classify;
+  srv.on_request = [&echo](GHSRV_Request * r) { echo_handler(r, &echo); };
+  srv.Start();
+  auto get = [&](const std::string & path, bool early) {
+    return Exchange(srv.port, Request(path, early));
+  };
+  auto has = [](const std::string & s, const char * part) {
+    return s.find(part) != std::string::npos;
+  };
+  std::string got = get("/early/safe", true);
+  EXPECT_TRUE(has(got, "early=forwarded\nprotocol=HTTP/1.1\n"))
+      << "[check: echo-early-safe] " << got;
+  got = get("/early/unsafe", true);
+  EXPECT_TRUE(has(got, " 425 ")) << "[check: echo-early-unsafe] " << got;
+  got = get("/early/refuse", true);
+  EXPECT_TRUE(has(got, " 425 ")) << got;
+  got = get("/early/refuse", false);
+  EXPECT_TRUE(has(got, "early=none\n")) << got;
+  got = get("/early/unsafe", false);
+  EXPECT_TRUE(has(got, "early=none\n")) << got;
+  got = get("/early/unsafe", false);
+  got = get("/early/state", true);
+  EXPECT_TRUE(has(got, "early=forwarded\nprotocol=HTTP/1.1\ntls=none\n"))
+      << "[check: echo-early-state] " << got;
+  got = get("/early/count", true);
+  EXPECT_TRUE(has(got, "safe=1\nunsafe=2\nrefuse=1\n"))
+      << "[check: echo-early-count] " << got;
 }
 
 }  // namespace

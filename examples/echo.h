@@ -64,6 +64,14 @@
  *   made.
  * - `/count`: how many requests the handler has been given, itself included,
  *   as `count=N`.
+ * - `/early/safe`, `/early/unsafe`, `/early/refuse`: what the request's
+ *   mark is (`early=none`, `before-handshake`, `deferred` or `forwarded`;
+ *   ::ghsrv_request_early) and the protocol it came by. ::echo_early_classify,
+ *   the server's `early_classify`, says which may run before a handshake
+ *   completes (`safe`), and which are answered 425 rather than waited for
+ *   (`refuse`); `unsafe`, like every other target, waits.
+ * - `/early/state`: the same, and the TLS version (`tls=none` in the clear).
+ * - `/early/count`: how many times each of the three has run.
  *
  * The handler checks nothing: a client that wants to know it got its bytes
  * back compares them, or a digest of them, itself.
@@ -134,6 +142,42 @@ typedef struct EchoConfig {
 static inline GCU_Atomic_Size * echo_requests(void) {
   static GCU_Atomic_Size count;
   return &count;
+}
+
+/** The routes under `/early/` whose runs are counted. */
+typedef enum EchoEarlyRoute {
+  ECHO_EARLY_SAFE,
+  ECHO_EARLY_UNSAFE,
+  ECHO_EARLY_REFUSE,
+  ECHO_EARLY_ROUTES
+} EchoEarlyRoute;
+
+/** How many times each route under `/early/` has run. */
+static inline GCU_Atomic_Size * echo_early_runs(void) {
+  static GCU_Atomic_Size runs[ECHO_EARLY_ROUTES];
+  return runs;
+}
+
+static inline int echo_target_is(
+    const GHSRV_RequestHead * head, const char * target) {
+  return head != NULL && head->target_len == strlen(target) &&
+      memcmp(head->target, target, head->target_len) == 0;
+}
+
+/** The server's `early_classify`: which requests may be run although a
+ *  replay of them is possible. */
+static inline GHSRV_EarlyClass echo_early_classify(
+    void * user, const GHSRV_RequestHead * head) {
+  (void)user;
+  if (echo_target_is(head, "/early/safe") ||
+      echo_target_is(head, "/early/state") ||
+      echo_target_is(head, "/early/count")) {
+    return GHSRV_EARLY_SAFE;
+  }
+  if (echo_target_is(head, "/early/refuse")) {
+    return GHSRV_EARLY_REFUSE;
+  }
+  return GHSRV_EARLY_DEFER;
 }
 
 /** One request's state. */
@@ -618,6 +662,63 @@ static inline void echo_pha(GHSRV_Request * request, GTLS_ClientAuthMode mode) {
   ghsrv_request_release(request);
 }
 
+// Answers with a short text, and lets the request go.
+static inline void echo_reply(
+    GHSRV_Request * request, const char * body, size_t n) {
+  GHSRV_ResponseHead h;
+  memset(&h, 0, sizeof h);
+  h.status = 200;
+  h.declares_length = 1;
+  h.content_length = (uint64_t)n;
+  if (ghsrv_request_respond(request, &h, 0, NULL) == GHSRV_OK) {
+    (void)ghsrv_request_write(request, body, n, 1, NULL);
+  }
+  ghsrv_request_release(request);
+}
+
+/** Answers a target under `/early/`; 0 when it is none of them. */
+static inline int echo_early(GHSRV_Request * request) {
+  const GHSRV_RequestHead * head = ghsrv_request_head(request);
+  GCU_Atomic_Size * runs = echo_early_runs();
+  char body[160];
+  size_t n = 0;
+  if (echo_target_is(head, "/early/count")) {
+    n = (size_t)snprintf(body, sizeof body, "safe=%zu\nunsafe=%zu\nrefuse=%zu\n",
+        gcu_atomic_size_load(&runs[ECHO_EARLY_SAFE]),
+        gcu_atomic_size_load(&runs[ECHO_EARLY_UNSAFE]),
+        gcu_atomic_size_load(&runs[ECHO_EARLY_REFUSE]));
+    echo_reply(request, body, n);
+    return 1;
+  }
+  const int state = echo_target_is(head, "/early/state");
+  if (echo_target_is(head, "/early/safe")) {
+    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_SAFE], 1);
+  } else if (echo_target_is(head, "/early/unsafe")) {
+    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_UNSAFE], 1);
+  } else if (echo_target_is(head, "/early/refuse")) {
+    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_REFUSE], 1);
+  } else if (!state) {
+    return 0;
+  }
+  const GHSRV_EarlyMark mark = ghsrv_request_early(request);
+  echo_text(body, sizeof body, &n, "early",
+      mark == GHSRV_EARLY_BEFORE_HANDSHAKE ? "before-handshake"
+          : mark == GHSRV_EARLY_DEFERRED   ? "deferred"
+          : mark == GHSRV_EARLY_FORWARDED  ? "forwarded"
+                                           : "none");
+  echo_text(body, sizeof body, &n, "protocol", ghsrv_request_protocol(request));
+  if (state) {
+    const GHSRV_TlsInfo * tls = ghsrv_request_tls(request);
+    char version[8];
+    if (tls != NULL) {
+      (void)snprintf(version, sizeof version, "%04x", (unsigned)tls->version);
+    }
+    echo_text(body, sizeof body, &n, "tls", tls == NULL ? "none" : version);
+  }
+  echo_reply(request, body, n);
+  return 1;
+}
+
 /**
  * @brief The handler: pass it to the server with an ::EchoConfig as its
  *        user data.
@@ -653,6 +754,10 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
       memcmp(head->method, "GET", 3) == 0 && head->target_len == 7 &&
       memcmp(head->target, "/whoami", 7) == 0) {
     echo_whoami(request);
+    return;
+  }
+  if (head != NULL && head->target_len > 7 &&
+      memcmp(head->target, "/early/", 7) == 0 && echo_early(request)) {
     return;
   }
   if (head != NULL && head->target_len == 9 &&

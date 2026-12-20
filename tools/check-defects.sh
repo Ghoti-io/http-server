@@ -7863,6 +7863,35 @@ plant early-listen-allowance src/server/listener.c testEarly_listener \
     '      b->config.max_early_data = max_early;' \
     '      b->config.max_early_data = 16384;'
 
+# A safe route left to wait.
+plant echo-early-safe-deferred examples/echo.h testEarly_server \
+  'EarlyServer.TheEchoRoutesSayWhatRanAndHow @ echo-early-safe' \
+    '  if (echo_target_is(head, "/early/safe") ||
+      echo_target_is(head, "/early/state")' \
+    '  if (echo_target_is(head, "/early/state")'
+
+# Every route declared safe.
+plant echo-early-all-safe examples/echo.h testEarly_server \
+  'EarlyServer.TheEchoRoutesSayWhatRanAndHow @ echo-early-unsafe' \
+    '  return GHSRV_EARLY_DEFER;
+}' \
+    '  return GHSRV_EARLY_SAFE;
+}'
+
+# The state route without the TLS version.
+plant echo-early-state-short examples/echo.h testEarly_server \
+  'EarlyServer.TheEchoRoutesSayWhatRanAndHow @ echo-early-state' \
+    '    echo_text(body, sizeof body, &n, "tls", tls == NULL ? "none" : version);
+' \
+    '    (void)version;
+'
+
+# A route's run counted as another's.
+plant echo-early-count-mixed examples/echo.h testEarly_server \
+  'EarlyServer.TheEchoRoutesSayWhatRanAndHow @ echo-early-count' \
+    '    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_UNSAFE], 1);' \
+    '    (void)gcu_atomic_size_fetch_add(&runs[ECHO_EARLY_SAFE], 1);'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`
