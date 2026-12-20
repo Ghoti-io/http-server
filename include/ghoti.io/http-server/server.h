@@ -232,8 +232,7 @@ typedef struct GHSRV_ListenerConfig {
    * list from `protocols` and `hooks`. The struct is copied; what it borrows
    * stays borrowed under `net`'s rules (`net`'s `tls.h`), so `config` and the
    * arrays it points at must stay valid until the settings are replaced or
-   * the server destroyed. Early data and post-handshake authentication are
-   * ::GHSRV_ERR_UNSUPPORTED.
+   * the server destroyed. Early data is ::GHSRV_ERR_UNSUPPORTED.
    */
   const GNIO_TlsSettings * tls;
   /** The status store a server staples from; NULL for none. */
@@ -376,9 +375,8 @@ GHSRV_API const char * ghsrv_listener_config_problem(
  * @param out_listener Receives the listener; may be NULL.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, a configuration
  *         ::ghsrv_listener_config_problem describes, no loop attached, or a
- *         listener `net` refuses; ::GHSRV_ERR_UNSUPPORTED for early data
- *         or post-handshake authentication; ::GHSRV_ERR_REFUSED once
- *         the server is stopping; ::GHSRV_ERR_IO when the system refused (an
+ *         listener `net` refuses; ::GHSRV_ERR_UNSUPPORTED for early data;
+ *         ::GHSRV_ERR_REFUSED once the server is stopping; ::GHSRV_ERR_IO when the system refused (an
  *         address in use, say); ::GHSRV_ERR_OOM.
  */
 GHSRV_API GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
