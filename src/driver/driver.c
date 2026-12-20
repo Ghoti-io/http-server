@@ -76,8 +76,15 @@
 
 // ---- Clocks and counts -----------------------------------------------------
 
+static uint64_t real_ms(const GHSRV_Driver * d) {
+  return gnio_clock_monotonic_ms(d->config.clock);
+}
+
+// The time the session is told: the connection's clock less what was spent in
+// the early window, and still while in it.
 static uint64_t clock_ms(void * user) {
-  return gnio_clock_monotonic_ms(((GHSRV_Driver *)user)->config.clock);
+  const GHSRV_Driver * d = (const GHSRV_Driver *)user;
+  return (d->early_window ? d->window_start_ms : real_ms(d)) - d->frozen_ms;
 }
 
 static int64_t clock_unix(void * user) {
@@ -195,7 +202,10 @@ static void close_truncated(GHSRV_Driver * d) {
 static void flush_once(GHSRV_Driver * d) {
   GHSRV_Session * s = d->session;
   GNIO_Conn * c = d->conn;
-  if (d->ended || s == NULL || d->staged) {
+  // In the early window there is nothing to do: `net` refuses a write until
+  // the handshake completes, its own bound covers the wait, and `on_open`
+  // flushes.
+  if (d->ended || s == NULL || d->staged || d->early_window) {
     return;
   }
   // 1. The output, as far as the connection has room for it.
@@ -251,7 +261,12 @@ static void flush_once(GHSRV_Driver * d) {
   }
   // 3. The deadline, re-armed every time. One already passed fires at the
   // connection's next call, never inside this one.
+  // The session's deadline is on its own clock, the connection's on the real
+  // one.
   uint64_t at = ghsrv_session_next_deadline(s);
+  if (at != GHSRV_DEADLINE_NONE) {
+    at = at > GNIO_NEVER - d->frozen_ms ? GNIO_NEVER : at + d->frozen_ms;
+  }
   (void)gnio_conn_set_deadline(c, at == GHSRV_DEADLINE_NONE ? GNIO_NEVER : at);
   // 4. The close state. A wait for a post-handshake answer that ended badly
   // closes the connection, with a close_notify once what is queued is out.
@@ -463,6 +478,20 @@ static GHSRV_Result pha_start(void * user, GTLS_ClientAuthMode mode) {
 
 // ---- The connection's callbacks ---------------------------------------------------
 
+// Tells the session of the server's stop, its deadline put on the session's
+// clock. In the early window it waits for `on_open`, when what the window
+// took is known.
+static void apply_stop(GHSRV_Driver * d) {
+  if (!d->stopping || d->early_window) {
+    return;
+  }
+  const uint64_t at = d->stop_deadline_ms;
+  const uint64_t deadline = at > d->frozen_ms ? at - d->frozen_ms : 0;
+  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {
+    internal_error(d);
+  }
+}
+
 static int start_session(
     GHSRV_Driver * d, GNIO_Conn * conn, GHSRV_EngineKind kind) {
   const GHSRV_ListenerRecord * l = d->config.listener;
@@ -488,6 +517,11 @@ static int start_session(
   sc.ws_user = d->config.ws_user;
   sc.ws_open = d->config.hooks.ws_open;
   sc.ws_accepted = d->config.hooks.ws_accepted;
+  sc.early_classify = d->config.early_classify;
+  sc.early_user = d->config.early_user;
+  sc.early_deferred = d->config.hooks.early_deferred;
+  sc.early_run = d->config.hooks.early_run;
+  sc.early_refused = d->config.hooks.early_refused;
   if (d->tls != NULL) {
     sc.pha_start = pha_start;
     sc.pha_user = d;
@@ -517,13 +551,13 @@ static int start_session(
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
     return 0;
   }
-  if (d->stopping) {
-    // The stop came before this session was made, while the connection was
-    // being sniffed: the session that ends up owning the connection hears it.
-    if (ghsrv_session_shutdown(d->session, d->stop_deadline_ms) != GHSRV_OK) {
-      internal_error(d);
-    }
+  if (d->early_window) {
+    ghsrv_session_early_window(d->session);
   }
+  // A stop that came before this session was made, during a handshake or
+  // while the connection was being sniffed: the session that ends up owning
+  // the connection hears it.
+  apply_stop(d);
   flush(d);
   return !d->ended;
 }
@@ -652,18 +686,76 @@ static void sniff(
   }
 }
 
+static GHSRV_Dispatch choose(
+    const GHSRV_Driver * d, const GNIO_Conn * conn, int tls, size_t * hook) {
+  const GHSRV_ListenerRecord * l = d->config.listener;
+  const unsigned char * alpn = NULL;
+  size_t alpn_len = 0;
+  if (tls && gnio_conn_tls_alpn(conn, &alpn, &alpn_len) != GTLS_OK) {
+    alpn_len = 0;
+  }
+  return ghsrv_dispatch_choose(alpn, alpn_len,
+      l != NULL ? l->protocols : GHSRV_PROTOCOL_HTTP1,
+      l != NULL ? l->hooks : NULL, l != NULL ? l->hook_count : 0, hook);
+}
+
+// The handshake that early data came ahead of has completed: the clock runs
+// again, the TLS record is made again from the whole handshake, and what was
+// held is handed over.
+static void end_early_window(GHSRV_Driver * d, GNIO_Conn * conn) {
+  d->frozen_ms += real_ms(d) - d->window_start_ms;
+  d->early_window = 0;
+  GHSRV_TlsRecord * fresh = NULL;
+  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &fresh);
+  if (r != GHSRV_OK) {
+    if (r != GHSRV_ERR_OOM) {
+      internal_error(d);
+    }
+    (void)gone(d, gnio_conn_close(conn,
+                      r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
+    return;
+  }
+  ghsrv_tls_record_chain(fresh, d->tls);
+  d->tls = fresh;
+  apply_stop(d);
+  ghsrv_session_handshake_done(d->session, fresh);
+  flush(d);
+}
+
+// What became of a TLS client's offer of early data, known once the handshake
+// has completed.
+static void count_early_offer(const GHSRV_Driver * d, const GNIO_Conn * conn) {
+  GTLS_EarlyStatus status = GTLS_EARLY_NONE;
+  if (!gnio_conn_is_tls(conn)) {
+    return;
+  }
+  // A rejected offer answers with an error and the status set.
+  (void)gnio_conn_tls_early_status(conn, &status);
+  GCU_Atomic_Size * counter = status == GTLS_EARLY_ACCEPTED
+      ? d->config.hooks.early_accepted
+      : status == GTLS_EARLY_REJECTED ? d->config.hooks.early_rejected
+                                      : NULL;
+  if (counter != NULL) {
+    (void)gcu_atomic_size_fetch_add(counter, 1);
+  }
+}
+
 // Serves the connection with what ALPN chose.
 static void on_open(GNIO_Conn * conn, void * ctx) {
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
   enter(d);
   d->conn = conn;
-  const GHSRV_ListenerRecord * l = d->config.listener;
-  const unsigned char * alpn = NULL;
-  size_t alpn_len = 0;
-  const int tls = gnio_conn_is_tls(conn);
-  if (tls && gnio_conn_tls_alpn(conn, &alpn, &alpn_len) != GTLS_OK) {
-    alpn_len = 0;
+  count_early_offer(d, conn);
+  if (d->early_window) {
+    // Early data made the session already.
+    if (d->session != NULL) {
+      end_early_window(d, conn);
+    }
+    leave(d);
+    return;
   }
+  const GHSRV_ListenerRecord * l = d->config.listener;
+  const int tls = gnio_conn_is_tls(conn);
   const unsigned protocols =
       l != NULL ? l->protocols : GHSRV_PROTOCOL_HTTP1;
   if (!tls && (protocols & GHSRV_PROTOCOL_HTTP2) != 0) {
@@ -677,9 +769,7 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
     return;
   }
   size_t hook = 0;
-  GHSRV_Dispatch chosen = ghsrv_dispatch_choose(alpn, alpn_len, protocols,
-      l != NULL ? l->hooks : NULL, l != NULL ? l->hook_count : 0, &hook);
-  switch (chosen) {
+  switch (choose(d, conn, tls, &hook)) {
   case GHSRV_DISPATCH_H1:
     if (!tls || read_tls(d, conn)) {
       (void)start_session(d, conn, GHSRV_ENGINE_HTTP1);
@@ -701,6 +791,50 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
     internal_error(d);
     (void)gone(d, gnio_conn_close(conn, GNIO_END_LOCAL));
     break;
+  }
+  leave(d);
+}
+
+// Early data: before `on_open`, and after it for what was received then and
+// not read because reading was paused. Every byte of it is given on as early,
+// or not at all.
+static void on_early_data(
+    GNIO_Conn * conn, void * ctx, const uint8_t * data, size_t len) {
+  GHSRV_Driver * d = (GHSRV_Driver *)ctx;
+  enter(d);
+  if (d->is_hook) {
+    if (d->hook.on_early_data != NULL) {
+      d->hook.on_early_data(conn, d->hook_ctx, data, len);
+    } else {
+      // Through `on_data` the protocol would take them for ordinary bytes.
+      (void)gone(d, gnio_conn_close(conn, GNIO_END_LOCAL));
+    }
+    leave(d);
+    return;
+  }
+  if (d->session == NULL && !d->early_window && d->conn == NULL) {
+    // The first of them, the handshake still running: the session is made
+    // now. A listener accepts early data for HTTP alone.
+    d->conn = conn;
+    size_t hook = 0;
+    const GHSRV_Dispatch chosen = choose(d, conn, 1, &hook);
+    if (chosen != GHSRV_DISPATCH_H1 && chosen != GHSRV_DISPATCH_H2) {
+      internal_error(d);
+      (void)gone(d, gnio_conn_close(conn, GNIO_END_LOCAL));
+    } else if (read_tls(d, conn)) {
+      d->early_window = 1;
+      d->window_start_ms = real_ms(d);
+      (void)start_session(d, conn,
+          chosen == GHSRV_DISPATCH_H2 ? GHSRV_ENGINE_HTTP2
+                                      : GHSRV_ENGINE_HTTP1);
+    }
+  }
+  if (d->session != NULL && !d->ended) {
+    if (ghsrv_session_early_input(d->session, data, len) != GHSRV_OK) {
+      (void)gone(d, gnio_conn_close(conn, GNIO_END_OOM));
+    } else {
+      flush(d);
+    }
   }
   leave(d);
 }
@@ -826,6 +960,11 @@ static void on_stop(GNIO_Conn * conn, void * ctx) {
     }
     return;
   }
+  // Kept for a session not made yet, during a handshake.
+  d->stopping = 1;
+  d->stop_deadline_ms = d->config.hooks.drain_deadline != NULL
+      ? d->config.hooks.drain_deadline(d->config.hooks.user)
+      : real_ms(d);
   if (d->session == NULL) {
     if (d->sniffing) {
       enter(d);
@@ -835,14 +974,7 @@ static void on_stop(GNIO_Conn * conn, void * ctx) {
     return;
   }
   enter(d);
-  uint64_t deadline = d->config.hooks.drain_deadline != NULL
-      ? d->config.hooks.drain_deadline(d->config.hooks.user)
-      : clock_ms(d);
-  d->stopping = 1;
-  d->stop_deadline_ms = deadline;
-  if (ghsrv_session_shutdown(d->session, deadline) != GHSRV_OK) {
-    internal_error(d);
-  }
+  apply_stop(d);
   flush(d);
   leave(d);
 }
@@ -964,6 +1096,7 @@ GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
   h.on_stop = on_stop;
   h.on_tls_renegotiation = on_tls_renegotiation;
   h.on_tls_client_auth = on_tls_client_auth;
+  h.on_early_data = on_early_data;
   *out_handler = h;
   *out_driver = d;
   return GHSRV_OK;

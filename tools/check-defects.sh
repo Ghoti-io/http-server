@@ -1459,8 +1459,8 @@ plant stop-waits-on-handler src/driver/driver.c testServer_stop \
 # The drain deadline never reaching the sessions: they cancel at the stop.
 plant drain-deadline-ignored src/driver/driver.c testServer_stop \
   'ServerStop.EngineDrainDeadlineCancelsBeforeNetsBackstop @ answered-within-drain' \
-    '  uint64_t deadline = d->config.hooks.drain_deadline != NULL' \
-    '  uint64_t deadline = 0 != 0' 
+    '  d->stop_deadline_ms = d->config.hooks.drain_deadline != NULL' \
+    '  d->stop_deadline_ms = 0 != 0' 
 
 # net's backstop set to a fixed hour, so a connection nothing else will end
 # outlives the drain and the linger.
@@ -1613,12 +1613,12 @@ plant open-oom-left-silent src/driver/driver.c testBudget_pressure \
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
     return 0;
   }
-  if (d->stopping) {' \
+  if (d->early_window) {' \
     '    (void)conn;
     d->sniffing = 0;
     return 0;
   }
-  if (d->stopping) {'
+  if (d->early_window) {'
 
 # ---- Budget pressure ----------------------------------------------------------
 
@@ -1864,13 +1864,17 @@ plant h2-cancel-keeps-content src/session/session.c testSession \
 
 plant h2-stop-lost-while-sniffing src/driver/driver.c testDriver \
   'H2Socket.AStopWhileTheDecisionIsPendingIsHeld @ h2-stop-lost-while-sniffing' \
-    '  if (d->stopping) {' \
-    '  if (d->stopping && 0) {'
+    '  apply_stop(d);
+  flush(d);
+  return !d->ended;' \
+    '  flush(d);
+  return !d->ended;'
 plant h2-stop-outlived src/driver/driver.c testDriver \
   'H2Socket.AStopWhileTheDecisionIsPendingIsHeld @ h2-stop-outlived' \
     '  if (d->session == NULL) {
     if (d->sniffing) {' \
     '  if (d->session == NULL) {
+    d->stopping = 0;
     if (d->sniffing && 0) {'
 
 plant h2-oversize-answered src/engine/h2.c testH2_engine \
@@ -7310,6 +7314,148 @@ plant early-held-ws-full src/session/session.c testEarly_session \
   'EarlySession.AHeldTunnelIsRefusedWhenTheyAreFullAtRelease @ early-held-ws-full' \
     '  if (ws && ghsrv_sessws_full(s)) {' \
     '  if (0) {'
+
+# Early data the driver does not take.
+plant early-driver-no-member src/driver/driver.c testEarly_driver \
+  'EarlyDriver.ASafeRequestRunsInTheWindowAndItsResponseWaits @ early-driver-runs' \
+    '  h.on_early_data = on_early_data;
+' \
+    ''
+
+# No session made for the first early bytes.
+plant early-no-session-input src/driver/driver.c testEarly_driver \
+  'EarlyDriver.ASafeRequestRunsInTheWindowAndItsResponseWaits @ early-driver-runs' \
+    '  if (d->session != NULL && !d->ended) {
+    if (ghsrv_session_early_input' \
+    '  if (d->session != NULL && !d->ended && !d->early_window) {
+    if (ghsrv_session_early_input'
+
+# A write tried in the window.
+plant early-output-in-window src/driver/driver.c testEarly_driver \
+  'EarlyDriver.TheSessionsClockStandsStillInTheWindow @ early-output-ticks' \
+    '  if (d->ended || s == NULL || d->staged || d->early_window) {' \
+    '  if (d->ended || s == NULL || d->staged) {'
+
+# A session that does not know it is in a window.
+plant early-driver-no-window src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AnUnsafeRequestIsHandedOverAtTheHandshakesEnd @ early-driver-held' \
+    '  if (d->early_window) {
+    ghsrv_session_early_window(d->session);
+  }
+' \
+    ''
+
+# A second session made at on_open.
+plant early-open-restarts src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AnUnsafeRequestIsHandedOverAtTheHandshakesEnd @ early-driver-released' \
+    '  if (d->early_window) {
+    // Early data made the session already.' \
+    '  if (d->early_window && d->session == NULL) {
+    // Early data made the session already.'
+
+# The held requests never handed over.
+plant early-driver-not-released src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AnUnsafeRequestIsHandedOverAtTheHandshakesEnd @ early-driver-released' \
+    '  ghsrv_session_handshake_done(d->session, fresh);
+' \
+    ''
+
+# The record of the first flight kept.
+plant early-record-not-remade src/driver/driver.c testEarly_driver \
+  'EarlyDriver.TheTlsRecordIsMadeAgainAtTheHandshakesEnd @ early-driver-record' \
+    '  ghsrv_session_handshake_done(d->session, fresh);
+' \
+    '  ghsrv_session_handshake_done(d->session, NULL);
+'
+
+# The handshake counted by the session's timers.
+plant early-clock-not-frozen src/driver/driver.c testEarly_driver \
+  'EarlyDriver.TheSessionsClockStandsStillInTheWindow @ early-clock-frozen' \
+    '  return (d->early_window ? d->window_start_ms : real_ms(d)) - d->frozen_ms;' \
+    '  return real_ms(d);'
+
+# The window's time given back at its end.
+plant early-clock-jumps-after src/driver/driver.c testEarly_driver \
+  'EarlyDriver.TheSessionsClockStandsStillInTheWindow @ early-clock-frozen' \
+    '  d->frozen_ms += real_ms(d) - d->window_start_ms;
+' \
+    ''
+
+# The clock still standing after the window.
+plant early-clock-frozen-after src/driver/driver.c testEarly_driver \
+  'EarlyDriver.ATimerRunsOnAfterTheWindow @ early-clock-runs-on' \
+    '  return (d->early_window ? d->window_start_ms : real_ms(d)) - d->frozen_ms;' \
+    '  return (d->window_start_ms != 0 ? d->window_start_ms : real_ms(d)) - d->frozen_ms;'
+
+# A session deadline set on the connection's clock as it is.
+plant early-clock-deadline-unshifted src/driver/driver.c testEarly_driver \
+  'EarlyDriver.TheSessionsClockStandsStillInTheWindow @ early-clock-deadline' \
+    '    at = at > GNIO_NEVER - d->frozen_ms ? GNIO_NEVER : at + d->frozen_ms;' \
+    '    at = at + 0;'
+
+# A stop lost in the window.
+plant early-stop-lost-in-window src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AStopInTheWindowClosesAfterTheAnswer @ early-stop-in-window' \
+    '  apply_stop(d);
+  ghsrv_session_handshake_done' \
+    '  ghsrv_session_handshake_done'
+
+# The drain deadline put off by the window.
+plant early-stop-deadline-unshifted src/driver/driver.c testEarly_driver \
+  'EarlyDriver.TheDrainDeadlineIsKeptAcrossTheWindow @ early-stop-deadline' \
+    '  const uint64_t deadline = at > d->frozen_ms ? at - d->frozen_ms : 0;' \
+    '  const uint64_t deadline = at;'
+
+# Early bytes that waited fed as ordinary ones.
+plant early-late-unmarked src/driver/driver.c testEarly_driver \
+  'EarlyDriver.EarlyDataHeldByAPauseIsStillEarly @ early-late-marked' \
+    '    if (ghsrv_session_early_input(d->session, data, len) != GHSRV_OK) {' \
+    '    if ((d->early_window ? ghsrv_session_early_input(d->session, data, len)
+                         : ghsrv_session_input(d->session, data, len)) !=
+        GHSRV_OK) {'
+
+# A hook given early bytes as ordinary ones.
+plant early-driver-hook-early src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AHookWithoutTheMemberIsClosedRatherThanGivenEarlyBytes @ early-hook-unmarked' \
+    '      // Through `on_data` the protocol would take them for ordinary bytes.
+      (void)gone(d, gnio_conn_close(conn, GNIO_END_LOCAL));' \
+    '      d->hook.on_data(conn, d->hook_ctx, data, len);'
+
+# A hook's own member passed over.
+plant early-hook-not-forwarded src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AHookWithTheMemberIsGivenThem @ early-hook-forwarded' \
+    '    if (d->hook.on_early_data != NULL) {' \
+    '    if (0) {'
+
+# A hook's connection served as HTTP before it is open.
+plant early-hook-before-open src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AHookWithoutTheMemberIsClosedRatherThanGivenEarlyBytes @ early-hook-no-http' \
+    '    if (chosen != GHSRV_DISPATCH_H1 && chosen != GHSRV_DISPATCH_H2) {' \
+    '    if (chosen != GHSRV_DISPATCH_H1 && chosen != GHSRV_DISPATCH_H2 &&
+        chosen != GHSRV_DISPATCH_HOOK) {'
+
+# An HTTP/2 connection begun early as HTTP/1.1.
+plant early-h2-as-h1 src/driver/driver.c testEarly_driver \
+  'EarlyDriver.AnH2ConnectionBeginsInTheWindow @ early-driver-h2-runs' \
+    '          chosen == GHSRV_DISPATCH_H2 ? GHSRV_ENGINE_HTTP2
+                                      : GHSRV_ENGINE_HTTP1);' \
+    '          GHSRV_ENGINE_HTTP1);'
+
+# An accepted offer not counted.
+plant early-stats-accepted src/driver/driver.c testEarly_driver \
+  'EarlyDriver.ASafeRequestRunsInTheWindowAndItsResponseWaits @ early-driver-accepted' \
+    '      ? d->config.hooks.early_accepted
+' \
+    '      ? NULL
+'
+
+# A refused offer not counted.
+plant early-stats-rejected src/driver/driver.c testEarly_driver \
+  'EarlyDriver.ARejectedOfferIsCountedAndNothingIsEarly @ early-driver-rejected' \
+    '      : status == GTLS_EARLY_REJECTED ? d->config.hooks.early_rejected
+' \
+    '      : status == GTLS_EARLY_REJECTED ? NULL
+'
 
 # ---- The verdict: the last thing in this file ------------------------------------
 #

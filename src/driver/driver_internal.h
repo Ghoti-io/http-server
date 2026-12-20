@@ -45,6 +45,14 @@
  * then an HTTP/1.1 session stands by with the first octet, so that its idle
  * and head timers run as they would.
  *
+ * **Early data.** TLS early data reaches the driver before `on_open`, while
+ * the handshake runs, so the first of it makes the session, and the
+ * connection is in its *early window* until `on_open`. In the window the
+ * driver writes nothing, sets no deadline and does not tick, and the time the
+ * session is told stands still, so that no timer counts the handshake: the
+ * session's clock is the connection's less the time spent so. `on_open` puts
+ * the clock back to running, hands the held requests over and flushes.
+ *
  * Everything runs on the connection's loop thread. The driver is owned by
  * its connection from the moment the connection takes it until `on_end`,
  * when it ends its session (canceling every request the library holds;
@@ -100,6 +108,14 @@ typedef struct GHSRV_DriverHooks {
   /** Whether the memory budget is pressed (see GHSRV_SessionConfig); NULL
    *  means never. Called with `user`. */
   int (*pressed)(void * user);
+  /** The requests that arrived early and were held for the handshake, handed
+   *  over before it, and answered 425. */
+  GCU_Atomic_Size * early_deferred;
+  GCU_Atomic_Size * early_run;
+  GCU_Atomic_Size * early_refused;
+  /** TLS connections whose offer of early data was accepted, and was not. */
+  GCU_Atomic_Size * early_accepted;
+  GCU_Atomic_Size * early_rejected;
 } GHSRV_DriverHooks;
 
 /** @brief How a driver is made. */
@@ -124,6 +140,10 @@ typedef struct GHSRV_DriverConfig {
   GHSRV_WsUpgradeFn ws_upgrade;
   GHSRV_WsOriginAllowedFn ws_origin_allowed;
   void * ws_user;
+  /** What the application says of a request that arrived early
+   *  (early/policy.h); NULL: nothing is safe. */
+  GHSRV_EarlyClassifier early_classify;
+  void * early_user;
 } GHSRV_DriverConfig;
 
 /** @brief A driver. */
@@ -158,6 +178,9 @@ typedef struct GHSRV_Driver {
   size_t prefaced;            ///< Octets so far that are the preface's.
   int stopping;               ///< The server's stop has reached this connection.
   uint64_t stop_deadline_ms;  ///< The drain deadline it was given.
+  int early_window;           ///< Early data came; `on_open` has not.
+  uint64_t window_start_ms;   ///< When it did, on the connection's clock.
+  uint64_t frozen_ms;         ///< What the session's clock is behind it.
   uint64_t ticks;             ///< Session ticks, for the tests.
 } GHSRV_Driver;
 
