@@ -6761,6 +6761,115 @@ plant early-store-cap src/core/settings.c testLimits \
     'limits->early_store_max_entries > GHSRV_EARLY_STORE_MAX' \
     'limits->early_store_max_entries > SIZE_MAX'
 
+# A ticket taken twice.
+plant early-ticket-twice src/early/store.c testEarly_store \
+  'EarlyStore.ATicketIsTakenOnce @ early-ticket-once' \
+    '  } else if (holds(store, id)) {' \
+    '  } else if (holds(store, id) && 0) {'
+
+# A new store that takes early data at once.
+plant early-startup-accepts src/early/store.c testEarly_store \
+  'EarlyStore.ANewStoreTakesNothingForRSeconds @ early-startup-refused' \
+    '  s->forgotten = now;
+' \
+    '  s->forgotten = INT64_MIN;
+'
+
+# An entry kept one window, not two.
+plant early-window-short src/early/store.c testEarly_store \
+  'EarlyStore.AnEntryIsKeptTwiceTheWindowAndTwoSeconds @ early-retention' \
+    '  return 2 * (uint64_t)s->window_s + 2;' \
+    '  return (uint64_t)s->window_s + 2;'
+
+# An entry kept as long as a ticket lives.
+plant early-window-lifetime src/early/store.c testEarly_store \
+  'EarlyStore.AnEntryIsKeptTwiceTheWindowAndTwoSeconds @ early-retention-ends' \
+    '  while (s->count > 0 && !within(s, s->entries[s->heap[0]].first, now)) {' \
+    '  while (s->count > 0 && !within(s, s->entries[s->heap[0]].first, now) &&
+      now - s->entries[s->heap[0]].first >= (int64_t)GTLS_TICKET_LIFETIME_MAX) {'
+
+# A later, narrower window lowers the retention.
+plant early-window-lowered-on-reload src/early/store.c testEarly_store \
+  'EarlyStore.TheWindowIsNeverLowered @ early-window-kept' \
+    '  if (window_of(window_s) > store->window_s) {' \
+    '  if (window_of(window_s) != store->window_s) {'
+
+# A full store makes room by forgetting.
+plant early-store-evicts src/early/store.c testEarly_store \
+  'EarlyStore.AFullStoreRefusesAndForgetsNothing @ early-full' \
+    '  expire(store, now);
+' \
+    '  expire(store, store->count >= store->max ? INT64_MAX : now);
+'
+
+# No memory for an entry, and the offer taken unrecorded.
+plant early-full-oom-accepts src/early/store.c testEarly_store \
+  'EarlyStore.MemoryRefusedAtAnyPointRefusesTheOffer @ early-oom-refused' \
+    '    verdict = GHSRV_EARLY_STORE_FULL;
+' \
+    '    verdict = GHSRV_EARLY_STORE_ACCEPTED;
+'
+
+# What has expired keeps its place.
+plant early-expired-live src/early/store.c testEarly_store \
+  'EarlyStore.AFullStoreRefusesAndForgetsNothing @ early-expired-is-room' \
+    '  while (s->count > 0 && !within(' \
+    '  while (0 && !within('
+
+# A clock set back replays what was forgotten.
+plant early-store-clock-back src/early/store.c testEarly_store \
+  'EarlyStore.AClockSetBackDoesNotReplayAForgottenTicket @ early-clock-back' \
+    '  if (within(store, store->forgotten, now)) {' \
+    '  if (store->forgotten == store->created &&
+      within(store, store->forgotten, now)) {'
+
+# Forgetting leaves no trace, so a wider window replays.
+plant early-window-raised-accepts src/early/store.c testEarly_store \
+  'EarlyStore.AWiderWindowDoesNotMakeAForgottenTicketNew @ early-forgotten-refused' \
+    '      s->forgotten = e->first;
+' \
+    '      s->forgotten = s->created;
+'
+
+# Only the first thing forgotten is remembered.
+plant early-forgotten-latest src/early/store.c testEarly_store \
+  'EarlyStore.NeverTakesATicketAgainWhileItsClientHelloIsFresh @ early-model' \
+    '    if (e->first > s->forgotten) {' \
+    '    if (e->first > s->forgotten && s->forgotten == s->created) {'
+
+# A clock that jumped ahead refuses for as long as it jumped.
+plant early-jump-refused src/early/store.c testEarly_store \
+  'EarlyStore.AClockThatJumpedAheadAndBackIsNotRefusedForTheJump @ early-jump-recovers' \
+    '      s->forgotten = e->first;
+' \
+    '      s->forgotten = now;
+'
+
+# Entries aged by the system clock, not by the time offered.
+plant early-store-clock-realtime src/early/store.c testEarly_store \
+  'EarlyStore.AnEntryIsKeptTwiceTheWindowAndTwoSeconds @ early-retention-ends' \
+    '#include <string.h>
+' \
+    '#include <string.h>
+#include <time.h>
+' \
+    '  e->first = now;
+' \
+    '  e->first = (int64_t)time(NULL) + 0 * now;
+'
+
+# The heap not ordered as entries arrive.
+plant early-heap-push src/early/store.c testEarly_store \
+  'EarlyStore.ExpiryTakesTheEarliestFirstUseWhateverTheOrder @ early-heap-order' \
+    '  while (at > 0 && earlier(s, at, (at - 1) / 2)) {' \
+    '  while (0 && earlier(s, at, (at - 1) / 2)) {'
+
+# The heap not ordered as entries leave.
+plant early-heap-pop src/early/store.c testEarly_store \
+  'EarlyStore.ExpiryTakesTheEarliestFirstUseWhateverTheOrder @ early-heap-order' \
+    '    if (a < left && earlier(s, a, least)) {' \
+    '    if (0 && earlier(s, a, least)) {'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`
@@ -6770,13 +6879,13 @@ plant early-store-cap src/core/settings.c testLimits \
 # the verdict, so that a failing one printed its red line and the script still
 # exited 0; "no red line in the log" and "the exit status" are two different
 # readings, and this block exists so that the second is the gate.
-# A tag in the tests of the revocation fetcher and post-handshake
-# authentication must have a plant: a tag is a promise that the test is seen to
+# A tag in the tests of the revocation fetcher, post-handshake
+# authentication and early data must have a plant: a tag is a promise that the test is seen to
 # fail, and one nobody planted is a test never seen to. (The tests older than
 # these keep tags too, some without a plant; they are not read here.)
 untagged=''
 for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
-    tests/unit/test_fetch_*.cpp; do
+    tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp; do
   [ -f "$f" ] || continue
   for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
     grep -q " @ $tag'" "$0" || untagged="$untagged $f:$tag"
