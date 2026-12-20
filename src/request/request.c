@@ -381,6 +381,10 @@ GHSRV_Result ghsrv_request_client(
   return GHSRV_OK;
 }
 
+GHSRV_EarlyMark ghsrv_request_early(const GHSRV_Request * request) {
+  return request == NULL ? GHSRV_EARLY_NONE : request->early;
+}
+
 const GHSRV_TlsInfo * ghsrv_request_tls(const GHSRV_Request * request) {
   return request == NULL
       ? NULL

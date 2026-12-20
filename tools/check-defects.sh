@@ -7457,6 +7457,65 @@ plant early-stats-rejected src/driver/driver.c testEarly_driver \
     '      : status == GTLS_EARLY_REJECTED ? NULL
 '
 
+# The classifier never given to a connection.
+plant early-server-no-classifier src/server/server.c testEarly_server \
+  'EarlyServer.TheClassifierDecidesAndTheCountsFollow @ early-server-classifier' \
+    '  c.early_classify = s->early_classify;
+' \
+    ''
+
+# Requests that are not early classified.
+plant early-server-classify-all src/server/server.c testEarly_server \
+  'EarlyServer.TheClassifierDecidesAndTheCountsFollow @ early-server-asked' \
+    '  c.early_classify = s->early_classify;
+  c.early_user = s->early_user;
+' \
+    '  c.early_classify = s->early_classify;
+  c.early_user = s->early_user;
+  c.handler_user = s->handler_user;
+  if (s->early_classify != NULL) {
+    GHSRV_RequestHead head;
+    memset(&head, 0, sizeof head);
+    head.target = "/";
+    head.target_len = 1;
+    (void)s->early_classify(s->early_user, &head);
+  }
+'
+
+# The mark a handler is told lost.
+plant early-server-mark-lost src/request/request.c testEarly_server \
+  'EarlyServer.TheClassifierDecidesAndTheCountsFollow @ early-server-mark' \
+    '  return request == NULL ? GHSRV_EARLY_NONE : request->early;' \
+    '  return request == NULL ? GHSRV_EARLY_NONE : GHSRV_EARLY_NONE;'
+
+# The counts left out of the server's.
+plant early-stats-content src/server/server.c testEarly_server \
+  'EarlyServer.TheClassifierDecidesAndTheCountsFollow @ early-stats-content' \
+    '  st.early.requests_too_early = gcu_atomic_size_load(&server->early_too_early);
+' \
+    ''
+
+# No default allowance.
+plant early-config-default src/server/server.c testEarly_server \
+  'EarlyServer.EnablingEarlyDataIsUnsupported @ early-config-default' \
+    '  config->early_data.max_bytes = 16384;
+' \
+    ''
+
+# Early data enabled and silently taken.
+plant early-config-unsupported-lost src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldCarryItIsAccepted @ early-config-unsupported' \
+    '  if (r == GHSRV_OK && config->early_data.enabled) {
+    *out_why = "early data is not built yet";' \
+    '  if (r != GHSRV_OK && config->early_data.enabled) {
+    *out_why = "early data is not built yet";'
+
+# Early data enabled and silently left off.
+plant early-config-unsupported-lost src/server/listener.c testEarly_server \
+  'EarlyServer.EnablingEarlyDataIsUnsupported @ early-config-unsupported' \
+    '  if (r == GHSRV_OK && config->early_data.enabled) {' \
+    '  if (0) {'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

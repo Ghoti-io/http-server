@@ -346,6 +346,10 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
     return GHSRV_ERR_INVALID;
   }
   GHSRV_Result r = check_hooks(config, out_why);
+  if (r == GHSRV_OK && config->early_data.enabled) {
+    *out_why = "early data is not built yet";
+    return GHSRV_ERR_UNSUPPORTED;
+  }
   if (r != GHSRV_OK || config->tls == NULL) {
     return r;
   }

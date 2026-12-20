@@ -222,6 +222,19 @@ typedef enum {
 } GHSRV_EarlyMark;
 
 /**
+ * @brief What the application says of a request that arrived early
+ *        (RFC 8470 section 3), from its head.
+ *
+ * Asked at most once a request, on the connection's loop thread, and only of
+ * one that is early and could still be run early. The head is valid for the
+ * call. Any answer that is not one of ::GHSRV_EarlyClass is taken as
+ * ::GHSRV_EARLY_DEFER. It must give the same answer in every process that
+ * serves the same name (RFC 8470 section 6.2).
+ */
+typedef GHSRV_EarlyClass (*GHSRV_EarlyClassifier)(
+    void * user, const GHSRV_RequestHead * head);
+
+/**
  * @brief The request's head, as it arrived.
  *
  * The method, scheme, authority, target and fields, as
@@ -370,6 +383,20 @@ typedef struct GHSRV_TlsInfo {
  */
 GHSRV_API const GHSRV_TlsInfo * ghsrv_request_tls(
     const GHSRV_Request * request);
+
+/**
+ * @brief How this request stood to TLS early data (RFC 8470).
+ *
+ * A request is early when any octet of it arrived as early data, or when it
+ * carries an `Early-Data` field, whoever sent it. An early request can be a
+ * replay until the handshake has completed, so a handler told
+ * ::GHSRV_EARLY_BEFORE_HANDSHAKE must do nothing that is harmful twice. Any
+ * thread.
+ *
+ * @param request The request.
+ * @return The mark; ::GHSRV_EARLY_NONE also for NULL.
+ */
+GHSRV_API GHSRV_EarlyMark ghsrv_request_early(const GHSRV_Request * request);
 
 /**
  * @brief The request's trailer fields.

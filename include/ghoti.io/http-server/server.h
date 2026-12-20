@@ -134,6 +134,18 @@ typedef struct GHSRV_ServerConfig {
    * thread.
    */
   const GHSRV_Allocator * allocator;
+  /**
+   * What the application says of a request that is early
+   * (::GHSRV_EarlyClassifier); NULL says nothing is safe, which is the
+   * default. A request is early on a listener with ::GHSRV_EarlyDataConfig
+   * enabled when it arrived as early data, and on any listener when it
+   * carries an `Early-Data` field (a gateway in front took it early): with no
+   * classifier, or one that does not call it safe, such a request is answered
+   * 425 (Too Early).
+   */
+  GHSRV_EarlyClassifier early_classify;
+  /** Passed to ::GHSRV_ServerConfig.early_classify. */
+  void * early_user;
 } GHSRV_ServerConfig;
 
 /** @brief Serve HTTP/1.0 and HTTP/1.1 (::GHSRV_ListenerConfig). */
@@ -214,6 +226,35 @@ typedef struct GHSRV_Hsts {
   bool include_subdomains;  ///< Send `includeSubDomains`.
 } GHSRV_Hsts;
 
+/** @brief A listener's TLS 1.3 early data (RFC 8446 section 2.3, RFC
+ *         8470). Off unless enabled. */
+typedef struct GHSRV_EarlyDataConfig {
+  /**
+   * Accept early data. Allowed on a TLS listener with ticket keys and a
+   * ticket count that is not 0. Early data can be replayed by whoever
+   * recorded it: the server accepts a ticket's once, and hands a request to
+   * the application before the handshake has completed only where
+   * ::GHSRV_ServerConfig.early_classify calls it safe.
+   * ::GHSRV_ERR_UNSUPPORTED in this version.
+   */
+  bool enabled;
+  /** The early data a ticket allows, in bytes: 1 to the context's
+   *  `max_early_data_bytes` limit; 16,384 by default. Fixed for the life of
+   *  the listener. */
+  uint32_t max_bytes;
+  /**
+   * Decides instead of the server's own store whether a ticket's early data
+   * is taken, for processes that must decide together; NULL for the store,
+   * which is this process's alone. Called on a connection's loop thread, from
+   * any number of threads at once; it must not block for long. Only 1 accepts.
+   * The server still refuses a protocol that is not HTTP and refuses while its
+   * memory budget is pressed.
+   */
+  GTLS_AntiReplayFn replay_check;
+  /** Passed to ::GHSRV_EarlyDataConfig.replay_check. */
+  void * replay_user;
+} GHSRV_EarlyDataConfig;
+
 /**
  * @brief How a listener is served. Fill it with
  *        ::ghsrv_listener_config_default.
@@ -232,7 +273,9 @@ typedef struct GHSRV_ListenerConfig {
    * list from `protocols` and `hooks`. The struct is copied; what it borrows
    * stays borrowed under `net`'s rules (`net`'s `tls.h`), so `config` and the
    * arrays it points at must stay valid until the settings are replaced or
-   * the server destroyed. Early data is ::GHSRV_ERR_UNSUPPORTED.
+   * the server destroyed. `config`'s `max_early_data` and `anti_replay` must
+   * be unset too: early data is set with
+   * ::GHSRV_ListenerConfig.early_data.
    */
   const GNIO_TlsSettings * tls;
   /** The status store a server staples from; NULL for none. */
@@ -256,7 +299,33 @@ typedef struct GHSRV_ListenerConfig {
   /** Off by default. Allowed on a TLS listener, or a cleartext one behind a
    *  trusted gateway. */
   GHSRV_Hsts hsts;
+  /** TLS early data; off by default. */
+  GHSRV_EarlyDataConfig early_data;
 } GHSRV_ListenerConfig;
+
+/** @brief What early data has done since the server was made. No count
+ *         carries any octet of a request. */
+typedef struct GHSRV_EarlyStats {
+  /** Connections whose early data was offered and accepted, and offered and
+   *  rejected. */
+  uint64_t accepted;
+  uint64_t rejected;
+  /** Offers the store refused: the ticket's early data already taken, the
+   *  store full, the store too new, and the clock set back. */
+  uint64_t replays_refused;
+  uint64_t store_full_refusals;
+  uint64_t startup_refusals;
+  uint64_t clock_refusals;
+  /** Offers refused while the memory budget was pressed. */
+  uint64_t pressure_refusals;
+  /** Tickets the store holds now. */
+  uint64_t store_entries;
+  /** Requests held for the handshake, handed to the application before it
+   *  completed, and answered 425 (Too Early). */
+  uint64_t requests_deferred;
+  uint64_t requests_run_early;
+  uint64_t requests_too_early;
+} GHSRV_EarlyStats;
 
 /** @brief The server's counts. */
 typedef struct GHSRV_ServerStats {
@@ -278,6 +347,8 @@ typedef struct GHSRV_ServerStats {
    * connection closed): a nonzero count is a defect to report.
    */
   uint64_t internal_errors;
+  /** Early data (::GHSRV_EarlyDataConfig). */
+  GHSRV_EarlyStats early;
 } GHSRV_ServerStats;
 
 /**

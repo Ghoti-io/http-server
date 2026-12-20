@@ -57,6 +57,20 @@ struct GHSRV_Server {
   GCU_Atomic_Size connections;     ///< Drivers made and not yet ended.
   GCU_Atomic_Size requests;        ///< Requests made and not yet freed.
   GCU_Atomic_Size internal_errors; ///< This library's own errors.
+  /** What the application says of early requests; fixed at creation. */
+  GHSRV_EarlyClassifier early_classify;
+  void * early_user;
+  /** ::GHSRV_EarlyStats, less the store's gauge. */
+  GCU_Atomic_Size early_accepted;
+  GCU_Atomic_Size early_rejected;
+  GCU_Atomic_Size early_replays;
+  GCU_Atomic_Size early_full;
+  GCU_Atomic_Size early_startup;
+  GCU_Atomic_Size early_clock;
+  GCU_Atomic_Size early_pressure;
+  GCU_Atomic_Size early_deferred;
+  GCU_Atomic_Size early_run;
+  GCU_Atomic_Size early_too_early;
   GCU_MUTEX_T lock;                ///< Guards the fields below.
   GHSRV_ListenerRecord * listeners; ///< Freed with the server.
   int stopping;                    ///< A stop has been asked for.
@@ -141,6 +155,8 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.ws_upgrade = s->ws.upgrade;
   c.ws_origin_allowed = s->ws.origin_allowed;
   c.ws_user = s->ws.user;
+  c.early_classify = s->early_classify;
+  c.early_user = s->early_user;
   c.scheme = "http";
   c.listener = listener;
   c.info = info;
@@ -152,6 +168,11 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.hooks.ws_open = &s->ws_open;
   c.hooks.ws_accepted = &s->ws_accepted;
   c.hooks.pressed = pressed;
+  c.hooks.early_deferred = &s->early_deferred;
+  c.hooks.early_run = &s->early_run;
+  c.hooks.early_refused = &s->early_too_early;
+  c.hooks.early_accepted = &s->early_accepted;
+  c.hooks.early_rejected = &s->early_rejected;
   GHSRV_Driver * d = NULL;
   // Counted first, so that the count is never below the drivers alive.
   (void)gcu_atomic_size_fetch_add(&s->connections, 1);
@@ -227,6 +248,15 @@ GHSRV_Result ghsrv_server_create(
   gcu_atomic_size_init(&s->internal_errors, 0);
   gcu_atomic_size_init(&s->ws_open, 0);
   gcu_atomic_size_init(&s->ws_accepted, 0);
+  s->early_classify = config->early_classify;
+  s->early_user = config->early_user;
+  GCU_Atomic_Size * const early[] = {&s->early_accepted, &s->early_rejected,
+      &s->early_replays, &s->early_full, &s->early_startup, &s->early_clock,
+      &s->early_pressure, &s->early_deferred, &s->early_run,
+      &s->early_too_early};
+  for (size_t i = 0; i < sizeof early / sizeof early[0]; i++) {
+    gcu_atomic_size_init(early[i], 0);
+  }
   if (GCU_MUTEX_CREATE(s->lock) != 0) {
     gcu_allocator_free(base, s);
     return GHSRV_ERR_OOM;
@@ -334,6 +364,7 @@ void ghsrv_listener_config_default(GHSRV_ListenerConfig * config) {
   memset(config, 0, sizeof *config);
   config->protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
   config->hsts.max_age_s = 31536000;
+  config->early_data.max_bytes = 16384;
 }
 
 const char * ghsrv_listener_config_problem(
@@ -633,6 +664,16 @@ GHSRV_Result ghsrv_server_stats(
   st.internal_errors = gcu_atomic_size_load(&server->internal_errors);
   st.websockets = gcu_atomic_size_load(&server->ws_open);
   st.websockets_accepted = gcu_atomic_size_load(&server->ws_accepted);
+  st.early.accepted = gcu_atomic_size_load(&server->early_accepted);
+  st.early.rejected = gcu_atomic_size_load(&server->early_rejected);
+  st.early.replays_refused = gcu_atomic_size_load(&server->early_replays);
+  st.early.store_full_refusals = gcu_atomic_size_load(&server->early_full);
+  st.early.startup_refusals = gcu_atomic_size_load(&server->early_startup);
+  st.early.clock_refusals = gcu_atomic_size_load(&server->early_clock);
+  st.early.pressure_refusals = gcu_atomic_size_load(&server->early_pressure);
+  st.early.requests_deferred = gcu_atomic_size_load(&server->early_deferred);
+  st.early.requests_run_early = gcu_atomic_size_load(&server->early_run);
+  st.early.requests_too_early = gcu_atomic_size_load(&server->early_too_early);
   *out = st;
   return GHSRV_OK;
 }

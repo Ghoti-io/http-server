@@ -62,10 +62,6 @@ typedef struct {
   GHSRV_EarlyMark mark; /**< What the handler is told; of a 425, unused. */
 } GHSRV_EarlyDecision;
 
-/** The application's classification of an early request's head. */
-typedef GHSRV_EarlyClass (*GHSRV_EarlyClassifier)(
-    void * user, const GHSRV_RequestHead * head);
-
 /**
  * Decides for one request, once its head is complete. @p by_transport is
  * non-zero when an octet of it arrived as early data, @p handshake_complete
