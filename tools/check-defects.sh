@@ -6870,6 +6870,112 @@ plant early-heap-pop src/early/store.c testEarly_store \
     '    if (a < left && earlier(s, a, least)) {' \
     '    if (0 && earlier(s, a, least)) {'
 
+# An `Early-Data` of 0 believed to mean not early.
+plant early-field-zero-believed-not-early src/early/policy.c testEarly_policy \
+  'EarlyPolicy.AnyInstanceOfTheFieldCountsAndNothingElseDoes @ early-field-counts' \
+    '    if (at == f->name_len) {' \
+    '    if (at == f->name_len && f->value_len == 1 && f->value[0] == '\''1'\'') {'
+
+# Two instances of `Early-Data` cancelling.
+plant early-field-instances src/early/policy.c testEarly_policy \
+  'EarlyPolicy.AnyInstanceOfTheFieldCountsAndNothingElseDoes @ early-field-counts' \
+    '    if (at == f->name_len) {
+      return 1;
+    }
+  }
+  return 0;' \
+    '    if (at == f->name_len) {
+      seen ^= 1;
+    }
+  }
+  return seen;' \
+    '  static const char name[] = "early-data";
+' \
+    '  static const char name[] = "early-data";
+  int seen = 0;
+'
+
+# The field's name matched by its case.
+plant early-field-case src/early/policy.c testEarly_policy \
+  'EarlyPolicy.AnyInstanceOfTheFieldCountsAndNothingElseDoes @ early-field-counts' \
+    '(c >= '\''A'\'' && c <= '\''Z'\'' ? ' \
+    '(0 ? '
+
+# A `Connection` token read as the field.
+plant early-field-via-connection src/early/policy.c testEarly_policy \
+  'EarlyPolicy.AnyInstanceOfTheFieldCountsAndNothingElseDoes @ early-field-only' \
+    '    if (f->name_len != sizeof name - 1) {' \
+    '    if (f->name_len == 10 && f->value_len == 10) {
+      return 1;
+    }
+    if (f->name_len != sizeof name - 1) {'
+
+# Every request classified, early or not.
+plant early-classify-all src/early/policy.c testEarly_policy \
+  'EarlyPolicy.EveryRowOfTheTable @ early-asked' \
+    '  if (!forwarded && !by_transport) {
+    return d;' \
+    '  if (!forwarded && !by_transport) {
+    if (classify != NULL) {
+      (void)classify(user, head);
+    }
+    return d;'
+
+# A request that has waited already classified.
+plant early-classify-after-wait src/early/policy.c testEarly_policy \
+  'EarlyPolicy.EveryRowOfTheTable @ early-asked' \
+    '  if (!forwarded && handshake_complete) {' \
+    '  if (!forwarded && handshake_complete && classify == NULL) {'
+
+# A request classified twice.
+plant early-classify-twice src/early/policy.c testEarly_policy \
+  'EarlyPolicy.EveryRowOfTheTable @ early-asked' \
+    '  const GHSRV_EarlyClass cls =
+      classify != NULL ? classify(user, head) : GHSRV_EARLY_DEFER;' \
+    '  if (classify != NULL) {
+    (void)classify(user, head);
+  }
+  const GHSRV_EarlyClass cls =
+      classify != NULL ? classify(user, head) : GHSRV_EARLY_DEFER;'
+
+# A safe method taken for a safe resource.
+plant early-safe-by-method src/early/policy.c testEarly_policy \
+  'EarlyPolicy.WithoutAClassifierNothingRunsEarly @ early-default-defer' \
+    '  const GHSRV_EarlyClass cls =
+      classify != NULL ? classify(user, head) : GHSRV_EARLY_DEFER;' \
+    '  const GHSRV_EarlyClass cls = classify != NULL ? classify(user, head)
+      : head->method[0] == '\''G'\'' ? GHSRV_EARLY_SAFE
+                               : GHSRV_EARLY_DEFER;'
+
+# A refused resource held instead of answered 425.
+plant early-refuse-not-425 src/early/policy.c testEarly_policy \
+  'EarlyPolicy.EveryRowOfTheTable @ early-table' \
+    '  } else if (forwarded || cls == GHSRV_EARLY_REFUSE) {' \
+    '  } else if (forwarded) {'
+
+# A forwarded early request held until the handshake.
+plant early-field-defer-waits src/early/policy.c testEarly_policy \
+  'EarlyPolicy.EveryRowOfTheTable @ early-table' \
+    '  } else if (forwarded || cls == GHSRV_EARLY_REFUSE) {' \
+    '  } else if (cls == GHSRV_EARLY_REFUSE) {'
+
+# 425 for a request that was not early.
+plant early-425-outside src/early/policy.c testEarly_policy \
+  'EarlyPolicy.EveryRowOfTheTable @ early-table' \
+    '  if (!forwarded && !by_transport) {
+    return d;' \
+    '  if (!forwarded && !by_transport) {
+    if (classify != NULL && classify(user, head) == GHSRV_EARLY_REFUSE) {
+      d.action = GHSRV_EARLY_TOO_EARLY;
+    }
+    return d;'
+
+# A forwarded request told it ran before the handshake.
+plant early-mark-forwarded src/early/policy.c testEarly_policy \
+  'EarlyPolicy.EveryRowOfTheTable @ early-mark' \
+    '    d.mark = forwarded ? GHSRV_EARLY_FORWARDED : GHSRV_EARLY_BEFORE_HANDSHAKE;' \
+    '    d.mark = GHSRV_EARLY_BEFORE_HANDSHAKE;'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

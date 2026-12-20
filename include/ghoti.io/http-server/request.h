@@ -187,6 +187,41 @@ typedef void (*GHSRV_ReadFn)(GHSRV_Request * request, GHSRV_Result result,
 typedef void (*GHSRV_ReleaseFn)(void * data, void * user_data);
 
 /**
+ * @brief Whether a request may be acted on before the TLS handshake has
+ *        completed: the application's answer for one that arrived early
+ *        (RFC 8470 sections 3 and 5.1).
+ *
+ * Early data can be replayed (RFC 9846 section 8), so only the resource knows
+ * whether acting on it twice does harm. A method being safe (RFC 9110 section
+ * 9.2.1) does not answer that: some resources change things on a `GET`.
+ */
+typedef enum {
+  /** Wait for the handshake. A request that says an earlier hop received it
+   * early (the `Early-Data` field) cannot be made safe by waiting, and is
+   * answered 425 (Too Early). The answer when nothing is classified. */
+  GHSRV_EARLY_DEFER = 0,
+  /** Acting on it, and on a replay of it, does no harm: run it now. */
+  GHSRV_EARLY_SAFE = 1,
+  /** Not in early data at all: 425 (Too Early), for the client to retry. */
+  GHSRV_EARLY_REFUSE = 2
+} GHSRV_EarlyClass;
+
+/** @brief How a request stood to early data when it was handed over. */
+typedef enum {
+  /** Not early. */
+  GHSRV_EARLY_NONE = 0,
+  /** Handed over before the handshake completed, being ::GHSRV_EARLY_SAFE: it
+   * may be a replay. */
+  GHSRV_EARLY_BEFORE_HANDSHAKE = 1,
+  /** Arrived early, wholly or in part, and handed over once the handshake had
+   * completed. */
+  GHSRV_EARLY_DEFERRED = 2,
+  /** Carries `Early-Data` (RFC 8470 section 5.1): an earlier hop received it
+   * early, and this request is ::GHSRV_EARLY_SAFE. */
+  GHSRV_EARLY_FORWARDED = 3
+} GHSRV_EarlyMark;
+
+/**
  * @brief The request's head, as it arrived.
  *
  * The method, scheme, authority, target and fields, as
