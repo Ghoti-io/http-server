@@ -507,6 +507,26 @@ TEST(EarlyDriver, ASafeRequestRunsInTheWindowAndItsResponseWaits) {
   EXPECT_EQ(Count(rig.rejected), 0u);
 }
 
+// An offer accepted and used for nothing is counted when the handshake
+// completes: there was no first octet to count it by.
+TEST(EarlyDriver, AnAcceptedOfferThatSentNothingIsCountedAtCompletion) {
+  Fixture f;
+  Rig rig(f.ep);
+  rig.on_request = Answer;
+  rig.Start();
+  Client c("http/1.1", f.session);
+  c.Early("");
+  rig.Send(c);
+  rig.Exchange(c);
+  c.Write(Request("/safe"));
+  rig.Exchange(c);
+  EXPECT_TRUE(Has(c.got, "200 OK"));
+  EXPECT_EQ(Count(rig.accepted), 1u) << "[check: early-driver-accepted-empty]";
+  EXPECT_EQ(Count(rig.rejected), 0u);
+  ASSERT_EQ(rig.got.size(), 1u);
+  EXPECT_EQ(rig.got[0]->early, GHSRV_EARLY_NONE);
+}
+
 // An offer refused is counted as such, nothing of it is delivered, and the
 // request the client sends again is an ordinary one.
 TEST(EarlyDriver, ARejectedOfferIsCountedAndNothingIsEarly) {

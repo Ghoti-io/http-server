@@ -7441,11 +7441,23 @@ plant early-h2-as-h1 src/driver/driver.c testEarly_driver \
 
 # An accepted offer not counted.
 plant early-stats-accepted src/driver/driver.c testEarly_driver \
-  'EarlyDriver.ASafeRequestRunsInTheWindowAndItsResponseWaits @ early-driver-accepted' \
+  'EarlyDriver.AnAcceptedOfferThatSentNothingIsCountedAtCompletion @ early-driver-accepted-empty' \
     '      ? d->config.hooks.early_accepted
 ' \
     '      ? NULL
 '
+
+# The first early octet does not count the offer, and the completion skips it.
+plant early-driver-accepted-first-octet src/driver/driver.c testEarly_driver \
+  'EarlyDriver.ASafeRequestRunsInTheWindowAndItsResponseWaits @ early-driver-accepted' \
+    '      (void)gcu_atomic_size_fetch_add(d->config.hooks.early_accepted, 1);
+    }
+  }
+  if (d->is_hook) {' \
+    '      (void)0;
+    }
+  }
+  if (d->is_hook) {'
 
 # A refused offer not counted.
 plant early-stats-rejected src/driver/driver.c testEarly_driver \
