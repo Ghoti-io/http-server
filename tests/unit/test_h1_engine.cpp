@@ -2027,6 +2027,113 @@ TEST(H1Secure, TheHeadCheckDecidesBeforeTheRequestIsReported) {
 
 }  // namespace
 
+// ---- 425 (Too Early) ---------------------------------------------------------
+
+const char k425[] = "HTTP/1.1 425 Too Early\r\n";
+
+// RFC 8470 section 5.2: the status, no content and nothing a cache could keep
+// it by; the connection is kept, since the client sends the request again, and
+// nothing more is reported of the exchange.
+TEST(H1TooEarly, ARequestIsAnswered425AndTheConnectionKept) {
+  Conn c;
+  auto evs = c.Feed(std::string(kGet) + kGet);
+  ASSERT_EQ(Count(evs, GHSRV_ENGINE_EVENT_HEAD), 1);
+  ASSERT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_OK);
+  EXPECT_EQ(c.Out(),
+      std::string(k425) + kDate + "Content-Length: 0\r\n\r\n")
+      << "[check: early-425-response]";
+  EXPECT_EQ(c.State(), GHSRV_ENGINE_OPEN) << "[check: early-425-keeps]";
+  EXPECT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(c.Respond(1, 200, 1), GHSRV_ERR_INVALID);
+  evs = c.Feed();
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_END), 1)
+      << "the next request's, and none of the first's";
+  const Event * head = First(evs, GHSRV_ENGINE_EVENT_HEAD);
+  ASSERT_NE(head, nullptr);
+  EXPECT_EQ(head->exchange, 2u);
+}
+
+// As any response over TLS from a listener that promises it (RFC 6797).
+TEST(H1TooEarly, ItCarriesThePolicyAsOtherResponsesDo) {
+  Conn c;
+  ASSERT_EQ(ghsrv_engine_set_secure(c.e, 1), GHSRV_OK);
+  ghsrv_engine_set_hsts(c.e, "max-age=7");
+  c.Feed(kGet);
+  ASSERT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_OK);
+  EXPECT_TRUE(Has(c.Out(), "Strict-Transport-Security: max-age=7\r\n"))
+      << "[check: early-425-hsts]";
+}
+
+// Content still to come is read and discarded, as after any response that did
+// not want it, and the next request is read.
+TEST(H1TooEarly, ContentStillToComeIsDiscarded) {
+  Conn c;
+  auto evs = c.Feed("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n1234");
+  ASSERT_NE(First(evs, GHSRV_ENGINE_EVENT_HEAD), nullptr);
+  ASSERT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_OK);
+  EXPECT_FALSE(Has(c.Out(), "Connection: close"));
+  evs = c.Feed(std::string("567890") + kGet);
+  EXPECT_EQ(Count(evs, GHSRV_ENGINE_EVENT_BODY), 0);
+  const Event * head = First(evs, GHSRV_ENGINE_EVENT_HEAD);
+  ASSERT_NE(head, nullptr) << "[check: early-425-drains]";
+  EXPECT_EQ(head->method, "GET");
+}
+
+// What cannot be drained, what still waits for its 100 and what was not to be
+// kept close after the response.
+TEST(H1TooEarly, ARequestThatCannotBeKeptClosesAfterIt) {
+  GHSRV_Limits limits;
+  ghsrv_limits_default(&limits);
+  const std::string over = std::to_string(limits.h1_max_drain_bytes + 1);
+  const std::string requests[] = {
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: " + over + "\r\n\r\n",
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n"
+      "Expect: 100-continue\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+      "GET / HTTP/1.0\r\nHost: a\r\n\r\n",
+  };
+  for (const std::string & request : requests) {
+    Conn c;
+    c.Feed(request);
+    ASSERT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_OK);
+    const std::string out = c.Out();
+    EXPECT_EQ(StatusLine(out), "HTTP/1.1 425 Too Early") << request;
+    EXPECT_FALSE(Has(out, "100 Continue"));
+    EXPECT_TRUE(Has(out, "Connection: close\r\n"))
+        << "[check: early-425-closes] " << request;
+    EXPECT_NE(c.State(), GHSRV_ENGINE_OPEN) << request;
+  }
+}
+
+// The 425 is written from the room the engine keeps for its own heads, so no
+// memory and no room are needed for it.
+TEST(H1TooEarly, The425IsWrittenWithNoMemory) {
+  Failing f;
+  f.allocator = {&f, FMalloc, FCalloc, FRealloc, FFree};
+  {
+    Conn c(nullptr, nullptr, &f.allocator);
+    c.Feed(kGet);
+    f.fail = true;
+    ASSERT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_OK);
+    const std::string out = c.Out();
+    f.fail = false;
+    EXPECT_EQ(StatusLine(out), "HTTP/1.1 425 Too Early")
+        << "[check: early-425-no-memory]";
+  }
+  EXPECT_EQ(f.live, 0u);
+}
+
+TEST(H1TooEarly, RefusesWhatIsNotAnUnansweredExchange) {
+  Conn c;
+  EXPECT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_ERR_INVALID);
+  c.Feed(kGet);
+  EXPECT_EQ(ghsrv_h1_too_early(c.e, c.now, 2), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_h1_too_early(c.e, c.now - 1, 1), GHSRV_ERR_INVALID);
+  ASSERT_EQ(c.Respond(1, 200, 0), GHSRV_OK);
+  EXPECT_EQ(ghsrv_h1_too_early(c.e, c.now, 1), GHSRV_ERR_INVALID)
+      << "[check: early-425-after-head]";
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

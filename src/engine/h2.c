@@ -2112,6 +2112,29 @@ GHSRV_Result ghsrv_h2_over_budget(
   return refuse_reported(engine, now_ms, exchange, GHSRV_REFUSE_OVER_BUDGET);
 }
 
+GHSRV_Result ghsrv_h2_too_early(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  if (engine == NULL || engine->ops != &ghsrv_h2_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  H2 * h = state_of(engine);
+  H2Stream * s = stream_find(h, exchange);
+  if (s == NULL || s->cancelled || s->responded) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  tell_time(h, now_ms);
+  if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
+    // RFC 8470 section 5.2. Counted neither as a reset the peer provoked nor
+    // among this end's refusals for want of room.
+    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+        0);
+  }
+  stream_drop(h, s);
+  return settled(h, exchange, GHSRV_OK);
+}
+
 static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
     uint64_t exchange, const GHSRV_ResponseHead * head, int end) {
   H2 * h = state_of(e);
@@ -2848,6 +2871,7 @@ const GHSRV_EngineOps ghsrv_h2_server_ops = {
     .request_minor = h2_request_minor,
     .unread_bound = h2_unread_bound,
     .over_budget = ghsrv_h2_over_budget,
+    .too_early = ghsrv_h2_too_early,
     .out_of_memory = ghsrv_h2_out_of_memory,
     .next_writer = h2_next_writer,
     .want_write = h2_want_write,

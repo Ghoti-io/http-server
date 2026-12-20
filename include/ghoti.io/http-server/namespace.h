@@ -226,6 +226,7 @@
 #define ghsrv_tls_record_chain GHOTIIO_HTTP_SERVER(ghsrv_tls_record_chain)
 #define ghsrv_tls_record_retain GHOTIIO_HTTP_SERVER(ghsrv_tls_record_retain)
 #define ghsrv_h1_over_budget GHOTIIO_HTTP_SERVER(ghsrv_h1_over_budget)
+#define ghsrv_h1_too_early GHOTIIO_HTTP_SERVER(ghsrv_h1_too_early)
 #define ghsrv_request_released_unseen GHOTIIO_HTTP_SERVER(ghsrv_request_released_unseen)
 #define ghsrv_request_memory_refused GHOTIIO_HTTP_SERVER(ghsrv_request_memory_refused)
 #define ghsrv_request_take_ws_owed GHOTIIO_HTTP_SERVER(ghsrv_request_take_ws_owed)
@@ -238,6 +239,7 @@
 #define ghsrv_h2_http11_required GHOTIIO_HTTP_SERVER(ghsrv_h2_http11_required)
 #define ghsrv_h2_renegotiation GHOTIIO_HTTP_SERVER(ghsrv_h2_renegotiation)
 #define ghsrv_h2_over_budget GHOTIIO_HTTP_SERVER(ghsrv_h2_over_budget)
+#define ghsrv_h2_too_early GHOTIIO_HTTP_SERVER(ghsrv_h2_too_early)
 #define ghsrv_h2_out_of_memory GHOTIIO_HTTP_SERVER(ghsrv_h2_out_of_memory)
 #define ghsrv_h2_test_visits GHOTIIO_HTTP_SERVER(ghsrv_h2_test_visits)
 #define ghsrv_h2_test_disagreements \

@@ -6976,6 +6976,127 @@ plant early-mark-forwarded src/early/policy.c testEarly_policy \
     '    d.mark = forwarded ? GHSRV_EARLY_FORWARDED : GHSRV_EARLY_BEFORE_HANDSHAKE;' \
     '    d.mark = GHSRV_EARLY_BEFORE_HANDSHAKE;'
 
+# A 425 a cache could keep.
+plant early-425-cacheable src/engine/h1.c testH1_engine \
+  'H1TooEarly.ARequestIsAnswered425AndTheConnectionKept @ early-425-response' \
+    '      out_str(h, "Content-Length: 0\r\n") &&
+      (!closing' \
+    '      out_str(h, "Cache-Control: max-age=60\r\nContent-Length: 0\r\n") &&
+      (!closing'
+
+# A 425 that closes a connection it could keep.
+plant early-425-drops-connection src/engine/h1.c testH1_engine \
+  'H1TooEarly.ARequestIsAnswered425AndTheConnectionKept @ early-425-keeps' \
+    '  const int closing = h->x.request_close' \
+    '  const int closing = 1 || h->x.request_close'
+
+# A 425 without the listener's policy.
+plant early-425-no-hsts src/engine/h1.c testH1_engine \
+  'H1TooEarly.ItCarriesThePolicyAsOtherResponsesDo @ early-425-hsts' \
+    'put_date(h) && put_sts(h, 425) &&' \
+    'put_date(h) &&'
+
+# Content discarded no longer, and read as what follows.
+plant early-425-no-drain src/engine/h1.c testH1_engine \
+  'H1TooEarly.ContentStillToComeIsDiscarded @ early-425-drains' \
+    '  h->x.closing = closing;
+  if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
+      !h->x.st.content_complete) {
+    body_timers_start(h);' \
+    '  h->x.closing = closing;
+  h->x.st.content_complete = 1;
+  if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
+      !h->x.st.content_complete) {
+    body_timers_start(h);'
+
+# A connection kept that cannot be.
+plant early-425-never-closes src/engine/h1.c testH1_engine \
+  'H1TooEarly.ARequestThatCannotBeKeptClosesAfterIt @ early-425-closes' \
+    '      expect == GHSRV_EXPECT_CLOSE_AFTER || must_close_for_body(h);
+  const size_t before' \
+    '      0;
+  (void)expect;
+  const size_t before'
+
+# A 425 that needs memory.
+plant early-425-needs-memory src/engine/h1.c testH1_engine \
+  'H1TooEarly.The425IsWrittenWithNoMemory @ early-425-no-memory' \
+    '  h->own_write = 1;
+  const int ok = put_status_line(h, 425)' \
+    '  h->own_write = 0;
+  const int ok = put_status_line(h, 425)'
+
+# A 425 after the response's head.
+plant early-425-after-head src/engine/h1.c testH1_engine \
+  'H1TooEarly.RefusesWhatIsNotAnUnansweredExchange @ early-425-after-head' \
+    'h->x.cancelled ||
+      h->x.wr != H1_WRITE_NONE) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  GHSRV_MessageInfo request;' \
+    'h->x.cancelled) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  GHSRV_MessageInfo request;'
+
+# A 425 counted against the peer.
+plant early-425-counted src/engine/h2.c testH2_engine \
+  'H2TooEarly.ManyOfThemDoNotEndTheConnection @ early-425-h2-counted' \
+    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+        0);' \
+    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+        1);'
+
+# A 425 under this end's bound on its refusals.
+plant early-425-pressure src/engine/h2.c testH2_engine \
+  'H2TooEarly.ManyOfThemDoNotEndTheConnection @ early-425-h2-counted' \
+    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+        0);' \
+    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+        0);
+    pressure_refused(h);'
+
+# A request still arriving left open after its 425.
+plant early-425-h2-open src/engine/h2.c testH2_engine \
+  'H2TooEarly.ARequestIsAnswered425OnItsStreamAlone @ early-425-h2-incomplete-open' \
+    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+        0);' \
+    '    answer(h, s->id, 425, 1, s->https, 0);'
+
+# A 425 that leaves an event behind.
+plant early-425-h2-event src/engine/h2.c testH2_engine \
+  'H2TooEarly.ARequestIsAnswered425OnItsStreamAlone @ early-425-h2-event' \
+    '  stream_drop(h, s);
+  return settled(h, exchange, GHSRV_OK);
+}
+
+static GHSRV_Result h2_respond(' \
+    '  stream_cancel(h, s);
+  return settled(h, exchange, GHSRV_OK);
+}
+
+static GHSRV_Result h2_respond('
+
+# A 425 after an HTTP/2 response's head.
+plant early-425-h2-after-head src/engine/h2.c testH2_engine \
+  'H2TooEarly.ARequestIsAnswered425OnItsStreamAlone @ early-425-h2-after-head' \
+    '  if (s == NULL || s->cancelled || s->responded) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  tell_time(h, now_ms);
+  if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
+    // RFC 8470' \
+    '  if (s == NULL || s->cancelled) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  tell_time(h, now_ms);
+  if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
+    // RFC 8470'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

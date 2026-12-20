@@ -2136,6 +2136,56 @@ GHSRV_Result ghsrv_h1_over_budget(
   return GHSRV_OK;
 }
 
+// RFC 8470 section 5.2. Written as the engine writes its refusals, from the
+// room it keeps for them, but the connection is kept where it can be: the
+// client sends the request again, on this connection, once it may.
+GHSRV_Result ghsrv_h1_too_early(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange) {
+  if (engine == NULL || engine->ops != &ghsrv_h1_server_ops ||
+      now_ms < engine->now_ms || now_ms > GHSRV_TIME_MAX) {
+    return GHSRV_ERR_INVALID;
+  }
+  H1 * h = state_of(engine);
+  if (exchange == 0 || h->x.id != exchange || h->x.cancelled ||
+      h->x.wr != H1_WRITE_NONE) {
+    return GHSRV_ERR_INVALID;
+  }
+  engine->now_ms = now_ms;
+  GHSRV_MessageInfo request;
+  fill_info(h, &request);
+  GHSRV_ExpectAction expect;
+  if (rule_result(h, ghsrv_message_expect(GHSRV_ROLE_SERVER, &request,
+                 GHSRV_EXPECT_AT_FINAL_RESPONSE, &h->x.st, &expect)) !=
+      GHSRV_OK) {
+    internal_failure(h);
+    return GHSRV_OK;
+  }
+  const int closing = h->x.request_close || h->draining ||
+      expect == GHSRV_EXPECT_CLOSE_AFTER || must_close_for_body(h);
+  const size_t before = h->out_len;
+  h->own_write = 1;
+  const int ok = put_status_line(h, 425) && put_date(h) && put_sts(h, 425) &&
+      out_str(h, "Content-Length: 0\r\n") &&
+      (!closing || out_str(h, "Connection: close\r\n")) && out_str(h, "\r\n");
+  h->own_write = 0;
+  if (!ok) {
+    h->out_len = before;
+    close_now(h, GHSRV_ENGINE_CLOSED);
+    return GHSRV_OK;
+  }
+  ghsrv_rate_set_grace(&h->wr, engine->now_ms,
+      engine->timeouts.write_rate_grace_ms);
+  output_started(h, before);
+  h->x.st.response_started = 1;
+  h->x.closing = closing;
+  if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
+      !h->x.st.content_complete) {
+    body_timers_start(h);
+  }
+  response_done(h);
+  return GHSRV_OK;
+}
+
 void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault) {
   if (engine != NULL && engine->ops == &ghsrv_h1_server_ops) {
     state_of(engine)->fault = fault;
@@ -2289,6 +2339,7 @@ const GHSRV_EngineOps ghsrv_h1_server_ops = {
     ghsrv_h1_request_minor,
     h1_unread_bound,
     ghsrv_h1_over_budget,
+    ghsrv_h1_too_early,
     ghsrv_h1_out_of_memory,
     NULL,
     NULL,

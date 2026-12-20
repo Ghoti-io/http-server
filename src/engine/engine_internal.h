@@ -140,6 +140,11 @@ typedef struct GHSRV_EngineOps {
    *  before the application has it. */
   GHSRV_Result (*over_budget)(
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+  /** The exchange arrived early and may not be acted on (RFC 8470 section
+   *  5.2): 425 before the application has it. Not counted against the peer,
+   *  and no event follows. */
+  GHSRV_Result (*too_early)(
+      GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
   /** The connection layer could not carry the exchange for want of memory. */
   GHSRV_Result (*out_of_memory)(
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
@@ -283,6 +288,31 @@ GHSRV_Result ghsrv_h2_out_of_memory(
  * @return As ::ghsrv_h2_out_of_memory.
  */
 GHSRV_Result ghsrv_h2_over_budget(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+
+/**
+ * @brief An HTTP/1.1 server engine's exchange arrived early and may not be
+ *        acted on: 425 (Too Early) before it is handed to the application (RFC
+ *        8470 section 5.2), with no content, and the exchange over. The
+ *        connection is kept, what is left of the request read and discarded
+ *        within `h1_max_drain_bytes`; a request that cannot be drained, one
+ *        still waiting for its 100 (Continue) or one that asked for it closes
+ *        the connection after the response.
+ *
+ * @return As ::ghsrv_h1_out_of_memory.
+ */
+GHSRV_Result ghsrv_h1_too_early(
+    GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
+
+/**
+ * @brief The same for an HTTP/2 server engine: 425, `RST_STREAM NO_ERROR` when
+ *        the request is incomplete (RFC 9113 section 8.1), and the stream
+ *        over. Not counted against the peer: the request was well formed, and
+ *        all of a gateway's traffic may be early.
+ *
+ * @return As ::ghsrv_h2_out_of_memory.
+ */
+GHSRV_Result ghsrv_h2_too_early(
     GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
 
 /**

@@ -1544,6 +1544,71 @@ TEST(H2Refusals, ARequestThatCannotBeCarriedIsRefused) {
   EXPECT_EQ(r.reset(5), -1);
 }
 
+// RFC 8470 section 5.2: 425 on the stream alone, `RST_STREAM NO_ERROR` when
+// the request is not complete (RFC 9113 section 8.1), nothing a cache could
+// keep it by, and nothing more reported of the exchange.
+TEST(H2TooEarly, ARequestIsAnswered425OnItsStreamAlone) {
+  Rig r;
+  r.Open();
+  r.Feed(Headers(1, Get()) + Headers(3, Post(), false) + Headers(5, Get()));
+  const size_t events = r.events.size();
+  ASSERT_EQ(ghsrv_h2_too_early(r.e, r.now, 1), GHSRV_OK);
+  ASSERT_EQ(ghsrv_h2_too_early(r.e, r.now, 3), GHSRV_OK);
+  r.Drain();
+  r.Settle();
+  EXPECT_EQ(Status(r, 1), "425");
+  EXPECT_EQ(Status(r, 3), "425");
+  EXPECT_EQ(r.reset(1), -1);
+  EXPECT_EQ(r.reset(3), GHTTP_H2_NO_ERROR)
+      << "[check: early-425-h2-incomplete-open]";
+  EXPECT_EQ(r.events.size(), events) << "[check: early-425-h2-event]";
+  const std::vector<Fields> head = r.Sections(1);
+  ASSERT_EQ(head.size(), 1u);
+  EXPECT_EQ(Value(head[0], "cache-control"), "");
+  EXPECT_EQ(Value(head[0], "etag"), "");
+  EXPECT_EQ(Value(head[0], "expires"), "");
+  EXPECT_EQ(ghsrv_h2_too_early(r.e, r.now, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_h2_too_early(r.e, r.now, 9), GHSRV_ERR_INVALID);
+  ASSERT_EQ(Respond(r, 5, Response(200), 0), GHSRV_OK);
+  EXPECT_EQ(ghsrv_h2_too_early(r.e, r.now, 5), GHSRV_ERR_INVALID)
+      << "[check: early-425-h2-after-head]";
+}
+
+TEST(H2TooEarly, ItCarriesThePolicyAsOtherResponsesDo) {
+  Rig r;
+  r.Open();
+  ASSERT_EQ(ghsrv_engine_set_secure(r.e, 1), GHSRV_OK);
+  ghsrv_engine_set_hsts(r.e, "max-age=7");
+  Fields get = Get();
+  get[1].second = "https";
+  r.Feed(Headers(1, get));
+  ASSERT_EQ(ghsrv_h2_too_early(r.e, r.now, 1), GHSRV_OK);
+  r.Drain();
+  r.Settle();
+  const std::vector<Fields> head = r.Sections(1);
+  ASSERT_EQ(head.size(), 1u);
+  EXPECT_EQ(Value(head[0], "strict-transport-security"), "max-age=7");
+}
+
+// The requests were well formed, and every one of a gateway's may be early: a
+// 425 spends neither the peer's budget of resets nor this end's bound on its
+// own refusals, however many there are and however they end.
+TEST(H2TooEarly, ManyOfThemDoNotEndTheConnection) {
+  for (const bool ended : {true, false}) {
+    Rig r;
+    r.Open();
+    uint32_t id = 1;
+    for (int i = 0; i < 4000 && r.goaway() < 0; i++, id += 2) {
+      r.Feed(Headers(id, ended ? Get() : Post(), ended));
+      ASSERT_EQ(ghsrv_h2_too_early(r.e, r.now, id), GHSRV_OK) << i;
+      r.Drain();
+      r.Settle();
+    }
+    EXPECT_EQ(r.goaway(), -1) << "[check: early-425-h2-counted] " << ended;
+    EXPECT_EQ(r.state(), GHSRV_ENGINE_OPEN);
+  }
+}
+
 // ---- The end of a connection ------------------------------------------------
 
 /** The last stream id and the code of each GOAWAY written, in order. */
