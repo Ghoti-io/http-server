@@ -223,7 +223,8 @@ library includes and links nothing but its declared dependencies
 tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harnesses
 (it needs clang); `make test` replays each harness's committed corpus through
 it, built with the ordinary compiler (`fuzz-replay`), and plants a list of
-defects one at a time, requiring that a test catches each (`check-defects`). `make help` lists every target.
+defects one to a copy of the tree, requiring that a test catches each
+(`check-defects`; `GHOTI_PLANT_WORKERS` sets how many run at once). `make help` lists every target.
 
 `make check-interop` runs curl, slowhttptest, `openssl s_client`,
 `gnutls-cli`, testssl.sh and haproxy against the echo example over HTTP/1.1,

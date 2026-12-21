@@ -2817,10 +2817,20 @@ supplies, and it is told the time.
 The tests are a gate only once they have been seen to fail. `make
 check-defects` (one of `make test`'s gates, `tools/check-defects.sh`) copies
 the tree, builds the unpatched copy (which must pass), then plants each listed
-defect by an exact textual edit, one at a time, and requires that the test
-written for it fails, naming that test. An edit whose anchor no longer matches
-exactly once is an error of its own, never a pass. The list, by the rule each
-plant breaks:
+defect by an exact textual edit, each in a copy of its own, and requires that
+the test written for it fails, naming that test. An edit whose anchor no longer
+matches exactly once is an error of its own, never a pass.
+
+Plants run side by side: `GHOTI_PLANT_WORKERS` sets how many, by default half
+the CPUs, or fewer where memory does not hold `GHOTI_PLANT_WORKER_MIB` (1024)
+for each; `tools/check-defects.sh` gives the rule in full. Two things follow
+from running them together. A plant whose worker is lost, or whose result
+never arrives, counts as not run and fails the gate. And a test that fails
+under load on its own would "catch" whatever was planted, so each test program
+named by a plant also runs once with nothing planted, among the plants, and
+must pass. Results are printed in the order the plants are listed.
+
+The list, by the rule each plant breaks:
 
 - **`Expect`**: a 100 after content has arrived; a 100 to HTTP/1.0; no close
   after a final response sent without a 100; a 100, or a close, for a request

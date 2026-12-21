@@ -425,8 +425,9 @@ check-defects-selftest: ## Fail unless check-defects.sh turns red for a failing 
 # copies the tree, plants each defect it lists, and requires that the test
 # written for it fails (and that the unpatched copy passes). It builds its
 # copies itself, so it works on a tree nobody has built. The nested makes get
-# this make's own -j (none given means 1), so that the gate never runs more
-# jobs than its caller asked for, and the same BUILD.
+# this make's own -j (none given means 1) and the same BUILD. How many plants
+# run at once is the script's to say, from GHOTI_PLANT_WORKERS or the machine,
+# whatever -j is.
 check-defects: ## Fail unless the tests catch each planted defect
 	@GHOTI_CHECK_JOBS=$(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1) \
 		tools/check-defects.sh "$(MAKE)" "$(BUILD_DIR)" "$(EXE_EXTENSION)" \

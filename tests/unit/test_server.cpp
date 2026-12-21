@@ -978,12 +978,14 @@ TEST(Reload, ALoweredCapClosesNoConnection) {
                 &all.net_limits, nullptr),
       GHSRV_OK);
   Client c;
-  ASSERT_TRUE(c.Connect(srv.port));
+  // Not fatal: a server that stopped listening here has to reach the
+  // connections checked below, which are what this test is about.
+  EXPECT_TRUE(c.Connect(srv.port));
   (void)c.Send(kGet);
   EXPECT_TRUE(c.ReadToEnd(5000));
   EXPECT_FALSE(HasResponses(c.got, 1)) << "[check: reload-cap-new]";
   for (Client * open : {&a, &b}) {
-    ASSERT_TRUE(open->Send(kGet));
+    EXPECT_TRUE(open->Send(kGet));
     EXPECT_TRUE(open->ReadUntil(
         [](const std::string & g) { return HasResponses(g, 2); }))
         << "[check: reload-cap-open]";
