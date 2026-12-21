@@ -65,6 +65,11 @@
  * **The connection's thread.** Each request belongs to its connection's
  * event loop, and is made on that loop's thread.
  *
+ * **On a fiber.** A call made on a `cutil` fiber is posted to the
+ * connection's loop as one from another thread is, even on that loop's own
+ * thread, so that nothing of the application is entered on the fiber's stack:
+ * its failures are told to the completion. fiber.h has calls that wait there.
+ *
  * **Any thread.** ::ghsrv_request_retain and ::ghsrv_request_release may be
  * called from any thread. So may the calls that act on a request: called away
  * from the thread of the request's connection, the call is queued to that
@@ -243,6 +248,18 @@ typedef enum {
  */
 typedef GHSRV_EarlyClass (*GHSRV_EarlyClassifier)(
     void * user, const GHSRV_RequestHead * head);
+
+/**
+ * @brief The loop of the connection a request arrived on, for work that is to
+ *        run with it: a timer, a file, a fiber.
+ *
+ * Its thread is the one that runs the request's handler. The loop is known to
+ * exist while the library holds the request: from the handler until the
+ * response ends or the request is canceled.
+ *
+ * @return The loop; NULL for NULL.
+ */
+GHSRV_API GCU_Loop * ghsrv_request_loop(const GHSRV_Request * request);
 
 /**
  * @brief The request's head, as it arrived.

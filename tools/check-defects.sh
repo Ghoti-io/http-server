@@ -611,8 +611,9 @@ plant drain-deadline-missing src/engine/h1.c testH1_engine \
 # caller's thread, instead of being carried to the connection's loop.
 plant cross-thread-call-run-inline src/request/request.c testSession \
   'Session.ACallFromAnotherThreadRunsOnTheConnectionsThread' \
-    '  if (gcu_thread_get_current_id() == r->loop_thread) {' \
-    '  if (1) {'
+    '  if (gcu_thread_get_current_id() == r->loop_thread &&
+      gcu_fiber_current() == NULL) {' \
+    '  if (gcu_fiber_current() == NULL) {'
 
 # The library's letting go taking the application's references with it: the
 # request is freed while the handler still holds it.
@@ -8506,9 +8507,9 @@ plant reload-fetch-suspension-order src/fetch/fetch.c testFetch_core \
 
 plant watch-not-at-cancel src/request/request.c testWatch \
   'Watch.FiresOnceWhenThePeerResetsItsStream @ watch-at-cancel' \
-    '  request->cancelled = 1;
+    '  }
   ghsrv_request_watch_fire(request);' \
-    '  request->cancelled = 1;'
+    '  }'
 
 plant watch-only-first src/request/request.c testWatch \
   'Watch.FiresOnceWhenThePeerResetsItsStream @ watch-every' \
@@ -8575,6 +8576,85 @@ plant label-unlocked src/request/request.c testWatch \
     memcpy(request->label, label, n);
   }
   request->label[n] = '\''\0'\'';'
+
+# ---- Request fibers ------------------------------------------------------------
+
+plant fiber-completion-never-wakes src/request/fiber.c testFiber \
+  'Fiber.AStormOfResetStreamsWakesEachSleeperOnce @ fiber-cancel-wakes' \
+    '    w->woken = 1;
+    w->scheduler.wake(w->scheduler.ctx, &w->park);' \
+    '    w->woken = 1;'
+
+plant fiber-wake-not-parked src/request/fiber.c testFiber \
+  'Fiber.ACallLeftAtItsDeadlineFinishesByItself @ fiber-stray-wake' \
+    '  if (w->abandoned) {
+    if (!w->kept) {
+      gcu_allocator_free(w->allocator, w);
+    }
+    return;
+  }
+  if (w->parked && !w->woken) {' \
+    '  if (w->abandoned) {
+    w->scheduler.wake(w->scheduler.ctx, &w->park);
+    if (!w->kept) {
+      gcu_allocator_free(w->allocator, w);
+    }
+    return;
+  }
+  if (w->parked && !w->woken) {'
+
+plant fiber-early-return-taken-for-done src/request/fiber.c testFiber \
+  'Fiber.AnEarlyReturnFromParkIsParkedAgain @ fiber-parked-again' \
+    '  while (!w->done) {
+    uint64_t delay' \
+    '  for (int once = 0; once < 1 && !w->done; once++) {
+    uint64_t delay'
+
+plant fiber-record-leaked src/request/fiber.c testFiber \
+  'Fiber.ACallLeftAtItsDeadlineFinishesByItself @ fiber-records-freed' \
+    '    if (!w->kept) {
+      gcu_allocator_free(w->allocator, w);
+    }
+    return;' \
+    '    return;'
+
+GHSRV_Result ghsrv_fiber_ws_send_handover(' \
+    '  return result;
+}
+
+GHSRV_Result ghsrv_fiber_ws_send_handover('
+
+plant fiber-sleep-forever-taken src/request/fiber.c testFiber \
+  'Fiber.ASleepEndsAtItsDeadlineAndNotBefore @ fiber-sleep-forever' \
+    '  if (result == GHSRV_ERR_INVALID && deadline_ms != GHSRV_FIBER_NO_DEADLINE) {' \
+    '  if (result == GHSRV_ERR_INVALID) {
+    deadline_ms = ghsrv_fiber_deadline_in(1);'
+
+plant fiber-park-failure-ignored src/request/fiber.c testFiber \
+  'Fiber.AFailedParkEndsTheWait @ fiber-park-failed' \
+    '    if (parked != GNIO_OK && !w->done) {' \
+    '    if (parked == GNIO_ERR_IO && !w->done) {'
+
+plant fiber-parks-after-cancel src/request/fiber.c testFiber \
+  'Fiber.ACallOnACanceledRequestNeverParks @ fiber-no-park-after-cancel' \
+    '  return ghsrv_request_is_canceled((GHSRV_Request *)request)
+      ? GHSRV_ERR_CANCELLED
+      : GHSRV_OK;' \
+    '  return ghsrv_request_is_canceled((GHSRV_Request *)request)
+      ? GHSRV_OK
+      : GHSRV_OK;'
+
+plant fiber-record-freed-in-flight src/request/fiber.c testFiber \
+  'Fiber.ACallLeftAtItsDeadlineFinishesByItself @ fiber-record-not-reused' \
+    '    w->abandoned = 1; // the completion frees it' \
+    '    gcu_allocator_free(w->allocator, w);'
+
+# The engine runs on the calling fiber's stack.
+plant fiber-call-performed-in-place src/request/request.c testFiber \
+  'Fiber.ACallMadeOnAFiberIsPostedNotPerformed @ fiber-call-posted' \
+    '  if (gcu_thread_get_current_id() == r->loop_thread &&
+      gcu_fiber_current() == NULL) {' \
+    '  if (gcu_thread_get_current_id() == r->loop_thread) {'
 
 # ---- The verdict: the last thing in this file ------------------------------------
 #

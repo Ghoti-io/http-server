@@ -33,6 +33,7 @@
 #include "../session/session_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
+#include <ghoti.io/cutil/fiber.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -52,6 +53,7 @@ static void request_free(GHSRV_Request * r) {
   gcu_allocator_free(a, r->trailers);
   gcu_allocator_free(a, r->ws_subprotocol);
   gcu_allocator_free(a, r->client_node);
+  // A call in flight holds a reference, so these are finished and untaken.
   // A posted watch holds a reference, so only armed ones can be left.
   while (r->watches != NULL) {
     GHSRV_WatchRecord * w = r->watches;
@@ -297,7 +299,14 @@ void ghsrv_request_watch_fire(GHSRV_Request * request) {
 }
 
 void ghsrv_request_cancelled(GHSRV_Request * request) {
-  request->cancelled = 1;
+  // Under the lock for a fiber of another loop's thread, which asks.
+  if (request->has_lock) {
+    (void)GCU_MUTEX_LOCK(request->lock);
+    request->cancelled = 1;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+  } else {
+    request->cancelled = 1;
+  }
   ghsrv_request_watch_fire(request);
 }
 
@@ -544,6 +553,17 @@ GHSRV_Result ghsrv_request_dispatched(GHSRV_Session * session,
   gcu_atomic_size_init(&r->ws_owed, 0);
   *out_request = r;
   return GHSRV_OK;
+}
+
+int ghsrv_request_is_canceled(GHSRV_Request * request) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  const int gone = request->cancelled;
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  return gone;
+}
+
+GCU_Loop * ghsrv_request_loop(const GHSRV_Request * request) {
+  return request == NULL ? NULL : request->loop;
 }
 
 const GHSRV_RequestHead * ghsrv_request_head(const GHSRV_Request * request) {
@@ -846,7 +866,11 @@ static void on_call(GCU_Loop_Op * op, void * user_data) {
 // from any other it is posted, and its outcome reported.
 static GHSRV_Result submit(GHSRV_Call * call) {
   GHSRV_Request * r = call->request;
-  if (gcu_thread_get_current_id() == r->loop_thread) {
+  // A call made on a fiber is posted even on the connection's thread: run in
+  // place, the engine could enter the application's handler on that fiber's
+  // stack, for the next request of the connection.
+  if (gcu_thread_get_current_id() == r->loop_thread &&
+      gcu_fiber_current() == NULL) {
     GHSRV_Result result = perform(call);
     if (result != GHSRV_OK) {
       if (call->release != NULL) {
@@ -1128,8 +1152,8 @@ GHSRV_Result ghsrv_ws_agreed(
   return GHSRV_OK;
 }
 
-GHSRV_Result ghsrv_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
-    void * user_data, GCU_Loop * loop) {
+GHSRV_Result ghsrv_ws_read(GHSRV_Request * request,
+    GHSRV_WsReadFn fn, void * user_data, GCU_Loop * loop) {
   if (request == NULL || request->loop == NULL || fn == NULL) {
     return GHSRV_ERR_INVALID;
   }

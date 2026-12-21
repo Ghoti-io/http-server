@@ -77,6 +77,7 @@ extern "C" {
 #define GHSRV_REF_MAX (SIZE_MAX / GHSRV_REF_ONE)
 
 typedef struct GHSRV_Session GHSRV_Session;
+typedef struct GHSRV_FiberWait GHSRV_FiberWait;
 typedef struct GHSRV_TlsRecord GHSRV_TlsRecord;
 
 /** @brief What a call does. */
@@ -324,6 +325,9 @@ void ghsrv_request_watch_fire(GHSRV_Request * request);
 /** @brief Copy the request's label, "" for none. Any thread. */
 void ghsrv_request_label(
     GHSRV_Request * request, char out[GHSRV_LABEL_MAX + 1]);
+
+/** @brief Whether the request was canceled. Any thread. */
+int ghsrv_request_is_canceled(GHSRV_Request * request);
 
 /**
  * @brief Whether the application has let go of a request the library still

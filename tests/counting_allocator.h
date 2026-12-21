@@ -110,6 +110,24 @@ struct Counting {
     return false;
   }
 
+  // Freed blocks that were written to afterwards.
+  size_t Damaged() {
+    std::lock_guard<std::mutex> hold(lock);
+    size_t damaged = 0;
+    for (void * b : quarantine) {
+      size_t n;
+      std::memcpy(&n, b, sizeof n);
+      const unsigned char * p = static_cast<unsigned char *>(b) + kHeader;
+      for (size_t i = 0; i < n; i++) {
+        if (p[i] != kPoison) {
+          damaged++;
+          break;
+        }
+      }
+    }
+    return damaged;
+  }
+
   static size_t SizeOf(void * p) {
     size_t n;
     std::memcpy(&n, static_cast<unsigned char *>(p) - kHeader, sizeof n);

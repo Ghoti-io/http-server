@@ -1530,6 +1530,24 @@ application's own can be woken; the calls of this library wake by themselves.
 the application's own on the request, for what is reported about it. The
 library never fills it from the request.
 
+**Request fibers** (`fiber.h`). Each call of `request.h`
+that reports by completion has a form that parks the calling fiber until the
+report, so that a handler can be straight-line code. The library creates no
+fiber and runs no scheduler: the application supplies both.
+
+- A wait is a record from the request's allocator, so it is charged to the
+  server's memory. The completion writes it and wakes the fiber, and never
+  touches the fiber's stack. A deadline leaves the call in flight, and
+  whoever is last frees the record.
+- A call made on a fiber is always posted, never performed in place, even on
+  the connection's thread. Performed there, the engine could enter the
+  handler of the connection's next request on the calling fiber's stack. It
+  also keeps what a call needs of that stack small.
+- On a canceled request a call answers without parking. A stop therefore
+  never waits for a fiber to be scheduled twice, and it does not wait for one
+  parked on the application's own wait: the request that fiber holds refuses
+  the server's destroy until it is released.
+
 ## Serving on sockets
 
 A connection is served by a driver (`src/driver/`, internal): one per `net`
@@ -2822,6 +2840,10 @@ plant breaks:
   a response that ended; more than the bound; a WebSocket's reset that wakes
   nothing; a label cut to fit or holding any byte, and one written outside the
   request's lock.
+- **Request fibers**: a completion that never wakes; a wake for a fiber that
+  is not parked; an early return from a park taken for the outcome; a record
+  never freed, or freed with its call in flight; a park after the cancel; a
+  failed park ignored; a call performed on the fiber's stack.
 - **Reloading settings**: new limits or timeouts that no new connection gets;
   a refused reload that had already changed something; a lowered cap that
   closes what is open; a stop that uses the lingering time the server was made
