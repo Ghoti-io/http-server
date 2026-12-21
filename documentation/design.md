@@ -293,8 +293,10 @@ connections: `revocation_max_bytes_in_flight` and
 `revocation_max_fetches_per_loop`. The server object enforces those across
 its connections when it is built. `revocation_fetch_ms` runs inside the
 connection layer's TLS handshake timeout, which is the connection layer's
-setting, so creating a server will refuse a `revocation_fetch_ms` that does not
-fit inside it; neither struct alone can check that.
+setting, so creating a server, and reloading one, refuses a
+`revocation_fetch_ms` longer than the handshake time in force (a handshake
+time of 0 being the connection layer's default); neither struct alone can
+check that.
 
 **By name.** `ghsrv_limits_count`, `ghsrv_limits_name`, `ghsrv_limits_get`
 and `ghsrv_limits_set`, and the same four for the timeouts, walk, read and set
@@ -303,6 +305,29 @@ configuration file or an environment reaches every setting without keeping a
 list of its own. A name no field has is refused, and so is a value the field
 cannot hold: nothing is cut to fit. `set` judges no other value, since some
 rules hold between two fields; the struct is validated once it is whole.
+
+**Reloading.** `ghsrv_server_reload_settings` changes the limits and the
+timeouts of a running server, its own and the connection layer's, each given
+or left as it is, and `ghsrv_server_settings` reads those in force. All that
+is given is checked, alone and against what stays, before any is applied.
+
+- A connection takes the settings in force when it is accepted and keeps them
+  to its end. The connection layer's work the same way, but for its limits on
+  the whole server, which are in force at once: a lowered cap on connections
+  or a lowered budget closes nothing that is open and refuses what comes.
+- A stop takes the `linger_ms` in force when it is asked for.
+- The revocation fetcher's bytes in flight are capped by the new value at
+  once. Each loop takes the new clocks and limits before its next suspended
+  handshake; a fetch already timed keeps its deadline, and one begun under
+  shorter clocks ends ahead of it.
+- `early_store_max_entries` sizes a store made with the first listener that
+  takes early data and never resized, so a reload that would change it after
+  that is refused with `GHSRV_ERR_UNSUPPORTED`, nothing applied.
+- A reload allocates nothing: the settings are copied into the server under
+  its lock, and into each connection under the same lock.
+
+The connection layer's own server is reachable (`ghsrv_server_net`), and a
+change made through it directly is not checked against this library's.
 
 **A client's waits are not here.** These are a server's timeouts. The waits a
 client makes (for a response's first byte, for the rest of its head, for a
@@ -2767,6 +2792,12 @@ plant breaks:
   the codec counts in.
 - **Settings by name**: a field the walk does not reach, a name that is no
   field taken for one, and a value cut to fit its field.
+- **Reloading settings**: new limits or timeouts that no new connection gets;
+  a refused reload that had already changed something; a lowered cap that
+  closes what is open; a stop that uses the lingering time the server was made
+  with; a fetch clock that no longer fits the handshake, taken at creation or
+  at reload; a new size for the replay store taken and ignored; a revocation
+  fetcher never told; and a shorter clock waiting behind a longer one.
 - **WebSocket**: each rule of the handshake, the `Origin` comparison, the two
   carriers (the order of `100`, `101` and frames, who closes first, what a
   tunnel holds and for how long), the session's handle and its one final

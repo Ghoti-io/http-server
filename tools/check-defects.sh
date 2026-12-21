@@ -6615,9 +6615,8 @@ plant fetch-timer-rearmed src/server/revocation.c testRevocation_server \
 
 plant fetch-bytes-bound src/server/revocation.c testRevocation_server \
   'RevocationServer.TheServerWideBoundOnAnswerBytesHoldsAcrossLoops @ fetch-bytes-bound' \
-    '  if (before > rev->limits.revocation_max_bytes_in_flight ||
-      bytes > rev->limits.revocation_max_bytes_in_flight - before) {' \
-    '  if (before > rev->limits.revocation_max_bytes_in_flight) {'
+    '  if (before > cap || bytes > cap - before) {' \
+    '  if (before > cap) {'
 
 plant fetch-cancel-reaches-core src/server/revocation.c testRevocation_server \
   'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-cancel-reaches-core' \
@@ -6683,8 +6682,8 @@ plant fetch-canceled-dial-freed src/server/revocation.c testRevocation_server \
 # it, so a client that joined it late does not extend it.
 plant fetch-dial-unbounded src/server/revocation.c testRevocation_server \
   'RevocationServer.ADialIsEndedByTheClockOfTheFetchThatMadeIt @ fetch-dial-unbounded' \
-    '      dc.timeouts.dial_ms = rev->timeouts.revocation_url_ms;' \
-    '      dc.timeouts.dial_ms = 3600000;'
+    '  o.dial_ms = lf->url_ms;' \
+    '  o.dial_ms = 3600000;'
 
 # S7b review: the PHA wait stops the clocks of a request body in progress.
 plant pha-body-clock-runs src/session/pha.c testPha_session \
@@ -8418,6 +8417,90 @@ plant by-name-wraps src/core/settings.c testTimeouts \
     return GHSRV_ERR_LIMIT;' \
     '  if (value == UINT64_MAX) {
     return GHSRV_ERR_LIMIT;'
+
+# ---- Reloading settings ---------------------------------------------------------
+
+# New limits are accepted and never given to a connection.
+plant reload-limits-not-applied src/server/server.c testServer \
+  'Reload.NewConnectionsTakeNewLimitsAndOpenOnesKeepTheirs @ reload-new-limits' \
+    '    server->limits = *limits;' \
+    '    (void)limits;'
+
+plant reload-timeouts-not-applied src/server/server.c testServer \
+  'Reload.NewConnectionsTakeNewTimeoutsAndOpenOnesKeepTheirs @ reload-new-timeouts' \
+    '    server->timeouts = *timeouts;' \
+    '    (void)timeouts;'
+
+# This library's limits are changed before `net` has had its say.
+plant reload-applies-half src/server/server.c testServer \
+  'Reload.IsAllOrNothing @ reload-partial' \
+    '  GHSRV_Result result = from_net(
+      gnio_server_reconfigure(server->net, net_limits, net_timeouts));' \
+    '  if (limits != NULL) {
+    server->limits = *limits;
+  }
+  GHSRV_Result result = from_net(
+      gnio_server_reconfigure(server->net, net_limits, net_timeouts));'
+
+# A lowered cap takes down what is open.
+plant reload-cap-tears-down src/server/server.c testServer \
+  'Reload.ALoweredCapClosesNoConnection @ reload-cap-open' \
+    '  if (result != GHSRV_OK) {
+    return result;
+  }
+  if (limits != NULL) {' \
+    '  if (result != GHSRV_OK) {
+    return result;
+  }
+  if (net_limits != NULL) {
+    (void)gnio_server_stop(server->net, 0);
+  }
+  if (limits != NULL) {'
+
+# The stop bounds the drain by the lingering time the server was made with.
+plant reload-stop-stale-linger src/server/server.c testServer \
+  'Reload.AStopTakesTheLingeringTimeInForce @ reload-stop-linger' \
+    '  const uint64_t linger = server->timeouts.linger_ms;' \
+    '  const uint64_t linger = 30000;'
+
+plant reload-fetch-clock-unchecked src/server/server.c testServer \
+  'Reload.IsAllOrNothing @ reload-fetch-fit' \
+    '  if (!fetch_fits(
+          timeouts' \
+    '  if (0 && !fetch_fits(
+          timeouts'
+
+plant create-fetch-clock-unchecked src/server/server.c testServer \
+  'Reload.AFetchClockPastTheHandshakeTimeIsRefusedAtCreation @ create-fetch-fit' \
+    '  if (!fetch_fits(&config->timeouts, &config->net_timeouts)) {' \
+    '  if (0 && !fetch_fits(&config->timeouts, &config->net_timeouts)) {'
+
+# A new size for a store already made is taken and ignored.
+plant reload-store-resize-ignored src/server/server.c testEarly_listener \
+  'EarlyListener.TheStoresSizeIsFixedOnceItIsMade @ reload-store-resize' \
+    '    return GHSRV_ERR_UNSUPPORTED;
+  }
+  GNIO_Timeouts waits;' \
+    '  }
+  GNIO_Timeouts waits;'
+
+# The revocation fetcher keeps the settings it was made with.
+plant reload-revocation-not-told src/server/server.c testRevocation_server \
+  'RevocationServer.ReloadedClocksApplyToTheNextHandshake @ reload-revocation-next' \
+    '    ghsrv_revocation_configure(
+        server->revocation, &server->limits, &server->timeouts);' \
+    ''
+
+# A shorter URL clock waits behind a longer one given earlier.
+plant reload-fetch-url-order src/fetch/fetch.c testFetch_core \
+  'FetchCore.ShorterClocksGivenLaterFireFirst @ reload-fetch-order' \
+    '  while (before != NULL && before->uclock > w->uclock) {' \
+    '  while (0 && before->uclock > w->uclock) {'
+
+plant reload-fetch-suspension-order src/fetch/fetch.c testFetch_core \
+  'FetchCore.ShorterClocksGivenLaterFireFirst @ reload-fetch-suspension-order' \
+    '  while (before != NULL && before->deadline > s->deadline) {' \
+    '  while (0 && before->deadline > s->deadline) {'
 
 # ---- The verdict: the last thing in this file ------------------------------------
 #

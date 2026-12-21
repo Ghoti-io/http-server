@@ -161,6 +161,8 @@
 #define ghsrv_server_net GHOTIIO_HTTP_SERVER(ghsrv_server_net)
 #define ghsrv_server_run_threads GHOTIIO_HTTP_SERVER(ghsrv_server_run_threads)
 #define ghsrv_server_stats GHOTIIO_HTTP_SERVER(ghsrv_server_stats)
+#define ghsrv_server_settings GHOTIIO_HTTP_SERVER(ghsrv_server_settings)
+#define ghsrv_server_reload_settings GHOTIIO_HTTP_SERVER(ghsrv_server_reload_settings)
 #define ghsrv_server_stop GHOTIIO_HTTP_SERVER(ghsrv_server_stop)
 #define ghsrv_server_reload_tls GHOTIIO_HTTP_SERVER(ghsrv_server_reload_tls)
 #define ghsrv_server_rotate_ticket_key GHOTIIO_HTTP_SERVER(ghsrv_server_rotate_ticket_key)

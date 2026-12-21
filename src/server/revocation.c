@@ -61,7 +61,11 @@ struct GHSRV_Revocation {
   uint16_t resolve_port;
   GNIO_TlsFetcher fetcher;
   GCU_Atomic_Size bytes;   ///< Answer bytes being fetched, over every loop.
-  GCU_MUTEX_T lock;        ///< Over the dialer and the list of loops.
+  GCU_Atomic_Size max_bytes; ///< Their cap, read by every loop.
+  /** Over the dialer, the list of loops, and `limits`, `timeouts` and
+   *  `generation`, which a reload changes. */
+  GCU_MUTEX_T lock;
+  uint64_t generation; ///< Counts the reloads.
   GNIO_Dialer * dialer;
   LoopFetch * loops;
   GHSRV_RevocationStats totals;
@@ -97,6 +101,10 @@ struct LoopFetch {
   int timer_in_flight;
   int timer_cancel_asked;
   uint64_t timer_at;
+  /** The settings the core has: the generation they came with, and the one
+   *  URL clock a dial is given. */
+  uint64_t generation;
+  uint64_t url_ms;
   Dial * dials;
   size_t ndials;
   size_t nsusp;
@@ -205,8 +213,8 @@ static int port_charge(void * ctx, size_t bytes) {
   LoopFetch * lf = ctx;
   GHSRV_Revocation * rev = lf->rev;
   const size_t before = gcu_atomic_size_fetch_add(&rev->bytes, bytes);
-  if (before > rev->limits.revocation_max_bytes_in_flight ||
-      bytes > rev->limits.revocation_max_bytes_in_flight - before) {
+  const size_t cap = gcu_atomic_size_load(&rev->max_bytes);
+  if (before > cap || bytes > cap - before) {
     (void)gcu_atomic_size_fetch_sub(&rev->bytes, bytes);
     return 1;
   }
@@ -353,10 +361,6 @@ static GHSRV_Result dialer_ensure(GHSRV_Revocation * rev, GNIO_Dialer ** out) {
       dc.own_resolver = true;
       dc.budget = rev->budget;
       dc.clock = gnio_clock_system();
-      dc.timeouts.dial_ms = rev->timeouts.revocation_url_ms;
-      if (dc.timeouts.resolution_delay_ms > dc.timeouts.dial_ms) {
-        dc.timeouts.resolution_delay_ms = dc.timeouts.dial_ms;
-      }
       GNIO_Result r = gnio_dialer_create(&dc, &rev->dialer);
       if (r != GNIO_OK) {
         resolver.destroy(resolver.ctx);
@@ -405,6 +409,7 @@ static GHSRV_Result port_open(void * ctx, const char * host, size_t host_len,
   o.ctx = d;
   o.on_dialed = on_dialed;
   o.user = d;
+  o.dial_ms = lf->url_ms;
   // Linked first: a dial that completes at once is told from the loop, and
   // never from inside this call, but the record is the loop's from here on.
   d->next = lf->dials;
@@ -586,8 +591,12 @@ static LoopFetch * lf_make(GHSRV_Revocation * rev, GCU_Loop * loop) {
   gcu_loop_op_init(&lf->timer, timer_fired, lf);
   GHSRV_FetchConfig fc;
   memset(&fc, 0, sizeof fc);
+  (void)GCU_MUTEX_LOCK(rev->lock);
   fc.limits = rev->limits;
   fc.timeouts = rev->timeouts;
+  lf->generation = rev->generation;
+  (void)GCU_MUTEX_UNLOCK(rev->lock);
+  lf->url_ms = fc.timeouts.revocation_url_ms;
   fc.allocator = rev->budget_alloc;
   fc.address_policy = rev->policy.address_policy;
   fc.ports.ctx = lf;
@@ -612,6 +621,20 @@ static LoopFetch * lf_make(GHSRV_Revocation * rev, GCU_Loop * loop) {
   return lf;
 }
 
+// Gives a loop's core the settings a reload has made since it last looked,
+// on its own loop, before the suspension that is to be the first under them.
+static void lf_refresh(LoopFetch * lf) {
+  GHSRV_Revocation * rev = lf->rev;
+  (void)GCU_MUTEX_LOCK(rev->lock);
+  if (lf->generation != rev->generation &&
+      ghsrv_fetch_configure(lf->core, &rev->limits, &rev->timeouts) ==
+          GHSRV_OK) {
+    lf->generation = rev->generation;
+    lf->url_ms = rev->timeouts.revocation_url_ms;
+  }
+  (void)GCU_MUTEX_UNLOCK(rev->lock);
+}
+
 // The loop a connection runs on, read off the connection itself: never from
 // the thread, which may run more than one loop.
 static GCU_Loop * conn_loop(const GNIO_Conn * conn) {
@@ -629,6 +652,8 @@ static void fetcher_start(void * ctx, GNIO_Conn * conn, GTLS_Conn * tls) {
   LoopFetch * lf = lf_find(rev, loop);
   if (lf == NULL) {
     lf = lf_make(rev, loop);
+  } else {
+    lf_refresh(lf);
   }
   Susp * s = lf == NULL
       ? NULL
@@ -706,12 +731,25 @@ GHSRV_Result ghsrv_revocation_create(
   rev->fetcher.start = fetcher_start;
   rev->fetcher.cancel = fetcher_cancel;
   gcu_atomic_size_init(&rev->bytes, 0);
+  gcu_atomic_size_init(
+      &rev->max_bytes, params->limits.revocation_max_bytes_in_flight);
   if (GCU_MUTEX_CREATE(rev->lock) != 0) {
     gcu_allocator_free(rev->base, rev);
     return GHSRV_ERR_OOM;
   }
   *out = rev;
   return GHSRV_OK;
+}
+
+void ghsrv_revocation_configure(GHSRV_Revocation * rev,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts) {
+  (void)GCU_MUTEX_LOCK(rev->lock);
+  rev->limits = *limits;
+  rev->timeouts = *timeouts;
+  rev->generation++;
+  gcu_atomic_size_store(
+      &rev->max_bytes, limits->revocation_max_bytes_in_flight);
+  (void)GCU_MUTEX_UNLOCK(rev->lock);
 }
 
 void ghsrv_revocation_destroy(GHSRV_Revocation * rev) {

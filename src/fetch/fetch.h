@@ -188,6 +188,17 @@ GHSRV_Result ghsrv_fetch_create(
 int ghsrv_fetch_address_allowed(
     const GHSRV_Fetch * fetch, int family, const uint8_t * addr);
 
+/**
+ * @brief Give a core new limits and timeouts, between calls into it. A
+ *        suspension and a URL already on their clocks keep the deadlines
+ *        they have; the caps apply to what is begun from now on.
+ *
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL or settings that are
+ *         refused, and then nothing changed.
+ */
+GHSRV_Result ghsrv_fetch_configure(GHSRV_Fetch * fetch,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts);
+
 /** @brief Cancel everything and free the core. NULL is ignored. */
 void ghsrv_fetch_destroy(GHSRV_Fetch * fetch);
 

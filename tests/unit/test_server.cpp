@@ -764,6 +764,306 @@ TEST(Server, StatsCountWhatIsHeld) {
   EXPECT_EQ(c.got.substr(0, 12), "HTTP/1.1 500");
 }
 
+// ---- Changing a running server -------------------------------------------------
+
+struct All {
+  GHSRV_Limits limits;
+  GHSRV_Timeouts timeouts;
+  GNIO_Limits net_limits;
+  GNIO_Timeouts net_timeouts;
+};
+
+All InForce(GHSRV_Server * s) {
+  All a;
+  std::memset(&a, 0, sizeof a);
+  EXPECT_EQ(ghsrv_server_settings(
+                s, &a.limits, &a.timeouts, &a.net_limits, &a.net_timeouts),
+      GHSRV_OK);
+  return a;
+}
+
+bool Same(const All & a, const All & b) {
+  return std::memcmp(&a, &b, sizeof a) == 0;
+}
+
+void AnswerAndRelease(GHSRV_Request * r) {
+  Answer(r, "ok");
+  ghsrv_request_release(r);
+}
+
+std::string Post(size_t n) {
+  return "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+      std::to_string(n) + "\r\n\r\n" + std::string(n, 'b');
+}
+
+uint64_t ElapsedMs(std::chrono::steady_clock::time_point from) {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - from)
+          .count());
+}
+
+// Every struct given is checked, each alone and against what stays, before
+// any is applied; NULL leaves one as it is; the getter says what is in force.
+TEST(Reload, IsAllOrNothing) {
+  loopback::Server srv;
+  srv.Start();
+  const All was = InForce(srv.server);
+  All next = was;
+  next.limits.body_max_bytes = 1234;
+  next.timeouts.h1_head_ms = 2345;
+  next.net_limits.max_connections = 17;
+  next.net_timeouts.proxy_header_ms = 3456;
+
+  for (int bad = 0; bad < 5; bad++) {
+    SCOPED_TRACE(bad);
+    All broken = next;
+    if (bad == 0) {
+      broken.limits.body_max_bytes = 0;
+    } else if (bad == 1) {
+      broken.timeouts.h1_head_ms = 0;
+    } else if (bad == 2) {
+      broken.net_limits.hold_bytes = 0;
+    } else if (bad == 3) {
+      broken.net_timeouts.proxy_header_ms = 0;
+    } else {
+      broken.net_timeouts.handshake_ms =
+          broken.timeouts.revocation_fetch_ms - 1;
+    }
+    EXPECT_EQ(ghsrv_server_reload_settings(srv.server, &broken.limits,
+                  &broken.timeouts, &broken.net_limits, &broken.net_timeouts),
+        GHSRV_ERR_INVALID);
+    EXPECT_TRUE(Same(InForce(srv.server), was))
+        << "[check: reload-partial]";
+  }
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                nullptr, &next.limits, nullptr, nullptr, nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_server_settings(nullptr, &next.limits, nullptr, nullptr,
+                nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_server_settings(
+                srv.server, nullptr, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  EXPECT_TRUE(Same(InForce(srv.server), was));
+
+  All one = was;
+  one.timeouts = next.timeouts;
+  ASSERT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, &next.timeouts, nullptr, nullptr),
+      GHSRV_OK);
+  EXPECT_TRUE(Same(InForce(srv.server), one));
+  ASSERT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
+                &next.timeouts, &next.net_limits, &next.net_timeouts),
+      GHSRV_OK);
+  EXPECT_TRUE(Same(InForce(srv.server), next));
+
+  // The cross-check is made against what stays in force as well: the fetch
+  // clock alone, against the handshake time already there.
+  GHSRV_Timeouts t = next.timeouts;
+  t.revocation_fetch_ms =
+      static_cast<uint32_t>(next.net_timeouts.handshake_ms) + 1;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, &t, nullptr, nullptr),
+      GHSRV_ERR_INVALID) << "[check: reload-fetch-fit]";
+  t.revocation_fetch_ms =
+      static_cast<uint32_t>(next.net_timeouts.handshake_ms);
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, &t, nullptr, nullptr),
+      GHSRV_OK);
+  // A handshake time of 0 is the connection layer's default, 10 s.
+  GNIO_Timeouts waits = next.net_timeouts;
+  waits.handshake_ms = 0;
+  t.revocation_fetch_ms = 10000;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, &t, nullptr, &waits),
+      GHSRV_OK);
+  t.revocation_fetch_ms = 10001;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, &t, nullptr, nullptr),
+      GHSRV_ERR_INVALID);
+}
+
+TEST(Reload, AFetchClockPastTheHandshakeTimeIsRefusedAtCreation) {
+  GHSRV_ServerConfig c;
+  ghsrv_server_config_default(&c);
+  c.handler = [](GHSRV_Request * r, void *) { ghsrv_request_release(r); };
+  c.net_timeouts.handshake_ms = c.timeouts.revocation_fetch_ms - 1;
+  GHSRV_Server * s = nullptr;
+  EXPECT_EQ(ghsrv_server_create(&c, &s), GHSRV_ERR_INVALID)
+      << "[check: create-fetch-fit]";
+  c.net_timeouts.handshake_ms = c.timeouts.revocation_fetch_ms;
+  ASSERT_EQ(ghsrv_server_create(&c, &s), GHSRV_OK);
+  EXPECT_EQ(ghsrv_server_destroy(s, nullptr), GHSRV_OK);
+}
+
+// A connection accepted after a reload takes the new limits; one already
+// open keeps those it began with, for its later requests too.
+TEST(Reload, NewConnectionsTakeNewLimitsAndOpenOnesKeepTheirs) {
+  loopback::Server srv;
+  srv.on_request = AnswerAndRelease;
+  srv.Start();
+  Client old_one;
+  ASSERT_TRUE(old_one.Connect(srv.port));
+  ASSERT_TRUE(old_one.Send(Post(10)));
+  ASSERT_TRUE(old_one.ReadUntil(
+      [](const std::string & g) { return HasResponses(g, 1); }));
+  GHSRV_Limits l = InForce(srv.server).limits;
+  l.body_max_bytes = 4;
+  ASSERT_EQ(
+      ghsrv_server_reload_settings(srv.server, &l, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  Client new_one;
+  ASSERT_TRUE(new_one.Connect(srv.port));
+  ASSERT_TRUE(new_one.Send(Post(10)));
+  ASSERT_TRUE(new_one.ReadUntil(
+      [](const std::string & g) { return HasResponses(g, 1); }));
+  EXPECT_EQ(new_one.got.rfind("HTTP/1.1 413 ", 0), 0u)
+      << new_one.got << " [check: reload-new-limits]";
+  ASSERT_TRUE(old_one.Send(Post(10)));
+  ASSERT_TRUE(old_one.ReadUntil(
+      [](const std::string & g) { return HasResponses(g, 2); }));
+  EXPECT_EQ(old_one.got.find(" 413 "), std::string::npos)
+      << "[check: reload-open-kept]";
+}
+
+// The same for the waits.
+TEST(Reload, NewConnectionsTakeNewTimeoutsAndOpenOnesKeepTheirs) {
+  loopback::Server srv;
+  srv.on_request = AnswerAndRelease;
+  srv.config.timeouts.h1_idle_ms = 60000;
+  srv.Start();
+  Client old_one;
+  ASSERT_TRUE(old_one.Connect(srv.port));
+  ASSERT_TRUE(old_one.Send(kGet));
+  ASSERT_TRUE(old_one.ReadUntil(
+      [](const std::string & g) { return HasResponses(g, 1); }));
+  GHSRV_Timeouts t = InForce(srv.server).timeouts;
+  t.h1_idle_ms = 200;
+  ASSERT_EQ(
+      ghsrv_server_reload_settings(srv.server, nullptr, &t, nullptr, nullptr),
+      GHSRV_OK);
+  Client new_one;
+  ASSERT_TRUE(new_one.Connect(srv.port));
+  ASSERT_TRUE(new_one.Send(kGet));
+  ASSERT_TRUE(new_one.ReadUntil(
+      [](const std::string & g) { return HasResponses(g, 1); }));
+  EXPECT_TRUE(new_one.ReadToEnd(5000)) << "[check: reload-new-timeouts]";
+  // Well past the new idle time, the older connection still answers.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  ASSERT_TRUE(old_one.Send(kGet));
+  EXPECT_TRUE(old_one.ReadUntil(
+      [](const std::string & g) { return HasResponses(g, 2); }));
+}
+
+// A cap lowered below what is open closes nothing; it refuses what comes.
+TEST(Reload, ALoweredCapClosesNoConnection) {
+  loopback::Server srv;
+  srv.on_request = AnswerAndRelease;
+  srv.Start();
+  Client a;
+  Client b;
+  for (Client * c : {&a, &b}) {
+    ASSERT_TRUE(c->Connect(srv.port));
+    ASSERT_TRUE(c->Send(kGet));
+    ASSERT_TRUE(c->ReadUntil(
+        [](const std::string & g) { return HasResponses(g, 1); }));
+  }
+  All all = InForce(srv.server);
+  all.net_limits.max_connections = 1;
+  ASSERT_EQ(ghsrv_server_reload_settings(srv.server, nullptr, nullptr,
+                &all.net_limits, nullptr),
+      GHSRV_OK);
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  (void)c.Send(kGet);
+  EXPECT_TRUE(c.ReadToEnd(5000));
+  EXPECT_FALSE(HasResponses(c.got, 1)) << "[check: reload-cap-new]";
+  for (Client * open : {&a, &b}) {
+    ASSERT_TRUE(open->Send(kGet));
+    EXPECT_TRUE(open->ReadUntil(
+        [](const std::string & g) { return HasResponses(g, 2); }))
+        << "[check: reload-cap-open]";
+  }
+}
+
+// A stop takes the lingering time in force when it is asked for, to bound
+// how long the connection layer waits past the drain.
+TEST(Reload, AStopTakesTheLingeringTimeInForce) {
+  loopback::Server srv;
+  srv.on_request = AnswerAndRelease;
+  srv.config.timeouts.linger_ms = 30000;
+  srv.Start();
+  // Open, and never closing its side: the staged close waits for it.
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(c.Send(kGet));
+  ASSERT_TRUE(c.ReadUntil(
+      [](const std::string & g) { return HasResponses(g, 1); }));
+  GHSRV_Timeouts t = InForce(srv.server).timeouts;
+  t.linger_ms = 50;
+  ASSERT_EQ(
+      ghsrv_server_reload_settings(srv.server, nullptr, &t, nullptr, nullptr),
+      GHSRV_OK);
+  // A drain long enough for the idle connection to be closed in stages; past
+  // it the connection layer waits for the lingering time the server is told.
+  const auto begin = std::chrono::steady_clock::now();
+  srv.StopAndJoin(200);
+  EXPECT_LT(ElapsedMs(begin), 2000u) << "[check: reload-stop-linger]";
+}
+
+// Reloading takes no memory, however often it is done, while connections are
+// being accepted.
+TEST(Reload, AFloodOfReloadsAllocatesNothing) {
+  counting_allocator::Counting counting;
+  {
+    loopback::Server srv;
+    srv.on_request = AnswerAndRelease;
+    srv.config.allocator = &counting.allocator;
+    srv.Start();
+    All all = InForce(srv.server);
+    std::atomic<bool> stop{false};
+    std::thread clients([&] {
+      while (!stop.load()) {
+        Client c;
+        if (!c.Connect(srv.port) || !c.Send(kGet) ||
+            !c.ReadUntil([](const std::string & g) {
+              return HasResponses(g, 1);
+            })) {
+          ADD_FAILURE() << "a request failed during reloads";
+          return;
+        }
+      }
+    });
+    All other = all;
+    other.limits.body_max_bytes = 1u << 20;
+    other.timeouts.h1_idle_ms = 16000;
+    for (int i = 0; i < 100000; i++) {
+      All & next = i % 2 == 0 ? other : all;
+      ASSERT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
+                    &next.timeouts, &next.net_limits, &next.net_timeouts),
+          GHSRV_OK);
+    }
+    stop = true;
+    clients.join();
+    // With no connection being made, the count is the reloads' alone.
+    for (int i = 0; i < 2000 && srv.Stats().connections != 0; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const size_t before = counting.allocations.load();
+    for (int i = 0; i < 1000; i++) {
+      ASSERT_EQ(ghsrv_server_reload_settings(srv.server, &all.limits,
+                    &all.timeouts, &all.net_limits, &all.net_timeouts),
+          GHSRV_OK);
+    }
+    EXPECT_EQ(counting.allocations.load(), before);
+  }
+  EXPECT_EQ(counting.allocations.load(), counting.frees.load());
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

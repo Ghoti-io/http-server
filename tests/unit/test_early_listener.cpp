@@ -251,6 +251,43 @@ TEST(EarlyListener, AListenerWhoseTicketsCouldCarryItIsAccepted) {
       << "[check: early-enabled-refused]";
 }
 
+// The replay store is made with the first listener that takes early data and
+// is never resized, so a reload that would size it differently is refused
+// rather than accepted and ignored; every other change still applies.
+TEST(EarlyListener, TheStoresSizeIsFixedOnceItIsMade) {
+  Tls t;
+  loopback::Server srv;
+  srv.Start();
+  GHSRV_Limits limits;
+  ASSERT_EQ(ghsrv_server_settings(
+                srv.server, &limits, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  limits.early_store_max_entries = 100;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, &limits, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  GCU_Socket_Address a;
+  ASSERT_EQ(
+      gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0), GCU_SOCKET_OK);
+  GNIO_Listener * listener = nullptr;
+  ASSERT_EQ(ghsrv_server_listen(srv.server, &a, &t.c, &listener), GHSRV_OK);
+  GHSRV_Limits other = limits;
+  other.early_store_max_entries = 101;
+  other.body_max_bytes = 5;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, &other, nullptr, nullptr, nullptr),
+      GHSRV_ERR_UNSUPPORTED) << "[check: reload-store-resize]";
+  GHSRV_Limits now;
+  ASSERT_EQ(
+      ghsrv_server_settings(srv.server, &now, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  EXPECT_EQ(std::memcmp(&now, &limits, sizeof now), 0);
+  other.early_store_max_entries = 100;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, &other, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+}
+
 TEST(EarlyListener, AListenerWhoseTicketsCouldNotIsRefused) {
   GHSRV_Result r = GHSRV_OK;
   {

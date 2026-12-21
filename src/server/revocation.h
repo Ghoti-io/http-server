@@ -88,6 +88,14 @@ typedef struct GHSRV_RevocationParams {
 GHSRV_Result ghsrv_revocation_create(
     const GHSRV_RevocationParams * params, GHSRV_Revocation ** out);
 
+/**
+ * @brief Take new settings, from any thread. The bytes-in-flight cap applies
+ *        at once; each loop takes the rest before its next suspension, and no
+ *        fetch is aborted. Both structs have been validated.
+ */
+void ghsrv_revocation_configure(GHSRV_Revocation * rev,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts);
+
 /** @brief Free it. Nothing may be outstanding (::ghsrv_revocation_quiesce
  *         said 0). NULL does nothing. */
 void ghsrv_revocation_destroy(GHSRV_Revocation * rev);

@@ -600,9 +600,65 @@ GHSRV_API GHSRV_Result ghsrv_server_stats(GHSRV_Server * server,
     GHSRV_ServerStats * out);
 
 /**
+ * @brief The settings in force: this library's two structs and the
+ *        connection layer's two, all as of one moment between reloads.
+ *        Callable from any thread.
+ *
+ * @param server The server.
+ * @param limits Receives the limits; NULL when not wanted.
+ * @param timeouts Receives the timeouts; NULL when not wanted.
+ * @param net_limits Receives `net`'s limits; NULL when not wanted.
+ * @param net_timeouts Receives `net`'s timeouts; NULL when not wanted.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL server.
+ */
+GHSRV_API GHSRV_Result ghsrv_server_settings(GHSRV_Server * server,
+    GHSRV_Limits * limits, GHSRV_Timeouts * timeouts,
+    GNIO_Limits * net_limits, GNIO_Timeouts * net_timeouts);
+
+/**
+ * @brief Change a running server's settings. Any of the four may be given;
+ *        NULL leaves that struct as it is. All that are given are checked,
+ *        each on its own and against what stays, and then all are applied or
+ *        none. Callable from any thread.
+ *
+ * **What takes the new values.** A connection accepted from now on takes all
+ * of them. A connection already open keeps the values it started with, its
+ * requests, streams and WebSockets included, for as long as it lives. Of the
+ * rest:
+ *  - a lowered cap on connections closes none that are open;
+ *  - a lowered memory budget applies to the next allocation
+ *    (gnio_budget_set_limit());
+ *  - the revocation fetcher's caps and clocks apply to the next suspended
+ *    handshake, and no fetch under way is aborted;
+ *  - a stop already begun keeps its drain deadline and lingering time.
+ *
+ * TLS settings and ticket keys are changed by ::ghsrv_server_reload_tls and
+ * ::ghsrv_server_rotate_ticket_key.
+ *
+ * @param server The server.
+ * @param limits The new limits, copied; or NULL.
+ * @param timeouts The new timeouts, copied; or NULL.
+ * @param net_limits The new `net` limits, copied; or NULL.
+ * @param net_timeouts The new `net` timeouts, copied; or NULL.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL server, a struct its
+ *         `_validate()` or `net` refuses, or a `revocation_fetch_ms` above
+ *         the handshake timeout that would be in force with it;
+ *         ::GHSRV_ERR_UNSUPPORTED for another
+ *         ::GHSRV_Limits::early_store_max_entries once a listener has taken
+ *         early data, since the replay store is never resized;
+ *         ::GHSRV_ERR_REFUSED for a server being destroyed. Unless
+ *         ::GHSRV_OK, nothing has changed.
+ */
+GHSRV_API GHSRV_Result ghsrv_server_reload_settings(GHSRV_Server * server,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
+    const GNIO_Limits * net_limits, const GNIO_Timeouts * net_timeouts);
+
+/**
  * @brief The `net` server underneath, for what this interface does not
- *        wrap: gnio_server_set_limits(), gnio_server_budget(),
- *        gnio_server_detach_loop(). It is the server's: never destroy or
+ *        wrap: gnio_server_budget(), gnio_server_detach_loop(). Change its
+ *        limits and timeouts with ::ghsrv_server_reload_settings:
+ *        gnio_server_set_limits() and gnio_server_reconfigure() called here
+ *        skip this library's checks. It is the server's: never destroy or
  *        stop it directly (::ghsrv_server_stop), and a listener made on it
  *        directly does not speak HTTP.
  *

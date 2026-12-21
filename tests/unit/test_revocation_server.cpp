@@ -118,6 +118,8 @@ struct RevServer {
 
   RevServer() {
     ghsrv_listener_config_default(&config);
+    // Room for the longest fetch clock a test gives.
+    srv.config.net_timeouts.handshake_ms = 30000;
     config.tls = &tls.settings;
     resp.answer = [this](const std::string & line) {
       if (line.find("/rev-ca.crl") != std::string::npos) {
@@ -417,6 +419,47 @@ TEST(RevocationServer, AnAnswererThatNeverAnswersEndsAtTheClocks) {
       << "[check: fetch-bounds-wired]";
   ASSERT_EQ(s.infos.size(), 1u);
   EXPECT_EQ(s.infos[0].revocation.summary, GTLS_REVOCATION_PARTLY);
+}
+
+// A reload reaches the next suspended handshake, on a loop whose fetcher is
+// busy with an older one too, and leaves that one its clocks.
+TEST(RevocationServer, ReloadedClocksApplyToTheNextHandshake) {
+  RevServer s;
+  s.resp.answer = [](const std::string &) { return std::string("\x01hold"); };
+  s.srv.config.timeouts.revocation_url_ms = 6000;
+  s.srv.config.timeouts.revocation_fetch_ms = 6000;
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  tls_loopback::Client first;
+  std::chrono::steady_clock::duration first_took{};
+  const auto begin = std::chrono::steady_clock::now();
+  std::thread t([&] {
+    EXPECT_TRUE(s.Serve(first, fx().good));
+    first_took = std::chrono::steady_clock::now() - begin;
+  });
+  for (int i = 0; i < 2000 && s.resp.accepted.load() == 0; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_GE(s.resp.accepted.load(), 1);
+  GHSRV_Timeouts timeouts;
+  ASSERT_EQ(ghsrv_server_settings(
+                s.srv.server, nullptr, &timeouts, nullptr, nullptr),
+      GHSRV_OK);
+  timeouts.revocation_url_ms = 200;
+  timeouts.revocation_fetch_ms = 400;
+  ASSERT_EQ(ghsrv_server_reload_settings(
+                s.srv.server, nullptr, &timeouts, nullptr, nullptr),
+      GHSRV_OK);
+  const auto second_begin = std::chrono::steady_clock::now();
+  {
+    tls_loopback::Client second;
+    ASSERT_TRUE(s.Serve(second, fx().good));
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - second_begin,
+      std::chrono::milliseconds(3000))
+      << "[check: reload-revocation-next]";
+  t.join();
+  EXPECT_GE(first_took, std::chrono::milliseconds(5000))
+     ;
 }
 
 TEST(RevocationServer, TwoClientsAtOnceShareOneFetch) {

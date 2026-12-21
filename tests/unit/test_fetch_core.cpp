@@ -506,6 +506,44 @@ TEST(FetchCore, TheUrlClockAndTheSuspensionClock) {
   EXPECT_EQ(ghsrv_fetch_next_deadline(r.core), GHSRV_DEADLINE_NONE);
 }
 
+// New settings are for what begins after them: a suspension and a URL already
+// timed keep their deadlines, and one begun under shorter clocks ends first,
+// ahead of them.
+TEST(FetchCore, ShorterClocksGivenLaterFireFirst) {
+  Rig r;
+  Host older;
+  older.core = r.core;
+  older.Add({{kCrl, "http://c.test/old"}});
+  ASSERT_EQ(older.Begin(r.now), GHSRV_OK);
+  r.Connect(0);
+
+  GHSRV_Limits limits = r.cfg.limits;
+  GHSRV_Timeouts timeouts = r.cfg.timeouts;
+  GHSRV_Timeouts bad = timeouts;
+  bad.revocation_url_ms = bad.revocation_fetch_ms + 1;
+  EXPECT_EQ(ghsrv_fetch_configure(r.core, &limits, &bad), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_fetch_configure(nullptr, &limits, &timeouts),
+      GHSRV_ERR_INVALID);
+  timeouts.revocation_url_ms = 300;
+  timeouts.revocation_fetch_ms = 500;
+  ASSERT_EQ(ghsrv_fetch_configure(r.core, &limits, &timeouts), GHSRV_OK);
+
+  Host newer;
+  newer.core = r.core;
+  newer.Add({{kCrl, "http://c.test/new"}, {kCrl, "http://c.test/new2"}});
+  ASSERT_EQ(newer.Begin(r.now), GHSRV_OK);
+  r.Connect(1);
+  EXPECT_EQ(ghsrv_fetch_next_deadline(r.core), r.now + 300)
+      << "[check: reload-fetch-order]";
+  r.Advance(300);
+  ASSERT_EQ(r.net.conns.size(), 3u);
+  r.Advance(200);
+  EXPECT_EQ(newer.resumes, 1) << "[check: reload-fetch-suspension-order]";
+  EXPECT_EQ(older.resumes, 0);
+  r.Advance(1500);
+  EXPECT_EQ(older.resumes, 1);
+}
+
 TEST(FetchCore, TheHandshakeResumesOnlyWhenEveryWantIsClosed) {
   Rig r;
   Host h;

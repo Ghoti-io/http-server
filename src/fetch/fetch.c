@@ -221,14 +221,24 @@ static void clock_link(Want * w, uint64_t now) {
   GHSRV_Fetch * c = w->s->core;
   w->uclock = now + c->cfg.timeouts.revocation_url_ms;
   w->inclock = 1;
-  w->cnext = NULL;
-  w->cprev = c->ctail;
-  if (c->ctail) {
-    c->ctail->cnext = w;
+  // In order of the deadlines. A new want's is the latest unless the span
+  // has been shortened since (ghsrv_fetch_configure()).
+  Want * before = c->ctail;
+  while (before != NULL && before->uclock > w->uclock) {
+    before = before->cprev;
+  }
+  w->cprev = before;
+  w->cnext = before != NULL ? before->cnext : c->chead;
+  if (w->cnext != NULL) {
+    w->cnext->cprev = w;
+  } else {
+    c->ctail = w;
+  }
+  if (before != NULL) {
+    before->cnext = w;
   } else {
     c->chead = w;
   }
-  c->ctail = w;
 }
 
 static void waiter_unlink(Want * w) {
@@ -1057,6 +1067,18 @@ GHSRV_Result ghsrv_fetch_create(
   return GHSRV_OK;
 }
 
+GHSRV_Result ghsrv_fetch_configure(GHSRV_Fetch * c,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts) {
+  if (c == NULL || limits == NULL || timeouts == NULL ||
+      ghsrv_limits_validate(limits) != GHSRV_OK ||
+      ghsrv_timeouts_validate(timeouts) != GHSRV_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  c->cfg.limits = *limits;
+  c->cfg.timeouts = *timeouts;
+  return GHSRV_OK;
+}
+
 int ghsrv_fetch_address_allowed(
     const GHSRV_Fetch * c, int family, const uint8_t * addr) {
   return c != NULL && ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, addr);
@@ -1117,15 +1139,25 @@ GHSRV_Result ghsrv_fetch_begin(GHSRV_Fetch * c, uint64_t now_ms,
   s->count = count;
   s->deadline = now_ms + c->cfg.timeouts.revocation_fetch_ms;
   s->slot = slot;
-  // Appended: every suspension has the same span, so the list is in order of
-  // its deadlines and the soonest is always the first.
-  s->prev = c->stail;
-  if (c->stail) {
-    c->stail->next = s;
+  // In order of the deadlines, so that the soonest is always the first. The
+  // new one goes last unless the span has been shortened since another began
+  // (ghsrv_fetch_configure()).
+  GHSRV_FetchSusp * before = c->stail;
+  while (before != NULL && before->deadline > s->deadline) {
+    before = before->prev;
+  }
+  s->prev = before;
+  s->next = before != NULL ? before->next : c->shead;
+  if (s->next != NULL) {
+    s->next->prev = s;
+  } else {
+    c->stail = s;
+  }
+  if (before != NULL) {
+    before->next = s;
   } else {
     c->shead = s;
   }
-  c->stail = s;
   c->nsusp++;
   *slot = s;
   s->busy++;

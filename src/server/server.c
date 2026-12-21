@@ -134,6 +134,107 @@ static int pressed(void * user) {
   return gnio_budget_pressed(gnio_server_budget(s->net)) ? 1 : 0;
 }
 
+// ---- Settings ----------------------------------------------------------------------
+
+// Whether a suspension's fetches fit inside the connection layer's handshake
+// time, which they run within (0 is that layer's default).
+static int fetch_fits(
+    const GHSRV_Timeouts * timeouts, const GNIO_Timeouts * net) {
+  uint64_t handshake_ms = net->handshake_ms;
+  if (handshake_ms == 0) {
+    GNIO_Timeouts defaults;
+    gnio_timeouts_default(&defaults);
+    handshake_ms = defaults.handshake_ms;
+  }
+  return timeouts->revocation_fetch_ms <= handshake_ms;
+}
+
+GHSRV_Result ghsrv_server_settings(GHSRV_Server * server,
+    GHSRV_Limits * limits, GHSRV_Timeouts * timeouts,
+    GNIO_Limits * net_limits, GNIO_Timeouts * net_timeouts) {
+  if (server == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Result result = GHSRV_OK;
+  (void)GCU_MUTEX_LOCK(server->lock);
+  if (limits != NULL) {
+    *limits = server->limits;
+  }
+  if (timeouts != NULL) {
+    *timeouts = server->timeouts;
+  }
+  // `net` holds its own; the lock is held so that all four are one reload's.
+  if (net_limits != NULL) {
+    result = from_net(gnio_server_limits(server->net, net_limits));
+  }
+  if (result == GHSRV_OK && net_timeouts != NULL) {
+    result = from_net(gnio_server_timeouts(server->net, net_timeouts));
+  }
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return result;
+}
+
+// A reload, under the server's lock: everything is checked before anything
+// changes, and `net`, which checks its own pair, is changed first, since it
+// is the one step that can still refuse.
+static GHSRV_Result reload_locked(GHSRV_Server * server,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
+    const GNIO_Limits * net_limits, const GNIO_Timeouts * net_timeouts) {
+  if (server->destroying) {
+    return GHSRV_ERR_REFUSED;
+  }
+  // The replay store is sized when it is made and never again: dropping
+  // entries would let a replay through.
+  if (limits != NULL && server->early_store != NULL &&
+      limits->early_store_max_entries !=
+          server->limits.early_store_max_entries) {
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  GNIO_Timeouts waits;
+  if (net_timeouts != NULL) {
+    waits = *net_timeouts;
+  } else if (gnio_server_timeouts(server->net, &waits) != GNIO_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (!fetch_fits(
+          timeouts != NULL ? timeouts : &server->timeouts, &waits)) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Result result = from_net(
+      gnio_server_reconfigure(server->net, net_limits, net_timeouts));
+  if (result != GHSRV_OK) {
+    return result;
+  }
+  if (limits != NULL) {
+    server->limits = *limits;
+  }
+  if (timeouts != NULL) {
+    server->timeouts = *timeouts;
+  }
+  if (limits != NULL || timeouts != NULL) {
+    server->revocation_params.limits = server->limits;
+    server->revocation_params.timeouts = server->timeouts;
+    ghsrv_revocation_configure(
+        server->revocation, &server->limits, &server->timeouts);
+  }
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_server_reload_settings(GHSRV_Server * server,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
+    const GNIO_Limits * net_limits, const GNIO_Timeouts * net_timeouts) {
+  if (server == NULL ||
+      (limits != NULL && ghsrv_limits_validate(limits) != GHSRV_OK) ||
+      (timeouts != NULL && ghsrv_timeouts_validate(timeouts) != GHSRV_OK)) {
+    return GHSRV_ERR_INVALID;
+  }
+  (void)GCU_MUTEX_LOCK(server->lock);
+  GHSRV_Result result = reload_locked(
+      server, limits, timeouts, net_limits, net_timeouts);
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return result;
+}
+
 // ---- Accepting -------------------------------------------------------------------
 
 // A listener's connection. A driver that cannot be made
@@ -147,10 +248,18 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
     (void)gcu_atomic_size_fetch_add(&s->internal_errors, 1);
     return GNIO_ERR_INTERNAL;
   }
+  // The connection's settings are those in force now, both structs from one
+  // reload; the driver copies them and the connection keeps them.
+  GHSRV_Limits limits;
+  GHSRV_Timeouts timeouts;
+  (void)GCU_MUTEX_LOCK(s->lock);
+  limits = s->limits;
+  timeouts = s->timeouts;
+  (void)GCU_MUTEX_UNLOCK(s->lock);
   GHSRV_DriverConfig c;
   memset(&c, 0, sizeof c);
-  c.limits = &s->limits;
-  c.timeouts = &s->timeouts;
+  c.limits = &limits;
+  c.timeouts = &timeouts;
   c.allocator = gnio_budget_allocator(gnio_server_budget(s->net));
   c.loop = loop;
   c.clock = gnio_clock_system();
@@ -230,6 +339,9 @@ GHSRV_Result ghsrv_server_create(
       ghsrv_limits_validate(&config->limits) != GHSRV_OK ||
       ghsrv_timeouts_validate(&config->timeouts) != GHSRV_OK ||
       (config->websocket != NULL && config->websocket->upgrade == NULL)) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (!fetch_fits(&config->timeouts, &config->net_timeouts)) {
     return GHSRV_ERR_INVALID;
   }
   const GHSRV_Allocator * base = config->allocator != NULL
@@ -599,6 +711,8 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
     server->stopping = 1;
     server->drain_deadline = now + (drain_ms < room ? drain_ms : room);
   }
+  // Read with the stop, so that a reload after it moves nothing of it.
+  const uint64_t linger = server->timeouts.linger_ms;
   (void)GCU_MUTEX_UNLOCK(server->lock);
   if (!first) {
     // `net` ignores a second stop too; the first one's deadline stands.
@@ -608,7 +722,6 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   // still open (a lingering close, say) only after the linger has run. Kept
   // within the same bound, so that `net` adding it to its clock cannot
   // overflow either.
-  uint64_t linger = server->timeouts.linger_ms;
   uint64_t net_ms = drain_ms > UINT64_MAX - linger ? UINT64_MAX
                                                    : drain_ms + linger;
   if (net_ms > room) {
