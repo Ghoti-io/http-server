@@ -27,7 +27,8 @@
  * run on the thread of the environment's loop, so the record needs no lock.
  *
  * Whoever is last frees the record: the fiber when the outcome is in hand,
- * the completion when the fiber has stopped waiting for it.
+ * the completion when the fiber has stopped waiting for it. The record of a
+ * read stays on the request instead, until a later read takes it over.
  */
 
 #include <ghoti.io/http-server/macros.h>
@@ -38,6 +39,8 @@
 
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/net/clock.h>
+
+#include <string.h>
 
 uint64_t ghsrv_fiber_deadline_in(uint64_t ms) {
   const uint64_t now = gnio_clock_monotonic_ms(gnio_clock_system());
@@ -57,14 +60,20 @@ struct GHSRV_FiberWait {
   int parked;    ///< The fiber is in `park`.
   int woken;     ///< And has been woken from it.
   int abandoned; ///< No fiber waits for it.
+  int kept;      ///< A read's: it stays on its request.
   GHSRV_Result result;
+  const uint8_t * data;
+  size_t len;
+  int end;
 };
 
 static void arrived(GHSRV_FiberWait * w, GHSRV_Result result) {
   w->done = 1;
   w->result = result;
   if (w->abandoned) {
-    gcu_allocator_free(w->allocator, w);
+    if (!w->kept) {
+      gcu_allocator_free(w->allocator, w);
+    }
     return;
   }
   if (w->parked && !w->woken) {
@@ -77,6 +86,16 @@ static void on_done(
     GHSRV_Request * request, GHSRV_Result result, void * user_data) {
   (void)request;
   arrived((GHSRV_FiberWait *)user_data, result);
+}
+
+static void on_read(GHSRV_Request * request, GHSRV_Result result,
+    const uint8_t * data, size_t len, int end, void * user_data) {
+  (void)request;
+  GHSRV_FiberWait * w = (GHSRV_FiberWait *)user_data;
+  w->data = data;
+  w->len = len;
+  w->end = end;
+  arrived(w, result);
 }
 
 static void on_cancel(GHSRV_Request * request, void * user_data) {
@@ -227,6 +246,33 @@ GHSRV_Result ghsrv_fiber_abort(
       deadline_ms, out_why);
 }
 
+GHSRV_Result ghsrv_fiber_write_handover(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, void * data,
+    size_t len, int end, GHSRV_ReleaseFn release, void * release_user,
+    uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
+  if (release == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Result result = check(env, request, out_why);
+  GHSRV_FiberWait * w = NULL;
+  if (result == GHSRV_OK) {
+    w = wait_new(env, request);
+    result = w == NULL ? GHSRV_ERR_OOM : GHSRV_OK;
+  }
+  if (result == GHSRV_OK) {
+    const GHSRV_Completion done = GHSRV_FIBER_DONE;
+    result = ghsrv_request_write_handover(
+        request, data, len, end, release, release_user, &done);
+    if (result == GHSRV_OK) {
+      // The library releases the content when it is done with it.
+      return settle(w, result, deadline_ms, out_why);
+    }
+    gcu_allocator_free(w->allocator, w);
+  }
+  release(data, release_user);
+  return result;
+}
+
 GHSRV_Result ghsrv_fiber_sleep(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
     GHSRV_FiberWake * out_why) {
@@ -250,6 +296,83 @@ GHSRV_Result ghsrv_fiber_sleep(
     (void)ghsrv_request_unwatch(request, watch);
   }
   gcu_allocator_free(w->allocator, w);
+  return result;
+}
+
+// ---- The read --------------------------------------------------------------------
+
+// The record of the request's waiting read in @p slot: the one a timed-out
+// read left, or a new one, submitted.
+static GHSRV_Result read_wait(const GHSRV_FiberEnv * env,
+    GHSRV_Request * request, GHSRV_FiberWait ** slot,
+    uint64_t deadline_ms, GHSRV_FiberWake * out_why, GHSRV_FiberWait * out) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  GHSRV_FiberWait * w = *slot;
+  if (w != NULL) {
+    // Left by a timed-out read, unless a fiber is parked in it.
+    if (w->loop != env->loop || !w->abandoned) {
+      (void)GCU_MUTEX_UNLOCK(request->lock);
+      return GHSRV_ERR_INVALID;
+    }
+    w->abandoned = 0;
+    w->scheduler = *env->scheduler;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+  } else {
+    w = wait_new(env, request);
+    if (w == NULL) {
+      (void)GCU_MUTEX_UNLOCK(request->lock);
+      return GHSRV_ERR_OOM;
+    }
+    w->kept = 1;
+    // Taken before the read is made, so that two fibers cannot both take it.
+    *slot = w;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+    const GHSRV_Result submitted =
+        ghsrv_request_read_submit(request, on_read, w, w->loop);
+    if (submitted != GHSRV_OK) {
+      (void)GCU_MUTEX_LOCK(request->lock);
+      *slot = NULL;
+      (void)GCU_MUTEX_UNLOCK(request->lock);
+      gcu_allocator_free(w->allocator, w);
+      return submitted;
+    }
+  }
+  GHSRV_Result result = await(w, deadline_ms, out_why);
+  if (!w->done) {
+    w->abandoned = 1; // it stays for the next read
+    return result;
+  }
+  *out = *w;
+  (void)GCU_MUTEX_LOCK(request->lock);
+  *slot = NULL;
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  gcu_allocator_free(w->allocator, w);
+  return out->result;
+}
+
+GHSRV_Result ghsrv_fiber_read(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
+    const uint8_t ** out_data, size_t * out_len, int * out_end,
+    GHSRV_FiberWake * out_why) {
+  if (out_data == NULL || out_len == NULL || out_end == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  *out_data = NULL;
+  *out_len = 0;
+  *out_end = 0;
+  GHSRV_Result result = check(env, request, out_why);
+  if (result != GHSRV_OK) {
+    return result;
+  }
+  GHSRV_FiberWait got;
+  memset(&got, 0, sizeof got);
+  result = read_wait(env, request, &request->fiber_read, deadline_ms,
+      out_why, &got);
+  if (result == GHSRV_OK && got.done) {
+    *out_data = got.data;
+    *out_len = got.len;
+    *out_end = got.end;
+  }
   return result;
 }
 
@@ -304,12 +427,42 @@ GHSRV_Result ghsrv_fiber_abort(
   return GHSRV_ERR_UNSUPPORTED;
 }
 
+GHSRV_Result ghsrv_fiber_write_handover(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, void * data,
+    size_t len, int end, GHSRV_ReleaseFn release, void * release_user,
+    uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)data;
+  (void)len;
+  (void)end;
+  (void)release;
+  (void)release_user;
+  (void)deadline_ms;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
 GHSRV_Result ghsrv_fiber_sleep(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
     GHSRV_FiberWake * out_why) {
   (void)env;
   (void)request;
   (void)deadline_ms;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_read(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
+    const uint8_t ** out_data, size_t * out_len, int * out_end,
+    GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)deadline_ms;
+  (void)out_data;
+  (void)out_len;
+  (void)out_end;
   (void)out_why;
   return GHSRV_ERR_UNSUPPORTED;
 }

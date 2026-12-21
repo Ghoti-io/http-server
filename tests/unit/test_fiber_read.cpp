@@ -1,0 +1,279 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * The request's content read from a fiber.
+ */
+
+#include "../fiber_rig.h"
+
+namespace {
+
+using namespace fiberrig;
+using loopback::Client;
+
+#if GHSRV_FIBER_SUPPORTED
+
+// Reads to the end; what was read, or "!" and the result that stopped it.
+std::string ReadAll(const GHSRV_FiberEnv & env, GHSRV_Request * r,
+    std::atomic<size_t> * count = nullptr) {
+  std::string all;
+  for (;;) {
+    const uint8_t * data = nullptr;
+    size_t len = 0;
+    int end = 0;
+    GHSRV_FiberWake why;
+    const GHSRV_Result got = ghsrv_fiber_read(&env, r,
+        ghsrv_fiber_deadline_in(10000), &data, &len, &end, &why);
+    if (got != GHSRV_OK || why != GHSRV_FIBER_READY) {
+      return all + "!" + std::to_string(got);
+    }
+    all.append(reinterpret_cast<const char *>(data), len);
+    if (count != nullptr) {
+      *count = all.size();
+    }
+    if (end) {
+      return all;
+    }
+  }
+}
+
+void Answer(const GHSRV_FiberEnv & env, GHSRV_Request * r,
+    const std::string & body) {
+  GHSRV_FiberWake why;
+  GHSRV_ResponseHead head{};
+  head.status = 200;
+  EXPECT_EQ(ghsrv_fiber_respond(
+                &env, r, &head, 0, ghsrv_fiber_deadline_in(10000), &why),
+      GHSRV_OK);
+  EXPECT_EQ(ghsrv_fiber_write(&env, r, body.data(), body.size(), 1,
+                ghsrv_fiber_deadline_in(10000), &why),
+      GHSRV_OK);
+}
+
+TEST(FiberRead, TheContentIsReadInItsPiecesEveryWay) {
+  for (Way way : kWays) {
+    SCOPED_TRACE(static_cast<int>(way));
+    tls_loopback::ServerTls tls;
+    GHSRV_ListenerConfig listener;
+    ghsrv_listener_config_default(&listener);
+    listener.tls = &tls.settings;
+    FiberServer s;
+    std::atomic<int> waiting{0};
+    s.serve = [&](GHSRV_Request * r) {
+      waiting++;
+      Answer(s.env, r, "got:" + ReadAll(s.env, r));
+    };
+    s.Start(IsTls(way) ? &listener : nullptr);
+    {
+      Peer peer(way);
+      ASSERT_TRUE(peer.Connect(s.srv.port));
+      ASSERT_TRUE(peer.Head(12));
+      ASSERT_TRUE(wssock::WaitFor([&] { return waiting.load() == 1; }));
+      ASSERT_TRUE(peer.Content("first-", false));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      ASSERT_TRUE(peer.Content("second", true));
+      bool ok = false;
+      const std::string got = peer.Response(&ok);
+      EXPECT_TRUE(ok) << got;
+      EXPECT_NE(got.find("got:first-"), std::string::npos) << got;
+      EXPECT_NE(got.find("second"), std::string::npos) << got;
+    }
+    EXPECT_TRUE(s.Idle());
+    s.Destroy();
+  }
+}
+
+// A read that times out stays the request's read: nobody else gets it, and
+// what it brings is there for the next.
+TEST(FiberRead, AReadLeftAtItsDeadlineKeepsWhatItBrings) {
+  FiberServer s;
+  GCU_Loop * other = nullptr;
+  ASSERT_EQ(gcu_loop_create(&other, nullptr), GCU_LOOP_OK);
+  std::atomic<bool> left{false};
+  std::atomic<bool> sent{false};
+  s.serve = [&](GHSRV_Request * r) {
+    const uint8_t * data = nullptr;
+    size_t len = 0;
+    int end = 0;
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_read(&s.env, r, ghsrv_fiber_deadline_in(20), &data,
+                  &len, &end, &why),
+        GHSRV_OK);
+    EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+    EXPECT_EQ(data, nullptr);
+    GHSRV_FiberEnv elsewhere = s.env;
+    elsewhere.loop = other;
+    EXPECT_EQ(ghsrv_fiber_read(&elsewhere, r, ghsrv_fiber_deadline_in(20),
+                  &data, &len, &end, &why),
+        GHSRV_ERR_INVALID) << "[check: fiber-read-other-loop]";
+    EXPECT_EQ(ghsrv_request_read(r,
+                  [](GHSRV_Request *, GHSRV_Result, const uint8_t *, size_t,
+                      int, void *) {},
+                  nullptr, nullptr),
+        GHSRV_ERR_INVALID) << "[check: fiber-read-held]";
+    left = true;
+    // The content arrives while no read is being made.
+    EXPECT_EQ(ghsrv_fiber_sleep(
+                  &s.env, r, ghsrv_fiber_deadline_in(100), &why),
+        GHSRV_OK);
+    EXPECT_TRUE(sent.load());
+    const std::string all = ReadAll(s.env, r);
+    EXPECT_EQ(all, "kept") << "[check: fiber-read-kept]";
+    Answer(s.env, r, all);
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(
+      "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n"));
+  ASSERT_TRUE(wssock::WaitFor([&] { return left.load(); }));
+  ASSERT_TRUE(c.Send("kept"));
+  sent = true;
+  EXPECT_TRUE(c.ReadUntil(
+      [](const std::string & g) { return g.find("kept") != g.npos; }));
+  ASSERT_TRUE(s.Idle());
+  s.Destroy();
+  EXPECT_EQ(gcu_loop_destroy(other), GCU_LOOP_OK);
+}
+
+// One fiber waits in a request's read at a time.
+TEST(FiberRead, ASecondFiberIsRefusedWhileOneWaits) {
+  FiberServer s;
+  std::atomic<int> refused{0};
+  s.serve = [&](GHSRV_Request * r) {
+    const uint8_t * data = nullptr;
+    size_t len = 0;
+    int end = 0;
+    GHSRV_FiberWake why;
+    ASSERT_EQ(ghsrv_request_retain(r), GHSRV_OK);
+    GCU_Loop_Op * later = new GCU_Loop_Op{};
+    struct Second {
+      FiberServer * s;
+      GHSRV_Request * r;
+      std::atomic<int> * refused;
+      GCU_Loop_Op * op;
+    };
+    Second * second = new Second{&s, r, &refused, later};
+    gcu_loop_op_init(later, [](GCU_Loop_Op *, void * u) {
+      Second * x = static_cast<Second *>(u);
+      x->s->Go([x] {
+        const uint8_t * d = nullptr;
+        size_t n = 0;
+        int e = 0;
+        GHSRV_FiberWake w;
+        if (ghsrv_fiber_read(&x->s->env, x->r, ghsrv_fiber_deadline_in(5000),
+                &d, &n, &e, &w) == GHSRV_ERR_INVALID) {
+          (*x->refused)++;
+        }
+        ghsrv_request_release(x->r);
+        delete x->op;
+        delete x;
+      });
+    }, second);
+    ASSERT_EQ(gcu_loop_post(s.loop, later), GCU_LOOP_OK);
+    EXPECT_EQ(ghsrv_fiber_read(&s.env, r, ghsrv_fiber_deadline_in(100), &data,
+                  &len, &end, &why),
+        GHSRV_OK);
+    EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+    GHSRV_ResponseHead head{};
+    head.status = 204;
+    EXPECT_EQ(ghsrv_fiber_respond(
+                  &s.env, r, &head, 1, ghsrv_fiber_deadline_in(5000), &why),
+        GHSRV_OK);
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(
+      "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n"));
+  EXPECT_TRUE(c.ReadUntil(
+      [](const std::string & g) { return g.find("\r\n\r\n") != g.npos; }));
+  EXPECT_TRUE(wssock::WaitFor([&] { return refused.load() == 1; }, 2000))
+      << "[check: fiber-read-two]";
+  ASSERT_TRUE(s.Idle());
+  s.Destroy();
+}
+
+// A reset wakes a parked read, every way it can arrive.
+TEST(FiberRead, AResetWakesAParkedRead) {
+  for (Way way : {Way::kH2, Way::kH2Tls, Way::kH1, Way::kH1Tls}) {
+    SCOPED_TRACE(static_cast<int>(way));
+    tls_loopback::ServerTls tls;
+    GHSRV_ListenerConfig listener;
+    ghsrv_listener_config_default(&listener);
+    listener.tls = &tls.settings;
+    FiberServer s;
+    std::atomic<bool> reading{false};
+    std::string got;
+    std::atomic<size_t> count{0};
+    s.serve = [&](GHSRV_Request * r) {
+      reading = true;
+      got = ReadAll(s.env, r, &count);
+    };
+    s.Start(IsTls(way) ? &listener : nullptr);
+    Peer peer(way);
+    ASSERT_TRUE(peer.Connect(s.srv.port));
+    ASSERT_TRUE(peer.Head(100));
+    ASSERT_TRUE(wssock::WaitFor([&] { return reading.load(); }));
+    ASSERT_TRUE(peer.Content("some", false));
+    EXPECT_TRUE(wssock::WaitFor([&] { return count.load() == 4; }, 3000))
+        << "the content that had arrived was not delivered";
+    peer.Reset();
+    EXPECT_TRUE(s.Idle()) << "[check: fiber-read-woken]";
+    EXPECT_EQ(got, "some!" + std::to_string(GHSRV_ERR_CANCELLED));
+    s.Destroy();
+  }
+}
+
+// An upload that stalls under a parked read is ended by the body's clock, and
+// the fiber comes back.
+TEST(FiberRead, AStalledUploadIsCanceledUnderTheFiber) {
+  FiberServer s;
+  s.srv.config.timeouts.body_stall_ms = 100;
+  std::string got;
+  s.serve = [&](GHSRV_Request * r) { got = ReadAll(s.env, r); };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(
+      "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nab"));
+  ASSERT_TRUE(wssock::WaitFor([&] { return s.running.load() == 1; }) ||
+      s.running.load() == 0);
+  EXPECT_TRUE(c.ReadToEnd(5000));
+  EXPECT_TRUE(s.Idle());
+  EXPECT_EQ(got.rfind("ab!", 0), 0u) << got;
+  s.Destroy();
+}
+
+#endif
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+#ifdef _WIN32
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

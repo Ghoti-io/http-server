@@ -37,7 +37,8 @@
  * **What every call does.** It makes the matching call of request.h, parks the running fiber until that call's outcome is
  * reported, and returns it, with ::GHSRV_FIBER_READY in @p out_why. When
  * @p deadline_ms passes first it returns ::GHSRV_OK with
- * ::GHSRV_FIBER_DEADLINE; the call stays in flight and takes its course. A parked fiber is woken by the
+ * ::GHSRV_FIBER_DEADLINE; the call stays in flight and takes its course (for
+ * the read, see it). A parked fiber is woken by the
  * request's cancellation, and a call on a canceled request answers
  * ::GHSRV_ERR_CANCELLED at once, without parking.
  *
@@ -147,6 +148,19 @@ GHSRV_API GHSRV_Result ghsrv_fiber_abort(
     GHSRV_FiberWake * out_why);
 
 /**
+ * @brief ::ghsrv_request_write_handover, parking until its outcome.
+ *
+ * The content is the library's from this call on, whatever it returns:
+ * @p release is called exactly once for it, possibly after the call has
+ * returned (a deadline), and at once when the call is refused. The one
+ * exception is a NULL @p release, which is refused and takes nothing.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_write_handover(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, void * data,
+    size_t len, int end, GHSRV_ReleaseFn release, void * release_user,
+    uint64_t deadline_ms, GHSRV_FiberWake * out_why);
+
+/**
  * @brief Park until the deadline or the request's cancellation: the wait for
  * work that is not a call of this library.
  *
@@ -159,6 +173,24 @@ GHSRV_API GHSRV_Result ghsrv_fiber_abort(
  */
 GHSRV_API GHSRV_Result ghsrv_fiber_sleep(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
+    GHSRV_FiberWake * out_why);
+
+/**
+ * @brief ::ghsrv_request_read, parking until there is content or the end.
+ *
+ * On ::GHSRV_OK with ::GHSRV_FIBER_READY, @p out_data, @p out_len and
+ * @p out_end are the delivery, valid until the next read; otherwise NULL, 0
+ * and 0.
+ *
+ * A read that times out **stays the request's waiting read**, and nothing it
+ * brings is lost: the next ::ghsrv_fiber_read with the same environment loop
+ * takes it over. One with another loop is ::GHSRV_ERR_INVALID, as is one
+ * while another fiber is parked in it, and ::ghsrv_request_read while its
+ * delivery is waiting to be taken.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_read(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
+    const uint8_t ** out_data, size_t * out_len, int * out_end,
     GHSRV_FiberWake * out_why);
 
 #ifdef __cplusplus

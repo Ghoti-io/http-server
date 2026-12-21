@@ -219,6 +219,9 @@ struct GHSRV_Request {
   GHSRV_Watch watch_ids;     ///< The last one issued.
   GHSRV_WatchState watch_state;
   char label[GHSRV_LABEL_MAX + 1];
+  /** The wait of a fiber's read, kept past a deadline
+   *  until a later one takes them over (request/fiber.c); NULL for none. */
+  GHSRV_FiberWait * fiber_read;
 
   // The connection's thread only.
   GHSRV_Session * session;   ///< NULL once the library has let go.
@@ -328,6 +331,11 @@ void ghsrv_request_label(
 
 /** @brief Whether the request was canceled. Any thread. */
 int ghsrv_request_is_canceled(GHSRV_Request * request);
+
+/** @brief ghsrv_request_read() for the fiber call that holds the request's
+ *  read, which the public one refuses meanwhile. */
+GHSRV_Result ghsrv_request_read_submit(GHSRV_Request * request,
+    GHSRV_ReadFn fn, void * user_data, GCU_Loop * loop);
 
 /**
  * @brief Whether the application has let go of a request the library still

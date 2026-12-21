@@ -1543,6 +1543,9 @@ fiber and runs no scheduler: the application supplies both.
   the connection's thread. Performed there, the engine could enter the
   handler of the connection's next request on the calling fiber's stack. It
   also keeps what a call needs of that stack small.
+- A read that times out stays the request's one waiting read, for the next
+  call from the same loop. Content taken from the engine and handed to nobody
+  would be lost.
 - On a canceled request a call answers without parking. A stop therefore
   never waits for a fiber to be scheduled twice, and it does not wait for one
   parked on the application's own wait: the request that fiber holds refuses
@@ -2843,7 +2846,9 @@ plant breaks:
 - **Request fibers**: a completion that never wakes; a wake for a fiber that
   is not parked; an early return from a park taken for the outcome; a record
   never freed, or freed with its call in flight; a park after the cancel; a
-  failed park ignored; a call performed on the fiber's stack.
+  failed park ignored; a call performed on the fiber's stack; handed content
+  not released, or released twice; a timed-out read's content lost, or taken
+  by another loop or a second fiber.
 - **Reloading settings**: new limits or timeouts that no new connection gets;
   a refused reload that had already changed something; a lowered cap that
   closes what is open; a stop that uses the lingering time the server was made

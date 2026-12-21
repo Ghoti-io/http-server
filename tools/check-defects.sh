@@ -8618,6 +8618,12 @@ plant fiber-record-leaked src/request/fiber.c testFiber \
     return;' \
     '    return;'
 
+plant fiber-handover-kept-when-refused src/request/fiber.c testFiber \
+  'Fiber.BadCallsAreRefusedAndHandedContentReleasedOnce @ fiber-handover-refused' \
+    '  release(data, release_user);
+  return result;
+}
+
 GHSRV_Result ghsrv_fiber_ws_send_handover(' \
     '  return result;
 }
@@ -8655,6 +8661,36 @@ plant fiber-call-performed-in-place src/request/request.c testFiber \
     '  if (gcu_thread_get_current_id() == r->loop_thread &&
       gcu_fiber_current() == NULL) {' \
     '  if (gcu_thread_get_current_id() == r->loop_thread) {'
+
+plant fiber-read-timed-out-lost src/request/fiber.c testFiber_read \
+  'FiberRead.AReadLeftAtItsDeadlineKeepsWhatItBrings @ fiber-read-kept' \
+    '    w->abandoned = 1; // it stays for the next read
+    return result;' \
+    '    w->abandoned = 1; // it stays for the next read
+    w->kept = 0;
+    (void)GCU_MUTEX_LOCK(request->lock);
+    *slot = NULL;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+    return result;'
+
+plant fiber-read-adopted-by-another-loop src/request/fiber.c testFiber_read \
+  'FiberRead.AReadLeftAtItsDeadlineKeepsWhatItBrings @ fiber-read-other-loop' \
+    '    if (w->loop != env->loop || !w->abandoned) {' \
+    '    if (!w->abandoned) {'
+
+plant fiber-read-shared src/request/fiber.c testFiber_read \
+  'FiberRead.ASecondFiberIsRefusedWhileOneWaits @ fiber-read-two' \
+    '    if (w->loop != env->loop || !w->abandoned) {
+      (void)GCU_MUTEX_UNLOCK(request->lock);
+      return GHSRV_ERR_INVALID;' \
+    '    if (w->loop != env->loop || !w->abandoned) {
+      (void)GCU_MUTEX_UNLOCK(request->lock);
+      return w->loop != env->loop ? GHSRV_ERR_INVALID : GHSRV_OK;'
+
+plant fiber-read-plain-not-refused src/request/request.c testFiber_read \
+  'FiberRead.AReadLeftAtItsDeadlineKeepsWhatItBrings @ fiber-read-held' \
+    '    const int held = request->fiber_read != NULL;' \
+    '    const int held = 0;'
 
 # ---- The verdict: the last thing in this file ------------------------------------
 #

@@ -41,6 +41,17 @@ GHSRV_ResponseHead Head(uint16_t status = 200) {
   return h;
 }
 
+void Release(void * data, void * user) {
+  std::free(data);
+  (*static_cast<std::atomic<int> *>(user))++;
+}
+
+char * Copy(const std::string & s) {
+  char * p = static_cast<char *>(std::malloc(s.size()));
+  std::memcpy(p, s.data(), s.size());
+  return p;
+}
+
 #define EXPECT_CALL_OK(call)                                                  \
   do {                                                                        \
     why = GHSRV_FIBER_DEADLINE;                                               \
@@ -49,7 +60,8 @@ GHSRV_ResponseHead Head(uint16_t status = 200) {
   } while (0)
 
 // The whole of a response, call by call.
-void WriteOut(const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+void WriteOut(const GHSRV_FiberEnv & env, GHSRV_Request * r,
+    std::atomic<int> & released) {
   GHSRV_FiberWake why;
   const uint64_t by = ghsrv_fiber_deadline_in(10000);
   GHSRV_ResponseHead head = Head();
@@ -57,7 +69,9 @@ void WriteOut(const GHSRV_FiberEnv & env, GHSRV_Request * r) {
   std::string first = "one-";
   EXPECT_CALL_OK(ghsrv_fiber_write(
       &env, r, first.data(), first.size(), 0, by, &why));
-  EXPECT_CALL_OK(ghsrv_fiber_write(&env, r, "two", 3, 0, by, &why));
+  EXPECT_CALL_OK(ghsrv_fiber_write_handover(
+      &env, r, Copy("two"), 3, 0, Release, &released, by, &why));
+  EXPECT_EQ(released.load(), 1);
   const GHSRV_Field trailer = {"x-end", 5, "yes", 3};
   EXPECT_CALL_OK(ghsrv_fiber_finish(&env, r, &trailer, 1, by, &why));
 }
@@ -70,13 +84,14 @@ TEST(Fiber, AResponseIsWrittenFromAFiberEveryWay) {
     ghsrv_listener_config_default(&listener);
     listener.tls = &tls.settings;
     FiberServer s;
+    std::atomic<int> released{0};
     std::atomic<int> served{0};
     s.serve = [&](GHSRV_Request * r) {
       GHSRV_FiberEnv env = s.env;
       if (way == Way::kH2) {
         env.loop = nullptr; // the connection's, which is this thread's
       }
-      WriteOut(env, r);
+      WriteOut(env, r, released);
       served++;
     };
     s.Start(IsTls(way) ? &listener : nullptr);
@@ -122,9 +137,11 @@ TEST(Fiber, AnEarlyReturnFromParkIsParkedAgain) {
   s.Destroy();
 }
 
-// What the calls refuse.
-TEST(Fiber, BadCallsAreRefused) {
+// What the calls refuse, and that content handed over is released once by
+// every call that does not take a NULL release.
+TEST(Fiber, BadCallsAreRefusedAndHandedContentReleasedOnce) {
   FiberServer s;
+  std::atomic<int> released{0};
   s.serve = [&](GHSRV_Request * r) {
     GHSRV_FiberWake why;
     const uint64_t by = ghsrv_fiber_deadline_in(10000);
@@ -149,6 +166,19 @@ TEST(Fiber, BadCallsAreRefused) {
         GHSRV_ERR_INVALID);
     // A refusal of the call itself comes back as the call's result.
     EXPECT_EQ(ghsrv_fiber_respond(&s.env, r, nullptr, 1, by, &why),
+        GHSRV_ERR_INVALID);
+    EXPECT_EQ(ghsrv_fiber_write_handover(
+                  &bad, r, Copy("x"), 1, 0, Release, &released, by, &why),
+        GHSRV_ERR_INVALID);
+    EXPECT_EQ(released.load(), 1) << "[check: fiber-handover-refused]";
+    // Refused by the library once the engine is asked: there is no head yet.
+    EXPECT_EQ(ghsrv_fiber_write_handover(
+                  &s.env, r, Copy("x"), 1, 0, Release, &released, by, &why),
+        GHSRV_ERR_INVALID);
+    EXPECT_EQ(released.load(), 2) << "[check: fiber-handover-once]";
+    char kept[1] = {'k'};
+    EXPECT_EQ(ghsrv_fiber_write_handover(
+                  &s.env, r, kept, 1, 0, nullptr, nullptr, by, &why),
         GHSRV_ERR_INVALID);
     EXPECT_CALL_OK(ghsrv_fiber_respond(&s.env, r, &head, 1, by, &why));
     EXPECT_EQ(ghsrv_fiber_abort(&s.env, r, by, &why), GHSRV_ERR_INVALID);
@@ -389,11 +419,17 @@ TEST(Fiber, ACallOnACanceledRequestNeverParks) {
         GHSRV_ERR_CANCELLED);
     const int before = s.sched.parks.load();
     GHSRV_ResponseHead head = Head(204);
+    const uint8_t * data = nullptr;
+    size_t len = 0;
+    int end = 0;
     EXPECT_EQ(ghsrv_fiber_respond(
                   &s.env, r, &head, 0, GHSRV_FIBER_NO_DEADLINE, &why),
         GHSRV_ERR_CANCELLED);
     EXPECT_EQ(ghsrv_fiber_write(
                   &s.env, r, "x", 1, 1, GHSRV_FIBER_NO_DEADLINE, &why),
+        GHSRV_ERR_CANCELLED);
+    EXPECT_EQ(ghsrv_fiber_read(&s.env, r, GHSRV_FIBER_NO_DEADLINE, &data, &len,
+                  &end, &why),
         GHSRV_ERR_CANCELLED);
     EXPECT_EQ(ghsrv_fiber_sleep(&s.env, r, GHSRV_FIBER_NO_DEADLINE, &why),
         GHSRV_ERR_CANCELLED);
@@ -449,14 +485,17 @@ TEST(Fiber, EveryAllocationOfACallRefused) {
     FiberServer s;
     s.srv.config.allocator = &counting.allocator;
     std::atomic<int> refused{0};
+    std::atomic<int> released{0};
+    std::atomic<int> handed{0};
     s.serve = [&](GHSRV_Request * r) {
       GHSRV_FiberWake why;
       const uint64_t by = ghsrv_fiber_deadline_in(10000);
       for (int after = 0; after < 3; after++) {
         counting.fail_at =
             static_cast<long>(counting.allocations.load()) + after;
-        const GHSRV_Result got =
-            ghsrv_fiber_write(&s.env, r, "x", 1, 0, by, &why);
+        handed++;
+        const GHSRV_Result got = ghsrv_fiber_write_handover(
+            &s.env, r, Copy("x"), 1, 0, Release, &released, by, &why);
         refused += got == GHSRV_ERR_OOM ? 1 : 0;
         counting.fail_at = -1;
       }
@@ -471,6 +510,7 @@ TEST(Fiber, EveryAllocationOfACallRefused) {
         [](const std::string & g) { return g.find("\r\n\r\n") != g.npos; }));
     ASSERT_TRUE(s.Idle());
     EXPECT_GE(refused.load(), 2);
+    EXPECT_EQ(released.load(), handed.load());
     s.Destroy();
   }
   EXPECT_EQ(counting.allocations.load(), counting.frees.load());
