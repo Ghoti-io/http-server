@@ -770,9 +770,9 @@ BROWSER_MARKS = {"/early/state": ("none", "before-handshake"),
 
 def browser_early(name, package):
     """A browser loading the early routes one after another, each page on a
-    resumption. Every page is answered; a page on the refuse route is answered
-    by a request sent after the 425, never run early; what ran early was
-    safe, and nothing ran twice."""
+    resumption. Every page is answered; a page on the refuse route is one that
+    was not early (whether an early one was refused first does not show here);
+    what ran early was safe, and nothing ran twice."""
     def case(tree, prefix, app_dir):
         import json
         from browser_cases import with_browser

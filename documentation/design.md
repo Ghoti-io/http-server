@@ -2287,7 +2287,7 @@ HTTP/2 refusal budgets: the request was well formed, a gateway's traffic may all
 be early, and each 425 costs one request's worth of work. Once early data is
 accepted the server answers every early request, a 425 included; it cannot
 reject one selectively at TLS. A client is to send a refused request again
-after the handshake, which every client tried here does.
+after the handshake.
 
 ### Deferral and the early window
 
@@ -2455,8 +2455,10 @@ scripted client that keeps its Finished back.
   unaffected.
 - **Chromium** (153) sent none of 16 page loads, each on a resumption, as early
   data. **Firefox ESR** (140) sent 7 of 16 as early data: the safe route ran
-  before the handshake, the unsafe one after it, a request for the refuse route
-  was answered by a request sent again, and no handler ran twice. Each case
+  before the handshake, the unsafe one after it, every page of the refuse route
+  was answered as not early, and no handler ran twice. Whether Firefox sent a
+  refused request early, and so met the 425, is not visible from what it
+  showed. Each case
   fails if its browser does the other thing, so that a change is looked at.
 
 A planted defect fails each of these cases (*Plants*): a replay run twice, an
