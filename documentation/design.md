@@ -2848,7 +2848,9 @@ plant breaks:
   never freed, or freed with its call in flight; a park after the cancel; a
   failed park ignored; a call performed on the fiber's stack; handed content
   not released, or released twice; a timed-out read's content lost, or taken
-  by another loop or a second fiber.
+  by another loop or a second fiber; a record that is not the server's
+  memory; a destroy that passes a held request; a stop that leaves a parked
+  call.
 - **Reloading settings**: new limits or timeouts that no new connection gets;
   a refused reload that had already changed something; a lowered cap that
   closes what is open; a stop that uses the lingering time the server was made

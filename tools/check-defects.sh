@@ -8692,6 +8692,25 @@ plant fiber-read-plain-not-refused src/request/request.c testFiber_read \
     '    const int held = request->fiber_read != NULL;' \
     '    const int held = 0;'
 
+plant fiber-record-off-the-servers-memory src/request/fiber.c testFiber_server \
+  'FiberStop.AParkedCallIsChargedToTheServersMemory @ fiber-record-allocator' \
+    '      gcu_allocator_calloc(request->allocator, 1, sizeof *w);' \
+    '      gcu_allocator_calloc(ghsrv_allocator_default(), 1, sizeof *w);' \
+    '  w->allocator = request->allocator;' \
+    '  w->allocator = ghsrv_allocator_default();'
+
+plant fiber-destroy-past-a-held-request src/server/server.c testFiber_server \
+  'FiberStop.AStopPassesAParkedFiberAndDestroyWaitsForIt @ fiber-destroy-refused' \
+    '  return gcu_atomic_size_load(&server->connections) + requests + net_held;' \
+    '  return gcu_atomic_size_load(&server->connections);' \
+    '  if (r == GNIO_ERR_REFUSED) {' \
+    '  if (0 && r == GNIO_ERR_REFUSED) {'
+
+plant fiber-stop-leaves-it-parked src/server/server.c testFiber_server \
+  'FiberStop.AStopWakesWhatIsParkedInTheLibrary @ fiber-stop-wakes' \
+    '    server->drain_deadline = now + (drain_ms < room ? drain_ms : room);' \
+    '    server->drain_deadline = now + room;'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`
