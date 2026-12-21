@@ -8933,6 +8933,30 @@ plant watch-removed-still-counted src/request/request.c testWatch \
     '    held += o->removed ? 0 : 1;' \
     '    held += 1;'
 
+# A watch is called in place, inside the call that canceled the request.
+plant watch-called-inside-the-cancel src/request/request.c testPha_h2 \
+  'PhaH2.TheStreamIsResetHttp11RequiredAndTlsIsNotAsked @ watch-inside-the-call' \
+    '    const GCU_Loop_Result posted = watch_post(request, w);' \
+    '    const GCU_Loop_Result posted =
+        w->loop == NULL ? GCU_LOOP_ERR_STATE : watch_post(request, w);'
+
+plant watch-oom-taken-for-a-failed-handler src/request/request.c testWatch \
+  'Watch.AWatchRefusedForMemoryIsAnsweredWith503 @ watch-oom-503' \
+    '    gcu_atomic_size_store(&request->memory_refused, 1);
+    return GHSRV_ERR_OOM;
+  }
+  w->request = request;' \
+    '    return GHSRV_ERR_OOM;
+  }
+  w->request = request;'
+
+plant canceled-read-unlocked src/request/request.c testWatch \
+  'Watch.TheCancelIsReadUnderTheRequestsLock @ canceled-locked' \
+    '  (void)GCU_MUTEX_LOCK(request->lock);
+  const int gone = request->cancelled;
+  (void)GCU_MUTEX_UNLOCK(request->lock);' \
+    '  const int gone = request->cancelled;'
+
 plant label-long-cut src/request/request.c testWatch \
   'Watch.ALabelIsTheApplicationsPrintableTextAndNoLongerThanItsRoom @ label-long' \
     '      if (n == GHSRV_LABEL_MAX) {
@@ -9342,6 +9366,154 @@ plant fiber-call-takes-the-stack src/request/fiber.c testFiber_stack \
     deep[i] = 1;
   }
 '
+
+# ---- What a fiber's call is given, and where it is woken ---------------------------
+
+plant fiber-sleep-on-the-connections-loop src/request/fiber.c testFiber \
+  'Fiber.ASleepOnAnotherLoopIsWokenThere @ fiber-loop-sleep' \
+    'ghsrv_request_watch_cancel(request, on_over, w, w->loop, &watch)' \
+    'ghsrv_request_watch_cancel(request, on_over, w, NULL, &watch)'
+
+plant fiber-endless-sleep-on-the-connections-loop src/request/fiber.c testFiber \
+  'Fiber.ASleepOnAnotherLoopIsWokenThere @ fiber-loop-sleep-no-deadline' \
+    'ghsrv_request_watch_end(request, on_over, w, w->loop, &watch)' \
+    'ghsrv_request_watch_end(request, on_over, w, NULL, &watch)'
+
+plant fiber-ws-accept-on-the-connections-loop src/request/fiber.c testFiber_ws \
+  'FiberWs.AFiberOnAnotherLoopIsWokenThere @ fiber-loop-ws-accept' \
+    'ghsrv_ws_accept(request, options, on_accept, w, w->loop);' \
+    'ghsrv_ws_accept(request, options, on_accept, w, NULL);'
+
+plant fiber-ws-read-on-the-connections-loop src/request/fiber.c testFiber_ws \
+  'FiberWs.AFiberOnAnotherLoopIsWokenThere @ fiber-loop-ws-read' \
+    'ghsrv_request_ws_read_submit(request, on_ws_read, w, w->loop)' \
+    'ghsrv_request_ws_read_submit(request, on_ws_read, w, NULL)'
+
+plant fiber-abort-finishes src/request/fiber.c testFiber \
+  'Fiber.AnAbortCutsTheResponseShort @ fiber-abort-cuts' \
+    'ghsrv_request_abort(request, &done),' \
+    'ghsrv_request_finish(request, NULL, 0, &done),'
+
+plant fiber-scheduler-without-a-wake-taken src/request/fiber.c testFiber \
+  'Fiber.ASchedulerWithoutAWakeIsRefused @ fiber-no-wake' \
+    'env->scheduler->wake == NULL || gcu' \
+    'gcu'
+
+plant fiber-client-auth-mode-lost src/request/fiber.c testFiber \
+  'Fiber.AClientAuthModeThatAsksForNothingIsRefused @ fiber-client-auth-mode' \
+    'ghsrv_request_request_client_auth(request, mode, &done),' \
+    '((void)mode, ghsrv_request_request_client_auth(
+          request, GTLS_CLIENT_AUTH_REQUEST, &done)),'
+
+# A sleep that no cancel would end goes ahead.
+plant fiber-sleep-unwatched-past-the-limit src/request/fiber.c testFiber \
+  'Fiber.ASleepPastTheWatchLimitSaysSo @ fiber-sleep-limit' \
+    '  if (result == GHSRV_ERR_INVALID && deadline_ms' \
+    '  if (result != GHSRV_OK && deadline_ms'
+
+plant fiber-handover-released-at-the-deadline src/request/fiber.c testFiber \
+  'Fiber.AHandoverLeftAtItsDeadlineIsReleasedOnce @ fiber-handover-left' \
+    '      // The library releases the content when it is done with it.
+      return settle(w, result, deadline_ms, out_why);
+    }
+    gcu_allocator_free(w->allocator, w);
+  }
+  release(data, release_user);
+  return result;
+}
+
+GHSRV_Result ghsrv_fiber_ws_send_handover(' \
+    '      result = settle(w, result, deadline_ms, out_why);
+      if (result == GHSRV_OK && *out_why == GHSRV_FIBER_DEADLINE) {
+        release(data, release_user);
+      }
+      return result;
+    }
+    gcu_allocator_free(w->allocator, w);
+  }
+  release(data, release_user);
+  return result;
+}
+
+GHSRV_Result ghsrv_fiber_ws_send_handover('
+
+plant fiber-ws-handover-released-at-the-deadline src/request/fiber.c testFiber_ws \
+  'FiberWs.AHandoverLeftAtItsDeadlineIsReleasedOnce @ fiber-ws-handover-left' \
+    '      // The library releases the content when it is done with it.
+      return settle(w, result, deadline_ms, out_why);
+    }
+    gcu_allocator_free(w->allocator, w);
+  }
+  release(data, release_user);
+  return result;
+}
+
+GHSRV_Result ghsrv_fiber_sleep(' \
+    '      result = settle(w, result, deadline_ms, out_why);
+      if (result == GHSRV_OK && *out_why == GHSRV_FIBER_DEADLINE) {
+        release(data, release_user);
+      }
+      return result;
+    }
+    gcu_allocator_free(w->allocator, w);
+  }
+  release(data, release_user);
+  return result;
+}
+
+GHSRV_Result ghsrv_fiber_sleep('
+
+# A canceled request the library has let go of is taken for a live one, and
+# its calls want memory before they find out.
+plant fiber-canceled-while-held-only src/request/request.c testFiber \
+  'Fiber.ACallAfterTheLibraryLetGoAnswersAtOnce @ fiber-canceled-once-let-go' \
+    '  const int gone = request->cancelled;' \
+    '  const int gone = request->cancelled && request->attached;'
+
+plant fiber-read-outputs-stale src/request/fiber.c testFiber_read \
+  'FiberRead.AReadAtItsDeadlineClearsItsOutputs @ fiber-read-outputs' \
+    '  *out_data = NULL;
+  *out_len = 0;
+  *out_end = 0;
+' \
+    ''
+
+plant fiber-ws-send-always-text src/request/fiber.c testFiber_ws \
+  'FiberWs.TheCallsPassWhatTheyAreGiven @ fiber-ws-send-binary' \
+    'ghsrv_ws_send(request, binary, data, len, end, &done),' \
+    '((void)binary, ghsrv_ws_send(request, false, data, len, end, &done)),'
+
+plant fiber-ws-send-always-ends src/request/fiber.c testFiber_ws \
+  'FiberWs.TheCallsPassWhatTheyAreGiven @ fiber-ws-send-parts' \
+    'ghsrv_ws_send(request, binary, data, len, end, &done),' \
+    '((void)end, ghsrv_ws_send(request, binary, data, len, true, &done)),'
+
+plant fiber-ws-ping-empty src/request/fiber.c testFiber_ws \
+  'FiberWs.TheCallsPassWhatTheyAreGiven @ fiber-ws-ping-content' \
+    'ghsrv_ws_ping(request, data, len, &done),' \
+    '((void)data, (void)len, ghsrv_ws_ping(request, NULL, 0, &done)),'
+
+plant fiber-ws-close-code-lost src/request/fiber.c testFiber_ws \
+  'FiberWs.TheCallsPassWhatTheyAreGiven @ fiber-ws-close-code' \
+    'ghsrv_ws_close(request, code, reason, reason_len, &done),' \
+    '((void)code, ghsrv_ws_close(request, 1001, reason, reason_len, &done)),'
+
+plant fiber-ws-close-reason-lost src/request/fiber.c testFiber_ws \
+  'FiberWs.TheCallsPassWhatTheyAreGiven @ fiber-ws-close-reason' \
+    'ghsrv_ws_close(request, code, reason, reason_len, &done),' \
+    '((void)reason, (void)reason_len,
+          ghsrv_ws_close(request, code, NULL, 0, &done)),'
+
+plant fiber-ws-accept-options-lost src/request/fiber.c testFiber_ws \
+  'FiberWs.TheCallsPassWhatTheyAreGiven @ fiber-ws-accept-options' \
+    'ghsrv_ws_accept(request, options, on_accept, w, w->loop);' \
+    '((void)options, ghsrv_ws_accept(request, NULL, on_accept, w, w->loop));'
+
+plant fiber-ws-handover-always-text src/request/fiber.c testFiber_ws \
+  'FiberWs.TheCallsPassWhatTheyAreGiven @ fiber-ws-handover-binary' \
+    '        request, binary, data, len, end, release, release_user, &done);' \
+    '        request, false, data, len, end, release, release_user, &done);
+    (void)binary;'
 
 # ---- Run what was queued above ---------------------------------------------------
 

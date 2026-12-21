@@ -536,6 +536,151 @@ TEST(FiberWs, ASleepAfterTheStreamIsResetNeverParks) {
   w.s.Destroy();
 }
 
+// The accept and the read of a fiber on a loop that is not the connection's.
+TEST(FiberWs, AFiberOnAnotherLoopIsWokenThere) {
+  OtherLoop other;
+  WsServer w;
+  w.other = &other;
+  w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_ws_accept(&env, r, nullptr,
+                  ghsrv_fiber_deadline_in(3000), nullptr, &why),
+        GHSRV_OK);
+    EXPECT_EQ(other.sched.foreign_wakes.load(), 0)
+        << "[check: fiber-loop-ws-accept]";
+    GHSRV_WsEvent ev;
+    EXPECT_EQ(ghsrv_fiber_ws_read(
+                  &env, r, ghsrv_fiber_deadline_in(3000), &ev, &why),
+        GHSRV_OK);
+    EXPECT_EQ(other.sched.foreign_wakes.load(), 0)
+        << "[check: fiber-loop-ws-read]";
+    EXPECT_EQ(ev.type, GHSRV_WS_EV_MESSAGE);
+  };
+  w.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(w.s.srv.port));
+  ASSERT_TRUE(c.Send(wssock::Handshake()));
+  ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  ASSERT_TRUE(c.Send(wsrig::text("hi")));
+  EXPECT_TRUE(other.Idle());
+  c.Close();
+  w.s.Destroy();
+}
+
+// Every argument of a WebSocket call reaches the wire.
+TEST(FiberWs, TheCallsPassWhatTheyAreGiven) {
+  WsServer w;
+  std::atomic<int> released{0};
+  w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+    GHSRV_FiberWake why;
+    const uint64_t by = ghsrv_fiber_deadline_in(10000);
+    const char * const protocols[] = {"chat"};
+    GHSRV_WsOptions options;
+    ghsrv_ws_options_default(&options);
+    options.subprotocols = protocols;
+    options.subprotocol_count = 1;
+    EXPECT_EQ(ghsrv_fiber_ws_accept(&env, r, &options, by, nullptr, &why),
+        GHSRV_OK);
+    EXPECT_EQ(ghsrv_fiber_ws_ping(&env, r, "pp", 2, by, &why), GHSRV_OK);
+    EXPECT_EQ(ghsrv_fiber_ws_send(&env, r, true, "BIN", 3, true, by, &why),
+        GHSRV_OK);
+    char * handed = static_cast<char *>(std::malloc(3));
+    std::memcpy(handed, "HAN", 3);
+    EXPECT_EQ(ghsrv_fiber_ws_send_handover(&env, r, true, handed, 3, true,
+                  Release, &released, by, &why),
+        GHSRV_OK);
+    EXPECT_EQ(ghsrv_fiber_ws_send(&env, r, false, "a", 1, false, by, &why),
+        GHSRV_OK);
+    EXPECT_EQ(ghsrv_fiber_ws_send(&env, r, false, "b", 1, true, by, &why),
+        GHSRV_OK);
+    EXPECT_EQ(ghsrv_fiber_ws_close(&env, r, 4005, "why", 3, by, &why),
+        GHSRV_OK);
+  };
+  w.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(w.s.srv.port));
+  ASSERT_TRUE(c.Send(wssock::Handshake("Sec-WebSocket-Protocol: chat\r\n")));
+  std::vector<wsrig::Frame> frames;
+  EXPECT_TRUE(c.ReadUntil([&](const std::string & g) {
+    const size_t at = g.find("\r\n\r\n");
+    if (at == g.npos) {
+      return false;
+    }
+    frames = wssock::Complete(g.substr(at + 4));
+    return !frames.empty() && frames.back().opcode == 8;
+  }));
+  EXPECT_NE(c.got.substr(0, c.got.find("\r\n\r\n")).find("chat"),
+      std::string::npos) << "[check: fiber-ws-accept-options]";
+  // Each message as its opcode and its parts put together.
+  std::vector<std::pair<int, std::string>> messages;
+  std::string ping;
+  bool open = false;
+  for (const wsrig::Frame & f : frames) {
+    if (f.opcode == 9) {
+      ping = f.payload;
+    } else if (f.opcode <= 2) {
+      if (!open) {
+        messages.push_back({f.opcode, ""});
+      }
+      messages.back().second += f.payload;
+      open = !f.fin;
+    }
+  }
+  EXPECT_EQ(ping, "pp") << "[check: fiber-ws-ping-content]";
+  messages.resize(3);
+  EXPECT_EQ(messages[0].second, "BIN");
+  EXPECT_EQ(messages[0].first, 2) << "[check: fiber-ws-send-binary]";
+  EXPECT_EQ(messages[1].second, "HAN");
+  EXPECT_EQ(messages[1].first, 2) << "[check: fiber-ws-handover-binary]";
+  EXPECT_EQ(messages[2].first, 1);
+  EXPECT_EQ(messages[2].second, "ab") << "[check: fiber-ws-send-parts]";
+  if (!frames.empty() && frames.back().opcode == 8) {
+    EXPECT_EQ(frames.back().code(), 4005) << "[check: fiber-ws-close-code]";
+    EXPECT_EQ(frames.back().payload.substr(2), "why")
+        << "[check: fiber-ws-close-reason]";
+  }
+  EXPECT_TRUE(w.s.Idle());
+  c.Close();
+  w.s.Destroy();
+  EXPECT_EQ(released.load(), 1);
+}
+
+// A message handed over in a call left at its deadline is still the
+// library's, which releases it once.
+TEST(FiberWs, AHandoverLeftAtItsDeadlineIsReleasedOnce) {
+  static char content[] = "left";
+  WsServer w;
+  std::atomic<int> released{0};
+  w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+    Accept(env, r);
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_ws_send_handover(&env, r, false, content, 4, true,
+                  [](void *, void * u) {
+                    (*static_cast<std::atomic<int> *>(u))++;
+                  },
+                  &released, 0, &why),
+        GHSRV_OK);
+    EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+    EXPECT_EQ(ghsrv_fiber_ws_close(&env, r, 1000, nullptr, 0,
+                  ghsrv_fiber_deadline_in(10000), &why),
+        GHSRV_OK);
+  };
+  w.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(w.s.srv.port));
+  ASSERT_TRUE(c.Send(wssock::Handshake()));
+  const std::vector<wsrig::Frame> frames = wssock::FramesAfterHead(c, 2, 5000);
+  EXPECT_EQ(frames.size(), 2u);
+  if (!frames.empty()) {
+    EXPECT_EQ(frames[0].payload, "left");
+  }
+  EXPECT_TRUE(w.s.Idle());
+  c.Close();
+  w.s.Destroy();
+  EXPECT_EQ(released.load(), 1) << "[check: fiber-ws-handover-left]";
+}
+
 // A refused handshake is the call's outcome, with the status sent; the call
 // for a client certificate is answered through the same wait.
 TEST(FiberWs, ARefusalAndAnUnsupportedRequestAreTheCallsOutcomes) {

@@ -274,6 +274,29 @@ TEST_F(Watch, ARequestHoldsAtMostEightAndRefusesWhatIsNoWatch) {
   EXPECT_EQ(counting.allocations.load(), counting.frees.load());
 }
 
+// A handler that gives up because its watch could not be had is answered for
+// as the server's want of memory, not as a failed handler.
+TEST_F(Watch, AWatchRefusedForMemoryIsAnsweredWith503) {
+  counting_allocator::Counting counting;
+  loopback::Server s;
+  s.config.allocator = &counting.allocator;
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.port));
+  ASSERT_TRUE(c.Send(kGet));
+  GHSRV_Request * r = s.inbox.Take();
+  ASSERT_NE(r, nullptr);
+  Told t;
+  counting.fail_at = static_cast<long>(counting.allocations.load());
+  EXPECT_EQ(ghsrv_request_watch_cancel(r, Told::Fn, &t, nullptr, nullptr),
+      GHSRV_ERR_OOM);
+  counting.fail_at = -1;
+  ghsrv_request_release(r);
+  EXPECT_TRUE(c.ReadUntil(wssock::HeadIn));
+  EXPECT_NE(c.got.find(" 503 "), std::string::npos)
+      << "[check: watch-oom-503] " << c.got;
+}
+
 // A posted watch holds the request until it has run.
 TEST_F(Watch, APostedWatchKeepsItsRequest) {
   srv.Start();
@@ -467,6 +490,48 @@ TEST_F(Watch, WatchingAndRemovingRaceTheCancel) {
         << "round " << round;
     ghsrv_request_release(r);
   }
+}
+
+// Whether a request is canceled is asked from other threads than the one that
+// cancels it, so it is read under the request's lock.
+TEST_F(Watch, TheCancelIsReadUnderTheRequestsLock) {
+  srv.Start();
+  GHSRV_Request * r = Get();
+  ASSERT_NE(r, nullptr);
+  ASSERT_EQ(GCU_MUTEX_LOCK(r->lock), 0);
+  std::atomic<bool> done{false};
+  std::thread other([&] {
+    EXPECT_EQ(ghsrv_request_is_canceled(r), 0);
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_FALSE(done.load()) << "[check: canceled-locked]";
+  ASSERT_EQ(GCU_MUTEX_UNLOCK(r->lock), 0);
+  other.join();
+  ghsrv_request_release(r);
+}
+
+// The same, asked all through a cancel.
+TEST_F(Watch, TheCancelIsSeenFromAnotherThread) {
+  srv.Start();
+  GHSRV_Request * r = Get();
+  ASSERT_NE(r, nullptr);
+  std::atomic<bool> asking{false};
+  std::atomic<bool> seen{false};
+  std::thread other([&] {
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!seen.load() && std::chrono::steady_clock::now() < until) {
+      seen = ghsrv_request_is_canceled(r) != 0;
+      asking = true;
+    }
+  });
+  EXPECT_TRUE(wssock::WaitFor([&] { return asking.load(); }));
+  EXPECT_FALSE(seen.load());
+  CancelAll();
+  other.join();
+  EXPECT_TRUE(seen.load());
+  ghsrv_request_release(r);
 }
 
 // ---- The label --------------------------------------------------------------------

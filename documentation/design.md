@@ -2890,23 +2890,29 @@ The list, by the rule each plant breaks:
   watch; a late watch never posted; a removed one still called; one called for
   a response that ended; more than the bound; a WebSocket's reset that wakes
   nothing, and nor does its close, its release, or a stream reset for want of
-  client authentication; one lost with the connection's loop; a removed one
-  that still takes room; a label cut to fit or holding any byte, and one
-  written outside the request's lock.
-- **Request fibers**: a completion that never wakes; a wake for a fiber that
-  is not parked; an early return from a park taken for the outcome; a record
-  never freed, or freed with its call in flight; a park after the cancel; a
-  failed park ignored; a call performed on the fiber's stack; handed content
-  not released, or released twice; a timed-out read's content lost, or taken
-  by another loop or a second fiber; a record that is not the server's
-  memory; a destroy that passes a held request; a stop that leaves a parked
-  call; a stack smaller than the stated one, and a call that takes most of it;
-  a WebSocket handshake or close the fiber never hears of; a 100 sent ahead of
-  the posted refusal, or never; a Close decoded before the fiber has answered
-  the message, and decoding that never goes on; a delivery lost to the cancel
-  that followed it; a read nobody waits for that keeps its request; a sleep
-  the end of the response does not end; a fiber woken on another thread than
-  its own; content not released where there are no fibers.
+  client authentication; one lost with the connection's loop; one called inside
+  the call that canceled; one refused for memory answered as a failed handler;
+  the cancel read outside the request's lock; a removed one that still takes
+  room; a label cut to fit or holding any byte, and one written outside the
+  request's lock.
+- **Request fibers**: a completion that never wakes; a wake for a fiber that is
+  not parked; an early return from a park taken for the outcome; a record never
+  freed, or freed with its call in flight; a park after the cancel; a failed
+  park ignored; a call on a canceled request that asks for memory first; a call
+  performed on the fiber's stack; handed content not released, or released
+  twice; a timed-out read's content lost, or taken by another loop or a second
+  fiber; a record that is not the server's memory; a destroy that passes a held
+  request; a stop that leaves a parked call; a stack smaller than the stated
+  one, and a call that takes most of it; a WebSocket handshake or close the
+  fiber never hears of; a 100 sent ahead of the posted refusal, or never; a
+  Close decoded before the fiber has answered the message, and decoding that
+  never goes on; a delivery lost to the cancel that followed it; a read nobody
+  waits for that keeps its request; a sleep the end of the response does not
+  end, and one no cancel could; a fiber woken on another thread than its own,
+  by each kind of call; a scheduler that cannot wake; an argument of a
+  WebSocket call, or a client authentication mode, lost; an abort that ends the
+  response as if whole; a read that leaves its outputs as they were; content
+  not released where there are no fibers.
 - **Reloading settings**: new limits or timeouts that no new connection gets; a
   connection given settings later than its accept, all or half of them; a
   reload that reaches the connection layer as two changes, or is read as two; a

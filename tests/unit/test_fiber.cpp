@@ -662,6 +662,207 @@ TEST(Fiber, AFiberOnAnotherLoopIsWokenThere) {
   s.Destroy();
 }
 
+// A sleep on another loop, ended by the cancel: with a deadline and without,
+// which are two different watches.
+TEST(Fiber, ASleepOnAnotherLoopIsWokenThere) {
+  for (const bool timed : {true, false}) {
+    SCOPED_TRACE(timed);
+    OtherLoop other;
+    FiberServer s;
+    std::atomic<bool> asleep{false};
+    std::atomic<int> slept{-1};
+    s.srv.on_request = [&](GHSRV_Request * r) {
+      other.Go([&, r] {
+        GHSRV_FiberWake why;
+        asleep = true;
+        slept = ghsrv_fiber_sleep(&other.env, r,
+            timed ? ghsrv_fiber_deadline_in(5000) : GHSRV_FIBER_NO_DEADLINE,
+            &why);
+        ghsrv_request_release(r);
+      });
+    };
+    s.Start();
+    Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port));
+    ASSERT_TRUE(c.Send("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"));
+    ASSERT_TRUE(wssock::WaitFor([&] { return asleep.load(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    s.Stop();
+    EXPECT_TRUE(other.Idle());
+    if (timed) {
+      EXPECT_EQ(other.sched.foreign_wakes.load(), 0)
+          << "[check: fiber-loop-sleep]";
+    } else {
+      EXPECT_EQ(other.sched.foreign_wakes.load(), 0)
+          << "[check: fiber-loop-sleep-no-deadline]";
+    }
+    EXPECT_EQ(slept.load(), GHSRV_ERR_CANCELLED);
+    s.Destroy();
+  }
+}
+
+// ---- What each call is given ------------------------------------------------------
+
+// One request, served by @p fn and then answered 204.
+void ServeOne(const std::function<void(FiberServer &, GHSRV_Request *)> & fn) {
+  FiberServer s;
+  s.serve = [&](GHSRV_Request * r) {
+    fn(s, r);
+    GHSRV_FiberWake why;
+    GHSRV_ResponseHead head = Head(204);
+    EXPECT_CALL_OK(ghsrv_fiber_respond(
+        &s.env, r, &head, 1, ghsrv_fiber_deadline_in(10000), &why));
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"));
+  EXPECT_TRUE(c.ReadUntil(
+      [](const std::string & g) { return g.find(" 204 ") != g.npos; }));
+  EXPECT_TRUE(s.Idle());
+  s.Destroy();
+}
+
+// An aborted response is cut short: the client can tell it from a whole one.
+TEST(Fiber, AnAbortCutsTheResponseShort) {
+  FiberServer s;
+  s.serve = [&](GHSRV_Request * r) {
+    GHSRV_FiberWake why;
+    const uint64_t by = ghsrv_fiber_deadline_in(10000);
+    GHSRV_ResponseHead head = Head();
+    EXPECT_CALL_OK(ghsrv_fiber_respond(&s.env, r, &head, 0, by, &why));
+    EXPECT_CALL_OK(ghsrv_fiber_write(&s.env, r, "abc", 3, 0, by, &why));
+    (void)ghsrv_fiber_abort(&s.env, r, by, &why);
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(
+      "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+  EXPECT_TRUE(c.ReadToEnd(5000));
+  EXPECT_NE(c.got.find("abc"), std::string::npos) << c.got;
+  EXPECT_EQ(c.got.find("\r\n0\r\n"), std::string::npos)
+      << c.got << " [check: fiber-abort-cuts]";
+  EXPECT_TRUE(s.Idle());
+  s.Destroy();
+}
+
+// A scheduler that cannot wake is refused before anything can park in it.
+TEST(Fiber, ASchedulerWithoutAWakeIsRefused) {
+  ServeOne([](FiberServer & s, GHSRV_Request * r) {
+    GNIO_FiberScheduler deaf = *s.env.scheduler;
+    deaf.wake = nullptr;
+    GHSRV_FiberEnv env = s.env;
+    env.scheduler = &deaf;
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_sleep(&env, r, ghsrv_fiber_deadline_in(1), &why),
+        GHSRV_ERR_INVALID) << "[check: fiber-no-wake]";
+  });
+}
+
+TEST(Fiber, AClientAuthModeThatAsksForNothingIsRefused) {
+  ServeOne([](FiberServer & s, GHSRV_Request * r) {
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_request_client_auth(&s.env, r,
+                  GTLS_CLIENT_AUTH_NONE, ghsrv_fiber_deadline_in(10000), &why),
+        GHSRV_ERR_INVALID) << "[check: fiber-client-auth-mode]";
+  });
+}
+
+// A sleep that cannot be told of the cancel does not go ahead without.
+TEST(Fiber, ASleepPastTheWatchLimitSaysSo) {
+  ServeOne([](FiberServer & s, GHSRV_Request * r) {
+    for (int i = 0; i < GHSRV_WATCH_MAX; i++) {
+      EXPECT_EQ(ghsrv_request_watch_cancel(r,
+                    [](GHSRV_Request *, void *) {}, nullptr, nullptr, nullptr),
+          GHSRV_OK);
+    }
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_sleep(&s.env, r, ghsrv_fiber_deadline_in(1), &why),
+        GHSRV_ERR_LIMIT) << "[check: fiber-sleep-limit]";
+  });
+}
+
+// Content handed over in a call left at its deadline is still the library's,
+// which releases it once.
+TEST(Fiber, AHandoverLeftAtItsDeadlineIsReleasedOnce) {
+  static char content[] = "content";
+  std::atomic<int> released{0};
+  FiberServer s;
+  s.serve = [&](GHSRV_Request * r) {
+    GHSRV_FiberWake why;
+    GHSRV_ResponseHead head = Head();
+    EXPECT_CALL_OK(ghsrv_fiber_respond(
+        &s.env, r, &head, 0, ghsrv_fiber_deadline_in(10000), &why));
+    EXPECT_EQ(ghsrv_fiber_write_handover(&s.env, r, content, 7, 1,
+                  [](void *, void * u) {
+                    (*static_cast<std::atomic<int> *>(u))++;
+                  },
+                  &released, 0, &why),
+        GHSRV_OK);
+    EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"));
+  EXPECT_TRUE(c.ReadUntil(
+      [](const std::string & g) { return g.find("content") != g.npos; }));
+  EXPECT_TRUE(s.Idle());
+  s.Destroy();
+  EXPECT_EQ(released.load(), 1) << "[check: fiber-handover-left]";
+}
+
+// Over HTTP/1.1 the library lets go of a request as it cancels it: a call made
+// after that answers at once too, whichever it is, and takes no memory to, so
+// that a fiber unwinds from a cancel where there is none.
+TEST(Fiber, ACallAfterTheLibraryLetGoAnswersAtOnce) {
+  counting_allocator::Counting counting;
+  {
+    FiberServer s;
+    s.srv.config.allocator = &counting.allocator;
+    std::atomic<bool> asleep{false};
+    std::atomic<int> parks{-1};
+    s.serve = [&](GHSRV_Request * r) {
+      GHSRV_FiberWake why;
+      asleep = true;
+      EXPECT_EQ(ghsrv_fiber_sleep(&s.env, r, GHSRV_FIBER_NO_DEADLINE, &why),
+          GHSRV_ERR_CANCELLED);
+      const int before = s.sched.parks.load();
+      const uint64_t by = ghsrv_fiber_deadline_in(2000);
+      GHSRV_ResponseHead head = Head();
+      const uint8_t * data = nullptr;
+      size_t len = 0;
+      int end = 0;
+      counting.sticky = true;
+      counting.fail_at = static_cast<long>(counting.allocations.load());
+      const GHSRV_Result got[] = {
+          ghsrv_fiber_respond(&s.env, r, &head, 0, by, &why),
+          ghsrv_fiber_write(&s.env, r, "x", 1, 1, by, &why),
+          ghsrv_fiber_read(&s.env, r, by, &data, &len, &end, &why),
+          ghsrv_fiber_sleep(&s.env, r, by, &why),
+      };
+      counting.fail_at = -1;
+      counting.sticky = false;
+      for (const GHSRV_Result one : got) {
+        EXPECT_EQ(one, GHSRV_ERR_CANCELLED)
+            << "[check: fiber-canceled-once-let-go]";
+      }
+      parks = s.sched.parks.load() - before;
+    };
+    s.Start();
+    Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port));
+    ASSERT_TRUE(c.Send("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"));
+    ASSERT_TRUE(wssock::WaitFor([&] { return asleep.load(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    s.Stop();
+    EXPECT_EQ(parks.load(), 0);
+    s.Destroy();
+  }
+  EXPECT_EQ(counting.allocations.load(), counting.frees.load());
+}
+
 // ---- The sleep -----------------------------------------------------------------
 
 // A response that ends under a sleep: one with no deadline comes back, since

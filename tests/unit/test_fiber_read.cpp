@@ -105,6 +105,35 @@ TEST(FiberRead, TheContentIsReadInItsPiecesEveryWay) {
   }
 }
 
+// What a read left at its deadline answers with is nothing, whatever its
+// caller had there.
+TEST(FiberRead, AReadAtItsDeadlineClearsItsOutputs) {
+  FiberServer s;
+  s.serve = [&](GHSRV_Request * r) {
+    const uint8_t stale = 0;
+    const uint8_t * data = &stale;
+    size_t len = 77;
+    int end = 1;
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_read(&s.env, r, ghsrv_fiber_deadline_in(20), &data,
+                  &len, &end, &why),
+        GHSRV_OK);
+    EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+    EXPECT_TRUE(data == nullptr && len == 0 && end == 0)
+        << "[check: fiber-read-outputs]";
+    Answer(s.env, r, "done");
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(
+      "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n"));
+  EXPECT_TRUE(c.ReadUntil(
+      [](const std::string & g) { return g.find("done") != g.npos; }));
+  EXPECT_TRUE(s.Idle());
+  s.Destroy();
+}
+
 // A read that times out stays the request's read: nobody else gets it, and
 // what it brings is there for the next.
 TEST(FiberRead, AReadLeftAtItsDeadlineKeepsWhatItBrings) {
