@@ -834,7 +834,7 @@ plant cross-thread-call-run-inline src/request/request.c testSession \
   'Session.ACallFromAnotherThreadRunsOnTheConnectionsThread' \
     '  if (gcu_thread_get_current_id() == r->loop_thread &&
       gcu_fiber_current() == NULL) {' \
-    '  if (gcu_fiber_current() == NULL) {'
+    '  if (r != NULL && gcu_fiber_current() == NULL) {'
 
 # The library's letting go taking the application's references with it: the
 # request is freed while the handler still holds it.
