@@ -106,8 +106,48 @@ ASKED = {
 }
 
 
+# What a case needs of a peer beyond its version: the command that lists its
+# options, and the option the cases use. A peer that no longer has it fails the
+# run, as a version that differs does; none is skipped.
+OPTIONS = {
+    "openssl": (["openssl", "s_client", "-help"], "-early_data"),
+    "curl": (["curl", "--help", "all"], "--tls-earlydata"),
+}
+
+
+def check_options(pinned, options=None):
+    """Fail unless each peer of @p pinned ({name: (image, version)}) that has
+    an entry in @p options (OPTIONS) lists the option its cases use."""
+    for name, (image, _version) in sorted(pinned.items()):
+        if name not in (options or OPTIONS):
+            continue
+        command, option = (options or OPTIONS)[name]
+        r = subprocess.run(
+            lifetime.command(ENGINE, image, command, PROBE_LIFETIME),
+            capture_output=True, text=True)
+        if option not in (r.stdout + r.stderr).split():
+            raise Failure("%s: `%s` does not list %s in %s"
+                          % (name, " ".join(command), option, image))
+
+
+def option_drift_is_caught():
+    """The peers whose option check does not fail when the option it asks for
+    is one the peer has never had."""
+    missed = []
+    for name, (command, _option) in sorted(OPTIONS.items()):
+        try:
+            check_options({name: pins()[name]},
+                          {name: (command, "--no-such-option-in-any-peer")})
+        except Failure as why:
+            if str(why).startswith(name + ":"):
+                continue
+        missed.append(name)
+    return missed
+
+
 def check_pins(pinned=None):
-    """Fail unless every peer is the version IMAGES pins (or @p pinned)."""
+    """Fail unless every peer is the version IMAGES pins (or @p pinned), and
+    has the options the early data cases use."""
     found = []
     for name, (image, version) in sorted((pinned or pins()).items()):
         if name in ASKED:
@@ -129,6 +169,7 @@ def check_pins(pinned=None):
             raise Failure("%s: IMAGES says %s and %s has %r (%s)"
                           % (name, version, image, got, r.stderr.strip()))
         found.append("%s %s" % (name, version))
+    check_options(pinned or pins())
     return "peers: " + ", ".join(found)
 
 

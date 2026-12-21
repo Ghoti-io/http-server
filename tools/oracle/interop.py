@@ -57,6 +57,7 @@ sys.path.insert(0, HERE)
 
 import browser_cases  # noqa: E402
 import common  # noqa: E402
+import early_cases  # noqa: E402
 import h2_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
 import lifetime  # noqa: E402
@@ -69,8 +70,9 @@ from ws_plants import WS_PLANTS  # noqa: E402
 from common import (ENGINE, EchoServer, Failure, check_pins,  # noqa: E402
                     engine_args, peers_image)
 
-# The revocation and post-handshake cases run as TLS cases.
+# The revocation, post-handshake and early data cases run as TLS cases.
 tls_cases.CASES.extend(revocation_cases.CASES)
+tls_cases.CASES.extend(early_cases.CASES)
 
 BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE",
                              "localhost/ghoti-build:gcc16")
@@ -349,7 +351,7 @@ CURL_CASES = [
 
 # The cases a whole `check` runs, as a number that is written down: a case
 # that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 99
+EXPECTED_CASES = 103
 PASSED = []
 
 
@@ -716,6 +718,52 @@ PLANTS = [
      "h2spec-tls",
      [("    on_trailers(h, cev, ev);",
        "    end_connection(h, GHTTP_H2_PROTOCOL_ERROR);")]),
+    # TLS early data (early_cases.py). A ticket seen before is taken again.
+    ("interop-early-relay-accepts", "src/early/gate.c", "replay-relay",
+     [("  case GHSRV_EARLY_STORE_SEEN:\n    count(g->replays);\n    break;",
+       "  case GHSRV_EARLY_STORE_SEEN:\n    count(g->replays);\n    return 1;")]),
+    # A request that is not safe run at once, as if it were.
+    ("interop-early-unsafe-runs", "src/early/policy.c", "s_client-early",
+     [("    d.action = GHSRV_EARLY_HOLD;\n    d.mark = GHSRV_EARLY_DEFERRED;",
+       "    d.mark = GHSRV_EARLY_BEFORE_HANDSHAKE;")]),
+    # A refused offer of early data ends the connection, so that the client's
+    # request sent again is never answered.
+    ("interop-early-no-resend", "src/driver/driver.c", "curl-early",
+     [("  d->conn = conn;\n  count_early_offer(d, conn);\n",
+       "  d->conn = conn;\n  count_early_offer(d, conn);\n"
+       "  GTLS_EarlyStatus refused = GTLS_EARLY_NONE;\n"
+       "  if (gnio_conn_is_tls(conn)) {\n"
+       "    (void)gnio_conn_tls_early_status(conn, &refused);\n  }\n"
+       "  if (refused == GTLS_EARLY_REJECTED) {\n"
+       "    (void)gone(d, gnio_conn_close(conn, GNIO_END_LOCAL));\n"
+       "    leave(d);\n    return;\n  }\n")]),
+    # A server that has just started takes early data.
+    ("interop-early-startup", "src/early/gate.c", "s_client-early-refused",
+     [("  case GHSRV_EARLY_STORE_STARTUP:\n    count(g->startup);\n    break;",
+       "  case GHSRV_EARLY_STORE_STARTUP:\n    count(g->startup);\n    return 1;")]),
+    # A store that is full admits a ticket it cannot remember, which is then
+    # a ticket that can be replayed. (Making room by evicting one is no
+    # defect: the entry's time moves the store's horizon, and everything
+    # inside it is refused.)
+    ("interop-early-store-full-admits", "src/early/store.c",
+     "s_client-early-refused",
+     [("    verdict = GHSRV_EARLY_STORE_FULL;\n",
+       "    verdict = GHSRV_EARLY_STORE_ACCEPTED;\n")]),
+    # A reload that drops early data from the listener.
+    ("interop-early-reload-drops-early", "src/server/listener.c",
+     "s_client-early",
+     [("      record->hooks, record->hook_count, fetcher, &record->early,\n"
+       "      record->early_max_bytes, record->allocator);",
+       "      record->hooks, record->hook_count, fetcher, &record->early, 0,\n"
+       "      record->allocator);")]),
+    # A reload that forgets the tickets whose early data was taken.
+    ("interop-early-reload-forgets", "src/early/store.c", "replay-relay",
+     [("void ghsrv_early_store_window(GHSRV_EarlyStore * store, uint32_t window_s) {\n"
+       "  GCU_MUTEX_LOCK(store->lock);\n",
+       "void ghsrv_early_store_window(GHSRV_EarlyStore * store, uint32_t window_s) {\n"
+       "  ghsrv_early_store_quiesce(store);\n"
+       "  GCU_MUTEX_LOCK(store->lock);\n"
+       "  store->forgotten = INT64_MIN;\n  store->created = INT64_MIN;\n")]),
 ] + WS_PLANTS
 
 
@@ -788,6 +836,13 @@ EXPECT = {
     'interop-ws-bridge-tunnel-end-lost': 'h2ws-default 7.1.1: OK/FAILED BY CLIENT',
     'interop-ws-bridge-octet-lost': 'h2wss-default 1.1.2: FAILED/',
     'interop-ws-http10-upgrade': '/whoami: with Upgrade',
+    'interop-early-relay-accepts': 'a replay ran twice',
+    'interop-early-unsafe-runs': 'it was not held for the handshake',
+    'interop-early-no-resend': 'curl exited',
+    'interop-early-startup': 'early data was accepted during startup',
+    'interop-early-store-full-admits': 'early data was accepted by a full store',
+    'interop-early-reload-drops-early': 'after a reload: s_client says',
+    'interop-early-reload-forgets': 'the store did not survive the reload',
 }
 
 
@@ -897,6 +952,10 @@ def run_plants(tree, prefix, app_dir, only=None, http_tree=None):
     for name in common.drift_is_caught():
         print("interop-plants: interop-pin-drift-%s: a drifted pin PASSED" % name)
         bad.append("interop-pin-drift-" + name)
+    for name in common.option_drift_is_caught():
+        print("interop-plants: interop-option-drift-%s: a peer without the "
+              "option its cases use PASSED" % name)
+        bad.append("interop-option-drift-" + name)
     # interop-pin-skipped: the pin check with one peer left out of its loop
     # passes that peer's drifted pin, and the real check refuses it: so a pin
     # that is never asked would be seen.

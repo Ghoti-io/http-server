@@ -85,7 +85,7 @@
  * system's random generator, and servers given the same file resume each
  * other's tickets. `--early-store-max N` bounds the tickets remembered against
  * replays, and `--early-window S` sets the seconds a ticket's reported age may
- * be off. Which targets may run early is echo_early_classify's to
+ * be off. SIGHUP reloads the TLS settings as they are. Which targets may run early is echo_early_classify's to
  * say, and a request marked `Early-Data` by a gateway is judged by it with or
  * without these options.
  */
@@ -562,6 +562,7 @@ int main(int argc, char ** argv) {
   sigemptyset(&stop_signals);
   sigaddset(&stop_signals, SIGINT);
   sigaddset(&stop_signals, SIGTERM);
+  sigaddset(&stop_signals, SIGHUP);
   pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
 #else
   stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -590,6 +591,7 @@ int main(int argc, char ** argv) {
   }
   if (idle_ms > 0) {
     config.timeouts.h1_idle_ms = (uint32_t)idle_ms;
+    config.timeouts.h2_idle_ms = (uint32_t)idle_ms;
   }
   GCU_Socket_Address where;
   if (gcu_socket_address_parse(&where, address, (uint16_t)port) !=
@@ -669,8 +671,21 @@ int main(int argc, char ** argv) {
   fflush(stdout);
 
 #ifndef _WIN32
+  // SIGHUP reloads the TLS settings, the same ones: what a reload keeps (a
+  // listener's store of the tickets whose early data it took) is seen to be
+  // kept. SIGINT and SIGTERM stop the server.
   int got = 0;
-  sigwait(&stop_signals, &got);
+  for (;;) {
+    sigwait(&stop_signals, &got);
+    if (got != SIGHUP) {
+      break;
+    }
+    if (tls.count > 0) {
+      const GHSRV_Result again =
+          ghsrv_server_reload_tls(server, listener, &tls.settings);
+      fprintf(stderr, "echo_server: reload: %s\n", ghsrv_result_string(again));
+    }
+  }
 #else
   WaitForSingleObject(stop_event, INFINITE);
 #endif
