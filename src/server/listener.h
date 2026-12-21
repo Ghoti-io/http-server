@@ -99,21 +99,6 @@ GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
     const char ** out_why);
 
 /**
- * @brief ::ghsrv_listener_check without the refusal of what is not yet
- *        offered to a caller: early data.
- */
-GHSRV_Result ghsrv_listener_check_config(const GHSRV_ListenerConfig * config,
-    const char ** out_why);
-
-/**
- * @brief ::ghsrv_server_listen for a listener with early data, which the
- *        public call does not yet take.
- */
-GHSRV_Result ghsrv_server_listen_unbuilt(GHSRV_Server * server,
-    const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
-    GNIO_Listener ** out_listener);
-
-/**
  * @brief The server's store of the tickets whose early data it has taken;
  *        NULL until a listener needs one.
  */

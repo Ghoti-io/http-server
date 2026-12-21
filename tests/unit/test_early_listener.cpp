@@ -25,8 +25,6 @@
  * is refused, and, over sockets with a `tls` client that resumes a session,
  * the server's one anti-replay store across listeners and reloads.
  *
- * A caller cannot yet enable early data, so these listen through the internal
- * call that takes it.
  */
 
 #include <gtest/gtest.h>
@@ -192,10 +190,10 @@ struct Tls {
     c.authority_port_count = 1;
     c.early_data.enabled = true;
   }
-  // What the check says once what is not yet offered is set aside.
+  // What the check says of it.
   std::string Problem(GHSRV_Result * out = nullptr) {
     const char * why = nullptr;
-    const GHSRV_Result r = ghsrv_listener_check_config(&c, &why);
+    const GHSRV_Result r = ghsrv_listener_check(&c, &why);
     if (out != nullptr) {
       *out = r;
     }
@@ -216,9 +214,9 @@ TEST(EarlyListener, AListenerWhoseTicketsCouldCarryItIsAccepted) {
   GHSRV_Result r = GHSRV_ERR_INTERNAL;
   EXPECT_EQ(t.Problem(&r), "") << "[check: early-config-accepted]";
   EXPECT_EQ(r, GHSRV_OK);
-  const char * why = nullptr;
-  EXPECT_EQ(ghsrv_listener_check(&t.c, &why), GHSRV_ERR_UNSUPPORTED)
-      << "[check: early-config-unsupported]";
+  // Early data is offered: the public check and the public call accept it.
+  EXPECT_EQ(ghsrv_listener_config_problem(&t.c), nullptr)
+      << "[check: early-enabled-refused]";
 }
 
 TEST(EarlyListener, AListenerWhoseTicketsCouldNotIsRefused) {
@@ -453,7 +451,7 @@ struct Served {
     EXPECT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
         GCU_SOCKET_OK);
     GNIO_Listener * l = nullptr;
-    EXPECT_EQ(ghsrv_server_listen_unbuilt(srv.server, &a, &t.c, &l), GHSRV_OK);
+    EXPECT_EQ(ghsrv_server_listen(srv.server, &a, &t.c, &l), GHSRV_OK);
     GCU_Socket_Address bound;
     EXPECT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
     if (out != nullptr) {
@@ -535,6 +533,19 @@ TEST(EarlyListener, OneStoreServesEveryListenerAndReload) {
   EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding), GHSRV_OK)
       << "[check: early-listen-destroy] " << outstanding;
   s.srv.server = nullptr;
+}
+
+// The public call takes it: a listener with early data is made.
+TEST(EarlyListener, ThePublicCallListensWithEarlyData) {
+  Served s;
+  s.srv.Start();
+  GCU_Socket_Address a;
+  ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0),
+      GCU_SOCKET_OK);
+  GNIO_Listener * l = nullptr;
+  EXPECT_EQ(ghsrv_server_listen(s.srv.server, &a, &s.t.c, &l), GHSRV_OK)
+      << "[check: early-listen-refused]";
+  EXPECT_NE(l, nullptr);
 }
 
 // Tickets carry the listener's allowance, not the default.
@@ -720,17 +731,43 @@ TEST(EarlyListener, TheServersStoreTakesItsLimitsAndCountsEachRefusal) {
   EXPECT_EQ(memory.in_use.load(), 0u) << "[check: early-server-store-freed]";
 }
 
-// A socket handed to the server is refused early data as an address is.
-TEST(EarlyListener, AnAdoptedSocketRefusesEarlyDataToo) {
+#ifndef _WIN32
+// A socket handed to the server is offered early data as an address is: its
+// tickets carry the allowance, and the one store is asked about a resumption.
+TEST(EarlyListener, AnAdoptedSocketTakesEarlyDataToo) {
   Served s;
+  s.t.tls.config.ticket_age_window = 1;
   s.srv.Start();
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  struct sockaddr_in at{};
+  at.sin_family = AF_INET;
+  at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof at;
+  ASSERT_EQ(bind(fd, reinterpret_cast<struct sockaddr *>(&at), sizeof at), 0);
+  ASSERT_EQ(listen(fd, 8), 0);
+  ASSERT_EQ(getsockname(fd, reinterpret_cast<struct sockaddr *>(&at), &len), 0);
   GNIO_Listener * l = nullptr;
-  EXPECT_EQ(ghsrv_server_adopt_listener(s.srv.server,
-                static_cast<GCU_Socket_Native>(-1), GCU_SOCKET_IPV4, &s.t.c,
+  ASSERT_EQ(ghsrv_server_adopt_listener(s.srv.server,
+                static_cast<GCU_Socket_Native>(fd), GCU_SOCKET_IPV4, &s.t.c,
                 &l),
-      GHSRV_ERR_UNSUPPORTED)
-      << "[check: early-adopt-unsupported]";
+      GHSRV_OK) << "[check: early-adopt-refused]";
+  const uint16_t port = ntohs(at.sin_port);
+  GTLS_Session * session = SessionFrom(port);
+  GTLS_SessionInfo info{};
+  ASSERT_EQ(gtls_session_info(session, &info), GTLS_OK);
+  EXPECT_EQ(info.max_early_data, s.t.c.early_data.max_bytes)
+      << "[check: early-adopt-allowance]";
+  {
+    Peer p(port, session, Request());
+    ASSERT_TRUE(p.Until([&] { return gtls_conn_is_connected(p.conn) != 0; }));
+  }
+  // The store is new, so the offer is refused for that reason; the point is
+  // that the adopted listener asked it.
+  EXPECT_EQ(s.Stats().startup_refusals, 1u) << "[check: early-adopt-gate]";
+  gtls_session_free(session);
 }
+#endif
 
 // Behind the PROXY protocol: the address is the line's, and early data is
 // taken after it.

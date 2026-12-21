@@ -22,8 +22,8 @@
  * @file
  *
  * The server's public face of early data: the classifier, the mark a request
- * carries, the counts, and the refusal of what is not built. Over a cleartext
- * listener, where a request is early by its `Early-Data` field (RFC 8470).
+ * carries, and the counts. Over a cleartext listener, where a request is
+ * early by its `Early-Data` field (RFC 8470).
  */
 
 #include <gtest/gtest.h>

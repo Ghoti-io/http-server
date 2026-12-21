@@ -207,8 +207,6 @@
 #define ghsrv_early_store_window GHOTIIO_HTTP_SERVER(ghsrv_early_store_window)
 #define ghsrv_early_gate GHOTIIO_HTTP_SERVER(ghsrv_early_gate)
 #define ghsrv_early_store_quiesce GHOTIIO_HTTP_SERVER(ghsrv_early_store_quiesce)
-#define ghsrv_listener_check_config GHOTIIO_HTTP_SERVER(ghsrv_listener_check_config)
-#define ghsrv_server_listen_unbuilt GHOTIIO_HTTP_SERVER(ghsrv_server_listen_unbuilt)
 #define ghsrv_server_early_store GHOTIIO_HTTP_SERVER(ghsrv_server_early_store)
 #define ghsrv_early_policy GHOTIIO_HTTP_SERVER(ghsrv_early_policy)
 #define ghsrv_engine_create_with GHOTIIO_HTTP_SERVER(ghsrv_engine_create_with)

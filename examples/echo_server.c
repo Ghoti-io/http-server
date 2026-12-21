@@ -85,8 +85,7 @@
  * system's random generator, and servers given the same file resume each
  * other's tickets. `--early-store-max N` bounds the tickets remembered against
  * replays, and `--early-window S` sets the seconds a ticket's reported age may
- * be off. A library that does not yet offer early data refuses `--early-bytes` at
- * start and says so. Which targets may run early is echo_early_classify's to
+ * be off. Which targets may run early is echo_early_classify's to
  * say, and a request marked `Early-Data` by a gateway is judged by it with or
  * without these options.
  */

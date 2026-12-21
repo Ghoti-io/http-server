@@ -473,19 +473,15 @@ static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
   return GHSRV_OK;
 }
 
-typedef GHSRV_Result (*ListenerCheck)(
-    const GHSRV_ListenerConfig * config, const char ** why);
-
 static GHSRV_Result listen_on(GHSRV_Server * server, const ListenOn * on,
-    const GHSRV_ListenerConfig * config, ListenerCheck check,
-    GNIO_Listener ** out_listener) {
+    const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener) {
   GHSRV_ListenerConfig defaults;
   if (config == NULL) {
     ghsrv_listener_config_default(&defaults);
     config = &defaults;
   }
   const char * why = NULL;
-  GHSRV_Result result = check(config, &why);
+  GHSRV_Result result = ghsrv_listener_check(config, &why);
   if (result != GHSRV_OK) {
     return result;
   }
@@ -509,19 +505,7 @@ GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
     return GHSRV_ERR_INVALID;
   }
   const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
-  return listen_on(
-      server, &on, config, ghsrv_listener_check, out_listener);
-}
-
-GHSRV_Result ghsrv_server_listen_unbuilt(GHSRV_Server * server,
-    const GCU_Socket_Address * address, const GHSRV_ListenerConfig * config,
-    GNIO_Listener ** out_listener) {
-  if (server == NULL || address == NULL) {
-    return GHSRV_ERR_INVALID;
-  }
-  const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
-  return listen_on(
-      server, &on, config, ghsrv_listener_check_config, out_listener);
+  return listen_on(server, &on, config, out_listener);
 }
 
 GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
@@ -531,8 +515,7 @@ GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
     return GHSRV_ERR_INVALID;
   }
   const ListenOn on = {NULL, native, family};
-  return listen_on(
-      server, &on, config, ghsrv_listener_check, out_listener);
+  return listen_on(server, &on, config, out_listener);
 }
 
 // Takes this server's record of a TLS listener for a reload or a rotation:

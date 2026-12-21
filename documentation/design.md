@@ -1679,7 +1679,7 @@ refused, and listening refuses the same ones:
 | no protocol, or an unknown one | there would be nothing to serve |
 | `net`'s `on_accept`, `on_closed`, `ctx`, `tls` or `forwarding_proxies` set | the server sets them |
 | an ALPN list in the TLS settings or the context config | the list is built from the protocols and hooks, so that it cannot offer what nothing serves |
-| early data, as `GHSRV_ERR_UNSUPPORTED` | nothing here answers for it yet (RFC 8470) |
+| `early_data.enabled` on a cleartext listener, without ticket keys, with `ticket_count` 0, without TLS 1.3, or with `max_bytes` 0 or past the TLS limit; or `max_early_data` or `anti_replay` set in the TLS settings | no ticket of such a listener could carry early data, and the server sets those two itself from `early_data` |
 | `h2` alone, with TLS 1.2 and not TLS 1.3, and without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, without secp256r1, or with no RSA key | RFC 9113 section 9.2.2: the listener could serve nothing. With HTTP/1.1 or a hook beside it, or with TLS 1.3 allowed, it is not refused (below) |
 | a hook without TLS, or named `h2`, `h2c`, `http/1.1`, `http/1.0`, empty, over 255 bytes or twice | a hook is chosen by ALPN alone |
 | proxies listed and believed about nothing, forwarding or a gateway with no proxy listed, a prefix that is none | each says something the listener would not do |

@@ -2119,7 +2119,7 @@ plant h2-narrowing-dropped src/server/listener.c testTls \
     'b->config.alpn_tls13_only_count = 1;' \
     'b->config.alpn_tls13_only_count = 0;'
 
-# Early data accepted with nothing built to take it.
+# A caller's own early-data settings accepted.
 plant early-data-accepted src/server/listener.c testListener \
   'ListenerConfig.EarlyDataIsSetWithItsOwnField @ early-data-refused' \
     '  if (c->max_early_data != 0 || c->anti_replay != NULL) {' \
@@ -7599,14 +7599,6 @@ plant early-config-accepted src/server/listener.c testEarly_listener \
     '  if (max_bytes == 0 || max_bytes > most) {' \
     '  if (max_bytes == 0 || max_bytes >= most) {'
 
-# Early data enabled and silently taken.
-plant early-config-unsupported-lost src/server/listener.c testEarly_listener \
-  'EarlyListener.AListenerWhoseTicketsCouldCarryItIsAccepted @ early-config-unsupported' \
-    '  if (r == GHSRV_OK && config->early_data.enabled) {
-    *out_why = "early data is not built yet";' \
-    '  if (r != GHSRV_OK && config->early_data.enabled) {
-    *out_why = "early data is not built yet";'
-
 # Early data taken on a cleartext listener.
 plant early-config-cleartext src/server/listener.c testEarly_listener \
   'EarlyListener.AListenerWhoseTicketsCouldNotIsRefused @ early-config-cleartext' \
@@ -8143,15 +8135,75 @@ plant early-server-store-freed src/server/server.c testEarly_listener \
 ' \
     ''
 
-# An adopted socket given what is not yet offered.
-plant early-adopt-unsupported src/server/server.c testEarly_listener \
-  'EarlyListener.AnAdoptedSocketRefusesEarlyDataToo @ early-adopt-unsupported' \
+# Early data refused at the listener's check, as when it was not built.
+plant early-enabled-refused src/server/listener.c testEarly_listener \
+  'EarlyListener.AListenerWhoseTicketsCouldCarryItIsAccepted @ early-enabled-refused' \
+    '  GHSRV_Result r = check_hooks(config, out_why);
+  if (r == GHSRV_OK && config->early_data.enabled) {' \
+    '  GHSRV_Result r = check_hooks(config, out_why);
+  if (r == GHSRV_OK && config->early_data.enabled) {
+    *out_why = "early data is not built yet";
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  if (r == GHSRV_OK && config->early_data.enabled) {'
+
+# The public call refusing early data, as when it was not built.
+plant early-listen-refused src/server/server.c testEarly_listener \
+  'EarlyListener.ThePublicCallListensWithEarlyData @ early-listen-refused' \
+    'const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
+  return listen_on(server, &on, config, out_listener);' \
+    'const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
+  if (config != NULL && config->early_data.enabled) {
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  return listen_on(server, &on, config, out_listener);'
+
+# An adopted socket refused early data, as when it was not built.
+plant early-adopt-refused src/server/server.c testEarly_listener \
+  'EarlyListener.AnAdoptedSocketTakesEarlyDataToo @ early-adopt-refused' \
     'const ListenOn on = {NULL, native, family};
-  return listen_on(
-      server, &on, config, ghsrv_listener_check, out_listener);' \
+  return listen_on(server, &on, config, out_listener);' \
     'const ListenOn on = {NULL, native, family};
-  return listen_on(
-      server, &on, config, ghsrv_listener_check_config, out_listener);'
+  if (config != NULL && config->early_data.enabled) {
+    return GHSRV_ERR_UNSUPPORTED;
+  }
+  return listen_on(server, &on, config, out_listener);'
+
+# An adopted socket whose tickets carry no allowance.
+plant early-adopt-unoffered src/server/server.c testEarly_listener \
+  'EarlyListener.AnAdoptedSocketTakesEarlyDataToo @ early-adopt-allowance' \
+    'const ListenOn on = {NULL, native, family};
+  return listen_on(server, &on, config, out_listener);' \
+    'const ListenOn on = {NULL, native, family};
+  GHSRV_ListenerConfig plain;
+  if (config != NULL) {
+    plain = *config;
+    plain.early_data.enabled = false;
+    config = &plain;
+  }
+  return listen_on(server, &on, config, out_listener);'
+
+# An adopted socket whose offers the server's store is never asked about.
+plant early-adopt-ungated src/server/server.c testEarly_listener \
+  'EarlyListener.AnAdoptedSocketTakesEarlyDataToo @ early-adopt-gate' \
+    'GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,' \
+    'static int refuse_offers(void * user, const GTLS_EarlyOffer * offer) {
+  (void)user;
+  (void)offer;
+  return 0;
+}
+
+GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,' \
+    'const ListenOn on = {NULL, native, family};
+  return listen_on(server, &on, config, out_listener);' \
+    'const ListenOn on = {NULL, native, family};
+  GHSRV_ListenerConfig other;
+  if (config != NULL) {
+    other = *config;
+    other.early_data.replay_check = refuse_offers;
+    config = &other;
+  }
+  return listen_on(server, &on, config, out_listener);'
 
 # No client address in the window.
 plant early-proxy-address src/driver/driver.c testEarly_listener \

@@ -234,8 +234,10 @@ typedef struct GHSRV_EarlyDataConfig {
    * ticket count that is not 0. Early data can be replayed by whoever
    * recorded it: the server accepts a ticket's once, and hands a request to
    * the application before the handshake has completed only where
-   * ::GHSRV_ServerConfig.early_classify calls it safe.
-   * ::GHSRV_ERR_UNSUPPORTED in this version.
+   * ::GHSRV_ServerConfig.early_classify calls it safe. A listener that
+   * cannot offer it (cleartext, no ticket keys, no TLS 1.3) is refused as
+   * ::GHSRV_ERR_INVALID; so is one whose TLS settings set `max_early_data`
+   * or `anti_replay`, which the server sets from this field.
    */
   bool enabled;
   /** The early data a ticket allows, in bytes: 1 to the context's
@@ -451,7 +453,8 @@ GHSRV_API const char * ghsrv_listener_config_problem(
  * @param out_listener Receives the listener; may be NULL.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, a configuration
  *         ::ghsrv_listener_config_problem describes, no loop attached, or a
- *         listener `net` refuses; ::GHSRV_ERR_UNSUPPORTED for early data;
+ *         listener `net` refuses; ::GHSRV_ERR_UNSUPPORTED for what the
+ *         platform cannot represent;
  *         ::GHSRV_ERR_REFUSED once the server is stopping; ::GHSRV_ERR_IO when the system refused (an
  *         address in use, say); ::GHSRV_ERR_OOM.
  */

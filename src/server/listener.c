@@ -376,16 +376,6 @@ static const char * config_problem(const GHSRV_ListenerConfig * c) {
 
 GHSRV_Result ghsrv_listener_check(const GHSRV_ListenerConfig * config,
     const char ** out_why) {
-  GHSRV_Result r = ghsrv_listener_check_config(config, out_why);
-  if (r == GHSRV_OK && config->early_data.enabled) {
-    *out_why = "early data is not built yet";
-    return GHSRV_ERR_UNSUPPORTED;
-  }
-  return r;
-}
-
-GHSRV_Result ghsrv_listener_check_config(const GHSRV_ListenerConfig * config,
-    const char ** out_why) {
   *out_why = NULL;
   if (config == NULL) {
     *out_why = "no configuration";
