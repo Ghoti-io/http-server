@@ -412,6 +412,8 @@
 #define ghsrv_fetch_parse_ipv4 GHOTIIO_HTTP_SERVER(ghsrv_fetch_parse_ipv4)
 #define ghsrv_fetch_parse_ipv6 GHOTIIO_HTTP_SERVER(ghsrv_fetch_parse_ipv6)
 #define ghsrv_fetch_url_parse GHOTIIO_HTTP_SERVER(ghsrv_fetch_url_parse)
+#define ghsrv_revocation_configure                                             \
+  GHOTIIO_HTTP_SERVER(ghsrv_revocation_configure)
 #define ghsrv_revocation_create GHOTIIO_HTTP_SERVER(ghsrv_revocation_create)
 #define ghsrv_revocation_destroy GHOTIIO_HTTP_SERVER(ghsrv_revocation_destroy)
 #define ghsrv_revocation_fetcher GHOTIIO_HTTP_SERVER(ghsrv_revocation_fetcher)
