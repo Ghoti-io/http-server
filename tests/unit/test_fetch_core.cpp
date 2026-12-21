@@ -544,6 +544,22 @@ TEST(FetchCore, ShorterClocksGivenLaterFireFirst) {
   EXPECT_EQ(older.resumes, 1);
 }
 
+// Lowered limits hold what is begun next.
+TEST(FetchCore, ALowerFetchCapGivenLaterHoldsWhatIsBegunNext) {
+  Rig r;
+  GHSRV_Limits limits = r.cfg.limits;
+  limits.revocation_max_fetches_per_loop = 1;
+  ASSERT_EQ(
+      ghsrv_fetch_configure(r.core, &limits, &r.cfg.timeouts), GHSRV_OK);
+  Host hosts[3];
+  for (int i = 0; i < 3; i++) {
+    hosts[i].core = r.core;
+    hosts[i].Add({{kCrl, "http://c.test/" + std::to_string(i)}});
+    ASSERT_EQ(hosts[i].Begin(r.now), GHSRV_OK);
+  }
+  EXPECT_EQ(r.net.conns.size(), 1u) << "[check: reload-fetch-cap]";
+}
+
 TEST(FetchCore, TheHandshakeResumesOnlyWhenEveryWantIsClosed) {
   Rig r;
   Host h;

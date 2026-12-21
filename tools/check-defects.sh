@@ -8708,6 +8708,60 @@ plant reload-accept-takes-newest src/server/server.c testServer \
   c.limits = &s->limits;
   c.timeouts = &s->timeouts;'
 
+# The same, of one struct only: a connection with half of each reload.
+plant reload-accept-takes-newest-limits src/server/server.c testServer \
+  'Reload.AConnectionStillToBeStartedKeepsTheSettingsOfItsAccept @ reload-accept-settings' \
+    '  c.limits = &settings->limits;' \
+    '  c.limits = &s->limits;'
+
+plant reload-accept-takes-newest-timeouts src/server/server.c testServer \
+  'Reload.AConnectionStillToBeStartedKeepsTheSettingsOfItsAccept @ reload-accept-settings' \
+    '  c.timeouts = &settings->timeouts;' \
+    '  c.timeouts = &s->timeouts;'
+
+# The connection layer's own settings and this library's change one after the
+# other, and an accept between them takes half of the reload.
+plant reload-in-two-changes-net-first src/server/server.c testServer \
+  'Reload.ReachesTheConnectionLayerAsOneChange @ reload-net-first' \
+    '  const GHSRV_Result result = from_net(gnio_server_reconfigure(server->net,
+      net_limits, net_timeouts, data.data != NULL ? &data : NULL));' \
+    '  (void)gnio_server_reconfigure(server->net, net_limits, net_timeouts, NULL);
+  const GHSRV_Result result = from_net(gnio_server_reconfigure(
+      server->net, NULL, NULL, data.data != NULL ? &data : NULL));'
+
+plant reload-in-two-changes-net-last src/server/server.c testServer \
+  'Reload.ReachesTheConnectionLayerAsOneChange @ reload-net-last' \
+    '  const GHSRV_Result result = from_net(gnio_server_reconfigure(server->net,
+      net_limits, net_timeouts, data.data != NULL ? &data : NULL));' \
+    '  const GHSRV_Result result = from_net(gnio_server_reconfigure(
+      server->net, NULL, NULL, data.data != NULL ? &data : NULL));
+  (void)gnio_server_reconfigure(server->net, net_limits, net_timeouts, NULL);'
+
+plant reload-fetch-clock-held-to-the-default src/server/server.c testServer \
+  'Reload.AFetchClockAloneIsHeldToTheHandshakeTimeInForce @ reload-fetch-fit-in-force' \
+    '  } else if (gnio_server_timeouts(server->net, &waits) != GNIO_OK) {
+    return GHSRV_ERR_INVALID;
+  }' \
+    '  } else {
+    gnio_timeouts_default(&waits);
+  }'
+
+plant reload-read-in-two-holds src/server/server.c testServer \
+  'Reload.WhatIsInForceIsOneReloads @ reload-read-whole' \
+    '  // `net` holds its own; the lock is held so that all four are one reload'\''s.
+' \
+    '  (void)GCU_MUTEX_UNLOCK(server->lock);
+  (void)GCU_MUTEX_LOCK(server->lock);
+'
+
+plant reload-fetch-limits-kept src/fetch/fetch.c testFetch_core \
+  'FetchCore.ALowerFetchCapGivenLaterHoldsWhatIsBegunNext @ reload-fetch-cap' \
+    '  c->cfg.limits = *limits;
+  c->cfg.timeouts = *timeouts;
+' \
+    '  c->cfg.timeouts = *timeouts;
+'
+
 # Only a reload of this library's timeouts is held to the handshake time.
 plant reload-fetch-clock-net-unchecked src/server/server.c testServer \
   'Reload.AHandshakeTimeAloneIsHeldToTheFetchClockInForce @ reload-fetch-fit-net' \

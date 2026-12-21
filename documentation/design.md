@@ -2907,15 +2907,17 @@ The list, by the rule each plant breaks:
   that followed it; a read nobody waits for that keeps its request; a sleep
   the end of the response does not end; a fiber woken on another thread than
   its own; content not released where there are no fibers.
-- **Reloading settings**: new limits or timeouts that no new connection gets;
-  a connection given settings later than its accept; a refused reload that had
-  already changed something, for want of memory too; settings never freed; a
-  reload taken while the server is being destroyed; a lowered cap that
-  closes what is open; a stop that uses the lingering time the server was made
-  with; a fetch clock that no longer fits the handshake, taken at creation or
-  at reload; a new size for the replay store taken and ignored; a revocation
-  fetcher never told, of its byte cap or its dial's clock; and a shorter clock
-  waiting behind a longer one.
+- **Reloading settings**: new limits or timeouts that no new connection gets; a
+  connection given settings later than its accept, all or half of them; a
+  reload that reaches the connection layer as two changes, or is read as two; a
+  refused reload that had already changed something, for want of memory too;
+  settings never freed; a reload taken while the server is being destroyed; a
+  lowered cap that closes what is open; a stop that uses the lingering time the
+  server was made with; a fetch clock that no longer fits the handshake, taken
+  at creation or at reload, or held to the default handshake time; a new size
+  for the replay store taken and ignored; a revocation fetcher never told, of
+  its limits, its byte cap or its dial's clock; and a shorter clock waiting
+  behind a longer one.
 - **WebSocket**: each rule of the handshake, the `Origin` comparison, the two
   carriers (the order of `100`, `101` and frames, who closes first, what a
   tunnel holds and for how long), the session's handle and its one final

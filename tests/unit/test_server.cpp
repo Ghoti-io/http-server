@@ -27,6 +27,7 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -1056,6 +1057,186 @@ TEST(Reload, AHandshakeTimeAloneIsHeldToTheFetchClockInForce) {
   EXPECT_EQ(ghsrv_server_reload_settings(
                 srv.server, nullptr, nullptr, nullptr, &waits),
       GHSRV_OK);
+}
+
+// A fetch clock given alone is held to the handshake time in force, not to
+// the default.
+TEST(Reload, AFetchClockAloneIsHeldToTheHandshakeTimeInForce) {
+  loopback::Server srv;
+  srv.config.net_timeouts.handshake_ms = 20000;
+  srv.Start();
+  GHSRV_Timeouts t = InForce(srv.server).timeouts;
+  t.revocation_fetch_ms = 20000;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, &t, nullptr, nullptr),
+      GHSRV_OK) << "[check: reload-fetch-fit-in-force]";
+  t.revocation_fetch_ms = 20001;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, &t, nullptr, nullptr),
+      GHSRV_ERR_INVALID);
+}
+
+// The four structs the getter gives are one reload's.
+TEST(Reload, WhatIsInForceIsOneReloads) {
+  loopback::Server srv;
+  srv.Start();
+  All all[2];
+  for (unsigned i = 0; i < 2; i++) {
+    all[i] = InForce(srv.server);
+    all[i].limits.body_max_bytes = 5000u + i;
+    all[i].timeouts.h1_idle_ms = 6000u + i;
+    all[i].net_limits.max_connections = 700u + i;
+    all[i].net_timeouts.proxy_header_ms = 8000u + i;
+  }
+  const auto give = [&](const All & a) {
+    return ghsrv_server_reload_settings(
+        srv.server, &a.limits, &a.timeouts, &a.net_limits, &a.net_timeouts);
+  };
+  ASSERT_EQ(give(all[0]), GHSRV_OK);
+  std::atomic<bool> stop{false};
+  std::thread changer([&] {
+    for (unsigned n = 1; !stop.load(); n++) {
+      EXPECT_EQ(give(all[n % 2]), GHSRV_OK);
+    }
+  });
+  size_t mixed = 0;
+  size_t changes = 0;
+  uint64_t last = 0;
+  const auto begin = std::chrono::steady_clock::now();
+  for (size_t n = 0; (n < 200000 || changes < 1000) &&
+       ElapsedMs(begin) < 10000;
+       n++) {
+    const All a = InForce(srv.server);
+    const uint64_t i = a.limits.body_max_bytes - 5000u;
+    mixed += a.timeouts.h1_idle_ms - 6000u != i ||
+        a.net_limits.max_connections - 700u != i ||
+        a.net_timeouts.proxy_header_ms - 8000u != i;
+    changes += i != last;
+    last = i;
+  }
+  stop = true;
+  changer.join();
+  EXPECT_EQ(mixed, 0u) << "[check: reload-read-whole]";
+  EXPECT_GT(changes, 100u) << "too few changes were seen to say anything";
+}
+
+// What a reload changes, the connection layer changes at one time: whoever
+// accepts a connection has all of it or none. Its own settings are looked at
+// from inside each allocation and each release the reload makes: nothing is
+// new while the new settings are being made, and all is when the old are let
+// go.
+struct Watched {
+  counting_allocator::Counting counting;
+  GHSRV_Allocator allocator{};
+  GNIO_Server * net = nullptr;
+  std::thread::id by;
+  std::atomic<bool> armed{false};
+  size_t new_at_allocation = 0;
+  size_t old_at_release = 0;
+  size_t allocations = 0;
+  size_t releases = 0;
+
+  void Look(bool release) {
+    if (!armed.load() || std::this_thread::get_id() != by) {
+      return;
+    }
+    GNIO_Limits l;
+    GNIO_Timeouts t;
+    EXPECT_EQ(gnio_server_limits(net, &l), GNIO_OK);
+    EXPECT_EQ(gnio_server_timeouts(net, &t), GNIO_OK);
+    const int is_new =
+        (l.max_connections == 17 ? 1 : 0) + (t.proxy_header_ms == 3456 ? 1 : 0);
+    if (release) {
+      releases++;
+      old_at_release += is_new != 2 ? 1 : 0;
+    } else if (releases == 0) {
+      allocations++;
+      new_at_allocation += is_new != 0 ? 1 : 0;
+    }
+  }
+
+  Watched() {
+    allocator.ctx = this;
+    allocator.malloc_fn = [](void * u, size_t n) {
+      Watched * w = static_cast<Watched *>(u);
+      w->Look(false);
+      return w->counting.allocator.malloc_fn(&w->counting, n);
+    };
+    allocator.calloc_fn = [](void * u, size_t n, size_t size) {
+      Watched * w = static_cast<Watched *>(u);
+      w->Look(false);
+      return w->counting.allocator.calloc_fn(&w->counting, n, size);
+    };
+    allocator.realloc_fn = [](void * u, void * p, size_t n) {
+      Watched * w = static_cast<Watched *>(u);
+      return w->counting.allocator.realloc_fn(&w->counting, p, n);
+    };
+    allocator.free_fn = [](void * u, void * p) {
+      Watched * w = static_cast<Watched *>(u);
+      w->Look(true);
+      w->counting.allocator.free_fn(&w->counting, p);
+    };
+  }
+};
+
+TEST(Reload, ReachesTheConnectionLayerAsOneChange) {
+  Watched w;
+  {
+    loopback::Server srv;
+    srv.config.allocator = &w.allocator;
+    srv.Start();
+    All next = InForce(srv.server);
+    next.limits.body_max_bytes = 1234;
+    next.net_limits.max_connections = 17;
+    next.net_timeouts.proxy_header_ms = 3456;
+    w.net = ghsrv_server_net(srv.server);
+    w.by = std::this_thread::get_id();
+    w.armed = true;
+    EXPECT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
+                  &next.timeouts, &next.net_limits, &next.net_timeouts),
+        GHSRV_OK);
+    w.armed = false;
+  }
+  EXPECT_GT(w.allocations, 0u);
+  EXPECT_GT(w.releases, 0u);
+  EXPECT_EQ(w.new_at_allocation, 0u) << "[check: reload-net-first]";
+  EXPECT_EQ(w.old_at_release, 0u) << "[check: reload-net-last]";
+}
+
+// Reloads made all through a stop, which reads the lingering time: a thread
+// sanitizer's to judge. A stop reads it once, and what it races is a moment,
+// so there are many stops.
+TEST(Reload, GoesOnDuringAStop) {
+  for (int round = 0; round < 50; round++) {
+    loopback::Server srv;
+    srv.on_request = AnswerAndRelease;
+    srv.Start();
+    const GHSRV_Timeouts was = InForce(srv.server).timeouts;
+    std::atomic<size_t> made{0};
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> changers;
+    for (unsigned i = 0; i < 3; i++) {
+      changers.emplace_back([&, i] {
+        GHSRV_Timeouts t = was;
+        t.linger_ms = 100 + i;
+        while (!stop.load()) {
+          EXPECT_EQ(ghsrv_server_reload_settings(
+                        srv.server, nullptr, &t, nullptr, nullptr),
+              GHSRV_OK);
+          made++;
+        }
+      });
+    }
+    EXPECT_TRUE(wssock::WaitFor([&] { return made.load() >= 10; }));
+    EXPECT_EQ(ghsrv_server_stop(srv.server, 0), GHSRV_OK);
+    const size_t before = made.load();
+    EXPECT_TRUE(wssock::WaitFor([&] { return made.load() >= before + 10; }));
+    stop = true;
+    for (std::thread & th : changers) {
+      th.join();
+    }
+    srv.StopAndJoin(0);
+  }
 }
 
 // A reload refused for want of memory changes nothing, in either library.
