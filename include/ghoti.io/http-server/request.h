@@ -605,9 +605,9 @@ GHSRV_API GHSRV_Result ghsrv_request_request_client_auth(
  * is waiting), or with the end, once there is some. One read waits at a
  * time. The first read, or the handler's return without a final response,
  * whichever comes first, is what tells a client that expects
- * `100-continue` to send the content (RFC 9110 section 10.1.1); each later
- * one gives back
- * the view the last one delivered, which is when more is read from the peer.
+ * `100-continue` to send the content (RFC 9110 section 10.1.1). Calls already
+ * posted when the handler returns, as every call made on a fiber is, are
+ * performed before that is decided. Each later read gives back the view the last one delivered, which is when more is read from the peer.
  * Read the content before ending the response: what is still unread then is
  * discarded or the connection closed.
  *
@@ -653,8 +653,9 @@ typedef uint64_t GHSRV_Watch;
  * registered on a request already canceled are posted at once.
  *
  * Any thread. @p loop must outlive the call of @p fn. NULL means the
- * connection's loop, which is only known to exist while the library still
- * holds the request: after that, register on a loop of your own.
+ * connection's loop, and naming that loop (::ghsrv_request_loop) is the same.
+ * It is only known to exist while the library still holds the request: after
+ * that, register on a loop of your own.
  *
  * @param request The request.
  * @param fn What to call.
@@ -664,8 +665,8 @@ typedef uint64_t GHSRV_Watch;
  *        only on ::GHSRV_OK.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL @p request or @p fn, a
  *         request no connection made, or a response that has ended;
- *         ::GHSRV_ERR_CANCELLED for a NULL @p loop on a canceled request the
- *         library has let go of, and @p fn is not called;
+ *         ::GHSRV_ERR_CANCELLED for the connection's loop on a canceled
+ *         request the library has let go of, and @p fn is not called;
  *         ::GHSRV_ERR_LIMIT for more than ::GHSRV_WATCH_MAX at once;
  *         ::GHSRV_ERR_OOM; ::GHSRV_ERR_IO when the post to @p loop failed.
  */

@@ -344,6 +344,20 @@ static void count(GCU_Atomic_Size * counter) {
   }
 }
 
+// Whether anything still decides if the request's content is wanted: no final
+// response, no read, no WebSocket.
+static int content_undecided(const GHSRV_Request * r) {
+  return !r->cancelled && !r->head_sent && !r->content_wanted && r->ws == NULL;
+}
+
+static int want_content(GHSRV_Session * s, GHSRV_Request * r) {
+  if (ghsrv_engine_consume(s->engine, now(s), r->exchange, 0) != GHSRV_OK) {
+    return 0;
+  }
+  r->content_wanted = 1;
+  return 1;
+}
+
 // Gives a request to its handler, or a WebSocket handshake to its hook.
 static void hand_over(GHSRV_Session * s, GHSRV_Request * r) {
   const uint64_t exchange = r->exchange;
@@ -361,12 +375,15 @@ static void hand_over(GHSRV_Session * s, GHSRV_Request * r) {
   // A handler that returned with no final response sent has not refused the
   // content, so a client waiting for 100 (Continue) is told to send it now
   // rather than when the content is first read (RFC 9110 section 10.1.1).
-  // The request is found again: the handler may have ended it already.
+  // The request is found again: the handler may have ended it already. One
+  // whose calls are posted (a fiber's always are) may have refused the
+  // content in one of them, so they are performed first.
   r = find(s, exchange);
-  if (r != NULL && !r->cancelled && !r->head_sent && !r->content_wanted &&
-      r->ws == NULL) {
-    if (ghsrv_engine_consume(s->engine, now(s), exchange, 0) == GHSRV_OK) {
-      r->content_wanted = 1;
+  if (r != NULL && content_undecided(r)) {
+    if (ghsrv_request_calls_posted(r)) {
+      r->content_deferred = 1;
+    } else {
+      (void)want_content(s, r);
     }
   }
 }
@@ -1072,6 +1089,16 @@ void ghsrv_session_released(GHSRV_Session * s, GHSRV_Request * r) {
   if (r->ws == NULL || !ghsrv_sessws_released(s, r)) {
     fail_exchange(s, r);
   }
+  settle(s);
+  leave_and_wake(s);
+}
+
+void ghsrv_session_want_content(GHSRV_Session * s, GHSRV_Request * r) {
+  if (!content_undecided(r)) {
+    return;
+  }
+  enter(s);
+  (void)want_content(s, r);
   settle(s);
   leave_and_wake(s);
 }

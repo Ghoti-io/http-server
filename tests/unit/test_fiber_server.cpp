@@ -145,6 +145,12 @@ TEST(FiberStop, AParkedCallIsChargedToTheServersMemory) {
   }
 }
 
+#else
+
+TEST(FiberStop, NeedsFibers) {
+  GTEST_SKIP() << "this platform has no fibers";
+}
+
 #endif
 
 }  // namespace

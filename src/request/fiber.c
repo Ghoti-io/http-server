@@ -118,9 +118,12 @@ static void on_ws_read(GHSRV_Request * request, GHSRV_Result result,
   arrived(w, result);
 }
 
-static void on_cancel(GHSRV_Request * request, void * user_data) {
-  (void)request;
-  arrived((GHSRV_FiberWait *)user_data, GHSRV_ERR_CANCELLED);
+// The request was canceled, or its response ended, which nothing can cancel.
+static void on_over(GHSRV_Request * request, void * user_data) {
+  arrived((GHSRV_FiberWait *)user_data,
+      ghsrv_request_watch_state(request) == GHSRV_WATCH_OVER
+          ? GHSRV_ERR_INVALID
+          : GHSRV_ERR_CANCELLED);
 }
 
 // The checks every call makes; sets *out_why.
@@ -141,6 +144,11 @@ static GHSRV_Result check(const GHSRV_FiberEnv * env,
       : GHSRV_OK;
 }
 
+static GCU_Loop * env_loop(
+    const GHSRV_FiberEnv * env, const GHSRV_Request * request) {
+  return env->loop != NULL ? env->loop : request->loop;
+}
+
 static GHSRV_FiberWait * wait_new(
     const GHSRV_FiberEnv * env, GHSRV_Request * request) {
   GHSRV_FiberWait * w =
@@ -151,7 +159,7 @@ static GHSRV_FiberWait * wait_new(
   }
   w->scheduler = *env->scheduler;
   w->allocator = request->allocator;
-  w->loop = env->loop;
+  w->loop = env_loop(env, request);
   return w;
 }
 
@@ -366,9 +374,17 @@ GHSRV_Result ghsrv_fiber_sleep(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
     GHSRV_FiberWake * out_why) {
   GHSRV_FIBER_BEGIN
+  if (ghsrv_request_watch_state(request) == GHSRV_WATCH_CANCELED) {
+    // A WebSocket whose carrier is gone, kept for its end to be read.
+    gcu_allocator_free(w->allocator, w);
+    return GHSRV_ERR_CANCELLED;
+  }
   GHSRV_Watch watch = 0;
-  GHSRV_Result result = ghsrv_request_watch_cancel(
-      request, on_cancel, w, w->loop, &watch);
+  // With no deadline the response's end has to be heard of too, or nothing
+  // would ever wake the fiber.
+  GHSRV_Result result = deadline_ms == GHSRV_FIBER_NO_DEADLINE
+      ? ghsrv_request_watch_end(request, on_over, w, w->loop, &watch)
+      : ghsrv_request_watch_cancel(request, on_over, w, w->loop, &watch);
   if (result == GHSRV_ERR_INVALID && deadline_ms != GHSRV_FIBER_NO_DEADLINE) {
     result = GHSRV_OK; // the response has ended: only the time ends this
   }
@@ -390,16 +406,25 @@ GHSRV_Result ghsrv_fiber_sleep(
 
 // ---- The two reads ---------------------------------------------------------------
 
-// The record of the request's waiting read in @p slot: the one a timed-out
-// read left, or a new one, submitted.
+// The record of the request's waiting read: the one a timed-out read left, or
+// a new one, submitted. On a request already @p canceled only a delivery made
+// before that is waited for.
 static GHSRV_Result read_wait(const GHSRV_FiberEnv * env,
-    GHSRV_Request * request, GHSRV_FiberWait ** slot, int is_ws,
-    uint64_t deadline_ms, GHSRV_FiberWake * out_why, GHSRV_FiberWait * out) {
+    GHSRV_Request * request, int canceled, int is_ws, uint64_t deadline_ms,
+    GHSRV_FiberWake * out_why, GHSRV_FiberWait * out) {
+  GHSRV_FiberWait ** slot =
+      is_ws ? &request->fiber_ws_read : &request->fiber_read;
+  const size_t bit = is_ws ? GHSRV_REF_FIBER_WS_READ : GHSRV_REF_FIBER_READ;
   (void)GCU_MUTEX_LOCK(request->lock);
   GHSRV_FiberWait * w = *slot;
+  if (canceled && (w == NULL || w->loop != env_loop(env, request) ||
+          !w->abandoned || (request->fiber_coming & bit) == 0)) {
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+    return GHSRV_ERR_CANCELLED;
+  }
   if (w != NULL) {
     // Left by a timed-out read, unless a fiber is parked in it.
-    if (w->loop != env->loop || !w->abandoned) {
+    if (w->loop != env_loop(env, request) || !w->abandoned) {
       (void)GCU_MUTEX_UNLOCK(request->lock);
       return GHSRV_ERR_INVALID;
     }
@@ -437,6 +462,9 @@ static GHSRV_Result read_wait(const GHSRV_FiberEnv * env,
   *slot = NULL;
   (void)GCU_MUTEX_UNLOCK(request->lock);
   gcu_allocator_free(w->allocator, w);
+  if (is_ws) {
+    ghsrv_request_ws_message_taken(request, out->loop);
+  }
   return out->result;
 }
 
@@ -451,13 +479,13 @@ GHSRV_Result ghsrv_fiber_read(
   *out_len = 0;
   *out_end = 0;
   GHSRV_Result result = check(env, request, out_why);
-  if (result != GHSRV_OK) {
+  if (result != GHSRV_OK && result != GHSRV_ERR_CANCELLED) {
     return result;
   }
   GHSRV_FiberWait got;
   memset(&got, 0, sizeof got);
-  result = read_wait(env, request, &request->fiber_read, 0, deadline_ms,
-      out_why, &got);
+  result = read_wait(env, request, result == GHSRV_ERR_CANCELLED, 0,
+      deadline_ms, out_why, &got);
   if (result == GHSRV_OK && got.done) {
     *out_data = got.data;
     *out_len = got.len;
@@ -474,13 +502,13 @@ GHSRV_Result ghsrv_fiber_ws_read(
   }
   memset(out_event, 0, sizeof *out_event);
   GHSRV_Result result = check(env, request, out_why);
-  if (result != GHSRV_OK) {
+  if (result != GHSRV_OK && result != GHSRV_ERR_CANCELLED) {
     return result;
   }
   GHSRV_FiberWait got;
   memset(&got, 0, sizeof got);
-  result = read_wait(env, request, &request->fiber_ws_read, 1, deadline_ms,
-      out_why, &got);
+  result = read_wait(env, request, result == GHSRV_ERR_CANCELLED, 1,
+      deadline_ms, out_why, &got);
   if (result == GHSRV_OK && got.done) {
     *out_event = got.event;
   }
@@ -623,13 +651,14 @@ GHSRV_Result ghsrv_fiber_write_handover(
     uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
   (void)env;
   (void)request;
-  (void)data;
   (void)len;
   (void)end;
-  (void)release;
-  (void)release_user;
   (void)deadline_ms;
   (void)out_why;
+  // The content is the library's from the call on, as everywhere.
+  if (release != NULL) {
+    release(data, release_user);
+  }
   return GHSRV_ERR_UNSUPPORTED;
 }
 
@@ -640,13 +669,14 @@ GHSRV_Result ghsrv_fiber_ws_send_handover(
   (void)env;
   (void)request;
   (void)binary;
-  (void)data;
   (void)len;
   (void)end;
-  (void)release;
-  (void)release_user;
   (void)deadline_ms;
   (void)out_why;
+  // The content is the library's from the call on, as everywhere.
+  if (release != NULL) {
+    release(data, release_user);
+  }
   return GHSRV_ERR_UNSUPPORTED;
 }
 

@@ -220,6 +220,322 @@ TEST(FiberWs, AReadLeftAtItsDeadlineIsTakenUpAgainOverHttp1) {
   s.Destroy();
 }
 
+// Runs @p body on a fiber for each WebSocket request, on the connection's loop
+// or on @p other.
+struct WsServer {
+  FiberServer s;
+  OtherLoop * other = nullptr;
+  std::function<void(const GHSRV_FiberEnv &, GHSRV_Request *)> body;
+
+  void Start() {
+    s.srv.websocket.upgrade = [](GHSRV_Request * r, void * u) {
+      WsServer * self = static_cast<WsServer *>(u);
+      if (self->other != nullptr) {
+        self->other->Go([self, r] {
+          self->body(self->other->env, r);
+          ghsrv_request_release(r);
+        });
+        return;
+      }
+      self->s.Go([self, r] {
+        self->body(self->s.env, r);
+        ghsrv_request_release(r);
+      });
+    };
+    s.srv.websocket.user = this;
+    s.Start();
+  }
+};
+
+void Accept(const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+  GHSRV_FiberWake why;
+  EXPECT_EQ(ghsrv_fiber_ws_accept(
+                &env, r, nullptr, ghsrv_fiber_deadline_in(5000), nullptr, &why),
+      GHSRV_OK);
+  EXPECT_EQ(why, GHSRV_FIBER_READY);
+}
+
+// A read that ends at its deadline and stays the request's.
+void Leave(const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+  GHSRV_FiberWake why;
+  GHSRV_WsEvent ev;
+  EXPECT_EQ(ghsrv_fiber_ws_read(
+                &env, r, ghsrv_fiber_deadline_in(20), &ev, &why),
+      GHSRV_OK);
+  EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+}
+
+void Sleep(const GHSRV_FiberEnv & env, GHSRV_Request * r, uint64_t ms) {
+  GHSRV_FiberWake why;
+  EXPECT_EQ(ghsrv_fiber_sleep(&env, r, ghsrv_fiber_deadline_in(ms), &why),
+      GHSRV_OK);
+}
+
+// What a fiber sends before it next parks goes ahead of a Close that came with
+// the message, as what a callback sends before it returns does: on the
+// connection's loop and on another, the message taken as it came and taken
+// from a read that had been left.
+TEST(FiberWs, AReplyGoesAheadOfTheCloseThatCameWithTheMessage) {
+  for (int way = 0; way < 4; way++) {
+    SCOPED_TRACE(way);
+    const bool late = (way & 1) != 0;
+    std::unique_ptr<OtherLoop> other;
+    if ((way & 2) != 0) {
+      other = std::make_unique<OtherLoop>();
+    }
+    WsServer w;
+    w.other = other.get();
+    std::atomic<bool> ready{false};
+    std::atomic<bool> sent{false};
+    std::atomic<int> replied{-1};
+    w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+      Accept(env, r);
+      if (late) {
+        Leave(env, r);
+      }
+      ready = true;
+      while (late && !sent.load()) {
+        Sleep(env, r, 5);
+      }
+      if (late) {
+        Sleep(env, r, 50);
+      }
+      GHSRV_FiberWake why;
+      GHSRV_WsEvent ev;
+      EXPECT_EQ(ghsrv_fiber_ws_read(
+                    &env, r, ghsrv_fiber_deadline_in(5000), &ev, &why),
+          GHSRV_OK);
+      EXPECT_EQ(ev.type, GHSRV_WS_EV_MESSAGE);
+      EXPECT_EQ(ghsrv_ws_send(r, false, "one", 3, true, nullptr), GHSRV_OK);
+      EXPECT_EQ(ghsrv_ws_send(r, false, "two", 3, true, nullptr), GHSRV_OK);
+      replied = ghsrv_fiber_ws_send(&env, r, false, ev.data, ev.len, true,
+          ghsrv_fiber_deadline_in(5000), &why);
+    };
+    w.Start();
+    Client c;
+    ASSERT_TRUE(c.Connect(w.s.srv.port));
+    ASSERT_TRUE(c.Send(wssock::Handshake()));
+    ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+    ASSERT_TRUE(wssock::WaitFor([&] { return ready.load(); }));
+    ASSERT_TRUE(c.Send(wsrig::text("hi") + wsrig::close_frame(1000)));
+    sent = true;
+    std::string got;
+    for (const wsrig::Frame & f : wssock::FramesAfterHead(c, 4, 3000)) {
+      got += std::to_string(f.opcode) + (f.opcode == 1 ? f.payload : "") + " ";
+    }
+    EXPECT_EQ(got, "1one 1two 1hi 8 ") << "[check: fiber-ws-reply-first]";
+    EXPECT_TRUE(w.s.Idle());
+    if (other != nullptr) {
+      EXPECT_TRUE(other->Idle());
+    }
+    EXPECT_EQ(replied.load(), GHSRV_OK);
+    c.Close();
+    w.s.Destroy();
+  }
+}
+
+// The hold ends when the fiber parks: one that has no more to say and sleeps
+// still hears that its client has gone.
+TEST(FiberWs, AFiberThatParksAfterAMessageHearsTheClientGo) {
+  WsServer w;
+  std::atomic<bool> took{false};
+  std::atomic<int> slept{-1};
+  w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+    Accept(env, r);
+    GHSRV_FiberWake why;
+    GHSRV_WsEvent ev;
+    EXPECT_EQ(ghsrv_fiber_ws_read(
+                  &env, r, ghsrv_fiber_deadline_in(5000), &ev, &why),
+        GHSRV_OK);
+    took = true;
+    slept = ghsrv_fiber_sleep(&env, r, ghsrv_fiber_deadline_in(3000), &why);
+  };
+  w.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(w.s.srv.port));
+  ASSERT_TRUE(c.Send(wssock::Handshake()));
+  ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+  ASSERT_TRUE(c.Send(wsrig::text("hi")));
+  ASSERT_TRUE(wssock::WaitFor([&] { return took.load(); }));
+  // A Ping is answered once the engine decodes on.
+  ASSERT_TRUE(c.Send(wsrig::ping("p")));
+  const std::vector<wsrig::Frame> f = wssock::FramesAfterHead(c, 1, 1500);
+  ASSERT_EQ(f.size(), 1u) << "[check: fiber-ws-hold-ends]";
+  EXPECT_EQ(f[0].opcode, 10);
+  c.Close();
+  EXPECT_TRUE(w.s.Idle());
+  w.s.Destroy();
+}
+
+// The one CLOSE, brought by a read left at its deadline, is there for the next
+// read, and nothing after it.
+TEST(FiberWs, ACloseInAReadLeftAtItsDeadlineIsKept) {
+  WsServer w;
+  std::atomic<bool> left{false};
+  std::atomic<int> result{-1};
+  std::atomic<int> type{-1};
+  std::atomic<unsigned> code{0};
+  std::atomic<int> after{-1};
+  w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+    Accept(env, r);
+    Leave(env, r);
+    left = true;
+    GHSRV_FiberWake why;
+    // Ended by the CLOSE, which cancels the request.
+    EXPECT_EQ(ghsrv_fiber_sleep(&env, r, ghsrv_fiber_deadline_in(5000), &why),
+        GHSRV_ERR_CANCELLED);
+    GHSRV_WsEvent ev;
+    result = ghsrv_fiber_ws_read(
+        &env, r, ghsrv_fiber_deadline_in(1000), &ev, &why);
+    type = ev.type;
+    code = ev.code;
+    after = ghsrv_fiber_ws_read(
+        &env, r, ghsrv_fiber_deadline_in(1000), &ev, &why);
+  };
+  w.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(w.s.srv.port));
+  ASSERT_TRUE(c.Send(wssock::Handshake()));
+  ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+  ASSERT_TRUE(wssock::WaitFor([&] { return left.load(); }));
+  ASSERT_TRUE(c.Send(wsrig::close_frame(4001)));
+  EXPECT_TRUE(w.s.Idle());
+  EXPECT_EQ(result.load(), GHSRV_OK) << "[check: fiber-ws-close-kept]";
+  EXPECT_EQ(type.load(), GHSRV_WS_EV_CLOSE);
+  EXPECT_EQ(code.load(), 4001u);
+  EXPECT_EQ(after.load(), GHSRV_ERR_CANCELLED);
+  c.Close();
+  w.s.Destroy();
+}
+
+// A fiber that leaves a read and lets the request go has let go of it: the
+// client is told 1011, and its answer is read, whether the read brought a
+// message nobody took or nothing.
+TEST(FiberWs, LettingGoAfterAReadTimedOutClosesTheWebSocket) {
+  for (bool message : {false, true}) {
+    SCOPED_TRACE(message);
+    counting_allocator::Counting counting;
+    {
+      WsServer w;
+      w.s.srv.config.allocator = &counting.allocator;
+      w.s.srv.config.timeouts.ws_close_ms = 60000;
+      std::atomic<bool> left{false};
+      std::atomic<bool> go{false};
+      w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+        Accept(env, r);
+        Leave(env, r);
+        left = true;
+        while (!go.load()) {
+          Sleep(env, r, 5);
+        }
+        Sleep(env, r, 50);
+      };
+      w.Start();
+      Client c;
+      ASSERT_TRUE(c.Connect(w.s.srv.port));
+      ASSERT_TRUE(c.Send(wssock::Handshake()));
+      ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+      ASSERT_TRUE(wssock::WaitFor([&] { return left.load(); }));
+      if (message) {
+        ASSERT_TRUE(c.Send(wsrig::text("unread")));
+      }
+      go = true;
+      const std::vector<wsrig::Frame> f =
+          wssock::FramesAfterHead(c, 1, 3000);
+      EXPECT_EQ(f.size(), 1u) << "[check: fiber-ws-let-go]";
+      if (f.size() == 1) {
+        EXPECT_EQ(f[0].opcode, 8);
+        EXPECT_EQ(f[0].payload.substr(0, 2), "\x03\xf3");
+      }
+      ASSERT_TRUE(c.Send(wsrig::close_frame(1011)));
+      EXPECT_TRUE(c.ReadToEnd(3000));
+      EXPECT_TRUE(w.s.Idle());
+      c.Close();
+      w.s.Destroy();
+    }
+    EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+        << "[check: fiber-ws-untaken-freed]";
+  }
+}
+
+// An accept left at its deadline takes its course: the handshake is answered
+// once the request's content has arrived, and its record goes with it.
+TEST(FiberWs, AnAcceptLeftAtItsDeadlineTakesItsCourse) {
+  counting_allocator::Counting counting;
+  {
+    WsServer w;
+    w.s.srv.config.allocator = &counting.allocator;
+    std::atomic<bool> left{false};
+    std::atomic<bool> go{false};
+    w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+      GHSRV_FiberWake why;
+      unsigned status = 9;
+      EXPECT_EQ(ghsrv_fiber_ws_accept(&env, r, nullptr,
+                    ghsrv_fiber_deadline_in(20), &status, &why),
+          GHSRV_OK);
+      EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+      EXPECT_EQ(status, 0u);
+      left = true;
+      while (!go.load()) {
+        Sleep(env, r, 5);
+      }
+      EXPECT_EQ(ghsrv_fiber_ws_close(&env, r, 1000, nullptr, 0,
+                    ghsrv_fiber_deadline_in(5000), &why),
+          GHSRV_OK);
+    };
+    w.Start();
+    Client c;
+    ASSERT_TRUE(c.Connect(w.s.srv.port));
+    ASSERT_TRUE(c.Send(wssock::Handshake("Content-Length: 4\r\n")));
+    ASSERT_TRUE(wssock::WaitFor([&] { return left.load(); }));
+    ASSERT_TRUE(c.Send("body"));
+    EXPECT_TRUE(c.ReadUntil([](const std::string & g) {
+      return g.find(" 101 ") != g.npos && wssock::HeadIn(g);
+    }));
+    go = true;
+    EXPECT_EQ(wssock::FramesAfterHead(c, 1, 5000).size(), 1u);
+    EXPECT_TRUE(w.s.Idle());
+    c.Close();
+    w.s.Destroy();
+  }
+  EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+      << "[check: fiber-ws-accept-left]";
+}
+
+// A stream reset under a WebSocket nobody reads: the sleep hears it, one
+// begun after it does not park, and the CLOSE is still there to be read.
+TEST(FiberWs, ASleepAfterTheStreamIsResetNeverParks) {
+  WsServer w;
+  std::atomic<int> first{-1};
+  std::atomic<int> second{-1};
+  std::atomic<int> parks{-1};
+  std::atomic<int> read{-1};
+  w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+    Accept(env, r);
+    GHSRV_FiberWake why;
+    first = ghsrv_fiber_sleep(&env, r, ghsrv_fiber_deadline_in(5000), &why);
+    const int before = w.s.sched.parks.load();
+    second = ghsrv_fiber_sleep(&env, r, GHSRV_FIBER_NO_DEADLINE, &why);
+    parks = w.s.sched.parks.load() - before;
+    GHSRV_WsEvent ev;
+    if (ghsrv_fiber_ws_read(
+            &env, r, ghsrv_fiber_deadline_in(5000), &ev, &why) == GHSRV_OK) {
+      read = ev.type;
+    }
+  };
+  w.Start();
+  wssock::H2<wssock::PlainLink> h;
+  ASSERT_TRUE(h.Start(w.s.srv.port));
+  ASSERT_EQ(h.OpenTunnel(1), "200");
+  ASSERT_TRUE(h.Send(h2rig::Rst(1, 8)));
+  EXPECT_TRUE(w.s.Idle());
+  EXPECT_EQ(first.load(), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(second.load(), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(parks.load(), 0) << "[check: fiber-ws-sleep-after-reset]";
+  EXPECT_EQ(read.load(), GHSRV_WS_EV_CLOSE);
+  w.s.Destroy();
+}
+
 // A refused handshake is the call's outcome, with the status sent; the call
 // for a client certificate is answered through the same wait.
 TEST(FiberWs, ARefusalAndAnUnsupportedRequestAreTheCallsOutcomes) {
@@ -270,6 +586,12 @@ TEST(FiberWs, ARefusalAndAnUnsupportedRequestAreTheCallsOutcomes) {
   EXPECT_TRUE(s.Idle());
   EXPECT_EQ(seen.status.load(), 403u);
   s.Destroy();
+}
+
+#else
+
+TEST(FiberWs, NeedsFibers) {
+  GTEST_SKIP() << "this platform has no fibers";
 }
 
 #endif

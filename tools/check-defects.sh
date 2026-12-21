@@ -1081,8 +1081,8 @@ plant no-content-hundred src/message/message.c testSession \
 # The 100 waits for a read the handler may never make.
 plant hundred-only-at-read src/session/session.c testSession \
   'Session.AHandlerThatReturnsSendsHundred' \
-    '  if (r != NULL && !r->cancelled && !r->head_sent && !r->content_wanted &&' \
-    '  if (r != NULL && 0 &&'
+    '  if (r != NULL && content_undecided(r)) {' \
+    '  if (0) {'
 
 # ---- Review follow-ups: errors, memory, framing, targets -------------------
 
@@ -5913,9 +5913,8 @@ plant ws-unqueued-call-ok src/request/request.c testWs_session \
 
 plant ws-offthread-read-ignores-loop src/request/request.c testWs_session_h2 \
   'WsSessionH2Threads.AnAcceptAndAReadMayNameALoopOfTheirOwn @ ws-offthread-read-ignores-loop' \
-    '  GCU_Loop * loop = call->read_loop != NULL ? call->read_loop : call->request->loop;
-  gcu_loop_op_init(&call->op, on_ws_read_complete, call);' \
-    '  GCU_Loop * loop = call->request->loop;
+    '  gcu_loop_op_init(&call->op, on_ws_read_complete, call);' \
+    '  call->read_loop = NULL;
   gcu_loop_op_init(&call->op, on_ws_read_complete, call);'
 
 plant ws-offthread-accept-ignores-loop src/request/request.c testWs_session_h2 \
@@ -8698,6 +8697,7 @@ plant create-fetch-clock-unchecked src/server/server.c testServer \
   'Reload.AFetchClockPastTheHandshakeTimeIsRefusedAtCreation @ create-fetch-fit' \
     '  if (!fetch_fits(&config->timeouts, &config->net_timeouts)) {' \
     '  if (0 && !fetch_fits(&config->timeouts, &config->net_timeouts)) {'
+
 # A connection accepted before a reload and started after it is given the
 # new settings beside `net`'s old ones.
 plant reload-accept-takes-newest src/server/server.c testServer \
@@ -8765,7 +8765,6 @@ plant reload-dial-clock-kept src/server/revocation.c testRevocation_server \
     '    lf->url_ms = rev->timeouts.revocation_url_ms;
 ' \
     ''
-
 
 # A new size for a store already made is taken and ignored.
 plant reload-store-resize-ignored src/server/server.c testEarly_listener \
@@ -8966,17 +8965,17 @@ plant fiber-read-timed-out-lost src/request/fiber.c testFiber_read \
 
 plant fiber-read-adopted-by-another-loop src/request/fiber.c testFiber_read \
   'FiberRead.AReadLeftAtItsDeadlineKeepsWhatItBrings @ fiber-read-other-loop' \
-    '    if (w->loop != env->loop || !w->abandoned) {' \
+    '    if (w->loop != env_loop(env, request) || !w->abandoned) {' \
     '    if (!w->abandoned) {'
 
 plant fiber-read-shared src/request/fiber.c testFiber_read \
   'FiberRead.ASecondFiberIsRefusedWhileOneWaits @ fiber-read-two' \
-    '    if (w->loop != env->loop || !w->abandoned) {
+    '    if (w->loop != env_loop(env, request) || !w->abandoned) {
       (void)GCU_MUTEX_UNLOCK(request->lock);
       return GHSRV_ERR_INVALID;' \
-    '    if (w->loop != env->loop || !w->abandoned) {
+    '    if (w->loop != env_loop(env, request) || !w->abandoned) {
       (void)GCU_MUTEX_UNLOCK(request->lock);
-      return w->loop != env->loop ? GHSRV_ERR_INVALID : GHSRV_OK;'
+      return w->loop != env_loop(env, request) ? GHSRV_ERR_INVALID : GHSRV_OK;'
 
 plant fiber-read-plain-not-refused src/request/request.c testFiber_read \
   'FiberRead.AReadLeftAtItsDeadlineKeepsWhatItBrings @ fiber-read-held' \
@@ -9069,6 +9068,227 @@ if [ "$total" -ne "$expected" ]; then
 fi
 if [ $((caught + skipped + failed_plants)) -ne "$total" ]; then
   printf 'check-defects: %s plants run, %s caught, %s skipped, %s failed: the counts do not add up\n' \
+# The client is told to send content a posted call is about to refuse.
+plant fiber-refusal-after-the-100 src/session/session.c testFiber \
+  'Fiber.AFinalResponseMadeFirstRefusesTheContent @ fiber-refusal-first' \
+    '    if (ghsrv_request_calls_posted(r)) {' \
+    '    if (0) {'
+
+# The 100 put off behind the posted calls never comes.
+plant fiber-content-never-asked-for src/request/request.c testFiber \
+  'Fiber.AHandlerThatRefusedNothingLetsTheContentCome @ fiber-content-asked-for' \
+    '    if (request->session != NULL) {
+      ghsrv_session_want_content' \
+    '    if (0) {
+      ghsrv_session_want_content'
+
+plant fiber-completion-on-the-connections-loop src/request/fiber.c testFiber \
+  'Fiber.AFiberOnAnotherLoopIsWokenThere @ fiber-loop-call' \
+    '#define GHSRV_FIBER_DONE {on_done, w, w->loop}' \
+    '#define GHSRV_FIBER_DONE {on_done, w, NULL}'
+
+plant fiber-read-on-the-connections-loop src/request/fiber.c testFiber \
+  'Fiber.AFiberOnAnotherLoopIsWokenThere @ fiber-loop-read' \
+    'ghsrv_request_read_submit(request, on_read, w, w->loop)' \
+    'ghsrv_request_read_submit(request, on_read, w, NULL)'
+
+plant fiber-off-a-fiber-taken src/request/fiber.c testFiber \
+  'Fiber.BadCallsAreRefusedAndHandedContentReleasedOnce @ fiber-off-a-fiber' \
+    'env->scheduler->wake == NULL || gcu_fiber_current() == NULL) {' \
+    'env->scheduler->wake == NULL) {'
+
+plant fiber-ws-handover-kept-when-refused src/request/fiber.c testFiber \
+  'Fiber.BadCallsAreRefusedAndHandedContentReleasedOnce @ fiber-ws-handover-refused' \
+    '  release(data, release_user);
+  return result;
+}
+
+GHSRV_Result ghsrv_fiber_sleep(' \
+    '  return result;
+}
+
+GHSRV_Result ghsrv_fiber_sleep('
+
+# Nothing tells a sleep with no deadline that the response has ended.
+plant fiber-sleep-stranded-by-the-end src/request/request.c testFiber \
+  'Fiber.ASleepIsEndedByTheEndOfTheResponse @ fiber-sleep-ended' \
+    '      if (w->posted || w->at_end) {' \
+    '      if (w->posted) {'
+
+plant fiber-sleep-cut-short-by-the-end src/request/fiber.c testFiber \
+  'Fiber.ASleepIsEndedByTheEndOfTheResponse @ fiber-sleep-goes-on' \
+    '  GHSRV_Result result = deadline_ms == GHSRV_FIBER_NO_DEADLINE
+' \
+    '  GHSRV_Result result = deadline_ms != 0
+'
+
+plant fiber-sleep-keeps-its-watch src/request/fiber.c testFiber \
+  'Fiber.SleepsEndedByTheirDeadlineLeaveNoWatch @ fiber-sleep-unwatches' \
+    '    (void)ghsrv_request_unwatch(request, watch);
+' \
+    ''
+
+plant fiber-oom-taken-for-a-failed-handler src/request/fiber.c testFiber \
+  'Fiber.AWaitRefusedForMemoryIsAnsweredWith503 @ fiber-oom-503' \
+    '    gcu_atomic_size_store(&request->memory_refused, 1);
+' \
+    ''
+
+# A read taken up again is still marked as nobody's.
+plant fiber-read-taken-up-unwoken src/request/fiber.c testFiber_read \
+  'FiberRead.AReadStillInFlightIsTakenUp @ fiber-read-scheduler' \
+    '    w->abandoned = 0;
+' \
+    ''
+
+plant fiber-read-wakes-the-old-scheduler src/request/fiber.c testFiber_read \
+  'FiberRead.AReadStillInFlightIsTakenUp @ fiber-read-scheduler' \
+    '    w->abandoned = 0;
+    w->scheduler = *env->scheduler;
+' \
+    '    w->abandoned = 0;
+'
+
+# The connection's loop, left unnamed and then named, is taken for another.
+plant fiber-loop-unresolved src/request/fiber.c testFiber_read \
+  'FiberRead.AReadStillInFlightIsTakenUp @ fiber-read-named-loop' \
+    '  return env->loop != NULL ? env->loop : request->loop;' \
+    '  (void)request;
+  return env->loop;'
+
+plant fiber-read-refused-keeps-its-slot src/request/fiber.c testFiber_read \
+  'FiberRead.ARefusedReadLeavesNothingBehind @ fiber-read-refused-slot' \
+    '      *slot = NULL;
+      (void)GCU_MUTEX_UNLOCK(request->lock);
+      gcu_allocator_free(w->allocator, w);
+      return submitted;' \
+    '      (void)GCU_MUTEX_UNLOCK(request->lock);
+      gcu_allocator_free(w->allocator, w);
+      return submitted;'
+
+plant fiber-read-untaken-leaked src/request/request.c testFiber_read \
+  'FiberRead.AReadNobodyTakesUpIsFreed @ fiber-read-untaken-freed' \
+    '  gcu_allocator_free(a, r->fiber_read);
+' \
+    ''
+
+# A read nobody waits for keeps its request from being let go of.
+plant fiber-read-left-holds-the-request src/request/request.c testFiber_read \
+  'FiberRead.LettingGoAfterAReadTimedOutIsAnswered @ fiber-read-let-go' \
+    '  const size_t reads = (size_t)((w & GHSRV_REF_FIBER_READ) != 0) +
+      (size_t)' \
+    '  const size_t reads = (size_t)'
+
+# What was delivered before the cancel is lost with it, and what was still on
+# its way.
+plant fiber-read-lost-to-the-cancel src/request/fiber.c testFiber_read \
+  'FiberRead.ADeliveryMadeBeforeTheCancelIsStillTaken @ fiber-read-before-cancel' \
+    '(request->fiber_coming & bit) == 0' \
+    'bit != 0'
+
+plant fiber-read-on-its-way-lost src/request/fiber.c testFiber_read \
+  'FiberRead.ADeliveryMadeBeforeTheCancelIsStillTaken @ fiber-read-before-cancel' \
+    '(request->fiber_coming & bit) == 0' \
+    '(request->fiber_coming & bit) == 0 || !w->done'
+
+plant fiber-ws-left-read-holds-the-request src/request/request.c testFiber_ws \
+  'FiberWs.LettingGoAfterAReadTimedOutClosesTheWebSocket @ fiber-ws-let-go' \
+    '((w & GHSRV_REF_FIBER_WS_READ) != 0);' \
+    '((w & GHSRV_REF_FIBER_WS_READ) != 0 && w == 0);'
+
+# The engine decodes on once the completion returns, before the fiber has run.
+plant fiber-ws-hold-ends-before-the-fiber-runs src/request/request.c testFiber_ws \
+  'FiberWs.AReplyGoesAheadOfTheCloseThatCameWithTheMessage @ fiber-ws-reply-first' \
+    '  if (c->fiber_read != 0 && c->result == GHSRV_OK &&' \
+    '  if (0 && c->result == GHSRV_OK &&'
+
+# The hold ends in place, ahead of the sends the fiber has posted.
+plant fiber-ws-hold-ends-ahead-of-the-sends src/request/request.c testFiber_ws \
+  'FiberWs.AReplyGoesAheadOfTheCloseThatCameWithTheMessage @ fiber-ws-reply-first' \
+    '  if (submit_posted(c) == GHSRV_ERR_IO && held) {' \
+    '  if (submit(c) == GHSRV_ERR_IO && held) {'
+
+plant fiber-ws-hold-never-ends src/request/fiber.c testFiber_ws \
+  'FiberWs.AFiberThatParksAfterAMessageHearsTheClientGo @ fiber-ws-hold-ends' \
+    '    ghsrv_request_ws_message_taken(request, out->loop);' \
+    '    (void)out;'
+
+plant fiber-ws-untaken-leaked src/request/request.c testFiber_ws \
+  'FiberWs.LettingGoAfterAReadTimedOutClosesTheWebSocket @ fiber-ws-untaken-freed' \
+    '  gcu_allocator_free(a, r->ws_unreturned);
+' \
+    ''
+
+# The CLOSE cancels the request, and a read that had timed out never gets it.
+plant fiber-ws-close-lost src/request/fiber.c testFiber_ws \
+  'FiberWs.ACloseInAReadLeftAtItsDeadlineIsKept @ fiber-ws-close-kept' \
+    '(request->fiber_coming & bit) == 0' \
+    'bit != 0'
+
+plant fiber-ws-accept-left-leaked src/request/fiber.c testFiber_ws \
+  'FiberWs.AnAcceptLeftAtItsDeadlineTakesItsCourse @ fiber-ws-accept-left' \
+    '  if (!w->done) {
+    w->abandoned = 1;
+    return result;' \
+    '  if (!w->done) {
+    return result;'
+
+plant fiber-ws-sleep-parks-after-the-reset src/request/fiber.c testFiber_ws \
+  'FiberWs.ASleepAfterTheStreamIsResetNeverParks @ fiber-ws-sleep-after-reset' \
+    '  if (ghsrv_request_watch_state(request) == GHSRV_WATCH_CANCELED) {' \
+    '  if (0) {'
+
+plant fiber-unsupported-write-kept src/request/fiber.c testFiber_unsupported \
+  'FiberUnsupported.HandedContentIsReleasedOnce @ fiber-unsupported-write' \
+    '  if (release != NULL) {
+    release(data, release_user);
+  }
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_ws_send_handover(' \
+    '  (void)data;
+  (void)release;
+  (void)release_user;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_ws_send_handover('
+
+plant fiber-unsupported-ws-send-kept src/request/fiber.c testFiber_unsupported \
+  'FiberUnsupported.HandedContentIsReleasedOnce @ fiber-unsupported-ws-send' \
+    '  if (release != NULL) {
+    release(data, release_user);
+  }
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_sleep(' \
+    '  (void)data;
+  (void)release;
+  (void)release_user;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_sleep('
+
+# A call that takes most of the stated stack. The plant that halves the figure
+# shows only that `cutil` gives no fiber so small a stack.
+plant fiber-call-takes-the-stack src/request/fiber.c testFiber_stack \
+  'FiberStack.TheStatedSizeHasAQuarterToSpare @ fiber-stack-used' \
+    '  if (out_why != NULL) {
+    *out_why = GHSRV_FIBER_READY;
+  }
+' \
+    '  if (out_why != NULL) {
+    *out_why = GHSRV_FIBER_READY;
+  }
+  volatile char deep[12 * 1024];
+  for (size_t i = 0; i < sizeof deep; i++) {
+    deep[i] = 1;
+  }
+'
+
     "$total" "$caught" "$skipped" "$failed_plants" >&2
   fail=1
 fi

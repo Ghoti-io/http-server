@@ -335,6 +335,14 @@ GHSRV_Result ghsrv_session_perform(GHSRV_Session * session, GHSRV_Call * call);
  */
 void ghsrv_session_released(GHSRV_Session * session, GHSRV_Request * request);
 
+/**
+ * @brief The calls a handler left posted when it returned have been performed:
+ *        unless one of them settled it, a client waiting for 100 (Continue) is
+ *        told to send the content.
+ */
+void ghsrv_session_want_content(
+    GHSRV_Session * session, GHSRV_Request * request);
+
 #ifdef __cplusplus
 }
 #endif

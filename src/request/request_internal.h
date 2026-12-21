@@ -35,6 +35,10 @@
  * - ::GHSRV_REF_PENDING: the application's last reference went while the
  *   library held its own, and GHSRV_Request::released_op is posted to tell
  *   the connection, which clears the flag when it has acted.
+ * - ::GHSRV_REF_FIBER_READ and ::GHSRV_REF_FIBER_WS_READ: a fiber's read is
+ *   in flight. It can outlast the fiber's wait for it, so the reference it
+ *   holds, as every call does, is not taken for the application's: a fiber
+ *   that is waiting has one of its own.
  * - The rest, in units of ::GHSRV_REF_ONE: the application's references
  *   (calls in flight hold one each).
  *
@@ -71,8 +75,12 @@ extern "C" {
 #define GHSRV_REF_LIBRARY ((size_t)1)
 /** The connection is being told that the application let go. */
 #define GHSRV_REF_PENDING ((size_t)2)
+/** A fiber's read holds one of the references. */
+#define GHSRV_REF_FIBER_READ ((size_t)4)
+/** A fiber's WebSocket read holds one. */
+#define GHSRV_REF_FIBER_WS_READ ((size_t)8)
 /** One application reference. */
-#define GHSRV_REF_ONE ((size_t)4)
+#define GHSRV_REF_ONE ((size_t)16)
 /** The most application references the word can count. */
 #define GHSRV_REF_MAX (SIZE_MAX / GHSRV_REF_ONE)
 
@@ -135,6 +143,8 @@ typedef struct GHSRV_Call {
   GTLS_ClientAuthMode pha_mode;  ///< pha: what is asked of the client.
   void * read_user;
   GCU_Loop * read_loop;
+  /** A fiber's read: its bit in the reference word; 0 for any other call. */
+  size_t fiber_read;
   const uint8_t * slice;    ///< read: what is delivered.
   size_t slice_len;
   int slice_end;
@@ -156,7 +166,8 @@ typedef struct GHSRV_WatchRecord {
   GHSRV_Request * request;
   GHSRV_CancelFn fn;
   void * user_data;
-  GCU_Loop * loop; ///< NULL for the connection's.
+  GCU_Loop * loop; ///< NULL for the connection's, however it was named.
+  int at_end;      ///< Told of the response's end too, and not dropped.
   GHSRV_Watch id;
   int posted;      ///< Its post holds a reference to the request.
   int removed;     ///< Posted, then removed: not to be called.
@@ -223,6 +234,14 @@ struct GHSRV_Request {
    *  until a later one takes them over (request/fiber.c); NULL for none. */
   GHSRV_FiberWait * fiber_read;
   GHSRV_FiberWait * fiber_ws_read;
+  /** The bits (as in the reference word) of the fibers' reads whose delivery
+   *  has been posted to the fiber's thread. */
+  size_t fiber_coming;
+  /** The call that brought a fiber the message it has not yet taken: what
+   *  tells the connection its reader has returned. It holds no reference. */
+  GHSRV_Call * ws_unreturned;
+  /** Calls posted to the connection and not yet performed. */
+  size_t calls_posted;
 
   // The connection's thread only.
   GHSRV_Session * session;   ///< NULL once the library has let go.
@@ -231,6 +250,9 @@ struct GHSRV_Request {
   int head_sent;             ///< A final response head was sent.
   int response_ended;        ///< Ended, failed or aborted.
   int content_wanted;        ///< A read has been asked for.
+  /** The handler returned with calls of its own still posted, which may
+   *  refuse the content: the client is told to send it after them. */
+  int content_deferred;
   int content_end;           ///< The peer's content is complete.
   /** Arrived early and waiting for the handshake: its handler has not run,
    *  and the handler's reference is the session's to drop. */
@@ -333,21 +355,48 @@ void ghsrv_request_label(
 /** @brief Whether the request was canceled. Any thread. */
 int ghsrv_request_is_canceled(GHSRV_Request * request);
 
+/** @brief Whether calls are posted to the connection and not yet performed. */
+int ghsrv_request_calls_posted(GHSRV_Request * request);
+
+/** @brief What the request's watches wait for. Any thread. */
+GHSRV_WatchState ghsrv_request_watch_state(GHSRV_Request * request);
+
+/** @brief ghsrv_request_watch_cancel(), told also when the response ends
+ *  without a cancel (ghsrv_request_watch_state() says which it was). */
+GHSRV_Result ghsrv_request_watch_end(GHSRV_Request * request,
+    GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
+    GHSRV_Watch * out_watch);
+
 /** @brief ghsrv_request_read() for the fiber call that holds the request's
  *  read, which the public one refuses meanwhile. */
 GHSRV_Result ghsrv_request_read_submit(GHSRV_Request * request,
     GHSRV_ReadFn fn, void * user_data, GCU_Loop * loop);
 
-/** @brief The same for ghsrv_ws_read(). */
+/**
+ * @brief The same for ghsrv_ws_read(). A message's reader has returned only
+ *        once ghsrv_request_ws_message_taken() has been called and the fiber
+ *        that called it has suspended.
+ */
 GHSRV_Result ghsrv_request_ws_read_submit(GHSRV_Request * request,
     GHSRV_WsReadFn fn, void * user_data, GCU_Loop * loop);
+
+/**
+ * @brief The running fiber has the message its WebSocket read brought.
+ *
+ * The engine decodes no further until what the fiber sends before it next
+ * suspends is ahead of whatever the peer sent next. So this posts to @p loop,
+ * whose thread runs the fiber: that runs once the fiber has suspended, and
+ * posts to the connection, behind the calls the fiber made.
+ */
+void ghsrv_request_ws_message_taken(GHSRV_Request * request, GCU_Loop * loop);
 
 /**
  * @brief Whether the application has let go of a request the library still
  *        holds without the connection having been told: the notice could
  *        not be posted. On the connection's thread, which then acts as the
- *        notice would have. Only the library holds such a request, so
- *        nothing can change the answer under the caller.
+ *        notice would have. Only the library holds such a request, and
+ *        perhaps a fiber's read, so nothing can change the answer under
+ *        the caller.
  */
 int ghsrv_request_released_unseen(const GHSRV_Request * request);
 

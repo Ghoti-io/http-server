@@ -41,10 +41,12 @@
  * ::GHSRV_FIBER_DEADLINE; the call stays in flight and takes its course (for
  * the two reads, see each). A parked fiber is woken by the
  * request's cancellation, and a call on a canceled request answers
- * ::GHSRV_ERR_CANCELLED at once, without parking.
+ * ::GHSRV_ERR_CANCELLED at once, without parking. The two reads first hand
+ * over a delivery made before the cancel, which may be a WebSocket's `CLOSE`.
  *
- * Common to every call: ::GHSRV_ERR_UNSUPPORTED, nothing touched, where
- * ::GHSRV_FIBER_SUPPORTED is 0; ::GHSRV_ERR_INVALID off a fiber, or for a
+ * Common to every call: ::GHSRV_ERR_UNSUPPORTED where
+ * ::GHSRV_FIBER_SUPPORTED is 0, having done nothing but release content handed
+ * over; ::GHSRV_ERR_INVALID off a fiber, or for a
  * NULL @p env, scheduler, scheduler function, @p request or @p out_why;
  * ::GHSRV_ERR_OOM. A scheduler's `park` that fails ends the wait with
  * ::GHSRV_ERR_CANCELLED (the loop is being destroyed), ::GHSRV_ERR_INVALID,
@@ -54,6 +56,13 @@
  * is posted to the connection's loop, never performed in place, so no
  * handler, hook or completion of the application is entered on a fiber that
  * is calling.
+ *
+ * **Refusing content.** A client that sent `Expect: 100-continue` is told to
+ * send its content when the handler returns without a final response, or behind
+ * the calls that are posted by then. So a fiber on the connection's loop
+ * refuses the content by making the final response its first call to park, or
+ * by posting it first; one that parks on anything else before that has let the
+ * content come.
  *
  * **Stopping.** A server's stop does not wait for a fiber. At the drain
  * deadline every request is canceled, which wakes what is parked in these
@@ -213,8 +222,10 @@ GHSRV_API GHSRV_Result ghsrv_fiber_ws_send_handover(
  *
  * ::GHSRV_OK with ::GHSRV_FIBER_DEADLINE when the time passed;
  * ::GHSRV_ERR_CANCELLED when the request was canceled. A response that has
- * ended cannot be canceled, so only the deadline ends the wait, and with
- * ::GHSRV_FIBER_NO_DEADLINE that is ::GHSRV_ERR_INVALID. Uses one of the
+ * ended, or ends meanwhile, cannot be canceled, so only the deadline ends the
+ * wait, and with ::GHSRV_FIBER_NO_DEADLINE that is ::GHSRV_ERR_INVALID. On a
+ * WebSocket whose connection or stream is gone it is ::GHSRV_ERR_CANCELLED,
+ * with the `CLOSE` still to be read. Uses one of the
  * request's ::GHSRV_WATCH_MAX cancel watches while it parks
  * (::GHSRV_ERR_LIMIT when none is left).
  */
@@ -233,7 +244,8 @@ GHSRV_API GHSRV_Result ghsrv_fiber_sleep(
  * brings is lost: the next ::ghsrv_fiber_read with the same environment loop
  * takes it over. One with another loop is ::GHSRV_ERR_INVALID, as is one
  * while another fiber is parked in it, and ::ghsrv_request_read while its
- * delivery is waiting to be taken.
+ * delivery is waiting to be taken. Left waiting, it does not keep the request:
+ * releasing the last reference lets go of it as if there were no read.
  */
 GHSRV_API GHSRV_Result ghsrv_fiber_read(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
@@ -257,6 +269,14 @@ GHSRV_API GHSRV_Result ghsrv_fiber_ws_accept(
  * @p out_event is written on ::GHSRV_OK with ::GHSRV_FIBER_READY, its data
  * valid until the next read, and is zeroed otherwise. A timed-out read stays
  * the waiting read, as with ::ghsrv_fiber_read.
+ *
+ * What the fiber sends after a message and before it next parks goes ahead of
+ * whatever the client sent next, a `Close` among it: nothing further is taken
+ * from the client until then (see ::ghsrv_ws_read, whose reader has the same
+ * place until it returns). ::ghsrv_fiber_ws_send parks, so of several sends
+ * only the first has it; make all but the last with ::ghsrv_ws_send and no
+ * completion for all of them to have it. A message a timed-out read brought
+ * holds the client back until it is taken or the request is released.
  */
 GHSRV_API GHSRV_Result ghsrv_fiber_ws_read(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,

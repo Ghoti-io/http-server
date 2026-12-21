@@ -26,6 +26,8 @@
 
 #include "../fiber_rig.h"
 
+#include "../../src/request/request_internal.h"
+
 namespace {
 
 using namespace fiberrig;
@@ -156,6 +158,232 @@ TEST(FiberRead, AReadLeftAtItsDeadlineKeepsWhatItBrings) {
   EXPECT_EQ(gcu_loop_destroy(other), GCU_LOOP_OK);
 }
 
+// One left and still waiting is taken up by the next read, which parks for it.
+// The connection's loop is the same loop whether it is named or not.
+TEST(FiberRead, AReadStillInFlightIsTakenUp) {
+  FiberServer s;
+  std::atomic<bool> adopting{false};
+  std::string got;
+  s.serve = [&](GHSRV_Request * r) {
+    const uint8_t * data = nullptr;
+    size_t len = 0;
+    int end = 0;
+    GHSRV_FiberWake why;
+    GHSRV_FiberEnv unnamed = s.env;
+    unnamed.loop = nullptr;
+    EXPECT_EQ(ghsrv_fiber_read(&unnamed, r, ghsrv_fiber_deadline_in(20), &data,
+                  &len, &end, &why),
+        GHSRV_OK);
+    EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+    // Another scheduler of the same loop, which is the one to wake.
+    Scheduler second;
+    second.Make(s.loop);
+    GHSRV_FiberEnv again = {&second.mine, s.loop};
+    adopting = true;
+    EXPECT_EQ(ghsrv_fiber_read(&again, r, ghsrv_fiber_deadline_in(2000), &data,
+                  &len, &end, &why),
+        GHSRV_OK) << "[check: fiber-read-named-loop]";
+    EXPECT_EQ(why, GHSRV_FIBER_READY) << "[check: fiber-read-taken-up]";
+    if (data != nullptr) {
+      got.assign(reinterpret_cast<const char *>(data), len);
+    }
+    EXPECT_EQ(second.wakes.load(), 1) << "[check: fiber-read-scheduler]";
+    EXPECT_EQ(second.stray_wakes.load(), 0);
+    Answer(s.env, r, got);
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(
+      "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n"));
+  ASSERT_TRUE(wssock::WaitFor([&] { return adopting.load(); }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  ASSERT_TRUE(c.Send("kept"));
+  EXPECT_TRUE(s.Idle());
+  EXPECT_EQ(got, "kept");
+  s.Destroy();
+}
+
+// A read nobody waits for any longer does not keep the request: the fiber
+// that lets go of it is answered for at once.
+TEST(FiberRead, LettingGoAfterAReadTimedOutIsAnswered) {
+  counting_allocator::Counting counting;
+  {
+    FiberServer s;
+    s.srv.config.allocator = &counting.allocator;
+    s.serve = [&](GHSRV_Request * r) {
+      const uint8_t * data = nullptr;
+      size_t len = 0;
+      int end = 0;
+      GHSRV_FiberWake why;
+      for (int i = 0; i < 2; i++) { // left, taken up, and left again
+        EXPECT_EQ(ghsrv_fiber_read(&s.env, r, ghsrv_fiber_deadline_in(20),
+                      &data, &len, &end, &why),
+            GHSRV_OK);
+        EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+      }
+    };
+    s.Start();
+    Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port));
+    ASSERT_TRUE(c.Send(
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n"));
+    EXPECT_TRUE(c.ReadUntil(
+        [](const std::string & g) { return g.find("\r\n\r\n") != g.npos; },
+        3000)) << "[check: fiber-read-let-go]";
+    EXPECT_NE(c.got.find(" 500 "), std::string::npos) << c.got;
+    ASSERT_TRUE(s.Idle());
+    s.Destroy();
+  }
+  EXPECT_EQ(counting.allocations.load(), counting.frees.load());
+}
+
+// What a left read brought and nobody took goes with the request.
+TEST(FiberRead, AReadNobodyTakesUpIsFreed) {
+  counting_allocator::Counting counting;
+  {
+    FiberServer s;
+    s.srv.config.allocator = &counting.allocator;
+    s.serve = [&](GHSRV_Request * r) {
+      const uint8_t * data = nullptr;
+      size_t len = 0;
+      int end = 0;
+      GHSRV_FiberWake why;
+      EXPECT_EQ(ghsrv_fiber_read(&s.env, r, ghsrv_fiber_deadline_in(5), &data,
+                    &len, &end, &why),
+          GHSRV_OK);
+      GHSRV_ResponseHead head{};
+      head.status = 204;
+      EXPECT_EQ(ghsrv_fiber_respond(
+                    &s.env, r, &head, 1, ghsrv_fiber_deadline_in(5000), &why),
+          GHSRV_OK);
+    };
+    s.Start();
+    Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port));
+    ASSERT_TRUE(c.Send(
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n"));
+    EXPECT_TRUE(c.ReadUntil(
+        [](const std::string & g) { return g.find(" 204 ") != g.npos; }));
+    c.Close();
+    ASSERT_TRUE(s.Idle());
+    s.Destroy();
+  }
+  EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+      << "[check: fiber-read-untaken-freed]";
+}
+
+// A read refused at once leaves the request as it was.
+TEST(FiberRead, ARefusedReadLeavesNothingBehind) {
+  FiberServer s;
+  s.serve = [&](GHSRV_Request * r) {
+    GHSRV_FiberWake why;
+    GHSRV_ResponseHead head{};
+    head.status = 204;
+    EXPECT_EQ(ghsrv_fiber_respond(
+                  &s.env, r, &head, 1, ghsrv_fiber_deadline_in(5000), &why),
+        GHSRV_OK);
+    // The library lets go of the request on its own thread, which this is.
+    EXPECT_EQ(ghsrv_fiber_sleep(
+                  &s.env, r, ghsrv_fiber_deadline_in(20), &why),
+        GHSRV_OK);
+    const uint8_t * data = nullptr;
+    size_t len = 0;
+    int end = 0;
+    for (int i = 0; i < 2; i++) {
+      EXPECT_EQ(ghsrv_fiber_read(&s.env, r, ghsrv_fiber_deadline_in(100),
+                    &data, &len, &end, &why),
+          GHSRV_ERR_INVALID);
+      EXPECT_EQ(r->fiber_read, nullptr) << "[check: fiber-read-refused-slot]";
+      r->fiber_read = nullptr;
+    }
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"));
+  EXPECT_TRUE(c.ReadUntil(
+      [](const std::string & g) { return g.find(" 204 ") != g.npos; }));
+  EXPECT_TRUE(s.Idle());
+  s.Destroy();
+}
+
+// Whether a delivery for the fiber's read has been posted to its loop.
+bool Coming(GHSRV_Request * r) {
+  (void)GCU_MUTEX_LOCK(r->lock);
+  const bool coming = (r->fiber_coming & GHSRV_REF_FIBER_READ) != 0;
+  (void)GCU_MUTEX_UNLOCK(r->lock);
+  return coming;
+}
+
+// Content delivered before a cancel is the fiber's all the same: what has
+// arrived, and what is still on its way to the fiber's thread. A read with
+// neither says canceled without parking.
+TEST(FiberRead, ADeliveryMadeBeforeTheCancelIsStillTaken) {
+  for (bool on_its_way : {false, true}) {
+    SCOPED_TRACE(on_its_way);
+    OtherLoop other;
+    FiberServer s;
+    std::atomic<bool> left{false};
+    std::atomic<bool> gone{false};
+    std::atomic<GHSRV_Request *> held{nullptr};
+    std::string got;
+    std::atomic<int> after{-1};
+    std::atomic<int> parks{-1};
+    s.srv.on_request = [&](GHSRV_Request * r) {
+      held = r;
+      other.Go([&, r] {
+        const uint8_t * data = nullptr;
+        size_t len = 0;
+        int end = 0;
+        GHSRV_FiberWake why;
+        EXPECT_EQ(ghsrv_fiber_read(&other.env, r, ghsrv_fiber_deadline_in(20),
+                      &data, &len, &end, &why),
+            GHSRV_OK);
+        EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+        left = true;
+        // Without parking, the delivery cannot run before the read below.
+        while (on_its_way && !gone.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        while (!gone.load()) {
+          (void)ghsrv_fiber_sleep(
+              &other.env, r, ghsrv_fiber_deadline_in(5), &why);
+        }
+        EXPECT_EQ(ghsrv_fiber_read(&other.env, r,
+                      ghsrv_fiber_deadline_in(2000), &data, &len, &end, &why),
+            GHSRV_OK) << "[check: fiber-read-before-cancel]";
+        if (data != nullptr) {
+          got.assign(reinterpret_cast<const char *>(data), len);
+        }
+        const int before = other.sched.parks.load();
+        after = ghsrv_fiber_read(&other.env, r, ghsrv_fiber_deadline_in(2000),
+            &data, &len, &end, &why);
+        parks = other.sched.parks.load() - before;
+        ghsrv_request_release(r);
+      });
+    };
+    s.Start();
+    wssock::H2<wssock::PlainLink> h;
+    ASSERT_TRUE(h.Start(s.srv.port));
+    ASSERT_TRUE(h.Send(h2rig::Headers(1,
+        {{":method", "POST"}, {":scheme", "http"}, {":authority", "x"},
+            {":path", "/a"}}, false)));
+    ASSERT_TRUE(wssock::WaitFor([&] { return left.load(); }));
+    ASSERT_TRUE(h.Send(h2rig::DataFrames(1, "kept", false)));
+    ASSERT_TRUE(wssock::WaitFor([&] { return Coming(held.load()); }));
+    ASSERT_TRUE(h.Send(h2rig::Rst(1, 8)));
+    ASSERT_TRUE(wssock::WaitFor(
+        [&] { return ghsrv_request_is_canceled(held.load()) != 0; }));
+    gone = true;
+    EXPECT_TRUE(other.Idle());
+    EXPECT_EQ(got, "kept");
+    EXPECT_EQ(after.load(), GHSRV_ERR_CANCELLED);
+    EXPECT_EQ(parks.load(), 0);
+    s.Destroy();
+  }
+}
+
 // One fiber waits in a request's read at a time.
 TEST(FiberRead, ASecondFiberIsRefusedWhileOneWaits) {
   FiberServer s;
@@ -263,6 +491,12 @@ TEST(FiberRead, AStalledUploadIsCanceledUnderTheFiber) {
   EXPECT_TRUE(s.Idle());
   EXPECT_EQ(got.rfind("ab!", 0), 0u) << got;
   s.Destroy();
+}
+
+#else
+
+TEST(FiberRead, NeedsFibers) {
+  GTEST_SKIP() << "this platform has no fibers";
 }
 
 #endif

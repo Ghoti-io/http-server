@@ -65,7 +65,16 @@ __attribute__((noinline)) size_t Untouched() {
   return n;
 }
 
-// Every kind of call that writes or waits.
+void * Copy(const char * s) {
+  void * p = std::malloc(3);
+  std::memcpy(p, s, 3);
+  return p;
+}
+void Release(void * data, void *) {
+  std::free(data);
+}
+
+// Every kind of call that writes or waits, on a request that is answered.
 void Calls(const GHSRV_FiberEnv & env, GHSRV_Request * r) {
   GHSRV_FiberWake why;
   const uint64_t by = ghsrv_fiber_deadline_in(10000);
@@ -81,7 +90,75 @@ void Calls(const GHSRV_FiberEnv & env, GHSRV_Request * r) {
   head.status = 200;
   EXPECT_EQ(ghsrv_fiber_respond(&env, r, &head, 0, by, &why), GHSRV_OK);
   EXPECT_EQ(ghsrv_fiber_write(&env, r, "abc", 3, 0, by, &why), GHSRV_OK);
+  EXPECT_EQ(ghsrv_fiber_write_handover(
+                &env, r, Copy("def"), 3, 0, Release, nullptr, by, &why),
+      GHSRV_OK);
+  unsigned major = 0;
+  EXPECT_EQ(ghsrv_request_version(r, &major, nullptr), GHSRV_OK);
+  if (major == 1) {
+    // Refused, but made all the same. HTTP/2 answers it with a reset.
+    EXPECT_NE(ghsrv_fiber_request_client_auth(
+                  &env, r, GTLS_CLIENT_AUTH_REQUEST, by, &why),
+        GHSRV_OK);
+  }
   EXPECT_EQ(ghsrv_fiber_finish(&env, r, nullptr, 0, by, &why), GHSRV_OK);
+}
+
+// And on one that becomes a WebSocket, which is aborted.
+void WsCalls(const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+  GHSRV_FiberWake why;
+  const uint64_t by = ghsrv_fiber_deadline_in(10000);
+  GHSRV_WsEvent ev;
+  EXPECT_EQ(ghsrv_fiber_ws_accept(&env, r, nullptr, by, nullptr, &why),
+      GHSRV_OK);
+  EXPECT_EQ(ghsrv_fiber_ws_read(&env, r, by, &ev, &why), GHSRV_OK);
+  EXPECT_EQ(ghsrv_fiber_ws_ping(&env, r, "p", 1, by, &why), GHSRV_OK);
+  EXPECT_EQ(ghsrv_fiber_ws_send(&env, r, false, "abc", 3, true, by, &why),
+      GHSRV_OK);
+  EXPECT_EQ(ghsrv_fiber_ws_send_handover(
+                &env, r, false, Copy("def"), 3, true, Release, nullptr, by,
+                &why),
+      GHSRV_OK);
+  EXPECT_EQ(ghsrv_fiber_ws_close(&env, r, 1000, "bye", 3, by, &why), GHSRV_OK);
+  EXPECT_EQ(ghsrv_fiber_abort(&env, r, by, &why), GHSRV_OK);
+}
+
+void DriveWs(size_t stack, size_t * used) {
+  FiberServer s;
+  s.stack = stack;
+  std::atomic<size_t> deepest{0};
+  std::atomic<int> ended{0};
+  std::function<void(GHSRV_Request *)> run = [&](GHSRV_Request * r) {
+    s.Go([&, r] {
+      if (used != nullptr) {
+        Paint();
+      }
+      WsCalls(s.env, r);
+      if (used != nullptr) {
+        deepest = kPainted - Untouched();
+      }
+      ended++;
+      ghsrv_request_release(r);
+    });
+  };
+  s.srv.websocket.upgrade = [](GHSRV_Request * r, void * u) {
+    (*static_cast<std::function<void(GHSRV_Request *)> *>(u))(r);
+  };
+  s.srv.websocket.user = &run;
+  s.Start();
+  {
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port));
+    ASSERT_TRUE(c.Send(wssock::Handshake()));
+    ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+    ASSERT_TRUE(c.Send(wsrig::text("hi")));
+    EXPECT_TRUE(s.Idle());
+  }
+  EXPECT_EQ(ended.load(), 1);
+  s.Destroy();
+  if (used != nullptr && deepest.load() > *used) {
+    *used = deepest.load();
+  }
 }
 
 void Drive(size_t stack, size_t * used) {
@@ -124,6 +201,7 @@ void Drive(size_t stack, size_t * used) {
 
 TEST(FiberStack, EveryCallFitsOnAStackOfTheStatedSize) {
   Drive(GHSRV_FIBER_STACK_MIN, nullptr);
+  DriveWs(GHSRV_FIBER_STACK_MIN, nullptr);
 }
 
 TEST(FiberStack, TheStatedSizeHasAQuarterToSpare) {
@@ -132,10 +210,18 @@ TEST(FiberStack, TheStatedSizeHasAQuarterToSpare) {
   }
   size_t used = 0;
   Drive(256 * 1024, &used);
+  DriveWs(256 * 1024, &used);
   std::printf("fiber calls: %zu bytes of stack below the caller\n", used);
   EXPECT_GT(used, 0u);
-  EXPECT_LT(used, kPainted) << "the paint was too shallow to say";
+  EXPECT_LT(used, kPainted)
+      << "the paint was too shallow to say [check: fiber-stack-used]";
   EXPECT_LE(used + used / 4, GHSRV_FIBER_STACK_MIN);
+}
+
+#else
+
+TEST(FiberStack, NeedsFibers) {
+  GTEST_SKIP() << "this platform has no fibers";
 }
 
 #endif

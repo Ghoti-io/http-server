@@ -60,10 +60,14 @@ struct Scheduler {
   std::atomic<int> parks{0};
   std::atomic<int> wakes{0};
   std::atomic<int> stray_wakes{0};
+  std::thread::id owner;           // the loop's, which alone may wake
+  std::atomic<int> foreign_wakes{0};
   std::atomic<int> early{0};   // parks still to cut short
   std::atomic<int> fail{0};    // a result to answer the next park with
 
+  // On the thread that runs @p loop.
   void Make(GCU_Loop * loop) {
+    owner = std::this_thread::get_id();
     ASSERT_EQ(gnio_fiber_scheduler_loop(loop, &inner), GNIO_OK);
     mine.ctx = this;
     mine.park = [](void * c, GNIO_FiberPark * p, uint64_t delay) {
@@ -85,6 +89,10 @@ struct Scheduler {
     mine.wake = [](void * c, GNIO_FiberPark * p) {
       Scheduler * s = static_cast<Scheduler *>(c);
       s->wakes++;
+      if (std::this_thread::get_id() != s->owner) {
+        s->foreign_wakes++;
+        return;
+      }
       if (s->parked.count(p) == 0) {
         s->stray_wakes++;
         return;
@@ -255,6 +263,76 @@ struct FiberServer {
 
   ~FiberServer() {
     Destroy();
+  }
+};
+
+// A loop of the test's own on a thread of its own, and fibers on it: for a
+// fiber that is not on its connection's loop.
+struct OtherLoop {
+  GCU_Loop * loop = nullptr;
+  std::thread thread;
+  Scheduler sched;
+  GHSRV_FiberEnv env{};
+  std::atomic<int> running{0};
+  std::atomic<bool> ready{false};
+  std::vector<GCU_Fiber *> fibers; // the loop's thread
+  GCU_Loop_Op stop_op{};
+
+  struct Start {
+    OtherLoop * self;
+    std::function<void()> fn;
+    GCU_Loop_Op op{};
+  };
+
+  OtherLoop() {
+    thread = std::thread([this] {
+      EXPECT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
+      sched.Make(loop);
+      env.scheduler = &sched.mine;
+      env.loop = loop;
+      ready = true;
+      (void)gcu_loop_run(loop);
+      for (GCU_Fiber * f : fibers) {
+        EXPECT_TRUE(gcu_fiber_is_finished(f)) << "a fiber was left parked";
+        (void)gcu_fiber_destroy(f);
+      }
+      EXPECT_EQ(gcu_loop_destroy(loop), GCU_LOOP_OK);
+    });
+    EXPECT_TRUE(wssock::WaitFor([this] { return ready.load(); }));
+  }
+
+  // Runs @p fn on a fiber of this loop's thread. Any thread.
+  void Go(std::function<void()> fn) {
+    running++;
+    Start * start = new Start{this, std::move(fn), {}};
+    gcu_loop_op_init(&start->op, [](GCU_Loop_Op *, void * u) {
+      Start * s = static_cast<Start *>(u);
+      GCU_Fiber * f = nullptr;
+      EXPECT_EQ(gcu_fiber_create(&f, [](void * v) {
+        Start * mine = static_cast<Start *>(v);
+        mine->fn();
+        OtherLoop * self = mine->self;
+        delete mine;
+        self->running--;
+      }, s, 256 * 1024, nullptr), GCU_FIBER_OK);
+      s->self->fibers.push_back(f);
+      EXPECT_EQ(gcu_fiber_switch_to(f), GCU_FIBER_OK);
+    }, start);
+    EXPECT_EQ(gcu_loop_post(loop, &start->op), GCU_LOOP_OK);
+  }
+
+  bool Idle(int ms = 10000) {
+    return wssock::WaitFor([this] { return running.load() == 0; }, ms);
+  }
+
+  ~OtherLoop() {
+    EXPECT_TRUE(Idle());
+    gcu_loop_op_init(&stop_op, [](GCU_Loop_Op *, void * u) {
+      (void)gcu_loop_stop(static_cast<GCU_Loop *>(u));
+    }, loop);
+    EXPECT_EQ(gcu_loop_post(loop, &stop_op), GCU_LOOP_OK);
+    thread.join();
+    EXPECT_EQ(sched.stray_wakes.load(), 0);
   }
 };
 

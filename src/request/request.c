@@ -56,6 +56,7 @@ static void request_free(GHSRV_Request * r) {
   // A call in flight holds a reference, so these are finished and untaken.
   gcu_allocator_free(a, r->fiber_read);
   gcu_allocator_free(a, r->fiber_ws_read);
+  gcu_allocator_free(a, r->ws_unreturned);
   // A posted watch holds a reference, so only armed ones can be left.
   while (r->watches != NULL) {
     GHSRV_WatchRecord * w = r->watches;
@@ -145,15 +146,23 @@ void ghsrv_request_test_refuse_posts(size_t n) {
   gcu_atomic_size_store(&posts_to_refuse, n);
 }
 
+// Whether word @p w says that the library holds the request, that the
+// application does not (what is left are fibers' reads), and that the
+// connection is not already being told.
+static int let_go_of(size_t w) {
+  const size_t reads = (size_t)((w & GHSRV_REF_FIBER_READ) != 0) +
+      (size_t)((w & GHSRV_REF_FIBER_WS_READ) != 0);
+  return w / GHSRV_REF_ONE == reads && (w & GHSRV_REF_LIBRARY) != 0 &&
+      (w & GHSRV_REF_PENDING) == 0;
+}
+
 int ghsrv_request_released_unseen(const GHSRV_Request * request) {
-  return gcu_atomic_size_load(&request->refs) == GHSRV_REF_LIBRARY &&
+  return let_go_of(gcu_atomic_size_load(&request->refs)) &&
       request->session != NULL;
 }
 
-void ghsrv_request_release(GHSRV_Request * request) {
-  if (request == NULL) {
-    return;
-  }
+// Gives up one reference and clears @p bits with it.
+static void drop_ref(GHSRV_Request * request, size_t bits) {
   // One compare-and-swap decides both whether this frees the request and
   // whether the connection must be told that the application has let go of
   // a request the library still holds. Releasing a reference not held is
@@ -162,9 +171,8 @@ void ghsrv_request_release(GHSRV_Request * request) {
   size_t n;
   int tell;
   do {
-    n = w - GHSRV_REF_ONE;
-    tell = n / GHSRV_REF_ONE == 0 && (n & GHSRV_REF_LIBRARY) != 0 &&
-        (n & GHSRV_REF_PENDING) == 0;
+    n = (w - GHSRV_REF_ONE) & ~bits;
+    tell = let_go_of(n);
     if (tell) {
       n |= GHSRV_REF_PENDING;
     }
@@ -196,6 +204,12 @@ void ghsrv_request_release(GHSRV_Request * request) {
   }
 }
 
+void ghsrv_request_release(GHSRV_Request * request) {
+  if (request != NULL) {
+    drop_ref(request, 0);
+  }
+}
+
 // On the connection's thread: the application has let go.
 static void on_released(GCU_Loop_Op * op, void * user_data) {
   GHSRV_Request * r = (GHSRV_Request *)user_data;
@@ -205,22 +219,26 @@ static void on_released(GCU_Loop_Op * op, void * user_data) {
   clear_bits(r, GHSRV_REF_PENDING);
 }
 
+static void watches_post(GHSRV_Request * request);
+
 void ghsrv_request_library_release(GHSRV_Request * request) {
   (void)GCU_MUTEX_LOCK(request->lock);
   request->attached = 0;
   if (request->watch_state == GHSRV_WATCH_ARMED) {
-    // The response ended: what is still armed is never called.
+    // The response ended: what is still armed is never called, except what
+    // asked to be told of this.
     request->watch_state = GHSRV_WATCH_OVER;
     GHSRV_WatchRecord ** link = &request->watches;
     while (*link != NULL) {
       GHSRV_WatchRecord * w = *link;
-      if (w->posted) {
+      if (w->posted || w->at_end) {
         link = &w->next;
         continue;
       }
       *link = w->next;
       gcu_allocator_free(request->allocator, w);
     }
+    watches_post(request);
   }
   (void)GCU_MUTEX_UNLOCK(request->lock);
   request->session = NULL;
@@ -262,13 +280,9 @@ static GCU_Loop_Result watch_post(GHSRV_Request * r, GHSRV_WatchRecord * w) {
   return post(w->loop != NULL ? w->loop : r->loop, &w->op);
 }
 
-void ghsrv_request_watch_fire(GHSRV_Request * request) {
-  (void)GCU_MUTEX_LOCK(request->lock);
-  if (request->watch_state != GHSRV_WATCH_ARMED) {
-    (void)GCU_MUTEX_UNLOCK(request->lock);
-    return;
-  }
-  request->watch_state = GHSRV_WATCH_CANCELED;
+// Posts every watch not yet posted, on the connection's thread. Under the
+// request's lock, which it lets go of to call one in place.
+static void watches_post(GHSRV_Request * request) {
   // A watch whose post fails is told at once where the connection's loop is
   // being destroyed, and is lost otherwise, as a completion is.
   for (;;) {
@@ -287,17 +301,30 @@ void ghsrv_request_watch_fire(GHSRV_Request * request) {
     }
     const GCU_Loop_Result posted = watch_post(request, w);
     if (posted != GCU_LOOP_OK) {
-      const int inline_call =
-          posted == GCU_LOOP_ERR_STATE && w->loop == NULL;
-      (void)GCU_MUTEX_UNLOCK(request->lock);
-      if (!inline_call) {
+      if (posted != GCU_LOOP_ERR_STATE || w->loop != NULL) {
         w->removed = 1;
       }
+      (void)GCU_MUTEX_UNLOCK(request->lock);
       on_watch(&w->op, w);
       (void)GCU_MUTEX_LOCK(request->lock);
     }
   }
+}
+
+void ghsrv_request_watch_fire(GHSRV_Request * request) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  if (request->watch_state == GHSRV_WATCH_ARMED) {
+    request->watch_state = GHSRV_WATCH_CANCELED;
+    watches_post(request);
+  }
   (void)GCU_MUTEX_UNLOCK(request->lock);
+}
+
+GHSRV_WatchState ghsrv_request_watch_state(GHSRV_Request * request) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  const GHSRV_WatchState state = request->watch_state;
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  return state;
 }
 
 void ghsrv_request_cancelled(GHSRV_Request * request) {
@@ -312,9 +339,8 @@ void ghsrv_request_cancelled(GHSRV_Request * request) {
   ghsrv_request_watch_fire(request);
 }
 
-GHSRV_Result ghsrv_request_watch_cancel(GHSRV_Request * request,
-    GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
-    GHSRV_Watch * out_watch) {
+static GHSRV_Result watch_add(GHSRV_Request * request, GHSRV_CancelFn fn,
+    void * user_data, GCU_Loop * loop, int at_end, GHSRV_Watch * out_watch) {
   if (request == NULL || fn == NULL || !request->has_lock) {
     return GHSRV_ERR_INVALID;
   }
@@ -327,7 +353,11 @@ GHSRV_Result ghsrv_request_watch_cancel(GHSRV_Request * request,
   w->request = request;
   w->fn = fn;
   w->user_data = user_data;
+  if (loop == request->loop) {
+    loop = NULL;
+  }
   w->loop = loop;
+  w->at_end = at_end;
   GHSRV_Result result = GHSRV_OK;
   (void)GCU_MUTEX_LOCK(request->lock);
   size_t held = 0;
@@ -369,6 +399,18 @@ GHSRV_Result ghsrv_request_watch_cancel(GHSRV_Request * request,
     gcu_allocator_free(request->allocator, w);
   }
   return result;
+}
+
+GHSRV_Result ghsrv_request_watch_cancel(GHSRV_Request * request,
+    GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
+    GHSRV_Watch * out_watch) {
+  return watch_add(request, fn, user_data, loop, 0, out_watch);
+}
+
+GHSRV_Result ghsrv_request_watch_end(GHSRV_Request * request,
+    GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
+    GHSRV_Watch * out_watch) {
+  return watch_add(request, fn, user_data, loop, 1, out_watch);
 }
 
 GHSRV_Result ghsrv_request_unwatch(
@@ -564,6 +606,13 @@ int ghsrv_request_is_canceled(GHSRV_Request * request) {
   return gone;
 }
 
+int ghsrv_request_calls_posted(GHSRV_Request * request) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  const int any = request->calls_posted > 0;
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  return any;
+}
+
 GCU_Loop * ghsrv_request_loop(const GHSRV_Request * request) {
   return request == NULL ? NULL : request->loop;
 }
@@ -666,8 +715,9 @@ const GHSRV_Field * ghsrv_request_trailers(
 static void call_free(GHSRV_Call * call) {
   GHSRV_Request * r = call->request;
   const GHSRV_Allocator * a = r->allocator;
+  const size_t fiber_read = call->fiber_read;
   gcu_allocator_free(a, call);
-  ghsrv_request_release(r);
+  drop_ref(r, fiber_read);
 }
 
 // A call holding a reference, with @p extra bytes after it for what it
@@ -713,6 +763,7 @@ static void * call_extra(GHSRV_Call * c) {
 // for memory on the loop's thread may come from inside an application call,
 // and a completion never runs inside the call that started it.
 static GHSRV_Result submit(GHSRV_Call * call);
+static GHSRV_Result submit_posted(GHSRV_Call * call);
 
 // The connection could not be told by a post: it looks for this when next it
 // settles, which a WebSocket waiting on the reader has a deadline for.
@@ -793,9 +844,63 @@ static void on_accept_complete(GCU_Loop_Op * op, void * user_data) {
   call_free(c);
 }
 
+// On the thread of the fiber that took a message, which has suspended or
+// ended since: its reader has returned. Posted whatever the thread, so that
+// it follows what the fiber sent.
+static void on_reader_suspended(GCU_Loop_Op * op, void * user_data) {
+  (void)op;
+  GHSRV_Call * c = (GHSRV_Call *)user_data;
+  GHSRV_Request * r = c->request;
+  // One more, to say so another way if the post fails and the call is freed.
+  const int held = ghsrv_request_retain(r) == GHSRV_OK;
+  if (submit_posted(c) == GHSRV_ERR_IO && held) {
+    owe_ws(r, GHSRV_WS_OWED_RESUME);
+  }
+  if (held) {
+    ghsrv_request_release(r);
+  }
+}
+
+void ghsrv_request_ws_message_taken(GHSRV_Request * request, GCU_Loop * loop) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  GHSRV_Call * c = request->ws_unreturned;
+  request->ws_unreturned = NULL;
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  if (c == NULL) {
+    return;
+  }
+  if (ghsrv_request_retain(request) != GHSRV_OK) {
+    gcu_allocator_free(request->allocator, c);
+    owe_ws(request, GHSRV_WS_OWED_RESUME);
+    return;
+  }
+  c->kind = GHSRV_CALL_WS_RESUME;
+  gcu_loop_op_init(&c->op, on_reader_suspended, c);
+  if (post(loop, &c->op) != GCU_LOOP_OK) {
+    call_free(c); // the fiber holds the request
+    owe_ws(request, GHSRV_WS_OWED_RESUME);
+  }
+}
+
 static void on_ws_read_complete(GCU_Loop_Op * op, void * user_data) {
   (void)op;
   GHSRV_Call * c = (GHSRV_Call *)user_data;
+  if (c->fiber_read != 0 && c->result == GHSRV_OK &&
+      c->ws_event.type == GHSRV_WS_EV_MESSAGE) {
+    // The fiber has yet to run, and may not have asked: the call waits on the
+    // request until it takes the message.
+    GHSRV_Request * request = c->request;
+    const GHSRV_WsReadFn fn = c->ws_read_fn;
+    const GHSRV_WsEvent event = c->ws_event;
+    void * const user = c->read_user;
+    c->fiber_read = 0;
+    (void)GCU_MUTEX_LOCK(request->lock);
+    request->ws_unreturned = c;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+    fn(request, GHSRV_OK, &event, user);
+    drop_ref(request, GHSRV_REF_FIBER_WS_READ);
+    return;
+  }
   // Read before the reader runs: the view is its own only until it asks for
   // the next.
   const int message =
@@ -821,19 +926,37 @@ static void on_ws_read_complete(GCU_Loop_Op * op, void * user_data) {
   ghsrv_request_release(r);
 }
 
+// Posts a read's delivery to its loop. That one for a fiber is coming is on
+// the request before it can arrive: a fiber that finds the request canceled
+// waits for it, and for nothing else.
+static void post_delivery(GHSRV_Call * call) {
+  GHSRV_Request * r = call->request;
+  GCU_Loop * loop = call->read_loop != NULL ? call->read_loop : r->loop;
+  const int coming = call->fiber_read != 0 && call->result == GHSRV_OK;
+  if (coming) {
+    (void)GCU_MUTEX_LOCK(r->lock);
+    r->fiber_coming |= call->fiber_read;
+    (void)GCU_MUTEX_UNLOCK(r->lock);
+  }
+  const GCU_Loop_Result posted = post(loop, &call->op);
+  if (posted != GCU_LOOP_OK) {
+    if (coming) {
+      (void)GCU_MUTEX_LOCK(r->lock);
+      r->fiber_coming &= ~call->fiber_read;
+      (void)GCU_MUTEX_UNLOCK(r->lock);
+    }
+    report_unposted(call, loop, &call->op, posted);
+  }
+}
+
 void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,
     const uint8_t * data, size_t len, int end) {
   call->result = result;
   call->slice = len > 0 ? data : NULL;
   call->slice_len = len;
   call->slice_end = end;
-  GCU_Loop * loop =
-      call->read_loop != NULL ? call->read_loop : call->request->loop;
   gcu_loop_op_init(&call->op, on_read_complete, call);
-  GCU_Loop_Result posted = post(loop, &call->op);
-  if (posted != GCU_LOOP_OK) {
-    report_unposted(call, loop, &call->op, posted);
-  }
+  post_delivery(call);
 }
 
 // On the connection's thread: carry the call out now.
@@ -849,6 +972,16 @@ static GHSRV_Result perform(GHSRV_Call * call) {
 
 static void on_call(GCU_Loop_Op * op, void * user_data) {
   GHSRV_Call * c = (GHSRV_Call *)user_data;
+  GHSRV_Request * request = c->request;
+  (void)GCU_MUTEX_LOCK(request->lock);
+  const int last = --request->calls_posted == 0;
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  // The content the handler left undecided is asked for behind the last call
+  // that could have refused it. The reference is for that: the call may be
+  // freed, and the request with it. One that cannot be had leaves the client
+  // to its own wait, which RFC 9110 section 10.1.1 has it bound.
+  const int due = last && request->content_deferred &&
+      ghsrv_request_retain(request) == GHSRV_OK;
   GHSRV_Result r = op->result.status == GCU_LOOP_OK ? perform(c)
                                                     : GHSRV_ERR_CANCELLED;
   if (r != GHSRV_OK) {
@@ -861,6 +994,13 @@ static void on_call(GCU_Loop_Op * op, void * user_data) {
     } else {
       ghsrv_call_complete(c, r);
     }
+  }
+  if (due) {
+    request->content_deferred = 0;
+    if (request->session != NULL) {
+      ghsrv_session_want_content(request->session, request);
+    }
+    ghsrv_request_release(request);
   }
 }
 
@@ -883,6 +1023,11 @@ static GHSRV_Result submit(GHSRV_Call * call) {
     }
     return result;
   }
+  return submit_posted(call);
+}
+
+static GHSRV_Result submit_posted(GHSRV_Call * call) {
+  GHSRV_Request * r = call->request;
   gcu_loop_op_init(&call->op, on_call, call);
   (void)GCU_MUTEX_LOCK(r->lock);
   if (!r->attached) {
@@ -897,7 +1042,9 @@ static GHSRV_Result submit(GHSRV_Call * call) {
     call_free(call);
     return result;
   }
+  // Counted under the lock the post is made under, so never seen short.
   GCU_Loop_Result posted = post(r->loop, &call->op);
+  r->calls_posted += posted == GCU_LOOP_OK;
   (void)GCU_MUTEX_UNLOCK(r->lock);
   if (posted != GCU_LOOP_OK) {
     call->release = NULL;
@@ -1034,8 +1181,24 @@ GHSRV_Result ghsrv_request_abort(
   return noted(request, submit(c));
 }
 
-GHSRV_Result ghsrv_request_read_submit(GHSRV_Request * request, GHSRV_ReadFn fn,
-    void * user_data, GCU_Loop * loop) {
+// A read's call, made. @p fiber is a fiber's read's bit, 0 for the
+// application's own; the bit and the call's reference go together.
+static GHSRV_Result submit_read(GHSRV_Call * c, size_t fiber) {
+  GHSRV_Request * request = c->request;
+  if (fiber != 0) {
+    c->fiber_read = fiber;
+    size_t w = gcu_atomic_size_load(&request->refs);
+    while (!gcu_atomic_size_compare_exchange(&request->refs, &w, w | fiber)) {
+    }
+    (void)GCU_MUTEX_LOCK(request->lock);
+    request->fiber_coming &= ~fiber;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+  }
+  return noted(request, submit(c));
+}
+
+static GHSRV_Result read_call(GHSRV_Request * request, GHSRV_ReadFn fn,
+    void * user_data, GCU_Loop * loop, size_t fiber) {
   if (request == NULL || request->loop == NULL || fn == NULL) {
     return GHSRV_ERR_INVALID;
   }
@@ -1047,7 +1210,12 @@ GHSRV_Result ghsrv_request_read_submit(GHSRV_Request * request, GHSRV_ReadFn fn,
   c->read_fn = fn;
   c->read_user = user_data;
   c->read_loop = loop;
-  return noted(request, submit(c));
+  return submit_read(c, fiber);
+}
+
+GHSRV_Result ghsrv_request_read_submit(GHSRV_Request * request, GHSRV_ReadFn fn,
+    void * user_data, GCU_Loop * loop) {
+  return read_call(request, fn, user_data, loop, GHSRV_REF_FIBER_READ);
 }
 
 GHSRV_Result ghsrv_request_read(GHSRV_Request * request, GHSRV_ReadFn fn,
@@ -1060,7 +1228,7 @@ GHSRV_Result ghsrv_request_read(GHSRV_Request * request, GHSRV_ReadFn fn,
       return GHSRV_ERR_INVALID; // a fiber's read waits
     }
   }
-  return ghsrv_request_read_submit(request, fn, user_data, loop);
+  return read_call(request, fn, user_data, loop, 0);
 }
 
 // ---- The WebSocket calls ---------------------------------------------------------
@@ -1086,12 +1254,8 @@ void ghsrv_call_deliver_ws_read(
   if (event != NULL) {
     call->ws_event = *event;
   }
-  GCU_Loop * loop = call->read_loop != NULL ? call->read_loop : call->request->loop;
   gcu_loop_op_init(&call->op, on_ws_read_complete, call);
-  GCU_Loop_Result posted = post(loop, &call->op);
-  if (posted != GCU_LOOP_OK) {
-    report_unposted(call, loop, &call->op, posted);
-  }
+  post_delivery(call);
 }
 
 void ghsrv_ws_options_default(GHSRV_WsOptions * options) {
@@ -1167,8 +1331,8 @@ GHSRV_Result ghsrv_ws_agreed(
   return GHSRV_OK;
 }
 
-GHSRV_Result ghsrv_request_ws_read_submit(GHSRV_Request * request,
-    GHSRV_WsReadFn fn, void * user_data, GCU_Loop * loop) {
+static GHSRV_Result ws_read_call(GHSRV_Request * request, GHSRV_WsReadFn fn,
+    void * user_data, GCU_Loop * loop, size_t fiber) {
   if (request == NULL || request->loop == NULL || fn == NULL) {
     return GHSRV_ERR_INVALID;
   }
@@ -1180,7 +1344,12 @@ GHSRV_Result ghsrv_request_ws_read_submit(GHSRV_Request * request,
   c->ws_read_fn = fn;
   c->read_user = user_data;
   c->read_loop = loop;
-  return noted(request, submit(c));
+  return submit_read(c, fiber);
+}
+
+GHSRV_Result ghsrv_request_ws_read_submit(GHSRV_Request * request,
+    GHSRV_WsReadFn fn, void * user_data, GCU_Loop * loop) {
+  return ws_read_call(request, fn, user_data, loop, GHSRV_REF_FIBER_WS_READ);
 }
 
 GHSRV_Result ghsrv_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
@@ -1193,7 +1362,7 @@ GHSRV_Result ghsrv_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
       return GHSRV_ERR_INVALID; // a fiber's read waits
     }
   }
-  return ghsrv_request_ws_read_submit(request, fn, user_data, loop);
+  return ws_read_call(request, fn, user_data, loop, 0);
 }
 
 static GHSRV_Result ws_send_call(GHSRV_Request * request, bool binary,

@@ -1163,7 +1163,9 @@ only until its next feed, so the engine never decodes inside `take`.
 until the reader has returned and everything sent while it ran has been framed
 into the output, the engine decodes nothing further (`ghsrv_ws_hold`,
 `ghsrv_ws_release`), whichever loop the reader runs on. What it sends is so
-ahead of anything the client's next frames bring about, at any size: a message
+ahead of anything the client's next frames bring about, at any size; a
+fiber's reader has returned when the fiber has taken the message and next
+suspends: a message
 that arrived together with a Close, or with a frame that fails the connection,
 is still answered in full. Sends are framed in order, so the wait also covers
 what was queued ahead of the reader's own. Releasing at the reader's return alone was not
@@ -1428,7 +1430,9 @@ everything that serves one depends on it:
   read; the next read gives that view back, which is when the engine is told
   the content was taken and may read more. `100 (Continue)` is sent at the
   first read, or when the handler returns without a final response and
-  without reading, whichever comes first: a handler that returns has not
+  without reading, whichever comes first; calls the handler has posted by then
+  are performed ahead of the second, since one of them may be the refusal. A
+  handler that returns has not
   refused the content, and a client waiting for the 100 would otherwise wait
   for its own timeout. A request with no content (no framing, or a length of
   zero) gets no 100 and its response no close.
@@ -1552,14 +1556,35 @@ fiber and runs no scheduler: the application supplies both.
   server's memory. The completion writes it and wakes the fiber, and never
   touches the fiber's stack. A deadline leaves the call in flight, and
   whoever is last frees the record.
+- The refusal of a request's content is posted like any call, so a handler that
+  returned with calls posted has not yet been seen to accept it: the
+  `100 (Continue)` due at its return is decided behind the last of them. Only
+  what is posted by then counts. A fiber that first parks on something else is
+  a handler that returned without refusing.
 - A call made on a fiber is always posted, never performed in place, even on
   the connection's thread. Performed there, the engine could enter the
   handler of the connection's next request on the calling fiber's stack. It
   also keeps what a call needs of that stack small.
 - A read that times out stays the request's one waiting read, for the next
   call from the same loop. Content taken from the engine and handed to nobody
-  would be lost.
-- On a canceled request a call answers without parking. A stop therefore
+  would be lost. The call holds a reference, as every call in flight does, and
+  the reference word marks it as not the application's, since the fiber that
+  waits has one of its own: a fiber that gives up and releases the request has
+  let go of it, and is answered for (500, or a WebSocket's Close 1011) at once.
+- A WebSocket message holds the engine's decoding back until its reader has
+  returned (*WebSocket*). A fiber's completion returns before the fiber has
+  even run, so there the hold lasts until the fiber has taken the message and
+  suspended: taking it posts an operation to the fiber's loop, which runs once
+  the fiber has given its thread back, and which posts to the connection behind
+  whatever the fiber sent. A hold until the next read instead would leave a
+  fiber that is done reading unable to hear that its client has gone.
+- A sleep without a deadline is ended by the response's end as well as by a
+  cancel. A watch is dropped in silence there, and nothing else would wake the
+  fiber.
+- On a canceled request a call answers without parking, except that a read takes
+  a delivery made before the cancel, waiting for it if it is on its way: a
+  WebSocket's request is canceled by the delivery of its `CLOSE`, which would
+  otherwise be lost to a read that had timed out. A stop therefore
   never waits for a fiber to be scheduled twice, and it does not wait for one
   parked on the application's own wait: the request that fiber holds refuses
   the server's destroy until it is released.
@@ -2873,8 +2898,13 @@ The list, by the rule each plant breaks:
   not released, or released twice; a timed-out read's content lost, or taken
   by another loop or a second fiber; a record that is not the server's
   memory; a destroy that passes a held request; a stop that leaves a parked
-  call; a stack smaller than the stated one; a WebSocket handshake or close
-  the fiber never hears of.
+  call; a stack smaller than the stated one, and a call that takes most of it;
+  a WebSocket handshake or close the fiber never hears of; a 100 sent ahead of
+  the posted refusal, or never; a Close decoded before the fiber has answered
+  the message, and decoding that never goes on; a delivery lost to the cancel
+  that followed it; a read nobody waits for that keeps its request; a sleep
+  the end of the response does not end; a fiber woken on another thread than
+  its own; content not released where there are no fibers.
 - **Reloading settings**: new limits or timeouts that no new connection gets;
   a connection given settings later than its accept; a refused reload that had
   already changed something, for want of memory too; settings never freed; a

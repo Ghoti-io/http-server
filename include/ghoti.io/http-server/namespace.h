@@ -254,6 +254,7 @@
 #define ghsrv_request_is_canceled                                              \
   GHOTIIO_HTTP_SERVER(ghsrv_request_is_canceled)
 #define ghsrv_request_read_submit GHOTIIO_HTTP_SERVER(ghsrv_request_read_submit)
+#define ghsrv_request_ws_message_taken GHOTIIO_HTTP_SERVER(ghsrv_request_ws_message_taken)
 #define ghsrv_request_ws_read_submit GHOTIIO_HTTP_SERVER(ghsrv_request_ws_read_submit)
 #define ghsrv_fiber_deadline_in GHOTIIO_HTTP_SERVER(ghsrv_fiber_deadline_in)
 #define ghsrv_fiber_respond GHOTIIO_HTTP_SERVER(ghsrv_fiber_respond)
@@ -276,6 +277,9 @@
 #define ghsrv_request_label GHOTIIO_HTTP_SERVER(ghsrv_request_label)
 #define ghsrv_request_cancelled GHOTIIO_HTTP_SERVER(ghsrv_request_cancelled)
 #define ghsrv_request_watch_fire GHOTIIO_HTTP_SERVER(ghsrv_request_watch_fire)
+#define ghsrv_request_watch_end GHOTIIO_HTTP_SERVER(ghsrv_request_watch_end)
+#define ghsrv_request_watch_state GHOTIIO_HTTP_SERVER(ghsrv_request_watch_state)
+#define ghsrv_request_calls_posted GHOTIIO_HTTP_SERVER(ghsrv_request_calls_posted)
 #define ghsrv_request_test_refuse_posts GHOTIIO_HTTP_SERVER(ghsrv_request_test_refuse_posts)
 #define ghsrv_h1_test_fault GHOTIIO_HTTP_SERVER(ghsrv_h1_test_fault)
 #define ghsrv_h1_server_ops GHOTIIO_HTTP_SERVER(ghsrv_h1_server_ops)
@@ -353,6 +357,7 @@
 #define ghsrv_session_output_consume GHOTIIO_HTTP_SERVER(ghsrv_session_output_consume)
 #define ghsrv_session_perform GHOTIIO_HTTP_SERVER(ghsrv_session_perform)
 #define ghsrv_session_released GHOTIIO_HTTP_SERVER(ghsrv_session_released)
+#define ghsrv_session_want_content GHOTIIO_HTTP_SERVER(ghsrv_session_want_content)
 #define ghsrv_session_shutdown GHOTIIO_HTTP_SERVER(ghsrv_session_shutdown)
 #define ghsrv_session_renegotiation \
   GHOTIIO_HTTP_SERVER(ghsrv_session_renegotiation)

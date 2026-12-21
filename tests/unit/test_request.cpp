@@ -61,7 +61,7 @@ void MakeCounting(Counting * c) {
   c->allocator.free_fn = CountingFree;
 }
 
-// The application's references, without the library's two flag bits.
+// The application's references, without the flag bits.
 size_t Refs(GHSRV_Request * r) {
   return gcu_atomic_size_load(&r->refs) / GHSRV_REF_ONE;
 }
