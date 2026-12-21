@@ -351,7 +351,7 @@ CURL_CASES = [
 
 # The cases a whole `check` runs, as a number that is written down: a case
 # that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 103
+EXPECTED_CASES = 107
 PASSED = []
 
 
@@ -764,6 +764,22 @@ PLANTS = [
        "  ghsrv_early_store_quiesce(store);\n"
        "  GCU_MUTEX_LOCK(store->lock);\n"
        "  store->forgotten = INT64_MIN;\n  store->created = INT64_MIN;\n")]),
+    # A request that was not early, marked as one that waited.
+    ("interop-early-ordinary-marked", "src/early/policy.c", "gnutls-early",
+     [("  if (!forwarded && !by_transport) {\n    return d;\n  }\n",
+       "  if (!forwarded && !by_transport && 0) {\n    return d;\n  }\n")]),
+    ("interop-early-ordinary-marked-chromium", "src/early/policy.c",
+     "chromium-early",
+     [("  if (!forwarded && !by_transport) {\n    return d;\n  }\n",
+       "  if (!forwarded && !by_transport && 0) {\n    return d;\n  }\n")]),
+    # A field from a gateway that no longer makes an unsafe request a 425.
+    ("interop-early-no-425", "src/early/policy.c", "haproxy-early",
+     [("  } else if (forwarded || cls == GHSRV_EARLY_REFUSE) {",
+       "  } else if (cls == GHSRV_EARLY_REFUSE) {")]),
+    # A safe request that waits for the handshake like any other.
+    ("interop-early-safe-waits", "src/early/policy.c", "firefox-early",
+     [("    d.mark = forwarded ? GHSRV_EARLY_FORWARDED : GHSRV_EARLY_BEFORE_HANDSHAKE;",
+       "    d.mark = GHSRV_EARLY_DEFERRED;")]),
 ] + WS_PLANTS
 
 
@@ -843,6 +859,10 @@ EXPECT = {
     'interop-early-store-full-admits': 'early data was accepted by a full store',
     'interop-early-reload-drops-early': 'after a reload: s_client says',
     'interop-early-reload-forgets': 'the store did not survive the reload',
+    'interop-early-ordinary-marked': 'a request that was not early is marked',
+    'interop-early-ordinary-marked-chromium': 'was marked',
+    'interop-early-no-425': 'with Early-Data: 1',
+    'interop-early-safe-waits': 'was marked',
 }
 
 

@@ -23,7 +23,7 @@ NAMES = ("toy.test", "a.toy.test", "b.toy.test")
 
 
 def with_browser(tree, prefix, app_dir, name, package, args, fn,
-                 network="none"):
+                 network="none", options=()):
     """Starts the example with @p args and calls @p fn(server, work, drive),
     where drive(*more, timeout=) runs browser_client.py for the browser @p name
     against it, with @p more after its arguments, and returns (exit status,
@@ -67,13 +67,15 @@ def with_browser(tree, prefix, app_dir, name, package, args, fn,
         fn(server, work, drive)
 
     where = {}
+    if options:
+        where["options"] = list(options)
     if alone:
-        where = {"network": network, "name": holder}
+        where.update({"network": network, "name": holder})
         if network == "bridge":
             # An address made for the interface after the start would be a
             # change on this network too.
-            where["options"] = ["--sysctl",
-                                "net.ipv6.conf.all.disable_ipv6=1"]
+            where["options"] = where.get("options", []) + [
+                "--sysctl", "net.ipv6.conf.all.disable_ipv6=1"]
     with_server(tree, prefix, app_dir, args, run, **where)
 
 

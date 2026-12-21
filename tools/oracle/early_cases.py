@@ -355,13 +355,16 @@ def s_client_early_refused(tree, prefix, app_dir):
 
 # ---- curl ------------------------------------------------------------------------
 
-def curl_two(work, port, second, first="/early/state", http="--http1.1"):
+def curl_two(work, port, second, first="/early/state"):
     """curl, in one invocation, fetching @p first and then @p second with
-    early data allowed. Each request asks for its connection to close
-    (HTTP/1.1; `--forbid-reuse` over HTTP/2, which has no such field), so
-    that the second is on a new connection and resumes the first's session."""
-    closing = ["--forbid-reuse"] if http == "--http2" else \
-        ["-H", "Connection: close"]
+    early data allowed. Each request asks for its connection to close, so that
+    the second is on a new connection and resumes the first's session. Only
+    over HTTP/1.1: HTTP/2 has no `Connection` field to ask for it, curl 8.14.1
+    has no option to forbid reuse (`--forbid-reuse` is not one), and a second
+    invocation joined with `--next` was not sent early, so no curl case over
+    HTTP/2 was made."""
+    closing = ["-H", "Connection: close"]
+    http = "--http1.1"
     command = (["curl", "-sS", "-v", "--cacert", "root.pem", "--resolve",
                 "toy.test:%d:%s" % (port, LOCAL), "--max-time", "30", "-D",
                 "-", http, "--tls-earlydata"] + closing +
@@ -416,6 +419,7 @@ def curl_early(tree, prefix, app_dir):
         if facts.get("early") != "deferred" or ran["unsafe"] != 1:
             raise Failure("curl's early request to an unsafe route: %r, ran "
                           "%r (stderr: %s)" % (facts, ran, err[-5000:]))
+
 
 
 # ---- The replay relay ----------------------------------------------------------------
@@ -564,9 +568,273 @@ def replay_relay_run(tree, work, srv, relay, a, b):
                       "safe handler: the store did not survive the reload")
 
 
+
+# ---- gnutls-cli ----------------------------------------------------------------------
+
+def gnutls_early(tree, prefix, app_dir):
+    """gnutls-cli resuming a session of an early-data listener. gnutls-cli
+    3.8.9 reads the ticket's early-data allowance and offers early data in its
+    second ClientHello, and the session resumes; its `--earlydata` option,
+    with `--resume`, ends in "error sending early data" before the second
+    connection sends anything, against this example and against `openssl
+    s_server -early_data` alike, so no request of its own reaches the server
+    early. A gnutls-cli that sends one must be run as early data, and is."""
+    from tls_cases import gnutls
+    with served(tree, prefix, app_dir, window=WINDOW) as (srv, work):
+        port = srv.port
+        srv.wait_startup()
+        with open(os.path.join(work, "early.req"), "wb") as f:
+            f.write(request(port, "/early/safe"))
+        base = ["--priority", "NORMAL:-VERS-ALL:+VERS-TLS1.3",
+                "--sni-hostname", "toy.test", "--alpn", "http/1.1"]
+        before = counts(tree, port)
+        rc, out = gnutls(work, port, base + ["--resume"],
+                         request(port, "/early/safe"))
+        ran = delta(before, counts(tree, port))
+        if rc != 0 or "This is a resumed session" not in out:
+            raise Failure("gnutls-cli did not resume with early data "
+                          "enabled: exit %d: %s" % (rc, out[-1500:]))
+        code, facts = one_answer("gnutls-cli", out)
+        if code != 200 or facts.get("early") != "none" or \
+                ran != {"safe": 1, "unsafe": 0, "refuse": 0}:
+            raise Failure("gnutls-cli's ordinary request: %d %r, ran %r: a "
+                          "request that was not early is marked, or ran "
+                          "twice" % (code, facts, ran))
+
+        before = counts(tree, port)
+        rc, out = gnutls(work, port, base + ["--resume",
+                                             "--earlydata=early.req"], b"")
+        ran = delta(before, counts(tree, port))
+        if "error sending early data" in out:
+            if ran != {"safe": 0, "unsafe": 0, "refuse": 0}:
+                raise Failure("gnutls-cli sent no early data, and a handler "
+                              "ran: %r" % ran)
+        elif ran["safe"] != 1:
+            raise Failure("gnutls-cli sent early data and the safe route ran "
+                          "%d times, not once: %s" % (ran["safe"], out[-1500:]))
+        if not fetch(tree, port, "/early/count"):
+            raise Failure("the server stopped answering")
+
+
+# ---- haproxy ----------------------------------------------------------------------
+
+def plain(port, path, fields="", source=None):
+    """A request in the clear, from the address @p source of this host if
+    given: the status and the facts."""
+    s = socket.socket()
+    if source:
+        s.bind((source, 0))
+    s.settimeout(10)
+    s.connect((LOCAL, port))
+    s.sendall(request(port, path, fields))
+    data = b""
+    while True:
+        try:
+            got = s.recv(65536)
+        except OSError:
+            break
+        if not got:
+            break
+        data += got
+    s.close()
+    head, _, body = data.decode("latin-1").partition("\r\n\r\n")
+    code = int(head.split(" ", 2)[1]) if head.startswith("HTTP/") else 0
+    return code, said(body)
+
+
+def plain_counts(port):
+    code, facts = plain(port, "/early/count")
+    try:
+        return {k: int(facts[k]) for k in ("safe", "unsafe", "refuse")}
+    except (KeyError, ValueError):
+        raise Failure("/early/count said %d %r" % (code, facts))
+
+
+NONE = {"safe": 0, "unsafe": 0, "refuse": 0}
+
+
+def haproxy_early(tree, prefix, app_dir):
+    """haproxy with `allow-0rtt` terminating TLS in front of a cleartext
+    listener that lists it as a gateway. haproxy 3.0.11 takes the early data
+    (s_client says so) but does not tell the application: the request reaches
+    it with no `Early-Data` field (`ssl_fc_has_early` is false by then), so
+    the example sees an ordinary request. What a gateway that does add the
+    field gets is run here with the field sent by the client, which haproxy
+    passes on, and from an address the listener does not list."""
+    from common import free_port
+    from tls_cases import CLIENT, Haproxy, curl, pem_bundle
+    work = workdir(tree)
+    try:
+        with EchoServer(tree, prefix, app_dir,
+                        ["--trusted-proxy", LOCAL + "/32", "--forwarded",
+                         "forwarded", "--gateway"]) as server:
+            pem_bundle(tree, work)
+            port = free_port()
+            config = ("frontend f\n  mode http\n  bind %s:%d ssl crt "
+                      "/work/haproxy.pem alpn http/1.1 allow-0rtt\n"
+                      "  default_backend b\n"
+                      "backend b\n  mode http\n"
+                      "  option forwarded proto host for\n"
+                      "  server s %s:%d\n" % (LOCAL, port, LOCAL,
+                                                 server.port))
+            with Haproxy(work, config, [port]):
+                origin = server.port
+
+                def ran(fn):
+                    before = plain_counts(origin)
+                    got = fn()
+                    return got, delta(before, plain_counts(origin))
+
+                # The client's early data, through haproxy.
+                for tag, path in (("hs", "/early/safe"),
+                                  ("hu", "/early/unsafe"),
+                                  ("hr", "/early/refuse")):
+                    session = full(tree, work, port, tag)
+                    out, did = ran(lambda: early(work, port, session,
+                                                 request(port, path)))
+                    code, facts = one_answer("through haproxy " + path, out)
+                    marked = facts.get("early")
+                    if code == 200 and marked in ("none", "forwarded") and \
+                            sum(did.values()) == 1:
+                        continue
+                    if code == 425 and did == NONE:
+                        continue
+                    raise Failure("%s through haproxy: %d %r, ran %r: not an "
+                                  "ordinary request run once, nor a 425 that "
+                                  "ran nothing" % (path, code, facts, did))
+
+                # The field a client sends itself, which haproxy passes on.
+                field = ["-H", "Early-Data: 1"]
+                for path, want, mark, runs in (
+                        ("/early/safe", 200, "forwarded",
+                         {"safe": 1, "unsafe": 0, "refuse": 0}),
+                        ("/early/unsafe", 425, None, NONE),
+                        ("/early/refuse", 425, None, NONE)):
+                    try:
+                        (headers, body, _), did = ran(
+                            lambda: curl(work, port, *field, path=path))
+                    except Failure as why:
+                        raise Failure("%s with Early-Data: 1 through haproxy "
+                                      "was not answered: %s"
+                                      % (path, str(why)[-300:]))
+                    code = int(status(headers).split(" ")[1])
+                    facts = said(body)
+                    if code != want or (mark and facts.get("early") != mark) \
+                            or did != runs:
+                        raise Failure("%s with Early-Data: 1 through haproxy: "
+                                      "%d %r, ran %r, not %d %r %r"
+                                      % (path, code, facts, did, want, mark,
+                                         runs))
+
+                # Without it, the same routes run and wait for nothing.
+                (headers, body, _), did = ran(
+                    lambda: curl(work, port, path="/early/unsafe"))
+                facts = said(body)
+                if " 200" not in status(headers) or \
+                        facts.get("early") != "none" or \
+                        did != {"safe": 0, "unsafe": 1, "refuse": 0}:
+                    raise Failure("an ordinary request through haproxy: %s %r, "
+                                  "ran %r" % (status(headers), facts, did))
+
+                # Believed from a peer the listener does not list, too.
+                for path, want, mark, runs in (
+                        ("/early/safe", 200, "forwarded",
+                         {"safe": 1, "unsafe": 0, "refuse": 0}),
+                        ("/early/unsafe", 425, None, NONE)):
+                    (code, facts), did = ran(
+                        lambda: plain(origin, path, "Early-Data: 1\r\n",
+                                      source=CLIENT))
+                    if code != want or (mark and facts.get("early") != mark) \
+                            or did != runs:
+                        raise Failure("%s with Early-Data: 1 from an unlisted "
+                                      "peer: %d %r, ran %r, not %d %r %r"
+                                      % (path, code, facts, did, want, mark,
+                                         runs))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---- Browsers ---------------------------------------------------------------------
+
+# What each browser, as pinned, does with early data against this example.
+# Chromium 153 sends none; Firefox ESR 140 sends a GET on some resumptions.
+# A browser that does the other thing fails its case, so that the change is
+# looked at, not absorbed.
+BROWSER_SENDS = {"chromium": False, "firefox": True}
+# What a page on each route may say of its request.
+BROWSER_MARKS = {"/early/state": ("none", "before-handshake"),
+                 "/early/safe": ("none", "before-handshake"),
+                 "/early/unsafe": ("none", "deferred"),
+                 "/early/refuse": ("none",)}
+
+
+def browser_early(name, package):
+    """A browser loading the early routes one after another, each page on a
+    resumption. Every page is answered; a page on the refuse route is answered
+    by a request sent after the 425, never run early; what ran early was
+    safe, and nothing ran twice."""
+    def case(tree, prefix, app_dir):
+        import json
+        from browser_cases import with_browser
+
+        def run(server, work, drive):
+            rc, out, err = drive("early")
+            line = [l for l in out.splitlines()
+                    if l.startswith("browser_client: %s early " % name)]
+            if rc != 0 or not line:
+                raise Failure("%s: exit %d: %s" % (name, rc,
+                                                    (out + err)[-1500:]))
+            seen = json.loads(line[0].split(" early ", 1)[1])
+            sent = 0
+            loads = {}
+            for path, navigation, facts in seen[:-1]:
+                loads[path] = loads.get(path, 0) + 1
+                if facts.get("early") not in BROWSER_MARKS[path]:
+                    raise Failure("%s: %s was marked %r: %r"
+                                  % (name, path, facts.get("early"), seen))
+                if facts.get("early") != "none":
+                    sent += 1
+            count = {k: int(v) for k, v in seen[-1][2].items()}
+            for path, key in (("/early/safe", "safe"),
+                              ("/early/unsafe", "unsafe"),
+                              ("/early/refuse", "refuse")):
+                if count[key] != loads[path]:
+                    raise Failure("%s: the %s route ran %d times for %d "
+                                  "loads (%r)" % (name, key, count[key],
+                                                  loads[path], seen))
+            print("early_cases: %s sent %d of %d requests as early data"
+                  % (name, sent, len(seen) - 1))
+            if BROWSER_SENDS[name] != (sent > 0):
+                raise Failure("%s %s early data in %d of %d loads; it was "
+                              "pinned as %s" % (
+                                  name, "sent" if sent else "sent no", sent,
+                                  len(seen) - 1,
+                                  "sending it" if BROWSER_SENDS[name]
+                                  else "sending none"))
+        keys = tempfile.mkdtemp(prefix="ghsrv-key-")
+        try:
+            os.chmod(keys, 0o755)
+            key = os.path.join(keys, "ticket.key")
+            with open(key, "wb") as f:
+                f.write(os.urandom(48))
+            os.chmod(key, 0o644)
+            with_browser(tree, prefix, app_dir, name, package,
+                         tls_args(tree, "--ticket-key", key, "--early-bytes",
+                                  str(ALLOWANCE), "--early-window", "1",
+                                  "--idle-ms", "1000"),
+                         run, options=["-v", "%s:%s:z" % (keys, keys)])
+        finally:
+            shutil.rmtree(keys, ignore_errors=True)
+    return case
+
+
 CASES = [
     ("s_client-early", s_client_early),
     ("s_client-early-refused", s_client_early_refused),
     ("curl-early", curl_early),
     ("replay-relay", replay_relay_case),
+    ("gnutls-early", gnutls_early),
+    ("haproxy-early", haproxy_early),
+    ("chromium-early", browser_early("chromium", "chromium")),
+    ("firefox-early", browser_early("firefox", "firefox-esr")),
 ]

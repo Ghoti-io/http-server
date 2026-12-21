@@ -112,6 +112,7 @@ ASKED = {
 OPTIONS = {
     "openssl": (["openssl", "s_client", "-help"], "-early_data"),
     "curl": (["curl", "--help", "all"], "--tls-earlydata"),
+    "gnutls-cli": (["gnutls-cli", "--help"], "--earlydata"),
 }
 
 
@@ -125,7 +126,7 @@ def check_options(pinned, options=None):
         r = subprocess.run(
             lifetime.command(ENGINE, image, command, PROBE_LIFETIME),
             capture_output=True, text=True)
-        if option not in (r.stdout + r.stderr).split():
+        if option not in r.stdout + r.stderr:
             raise Failure("%s: `%s` does not list %s in %s"
                           % (name, " ".join(command), option, image))
 

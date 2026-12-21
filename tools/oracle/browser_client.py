@@ -469,6 +469,29 @@ def run_ws(browser, port, name):
     return carrier
 
 
+
+# The early-data routes of the example, loaded one after another with the
+# server closing an idle connection after a second, so that each page is a
+# resumption, which a browser may send its request on as early data.
+ROUND = ("/early/state", "/early/safe", "/early/unsafe", "/early/refuse")
+EARLY_PATHS = ROUND * 4 + ("/early/count",)
+
+
+def run_early(browser, port, name):
+    """Loads each of EARLY_PATHS on a connection of its own and prints what the
+    server said of it as JSON: [[path, status of the page, facts]]. Nothing
+    here says the browser must send early data; the caller reads what it
+    did."""
+    time.sleep(6)  # the server takes no early data just after it starts
+    seen = []
+    for path in EARLY_PATHS:
+        browser.navigate("https://toy.test:%d%s" % (port, path))
+        page = json.loads(browser.evaluate(DOCUMENT))
+        seen.append([path, page["navigation"], said(page["text"])])
+        time.sleep(3)
+    print("browser_client: %s early %s" % (name, json.dumps(seen)))
+
+
 def main():
     name, port, root = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     mode = sys.argv[4] if len(sys.argv) > 4 else "h2"
@@ -476,14 +499,17 @@ def main():
     os.environ["HOME"] = home
     browser = {"chromium": Chromium, "firefox": Firefox}[name](home, root)
     try:
-        if mode == "ws":
+        if mode == "early":
+            run_early(browser, port, name)
+        elif mode == "ws":
             print("browser_client: carrier=%s" % run_ws(browser, port, name))
         else:
             run(browser, port)
     finally:
         browser.proc.kill()
         browser.proc.wait()
-    print("browser_client: %s: every check holds" % name)
+    if mode != "early":
+        print("browser_client: %s: every check holds" % name)
 
 
 if __name__ == "__main__":
