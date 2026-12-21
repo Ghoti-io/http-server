@@ -44,8 +44,16 @@ What the library is for, as planned:
   serve is answered 421. `Forwarded` and `X-Forwarded-*` are believed only from
   configured proxies; the PROXY protocol comes through `net`.
 - **TLS decisions.** Client certificates and post-handshake authentication,
-  early data under RFC 8470, and revocation checking of client certificates,
-  with a fetcher for OCSP responses and CRLs.
+  and revocation checking of client certificates, with a fetcher for OCSP
+  responses and CRLs.
+- **Early data**, off by default, under RFC 9846 and RFC 8470. A listener that
+  turns it on takes a ticket's early data once (a store of its own, or a check
+  shared with other processes), hands the application a request before the
+  handshake completes only where the application's classifier calls it safe,
+  holds the rest until the handshake completes, and answers 425 (Too Early)
+  where waiting cannot make a request safe. It does not shorten the first
+  response, and it does not make a request safe: a handler that is classified
+  safe can still be run twice, by a replay to another instance.
 - **Timeouts and limits** on every quantity a peer controls, inside one memory
   budget, including the HTTP/2-specific resource-exhaustion patterns.
 - **Operations.** Draining, stopping and reloading without dropping listening

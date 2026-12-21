@@ -184,6 +184,10 @@ build.
   `ghsrv_request_tls`.
 - TLS listeners, ALPN dispatch and protocol hooks, the authority check, the
   forwarding fields and HSTS (*Serving on sockets*).
+- Early data: the replay store, the classification of early requests, 425, the
+  deferral of what is not safe and the early window, with `GHSRV_EarlyDataConfig`,
+  `GHSRV_EarlyClassifier`, `ghsrv_request_early` and the counts in
+  `GHSRV_ServerStats` (*Early data* below).
 - The server, `server.h`: `GHSRV_Server` with `ghsrv_server_config_default`,
   `_create`, `_attach_loop`, `_run_threads`, `_join`, `_listen`,
   `_adopt_listener`, `_reload_tls`, `_rotate_ticket_key`, `_stop`, `_destroy`,
@@ -1943,6 +1947,14 @@ server that ran one loop whatever it was asked for fails them. A fifth
 answers sixteen clients' requests from four worker threads of the test's
 own, every response written from a thread that is not the server's.
 
+For early data it adds `/early/safe` (classified safe), `/early/unsafe` (not
+classified, so it waits) and `/early/refuse` (refused), which answer with the
+mark the request had and the protocol it came by; `/early/state`, which adds the
+TLS version; and `/early/count`, how many times each of the three has run. The
+options `--early-bytes`, `--early-store-max`, `--early-window` and `--ticket-key
+FILE` turn early data on and size it, and SIGHUP reloads the TLS settings as
+they are.
+
 ### Memory pressure
 
 The budget is pressed once the bytes it holds reach its pressure share of
@@ -2193,6 +2205,266 @@ both safeguards apply and that no harness starts a container another way;
 `make check-container-lifetime` kills a harness holding a container each of
 those ways, requires the container to go, and removes each safeguard in turn
 to see that control fail.
+
+## Early data
+
+TLS 1.3 lets a client that is resuming a session send its first flight of
+application data with its ClientHello, before the handshake completes (early
+data, or 0-RTT; RFC 9846 section 2.3). It saves a round trip, and it costs a
+guarantee: anyone who recorded that flight can send the same octets again, and
+the server cannot tell the replay from the original until the handshake, which
+the replayer cannot complete, has failed (RFC 9846 section 8). So early data
+is **off by default**, and turning it on promises two things and no more: a
+replayed flight never runs a handler the application did not say was safe to
+run twice, and one ticket's early data is taken once by one server. It does
+not make a request safe. It does not shorten the first response either:
+nothing can be sent before the handshake completes, so a safe handler that
+runs early only overlaps its work with the last round trip.
+
+### Which connections and which requests
+
+`GHSRV_ListenerConfig.early_data.enabled` is accepted on a TLS listener that
+has ticket keys, issues at least one ticket, allows TLS 1.3 and has an
+allowance (`max_bytes`, 16,384 by default, up to the TLS library's limit) that
+its tickets carry; anything else is `GHSRV_ERR_INVALID`, as is setting
+`max_early_data` or `anti_replay` in the TLS settings, which the server sets
+from `early_data`. The allowance is fixed for the listener's life, and a
+reload keeps the setting, the store and the counts.
+
+The server accepts an offer only when every one of these holds, and the first
+refusal ends the checks: the connection selected `h2`, `http/1.1` or
+`http/1.0` (a protocol hook's `on_data` cannot tell early octets from the
+rest, so a hook listener's tickets carry an allowance that the server then
+never accepts); the memory budget is not pressed; and the replay check agrees.
+A refused offer is not an error: the handshake completes, the client sees its
+early data rejected and sends it again, and the server counts which check
+refused it.
+
+A request is **early** when any octet of it arrived as early data, or when it
+carries an `Early-Data` field (RFC 8470 section 5.1), whoever sent it. The
+field is believed from every peer, because it can only make processing more
+conservative: a client that sends it harms itself, and a gateway that was not
+listed fails closed, with a 425, not open. Any number of instances with any
+value is one instance saying 1; a field in a trailer, or named by `Connection`,
+is not read. It is judged whether or not the listener takes early data, so a
+cleartext listener behind a gateway that adds the field is covered, and a
+server with no classifier answers 425 to a request that carries it.
+
+For each early request the server asks the application's `early_classify`,
+once, on the connection's loop thread, with the head only, and never for a
+request that is not early. A method being safe (RFC 9110 section 9.2.1) is not
+an answer: some resources do harm on a safe method, and only the application
+knows. The answer is `GHSRV_EARLY_SAFE`, `GHSRV_EARLY_DEFER` (the default, and
+what an absent classifier says) or `GHSRV_EARLY_REFUSE`, and the action is a
+table:
+
+| Early by transport | `Early-Data` field | Handshake complete at the head | Class | Action |
+| --- | --- | --- | --- | --- |
+| no | no | any | not asked | dispatched, not early |
+| yes | no | no | SAFE | dispatched now; `GHSRV_EARLY_BEFORE_HANDSHAKE` |
+| yes | no | no | DEFER | held, dispatched in arrival order when the handshake completes; `GHSRV_EARLY_DEFERRED` |
+| yes | no | no | REFUSE | 425 |
+| yes | no | yes (only partly early) | any | dispatched; `GHSRV_EARLY_DEFERRED`; the classifier is not asked, because the waiting is done |
+| any | yes | any | SAFE | dispatched; `GHSRV_EARLY_FORWARDED` |
+| any | yes | any | DEFER or REFUSE | 425: waiting cannot make safe a request that an earlier hop took early |
+
+The mark is per request: a request after an early one on the same connection is
+not early because of it. A request whose head was complete in early data and
+whose content came after the handshake is early; so is one whose first octets
+were early and whose head finished after the handshake (what matters is when
+the server starts acting). A classification happens after every refusal the
+engine or the budget makes (417, 421, 431, 503, `REFUSED_STREAM`) and before
+the handler, so a request refused for those reasons is answered as it always
+was and is not classified.
+
+### 425 (Too Early)
+
+RFC 8470 section 5.2: sent in exactly the two rows above and in no other case.
+It has no content, is not cacheable, carries HSTS like any response, and the
+request's unread content is drained within `h1_max_drain_bytes` (HTTP/1.1) or
+ended with `RST_STREAM(NO_ERROR)` (HTTP/2). It does not count against the
+HTTP/2 refusal budgets: the request was well formed, a gateway's traffic may all
+be early, and each 425 costs one request's worth of work. Once early data is
+accepted the server answers every early request, a 425 included; it cannot
+reject one selectively at TLS. A client is to send a refused request again
+after the handshake, which every client tried here does.
+
+### Deferral and the early window
+
+A held request is a real request object that counts toward the dispatch bound
+and the request count and holds its slot; its handler is not called. It is
+released in arrival order when the handshake completes, and dropped, never
+dispatched, if the exchange is reset or the connection ends first. Its content
+is buffered as for a slow handler. Everything the engine would say for it (a
+400 for a malformed early request, a 421, the HTTP/2 SETTINGS) waits in the
+output until the handshake completes, and a `100 (Continue)` is not sent. What
+is held is bounded by the allowance plus one request object per request that
+fits in it. A held WebSocket upgrade or CONNECT that finds the tunnels full at
+its release is refused as over budget (503; `REFUSED_STREAM`), and octets
+that arrived early on a tunnel are held until the handshake completes
+whatever the request was classified, because SAFE speaks for the request and
+not for what follows its upgrade.
+
+From the first early octet to the handshake's completion the connection is in
+the early window, bounded by the TLS handshake timeout and the allowance. In
+it the engines' clock stands still, so that no head, body, write or idle timer
+counts the handshake: an honest ten-second handshake over a bad link must not
+fire a five-second head timer. The server's clock is the real one less the
+time spent in windows, and a deadline handed to the transport has the frozen
+time added back. A post-handshake authentication question that a safe handler
+asks in the window is held and put when the handshake completes, its answer
+time starting then, and the request's TLS record is made again at completion,
+so a held request sees the whole handshake's.
+
+### What a safe handler can and cannot do
+
+It runs on the connection's loop thread like any handler, and
+`ghsrv_request_early` says `GHSRV_EARLY_BEFORE_HANDSHAKE`. Its calls
+(`ghsrv_request_respond`, `_write`, `_finish`) succeed and queue, and nothing
+is sent until the handshake completes; if it fails, nothing was. The request's
+TLS record is the resumption's: the client identity, if any, is the ticket's,
+and the suite, ALPN and name are known. It must do nothing that is harmful if
+done twice, because a replay to a second server with an empty store runs it
+there too. The classifier must give the same answer in every instance that
+shares ticket keys (RFC 8470 section 6.2).
+
+### The replay store
+
+The server owns one store, made when the first listener that needs it is
+created, freed when the server is, and tied to no listener, context or
+reload. It is keyed by the ticket identifier, the hash of the identity whose
+binder was validated (RFC 9846 section 8.2), and its one call is atomic: it
+looks the identifier up and either refuses (seen, full, new, or the clock has
+been set back) or records it and accepts, so two threads offered the same
+ticket at once get one yes.
+
+- **Retention** is R = 2W + 2 seconds from the first use, W being the largest
+  `ticket_age_window` of any listener that has been registered and never
+  lowered by a reload. A replay of a ClientHello carries the same reported age
+  a, and the server's own elapsed time must be within W of a at the first use
+  and at the replay, so the two are at most 2W apart; entries are whole
+  seconds, which is the 2 seconds. Past R a replay is stale and TLS refuses its
+  early data, so the entry can go. The same ticket in a new ClientHello after R
+  is a different connection and may carry early data again.
+- **Startup**: the store refuses all early data for R after it is created, so a
+  restart refuses it for 22 seconds at the default window. There is no
+  persistent store.
+- **Capacity** is `early_store_max_entries` (65,536 by default, 1 to 2^24).
+  A full store refuses early data and never evicts: a ticket forgotten is a
+  replay accepted. Expired entries are reclaimed first, on every call, and an
+  allocation failure growing the table counts as full. The entries are the
+  server's memory budget's.
+- **The clock.** The store keeps F, the latest first use among the entries it
+  has forgotten, starting at its creation, and refuses while the offer's time
+  is before F + R. A forward-running clock is never refused by it; a clock
+  stepped back, after an entry was forgotten, would otherwise make that
+  ticket's ClientHello fresh to TLS again, and F refuses it. The refusal has
+  its own count (`clock_refusals`) so that an operator can tell it from a
+  start. Entries are kept in order of first use, so expiry is right whatever
+  order the clock gave the uses in.
+- **Shared check.** `early_data.replay_check`, when set, replaces the built-in
+  store for that listener. It is called with the offer's identifier, issue
+  time, reported age and the time, on the connection's loop thread, from any
+  number of threads at once, and must not block for long; its answer is exactly
+  1 for yes. The server adds only the protocol and pressure checks in front of
+  it. Several instances that must agree need it (RFC 8470 section 6.2).
+- **Not met, and why that is allowed.** One process only: two processes that
+  share ticket keys each accept a ticket once, which RFC 9846 section 8 permits
+  (once per server) and which the classification makes harmless for anything
+  the application did not declare safe. An in-memory store cannot know what was
+  accepted before a restart; a host whose clock reads more than about
+  `ticket_age_window` + 2 seconds earlier at start than when the previous
+  process accepted can take one again, and such a host should rotate its ticket
+  keys at start.
+
+### Counts and limits
+
+`GHSRV_ServerStats.early` counts, since the server was made: connections whose
+early data was accepted (at its first octet, so a handshake that never
+completes is counted) and rejected (at the handshake's completion); offers the
+store refused for a replay, for being full, for startup and for the clock;
+offers refused under memory pressure; the tickets the store holds now; and
+requests held, run early and answered 425. No count carries an octet of a
+request. `early_store_max_entries` is a limit of the server
+(*Limits and timeouts*).
+
+### What is not met
+
+- **Half-RTT data.** A server's reply could leave with its first flight, before
+  the client's Finished (RFC 9846 section 2.3), but only to a client that has
+  not yet been shown to be the one that sent the ClientHello, and TLS does not
+  offer it. The response's first octet leaves after the handshake.
+- **A store across restarts or processes**, as above.
+- **QUIC**, whose 0-RTT is the transport's.
+- **Post-handshake authentication in the window**: a question a safe handler
+  asks is held, as above, not answered early.
+
+### What the peers show
+
+`make check-interop` runs early data against the echo example from `openssl
+s_client`, curl, `gnutls-cli`, haproxy in front, and two browsers, and sends a
+recorded first flight again. The echo example's `/early/safe` is classified
+safe, `/early/unsafe` is not, `/early/refuse` is refused, `/early/state` and
+`/early/count` say what a request was marked and how often each handler ran,
+and its options `--early-bytes`, `--early-store-max`, `--early-window` and
+`--ticket-key FILE` turn it on (the key is a file so that two servers resume
+each other's tickets). A peer sees only what crosses the wire, and the
+deferral changes no octet it receives, so the cases hold what the wire does
+show: the mark the example reports, the 425, the resend of refused early data,
+how often a handler ran, and what a replay did. That an unsafe handler did not
+run before the handshake is held by the driver and session tests, with a
+scripted client that keeps its Finished back.
+
+- **`openssl s_client`** (3.5.7) saves a session from one connection and sends
+  `-early_data` on the next, and prints whether the server accepted it. A safe
+  route ran before the handshake, an unsafe one after it, the refuse route was
+  answered 425, and a request carrying `Early-Data: 1` was 200 on the safe route
+  and 425 on the others. Early data refused during the server's first R seconds
+  and by a full store was rejected, sent again by the client after the
+  handshake, and run once; the capacity came back when the entry expired; and
+  a TLS reload (SIGHUP to the example) kept accepting it.
+- **A replay relay** (`tools/oracle/replay_relay.py`) sits between `s_client`
+  and the example, records the first flight, and sends the same octets on a new
+  connection to the same server, whose store holds the ticket, and to a second
+  server with the same ticket keys and an empty store. The first never ran the
+  handler again; the second ran only a safe one, once, and never completed a
+  handshake; an unsafe request's replay ran nothing at either. The flight cut
+  into pieces, or with a record dropped, doubled or reordered, ran no unsafe
+  handler; and after a reload the same server still refused the replay.
+- **curl** (8.14.1) with `--tls-earlydata` sent the second of two transfers of
+  one invocation as early data when the first had left a ticket (the first
+  asks for its connection to close). A safe route ran before the handshake, an
+  unsafe one after it, and when the server refused it (a full store) curl sent
+  the request again and the handler ran once. An invocation joined with
+  `--next` did not send early data, and curl has no option here to start a new
+  HTTP/2 connection for a second transfer, so no case over HTTP/2 was made.
+- **`gnutls-cli`** (3.8.9) resumes a session of an early-data listener and
+  offers early data in its second ClientHello, reading the allowance from the
+  ticket. Its `--earlydata` option with `--resume` ends in "error sending early
+  data" before the second connection sends anything, against this example and
+  against `openssl s_server -early_data` alike, so it sent no early data; a
+  later version that does is held to the same marks.
+- **haproxy** (3.0.11) with `allow-0rtt`, in front of a cleartext listener that
+  lists it as a gateway, takes the early data of `s_client` at TLS but sends
+  the request on without an `Early-Data` field (`ssl_fc_has_early` is false by
+  then), so the example saw an ordinary request and ran it once. What a
+  gateway that does add the field gets was run with the field sent by the
+  client, which haproxy passes on, and from an address the listener does not
+  list: a safe route is 200, marked forwarded; an unsafe or refused route is
+  a 425 to the client and its handler never ran; a request without the field is
+  unaffected.
+- **Chromium** (153) sent none of 16 page loads, each on a resumption, as early
+  data. **Firefox ESR** (140) sent 7 of 16 as early data: the safe route ran
+  before the handshake, the unsafe one after it, a request for the refuse route
+  was answered by a request sent again, and no handler ran twice. Each case
+  fails if its browser does the other thing, so that a change is looked at.
+
+A planted defect fails each of these cases (*Plants*): a replay run twice, an
+unsafe request run early, no resend after a refusal, early data taken in
+startup or by a full store, a reload that loses early data or forgets the store,
+an ordinary request marked as one that waited, a field that no longer makes an
+unsafe request 425, and a safe request that waits. Each peer is asked its
+version, and the option its cases use, before a run, and a difference fails it.
 
 ## The revocation fetcher
 
