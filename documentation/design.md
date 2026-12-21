@@ -2463,8 +2463,12 @@ scripted client that keeps its Finished back.
   unsafe one after it, and when the server refused it (a full store) curl said
   its early data was rejected, sent the request again and the handler ran
   once. An invocation joined with
-  `--next` did not send early data, and curl has no option here to start a new
-  HTTP/2 connection for a second transfer, so no case over HTTP/2 was made.
+  `--next` did not send early data. Over HTTP/2 there is nothing to ask for
+  the first connection to close with; the two transfers are spaced 3 seconds
+  apart (`--rate`), the server's GOAWAY after a second of idleness retires the
+  first connection, and curl resumes and sends the second request early: a
+  safe route ran before the handshake, an unsafe one after it, and the refuse
+  route was answered 425, which curl did not send again.
 - **`gnutls-cli`** (3.8.9) resumes a session of an early-data listener. That
   its tickets carry the allowance is read from one with `openssl sess_id`, in
   this case and, from a server started as theirs are, in the browsers'. Its `--earlydata` option with `--resume` ends in "error sending early

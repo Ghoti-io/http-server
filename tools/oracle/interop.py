@@ -351,7 +351,7 @@ CURL_CASES = [
 
 # The cases a whole `check` runs, as a number that is written down: a case
 # that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 108
+EXPECTED_CASES = 109
 PASSED = []
 
 
@@ -798,6 +798,10 @@ PLANTS = [
      "gnutls-early", [NO_ALLOWANCE]),
     ("interop-early-unoffered-chromium", "src/server/listener.c",
      "chromium-early", [NO_ALLOWANCE]),
+    # HTTP/2's requests no longer marked by the early octets they came in.
+    ("interop-early-h2-unmarked", "src/engine/h2.c", "curl-early-h2",
+     [("  h->e->head_early = h->e->input_early || h->early_unit;",
+       "  h->e->head_early = 0;")]),
     # A request that was not early, marked as one that waited.
     ("interop-early-ordinary-marked", "src/early/policy.c", "gnutls-early",
      [("  if (!forwarded && !by_transport) {\n    return d;\n  }\n",
@@ -898,6 +902,7 @@ EXPECT = {
     'interop-early-reload-refused': 'the reload was not taken',
     'interop-early-held-run-on-failure': 'ran an unsafe handler',
     'interop-early-damaged-unsent': 'did not accept the pre-shared key',
+    'interop-early-h2-unmarked': 'curl over h2, /early/safe',
     'interop-early-curl-offers-none': 'curl says its early data was unreported',
     'interop-early-unoffered-gnutls': 'tickets carry no early data',
     'interop-early-unoffered-chromium': 'tickets carry no early data',

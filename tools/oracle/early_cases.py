@@ -425,19 +425,21 @@ def s_client_early_refused(tree, prefix, app_dir):
 
 # ---- curl ------------------------------------------------------------------------
 
-def curl_two(work, port, second, first="/early/state", offer=True):
+def curl_two(work, port, second, first="/early/state", offer=True, h2=False):
     """curl, in one invocation, fetching @p first and then @p second with
-    early data allowed. Each request asks for its connection to close, so that
-    the second is on a new connection and resumes the first's session. Only
-    over HTTP/1.1: HTTP/2 has no `Connection` field to ask for it, curl 8.14.1
-    has no option to forbid reuse (`--forbid-reuse` is not one), and a second
-    invocation joined with `--next` was not sent early, so no curl case over
-    HTTP/2 was made."""
-    closing = ["-H", "Connection: close"]
-    http = "--http1.1"
+    early data allowed, the second on a new connection that resumes the
+    first's session. Over HTTP/1.1 each request asks for its connection to
+    close. HTTP/2 has no `Connection` field to ask for it with: the transfers
+    are spaced 3 seconds apart, so that a server whose idle time is shorter
+    than that has sent GOAWAY (RFC 9113 section 6.8) before the second.
+    (A second invocation joined with `--next` was not sent early.)"""
+    if h2:
+        way = ["--http2", "--rate", "20/m"]
+    else:
+        way = ["--http1.1", "-H", "Connection: close"]
     command = (["curl", "-sS", "-v", "--cacert", "root.pem", "--resolve",
                 "toy.test:%d:%s" % (port, LOCAL), "--max-time", "30", "-D",
-                "-", http] + (["--tls-earlydata"] if offer else []) + closing +
+                "-"] + way + (["--tls-earlydata"] if offer else []) +
                ["-o", "first", "https://toy.test:%d%s" % (port, first),
                 "-o", "second", "https://toy.test:%d%s" % (port, second)])
     rc, out, err = peer("curl", work, command)
@@ -510,6 +512,35 @@ def curl_early(tree, prefix, app_dir):
             raise Failure("curl's early request to an unsafe route: %r, ran "
                           "%r (stderr: %s)" % (facts, ran, err[-5000:]))
 
+
+
+def curl_early_h2(tree, prefix, app_dir):
+    """curl's `--tls-earlydata` over HTTP/2: the second transfer resumes on a
+    new connection, the first having been retired by the server's GOAWAY. A
+    safe route runs before the handshake completes, an unsafe one after it,
+    and the refuse route is 425."""
+    with served(tree, prefix, app_dir, window=WINDOW,
+            extra=["--idle-ms", "1000"]) as (srv, work):
+        port = srv.port
+        srv.wait_startup()
+        for path, want, mark, runs in (
+                ("/early/safe", "200", "before-handshake",
+                 {"safe": 1, "unsafe": 0, "refuse": 0}),
+                ("/early/unsafe", "200", "deferred",
+                 {"safe": 0, "unsafe": 1, "refuse": 0}),
+                ("/early/refuse", "425", None,
+                 {"safe": 0, "unsafe": 0, "refuse": 0})):
+            before = counts(tree, port)
+            out, bodies, err = curl_two(work, port, path, h2=True)
+            want_curl_fate("over h2, " + path, err, "accepted")
+            facts = said(bodies[1])
+            ran = delta(before, counts(tree, port))
+            if status(out).split(" ")[:2] != ["HTTP/2", want] or ran != runs \
+                    or (mark and (facts.get("early") != mark or
+                                  facts.get("protocol") != "HTTP/2")):
+                raise Failure("curl over h2, %s: %r %r, ran %r, not %s %r %r "
+                              "(stderr: %s)" % (path, status(out), facts, ran,
+                                                want, mark, runs, err[-5000:]))
 
 
 # ---- The replay relay ----------------------------------------------------------------
@@ -979,6 +1010,7 @@ CASES = [
     ("s_client-early", s_client_early),
     ("s_client-early-refused", s_client_early_refused),
     ("curl-early", curl_early),
+    ("curl-early-h2", curl_early_h2),
     ("replay-relay", replay_relay_case),
     ("replay-damaged", replay_damaged_case),
     ("gnutls-early", gnutls_early),
