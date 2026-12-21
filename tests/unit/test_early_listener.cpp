@@ -129,30 +129,62 @@ struct Check {
   GTLS_EarlyOffer last{};
 };
 
-TEST(EarlyGate, ASharedCheckReplacesTheStore) {
+int CountingCheck(void * u, const GTLS_EarlyOffer * o) {
+  Check * c = static_cast<Check *>(u);
+  c->asked++;
+  c->last = *o;
+  return c->answer;
+}
+
+TEST(EarlyGate, ASharedCheckCanOnlyRefuseWhatTheServerWouldTake) {
   Gate g;
   Check c;
-  g.g.store = nullptr;
-  g.g.replay_check = [](void * u, const GTLS_EarlyOffer * o) {
-    Check * c = static_cast<Check *>(u);
-    c->asked++;
-    c->last = *o;
-    return c->answer;
-  };
+  g.g.replay_check = CountingCheck;
   g.g.replay_user = &c;
   EXPECT_EQ(g.Ask(7, "h2"), 1) << "[check: early-check-asked]";
   EXPECT_EQ(c.last.ticket_id[0], 7);
+  // The same ticket again: the store says no, and the check, which would say
+  // yes, is not asked.
+  EXPECT_EQ(g.Ask(7, "h2"), 0) << "[check: early-check-replayed]";
+  EXPECT_EQ(Count(g.replays), 1u);
+  EXPECT_EQ(c.asked, 1) << "[check: early-check-after-store]";
+  int n = 8;
   for (int answer : {0, 2, -1}) {
     c.answer = answer;
-    EXPECT_EQ(g.Ask(7, "h2"), 0) << "[check: early-check-only-one]";
+    EXPECT_EQ(g.Ask(n++, "h2"), 0) << "[check: early-check-only-one]";
   }
   EXPECT_EQ(c.asked, 4);
-  // What refuses before the store refuses before the check.
+  // What refuses before the store refuses before the check, and so does a
+  // store that is new.
   c.answer = 1;
-  EXPECT_EQ(g.Ask(7, "x-hook"), 0) << "[check: early-check-alpn]";
+  EXPECT_EQ(g.Ask(20, "x-hook"), 0) << "[check: early-check-alpn]";
   g.loaded = true;
-  EXPECT_EQ(g.Ask(7, "h2"), 0) << "[check: early-check-pressed]";
+  EXPECT_EQ(g.Ask(20, "h2"), 0) << "[check: early-check-pressed]";
+  g.loaded = false;
+  EXPECT_EQ(g.Ask(20, "h2", kMade + 1), 0) << "[check: early-check-startup]";
   EXPECT_EQ(c.asked, 4);
+}
+
+// Two listeners of one server, one with a check of its own and one without,
+// decide from the one store: a ticket is taken once, whichever is first.
+TEST(EarlyGate, OneServerTakesATicketOnceWithAndWithoutACheck) {
+  for (int checked_first : {0, 1}) {
+    Gate g;
+    Check c;
+    GHSRV_EarlyGate other = g.g;
+    other.replay_check = CountingCheck;
+    other.replay_user = &c;
+    GTLS_EarlyOffer o{};
+    o.size = sizeof o;
+    o.ticket_id[0] = 1;
+    o.now = kMade + 100;
+    o.alpn = reinterpret_cast<const unsigned char *>("h2");
+    o.alpn_len = 2;
+    GHSRV_EarlyGate * first = checked_first ? &other : &g.g;
+    GHSRV_EarlyGate * second = checked_first ? &g.g : &other;
+    EXPECT_EQ(ghsrv_early_gate(first, &o), 1);
+    EXPECT_EQ(ghsrv_early_gate(second, &o), 0) << "[check: early-check-once]";
+  }
 }
 
 TEST(EarlyGate, EachReasonOfTheStoreIsCounted) {
@@ -587,11 +619,14 @@ struct Shared {
   std::atomic<int> asked{0};
 };
 
-// The application's own anti-replay check is asked, with its user data, and
-// what it lets through is counted by how it was served.
+// The application's own anti-replay check is asked, with its user data, about
+// what the server's store takes, and can only refuse more: a ticket taken at
+// the listener that has it is refused at one that has not. What is let through
+// is counted by how it was served.
 TEST(EarlyListener, TheSharedCheckAndTheRequestCountsAreTheServers) {
   Served s;
   Shared shared;
+  s.t.tls.config.ticket_age_window = 1;
   s.t.c.early_data.replay_check = [](void * u, const GTLS_EarlyOffer *) {
     Shared * sh = static_cast<Shared *>(u);
     if (sh == nullptr) {
@@ -608,14 +643,20 @@ TEST(EarlyListener, TheSharedCheckAndTheRequestCountsAreTheServers) {
   };
   s.srv.Start();
   const uint16_t port = s.Listen();
+  s.t.c.early_data.replay_check = nullptr;
+  const uint16_t unchecked = s.Listen();
   GTLS_Session * session = SessionFrom(port);
+  GTLS_Session * another = SessionFrom(port);
+  // A new store takes nothing for two windows and two seconds, whatever the
+  // check would say.
+  std::this_thread::sleep_for(std::chrono::milliseconds(5100));
   {
     Peer p(port, session,
         Get("/safe") + Get("/safe") + Get("/pay") +
             Get("/pay", "Early-Data: 1\r\n"));
     ASSERT_TRUE(
         p.Until([&] { return loopback::HasResponses(p.got, 4); }))
-        << p.got << " [check: early-server-check]";
+        << p.got;
   }
   EXPECT_EQ(shared.asked.load(), 1) << "[check: early-server-check-user]";
   GHSRV_EarlyStats st = s.Stats();
@@ -626,17 +667,27 @@ TEST(EarlyListener, TheSharedCheckAndTheRequestCountsAreTheServers) {
       << "[check: early-server-deferred-count]";
   EXPECT_EQ(st.requests_too_early, 1u)
       << "[check: early-server-too-early-count]";
-  EXPECT_EQ(st.store_entries, 0u);
+  EXPECT_EQ(st.store_entries, 1u);
+
+  // The same ticket at the listener with no check: one server, one store.
+  {
+    Peer p(unchecked, session, Get("/safe"));
+    SendOrdinary(p, Get("/safe"));
+    ASSERT_TRUE(p.Response());
+  }
+  EXPECT_EQ(s.Stats().replays_refused, 1u) << "[check: early-server-once]";
+  EXPECT_EQ(shared.asked.load(), 1);
 
   shared.allow = 0;
-  Peer p(port, session, Get("/safe"));
+  Peer p(port, another, Get("/safe"));
   SendOrdinary(p, Get("/safe"));
   ASSERT_TRUE(p.Response());
-  EXPECT_EQ(shared.asked.load(), 2);
-  EXPECT_TRUE(Reaches([&] { return s.Stats().rejected; }, 1))
+  EXPECT_EQ(shared.asked.load(), 2) << "[check: early-server-check]";
+  EXPECT_TRUE(Reaches([&] { return s.Stats().rejected; }, 2))
       << "[check: early-server-rejected]";
   EXPECT_EQ(s.Stats().accepted, 1u);
   gtls_session_free(session);
+  gtls_session_free(another);
 }
 
 // The server's store takes the server's limit, is shut to a ticket while the
@@ -781,9 +832,6 @@ TEST(EarlyListener, EarlyDataFollowsAProxyLine) {
   source.bits = 8;
   s.t.c.net.proxy_sources = &source;
   s.t.c.net.proxy_source_count = 1;
-  s.t.c.early_data.replay_check = [](void *, const GTLS_EarlyOffer *) {
-    return 1;
-  };
   std::atomic<int> port_seen{0};
   s.srv.Start();
   s.srv.on_request = [&](GHSRV_Request * r) {
@@ -799,6 +847,8 @@ TEST(EarlyListener, EarlyDataFollowsAProxyLine) {
     ghsrv_request_release(r);
   };
   const uint16_t port = s.Listen();
+  // Past the time a new store takes nothing.
+  std::this_thread::sleep_for(std::chrono::milliseconds(5100));
   const std::string line = "PROXY TCP4 192.0.2.7 127.0.0.1 4321 443\r\n";
   GTLS_Session * session = nullptr;
   {

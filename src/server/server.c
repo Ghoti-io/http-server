@@ -399,9 +399,6 @@ static GHSRV_Result early_gate(GHSRV_Server * server,
   gate->startup = &server->early_startup;
   gate->clock = &server->early_clock;
   gate->pressure = &server->early_pressure;
-  if (gate->replay_check != NULL) {
-    return GHSRV_OK;
-  }
   GHSRV_Result result = GHSRV_OK;
   (void)GCU_MUTEX_LOCK(server->lock);
   if (server->early_store == NULL) {

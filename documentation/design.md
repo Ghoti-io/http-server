@@ -2214,12 +2214,16 @@ data, or 0-RTT; RFC 9846 section 2.3). It saves a round trip, and it costs a
 guarantee: anyone who recorded that flight can send the same octets again, and
 the server cannot tell the replay from the original until the handshake, which
 the replayer cannot complete, has failed (RFC 9846 section 8). So early data
-is **off by default**, and turning it on promises two things and no more: a
-replayed flight never runs a handler the application did not say was safe to
-run twice, and one ticket's early data is taken once by one server. It does
-not make a request safe. It does not shorten the first response either:
-nothing can be sent before the handshake completes, so a safe handler that
-runs early only overlaps its work with the last round trip.
+is **off by default**. With it on, the server does two things about replay. It
+runs a handler before the handshake has completed only for a request the
+application's classifier called safe to run twice, so a replayed flight, which
+never completes a handshake, reaches no other handler. And one server takes a
+ticket's early data once. The first holds only if every gateway in front of the
+server marks what it forwarded early, as RFC 8470 section 5.1 requires: a
+server cannot tell otherwise. Neither makes a request safe, and early data
+does not shorten the first response: nothing can be sent before the handshake
+completes, so a safe handler that runs early only overlaps its work with the
+last round trip.
 
 ### Which connections and which requests
 
@@ -2235,8 +2239,9 @@ The server accepts an offer only when every one of these holds, and the first
 refusal ends the checks: the connection selected `h2`, `http/1.1` or
 `http/1.0` (a protocol hook's `on_data` cannot tell early octets from the
 rest, so a hook listener's tickets carry an allowance that the server then
-never accepts); the memory budget is not pressed; and the replay check agrees.
-A refused offer is not an error: the handshake completes, the client sees its
+never accepts); the memory budget is not pressed; the server's replay store
+takes the ticket; and, where the listener has a `replay_check`, that agrees
+too. A refused offer is not an error: the handshake completes, the client sees its
 early data rejected and sends it again, and the server counts which check
 refused it.
 
@@ -2362,12 +2367,27 @@ ticket at once get one yes.
   its own count (`clock_refusals`) so that an operator can tell it from a
   start. Entries are kept in order of first use, so expiry is right whatever
   order the clock gave the uses in.
-- **Shared check.** `early_data.replay_check`, when set, replaces the built-in
-  store for that listener. It is called with the offer's identifier, issue
-  time, reported age and the time, on the connection's loop thread, from any
-  number of threads at once, and must not block for long; its answer is exactly
-  1 for yes. The server adds only the protocol and pressure checks in front of
-  it. Several instances that must agree need it (RFC 8470 section 6.2).
+- **The application's check.** `early_data.replay_check`, when set, is a
+  further veto on that listener's offers, asked after the store has taken the
+  ticket and never instead of it. It is called with the offer's identifier,
+  issue time, reported age and the time, on the connection's loop thread, from
+  any number of threads at once, and must not block for long; its answer is
+  exactly 1 for yes. So it can only refuse: one server takes a ticket once
+  however its listeners are configured, and startup, capacity and a clock set
+  back are refused as without it. A ticket the check refuses stays in the store.
+  It exists for what one process cannot see, which is chiefly several servers
+  that share ticket keys and are to take a ticket once between them (RFC 8470
+  section 6.2); an application may also use it to take early data from fewer
+  clients. For the first use it has to do across those servers what the store
+  does within one (RFC 9846 section 8.2): look up and record in one atomic
+  step; keep an identifier for at least R, with W the largest of any of them;
+  and refuse for as long as it cannot know what was taken, after it loses its
+  records or cannot reach them. A check that falls short of that lets a replay
+  through at another server, never a second time at one. It was not made a
+  replacement for the store because then each of those three rules would have
+  been the application's to get right even for a single server, and two
+  listeners of one server, one with a check and one without, would each have
+  taken the same ticket once.
 - **Not met, and why that is allowed.** One process only: two processes that
   share ticket keys each accept a ticket once, which RFC 9846 section 8 permits
   (once per server) and which the classification makes harmless for anything

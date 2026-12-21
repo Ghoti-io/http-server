@@ -7543,25 +7543,72 @@ plant early-over-budget-recorded src/early/gate.c testEarly_listener \
 
 # The application's check passed over.
 plant early-check-unasked src/early/gate.c testEarly_listener \
-  'EarlyGate.ASharedCheckReplacesTheStore @ early-check-asked' \
-    '    return g->replay_check(g->replay_user, offer) == 1;' \
-    '    return 0 * g->replay_check(g->replay_user, offer);'
+  'EarlyGate.ASharedCheckCanOnlyRefuseWhatTheServerWouldTake @ early-check-asked' \
+    '        g->replay_check(g->replay_user, offer) == 1;' \
+    '        0;'
 
 # Any answer but zero taken as yes.
 plant early-check-any src/early/gate.c testEarly_listener \
-  'EarlyGate.ASharedCheckReplacesTheStore @ early-check-only-one' \
-    '    return g->replay_check(g->replay_user, offer) == 1;' \
-    '    return g->replay_check(g->replay_user, offer) != 0;'
+  'EarlyGate.ASharedCheckCanOnlyRefuseWhatTheServerWouldTake @ early-check-only-one' \
+    '        g->replay_check(g->replay_user, offer) == 1;' \
+    '        g->replay_check(g->replay_user, offer) != 0;'
+
+# The check deciding in the store's place, so that one server takes a ticket
+# once at a listener with a check and again at one without.
+plant early-check-replaces-store src/early/gate.c testEarly_listener \
+  'EarlyGate.OneServerTakesATicketOnceWithAndWithoutACheck @ early-check-once' \
+    '  switch (ghsrv_early_store_accept(' \
+    '  if (g->replay_check != NULL) {
+    return g->replay_check(g->replay_user, offer) == 1;
+  }
+  switch (ghsrv_early_store_accept('
+
+# The same, seen over sockets: two listeners of one server.
+plant early-server-check-replaces-store src/early/gate.c testEarly_listener \
+  'EarlyListener.TheSharedCheckAndTheRequestCountsAreTheServers @ early-server-once' \
+    '  switch (ghsrv_early_store_accept(' \
+    '  if (g->replay_check != NULL) {
+    return g->replay_check(g->replay_user, offer) == 1;
+  }
+  switch (ghsrv_early_store_accept('
+
+# The check's yes taken where the store said no: a replay admitted.
+plant early-check-admits-replay src/early/gate.c testEarly_listener \
+  'EarlyGate.ASharedCheckCanOnlyRefuseWhatTheServerWouldTake @ early-check-replayed' \
+    '    count(g->replays);
+    break;' \
+    '    count(g->replays);
+    return g->replay_check != NULL &&
+        g->replay_check(g->replay_user, offer) == 1;'
+
+# The same for a store that is new: early data taken in startup.
+plant early-check-admits-startup src/early/gate.c testEarly_listener \
+  'EarlyGate.ASharedCheckCanOnlyRefuseWhatTheServerWouldTake @ early-check-startup' \
+    '    count(g->startup);
+    break;' \
+    '    count(g->startup);
+    return g->replay_check != NULL &&
+        g->replay_check(g->replay_user, offer) == 1;'
+
+# The check asked before the store, and so about tickets already taken.
+plant early-check-before-store src/early/gate.c testEarly_listener \
+  'EarlyGate.ASharedCheckCanOnlyRefuseWhatTheServerWouldTake @ early-check-after-store' \
+    '  switch (ghsrv_early_store_accept(' \
+    '  if (g->replay_check != NULL &&
+      g->replay_check(g->replay_user, offer) != 1) {
+    return 0;
+  }
+  switch (ghsrv_early_store_accept('
 
 # The check asked before the protocol is.
 plant early-check-before-alpn src/early/gate.c testEarly_listener \
-  'EarlyGate.ASharedCheckReplacesTheStore @ early-check-alpn' \
+  'EarlyGate.ASharedCheckCanOnlyRefuseWhatTheServerWouldTake @ early-check-alpn' \
     '  if (!is_http(offer->alpn, offer->alpn_len)) {' \
     '  if (!is_http(offer->alpn, offer->alpn_len) && g->replay_check == NULL) {'
 
 # The check asked before the pressure is.
 plant early-check-before-pressure src/early/gate.c testEarly_listener \
-  'EarlyGate.ASharedCheckReplacesTheStore @ early-check-pressed' \
+  'EarlyGate.ASharedCheckCanOnlyRefuseWhatTheServerWouldTake @ early-check-pressed' \
     '  if (g->pressed(g->user)) {' \
     '  if (g->replay_check == NULL && g->pressed(g->user)) {'
 
@@ -8183,27 +8230,22 @@ plant early-adopt-unoffered src/server/server.c testEarly_listener \
   }
   return listen_on(server, &on, config, out_listener);'
 
-# An adopted socket whose offers the server's store is never asked about.
+# An adopted socket deciding from a store of its own, not the server's: one
+# made long ago, so that its startup refuses nothing.
 plant early-adopt-ungated src/server/server.c testEarly_listener \
   'EarlyListener.AnAdoptedSocketTakesEarlyDataToo @ early-adopt-gate' \
-    'GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,' \
-    'static int refuse_offers(void * user, const GTLS_EarlyOffer * offer) {
-  (void)user;
-  (void)offer;
-  return 0;
-}
-
-GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,' \
-    'const ListenOn on = {NULL, native, family};
-  return listen_on(server, &on, config, out_listener);' \
-    'const ListenOn on = {NULL, native, family};
-  GHSRV_ListenerConfig other;
-  if (config != NULL) {
-    other = *config;
-    other.early_data.replay_check = refuse_offers;
-    config = &other;
-  }
-  return listen_on(server, &on, config, out_listener);'
+    '    if (made != GHSRV_OK) {
+      return made;
+    }
+  }' \
+    '    if (made != GHSRV_OK) {
+      return made;
+    }
+    if (on->address == NULL) {
+      (void)ghsrv_early_store_create(server->base, server->base, 16, 1, 0,
+          &gate.store);
+    }
+  }'
 
 # No client address in the window.
 plant early-proxy-address src/driver/driver.c testEarly_listener \

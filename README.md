@@ -47,8 +47,8 @@ What the library is for, as planned:
   and revocation checking of client certificates, with a fetcher for OCSP
   responses and CRLs.
 - **Early data**, off by default, under RFC 9846 and RFC 8470. A listener that
-  turns it on takes a ticket's early data once (a store of its own, or a check
-  shared with other processes), hands the application a request before the
+  turns it on takes a ticket's early data once (the server's own store, which an
+  application's check can further veto, for processes that share ticket keys), hands the application a request before the
   handshake completes only where the application's classifier calls it safe,
   holds the rest until the handshake completes, and answers 425 (Too Early)
   where waiting cannot make a request safe. It does not shorten the first

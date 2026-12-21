@@ -245,12 +245,27 @@ typedef struct GHSRV_EarlyDataConfig {
    *  the listener. */
   uint32_t max_bytes;
   /**
-   * Decides instead of the server's own store whether a ticket's early data
-   * is taken, for processes that must decide together; NULL for the store,
-   * which is this process's alone. Called on a connection's loop thread, from
-   * any number of threads at once; it must not block for long. Only 1 accepts.
-   * The server still refuses a protocol that is not HTTP and refuses while its
-   * memory budget is pressed.
+   * A further veto on a ticket's early data; NULL for none. The server asks
+   * it only about an offer it would take itself (an HTTP protocol, memory not
+   * pressed, and its own store's yes), so it can refuse an offer and can never
+   * admit one: within this server a ticket's early data is taken once
+   * whatever the check answers, and a restart or a clock set back is refused
+   * as without it.
+   *
+   * It is for what the server's store cannot see: servers that share ticket
+   * keys and must take a ticket's early data once between them (RFC 8470
+   * section 6.2), or an application that wants early data from fewer
+   * clients. For the first, the check has to do for those servers what the
+   * store does for one (RFC 9846 section 8.2): look an identifier up and
+   * record it in one atomic step, so that of the servers offered it at once
+   * one gets 1; remember it for at least 2W + 2 seconds, W being the largest
+   * `ticket_age_window` of any of them; and answer 0 for as long as it cannot
+   * know what was taken, after it loses its records or cannot reach them. A
+   * check that falls short lets a replay through at another server, never
+   * twice at this one.
+   *
+   * Called on a connection's loop thread, from any number of threads at once;
+   * it must not block for long. Only 1 accepts.
    */
   GTLS_AntiReplayFn replay_check;
   /** Passed to ::GHSRV_EarlyDataConfig.replay_check. */

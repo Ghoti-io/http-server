@@ -23,7 +23,8 @@
  *
  * The decision `tls` asks for when a ClientHello offers early data with a
  * ticket (RFC 9846 section 8): the application protocol, the server's memory,
- * and then the record of tickets already taken. Internal to the library.
+ * the record of tickets already taken, and then the application's own check.
+ * Internal to the library.
  */
 
 #ifndef GHOTI_IO_GHSRV_EARLY_GATE_H
@@ -45,8 +46,9 @@ extern "C" {
  * every context built from the listener's settings points at it.
  */
 typedef struct GHSRV_EarlyGate {
-  /** The server's store; NULL when `replay_check` decides instead. */
+  /** The server's store, asked about every offer. */
   GHSRV_EarlyStore * store;
+  /** A further veto after the store's yes; NULL for none. */
   GTLS_AntiReplayFn replay_check;
   void * replay_user;
   /** Non-zero while the server's memory budget is pressed. */
@@ -62,7 +64,8 @@ typedef struct GHSRV_EarlyGate {
 
 /**
  * A ::GTLS_AntiReplayFn whose user is a ::GHSRV_EarlyGate: 1 to take the
- * offer. Nothing is recorded unless it is taken.
+ * offer. A refusal before the store records nothing; the store records a
+ * ticket before `replay_check` is asked.
  */
 int ghsrv_early_gate(void * gate, const GTLS_EarlyOffer * offer);
 

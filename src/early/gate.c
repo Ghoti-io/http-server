@@ -59,12 +59,13 @@ int ghsrv_early_gate(void * user, const GTLS_EarlyOffer * offer) {
     count(g->pressure);
     return 0;
   }
-  if (g->replay_check != NULL) {
-    return g->replay_check(g->replay_user, offer) == 1;
-  }
   switch (ghsrv_early_store_accept(g->store, offer->ticket_id, offer->now)) {
   case GHSRV_EARLY_STORE_ACCEPTED:
-    return 1;
+    // The application's check is a further veto, asked only of an offer this
+    // server would take: it can refuse one and can never admit one. A ticket
+    // it refuses stays recorded, so it is not offered to the check again.
+    return g->replay_check == NULL ||
+        g->replay_check(g->replay_user, offer) == 1;
   case GHSRV_EARLY_STORE_SEEN:
     count(g->replays);
     break;
