@@ -979,12 +979,15 @@ TEST(Reload, ALoweredCapClosesNoConnection) {
                 &all.net_limits, nullptr),
       GHSRV_OK);
   Client c;
-  // Not fatal: a server that stopped listening here has to reach the
-  // connections checked below, which are what this test is about.
-  EXPECT_TRUE(c.Connect(srv.port));
-  (void)c.Send(kGet);
-  EXPECT_TRUE(c.ReadToEnd(5000));
+  // The server resets what it refuses, and the client may hear of that before
+  // its connect is seen to have succeeded: the server's count says that it
+  // came and was refused.
+  if (c.Connect(srv.port) && c.Send(kGet)) {
+    EXPECT_TRUE(c.ReadToEnd(5000));
+  }
   EXPECT_FALSE(HasResponses(c.got, 1)) << "[check: reload-cap-new]";
+  EXPECT_TRUE(wssock::WaitFor(
+      [&] { return srv.Stats().net.refused_total == 1; }, 3000));
   for (Client * open : {&a, &b}) {
     EXPECT_TRUE(open->Send(kGet));
     EXPECT_TRUE(open->ReadUntil(
@@ -1059,10 +1062,14 @@ TEST(Reload, AHandshakeTimeAloneIsHeldToTheFetchClockInForce) {
 TEST(Reload, WithNoMemoryChangesNothing) {
   counting_allocator::Counting counting;
   {
-    loopback::Server srv;
-    srv.config.allocator = &counting.allocator;
-    srv.Start();
-    const All was = InForce(srv.server);
+    // Without a thread of its own, whose allocations would be counted too.
+    GHSRV_ServerConfig config;
+    ghsrv_server_config_default(&config);
+    config.handler = [](GHSRV_Request * r, void *) { ghsrv_request_release(r); };
+    config.allocator = &counting.allocator;
+    GHSRV_Server * server = nullptr;
+    ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
+    const All was = InForce(server);
     All next = was;
     next.limits.body_max_bytes = 1234;
     next.timeouts.h1_head_ms = 2345;
@@ -1071,17 +1078,18 @@ TEST(Reload, WithNoMemoryChangesNothing) {
     // This library's block, then what the connection layer holds it in.
     for (long n = 0; n < 2; n++) {
       counting.fail_at = static_cast<long>(counting.allocations.load()) + n;
-      EXPECT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
+      EXPECT_EQ(ghsrv_server_reload_settings(server, &next.limits,
                     &next.timeouts, &next.net_limits, &next.net_timeouts),
           GHSRV_ERR_OOM) << n;
       counting.fail_at = -1;
-      EXPECT_TRUE(Same(InForce(srv.server), was))
+      EXPECT_TRUE(Same(InForce(server), was))
           << n << " [check: reload-oom-partial]";
     }
-    EXPECT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
+    EXPECT_EQ(ghsrv_server_reload_settings(server, &next.limits,
                   &next.timeouts, &next.net_limits, &next.net_timeouts),
         GHSRV_OK);
-    EXPECT_TRUE(Same(InForce(srv.server), next));
+    EXPECT_TRUE(Same(InForce(server), next));
+    EXPECT_EQ(ghsrv_server_destroy(server, nullptr), GHSRV_OK);
   }
   EXPECT_EQ(counting.allocations.load(), counting.frees.load())
       << "[check: reload-refused-block]";
@@ -1156,7 +1164,8 @@ TEST(Reload, AFloodOfReloadsHoldsNoMemory) {
                     &all.timeouts, &all.net_limits, &all.net_timeouts),
           GHSRV_OK);
     }
-    EXPECT_EQ(counting.in_use.load(), before) << "[check: reload-memory]";
+    // At most: what the last connection held may still be on its way back.
+    EXPECT_LE(counting.in_use.load(), before) << "[check: reload-memory]";
   }
   EXPECT_EQ(counting.allocations.load(), counting.frees.load());
 }
