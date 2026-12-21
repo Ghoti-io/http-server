@@ -351,7 +351,7 @@ CURL_CASES = [
 
 # The cases a whole `check` runs, as a number that is written down: a case
 # that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 107
+EXPECTED_CASES = 108
 PASSED = []
 
 
@@ -485,6 +485,12 @@ CROSSED_STREAMS = [(
     "      whose = ev->exchange;\n"
     "    }\n"
     "  }\n")]
+
+# The example's reload, not made; and a listener's allowance, not set.
+RELOAD_NOTHING = ("ghsrv_server_reload_tls(server, listener, &tls.settings)",
+                  "GHSRV_OK")
+NO_ALLOWANCE = ("    if (max_early != 0) {\n      b->config.max_early_data",
+                "    if (max_early != 0 && 0) {\n      b->config.max_early_data")
 
 # Each plant: (name, file, case it must fail, [(old, new), ...]). Each takes
 # the mechanism away whole: a timer is both armed (the deadline) and run.
@@ -764,6 +770,34 @@ PLANTS = [
        "  ghsrv_early_store_quiesce(store);\n"
        "  GCU_MUTEX_LOCK(store->lock);\n"
        "  store->forgotten = INT64_MIN;\n  store->created = INT64_MIN;\n")]),
+    # A reload that does nothing, and says it did.
+    ("interop-early-reload-nothing", "examples/echo_server.c",
+     "s_client-early", [RELOAD_NOTHING]),
+    ("interop-early-relay-reload-nothing", "examples/echo_server.c",
+     "replay-relay", [RELOAD_NOTHING]),
+    # A reload that is refused.
+    ("interop-early-reload-refused", "examples/echo_server.c",
+     "s_client-early",
+     [("(server, listener, &tls.settings)", "(server, listener, NULL)")]),
+    # A request held for the handshake, handed over when the connection fails.
+    ("interop-early-held-run-on-failure", "src/session/session.c",
+     "replay-damaged",
+     [("    // No handler was given the other reference.\n"
+       "    ghsrv_request_release(r);",
+       "    s->config.handler(r, s->config.handler_user);")]),
+    # The harness's own: a damaged flight that is never sent.
+    ("interop-early-damaged-unsent", "tools/oracle/early_cases.py",
+     "replay-damaged",
+     [("replay_relay.replay(b, parts, gap=DAMAGE_GAP)",
+       'replay_relay.replay(b, [b""])')]),
+    # The harness's own: a curl that offers no early data when refused.
+    ("interop-early-curl-offers-none", "tools/oracle/early_cases.py",
+     "curl-early", [('"/early/safe", offer=True)', '"/early/safe", offer=False)')]),
+    # A listener whose tickets carry no allowance.
+    ("interop-early-unoffered-gnutls", "src/server/listener.c",
+     "gnutls-early", [NO_ALLOWANCE]),
+    ("interop-early-unoffered-chromium", "src/server/listener.c",
+     "chromium-early", [NO_ALLOWANCE]),
     # A request that was not early, marked as one that waited.
     ("interop-early-ordinary-marked", "src/early/policy.c", "gnutls-early",
      [("  if (!forwarded && !by_transport) {\n    return d;\n  }\n",
@@ -859,6 +893,14 @@ EXPECT = {
     'interop-early-store-full-admits': 'early data was accepted by a full store',
     'interop-early-reload-drops-early': 'after a reload: s_client says',
     'interop-early-reload-forgets': 'the store did not survive the reload',
+    'interop-early-reload-nothing': 'the reload did not take',
+    'interop-early-relay-reload-nothing': 'the reload did not take',
+    'interop-early-reload-refused': 'the reload was not taken',
+    'interop-early-held-run-on-failure': 'ran an unsafe handler',
+    'interop-early-damaged-unsent': 'did not accept the pre-shared key',
+    'interop-early-curl-offers-none': 'curl says its early data was unreported',
+    'interop-early-unoffered-gnutls': 'tickets carry no early data',
+    'interop-early-unoffered-chromium': 'tickets carry no early data',
     'interop-early-ordinary-marked': 'a request that was not early is marked',
     'interop-early-ordinary-marked-chromium': 'was marked',
     'interop-early-no-425': 'with Early-Data: 1',
@@ -925,6 +967,18 @@ def build_http_copy(http_tree, scratch, prefix, path, edits):
         raise Failure("the planted HTTP library did not build:\n"
                       + r.stdout[-3000:] + r.stderr[-3000:])
     return inst
+
+
+def run_copied_case(tree, prefix, app_dir, case):
+    """As run_case, for a plant in the harness itself: the copy's harness is
+    run, since this process's is the one with nothing planted."""
+    r = subprocess.run(
+        [sys.executable, os.path.join(tree, "tools", "oracle", "interop.py"),
+         "check", "--tree", tree, "--prefix", prefix, "--app-dir", app_dir,
+         "--only", case], capture_output=True, text=True)
+    said = r.stdout + r.stderr
+    print(said, end="", flush=True)
+    return r.returncode != 0, said
 
 
 def run_case(tree, prefix, app_dir, case):
@@ -1035,7 +1089,9 @@ def run_plants(tree, prefix, app_dir, only=None, http_tree=None):
                 for old, new in edits:
                     edit(copy, path, old, new)
             build_example(copy, prefix)
-            failed, said = run_case(copy, prefix, app_dir, case)
+            run = run_copied_case if path.startswith("tools/oracle/") \
+                else run_case
+            failed, said = run(copy, prefix, app_dir, case)
             want = EXPECT.get(name)
             if case in broken:
                 print("interop-plants: %s: %s fails without it" % (name, case))

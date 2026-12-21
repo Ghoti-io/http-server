@@ -85,7 +85,7 @@
  * system's random generator, and servers given the same file resume each
  * other's tickets. `--early-store-max N` bounds the tickets remembered against
  * replays, and `--early-window S` sets the seconds a ticket's reported age may
- * be off. SIGHUP reloads the TLS settings as they are. Which targets may run early is echo_early_classify's to
+ * be off. SIGHUP reads the certificate files again and reloads. Which targets may run early is echo_early_classify's to
  * say, and a request marked `Early-Data` by a gateway is judged by it with or
  * without these options.
  */
@@ -193,7 +193,7 @@ static char * read_file(const char * path, size_t * out_len) {
   return data;
 }
 
-static int load_identity(Identity * id) {
+static int load_chain(Identity * id) {
   size_t len = 0;
   char * pem = read_file(id->cert_file, &len);
   if (pem == NULL) {
@@ -228,10 +228,15 @@ static int load_identity(Identity * id) {
     ok = 1;
   }
   free(pem);
-  if (id->chain_count == 0) {
+  return id->chain_count > 0;
+}
+
+static int load_identity(Identity * id) {
+  if (!load_chain(id)) {
     return 0;
   }
-  pem = read_file(id->key_file, &len);
+  size_t len = 0;
+  char * pem = read_file(id->key_file, &len);
   if (pem == NULL) {
     return 0;
   }
@@ -359,6 +364,27 @@ static void free_tls(Tls * t) {
     }
     gcert_key_free(t->id[i].key);
   }
+}
+
+// Reads each identity's certificate file again, as a server told to reload
+// does; 0, with that identity unchanged, when one cannot be read. The library
+// copies a chain, so the old one can go; a key it borrows, so the keys stay.
+static int reread_chains(Tls * t) {
+  for (size_t i = 0; i < t->count; i++) {
+    Identity next = t->id[i];
+    next.chain_count = 0;
+    const int ok = load_chain(&next);
+    Identity * gone = ok ? &t->id[i] : &next;
+    for (size_t k = 0; k < gone->chain_count; k++) {
+      free((void *)gone->chain[k]);
+    }
+    if (!ok) {
+      return 0;
+    }
+    t->id[i] = next;
+    t->identities[i].chain_count = next.chain_count;
+  }
+  return 1;
 }
 
 // "ADDRESS/BITS".
@@ -671,7 +697,8 @@ int main(int argc, char ** argv) {
   fflush(stdout);
 
 #ifndef _WIN32
-  // SIGHUP reloads the TLS settings, the same ones: what a reload keeps (a
+  // SIGHUP reads the certificate files again and reloads the TLS settings:
+  // what a reload changes is the chain sent from then on, and what it keeps (a
   // listener's store of the tickets whose early data it took) is seen to be
   // kept. SIGINT and SIGTERM stop the server.
   int got = 0;
@@ -681,8 +708,9 @@ int main(int argc, char ** argv) {
       break;
     }
     if (tls.count > 0) {
-      const GHSRV_Result again =
-          ghsrv_server_reload_tls(server, listener, &tls.settings);
+      const GHSRV_Result again = reread_chains(&tls)
+          ? ghsrv_server_reload_tls(server, listener, &tls.settings)
+          : GHSRV_ERR_IO;
       fprintf(stderr, "echo_server: reload: %s\n", ghsrv_result_string(again));
     }
   }

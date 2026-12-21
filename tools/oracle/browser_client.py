@@ -471,8 +471,9 @@ def run_ws(browser, port, name):
 
 
 # The early-data routes of the example, loaded one after another with the
-# server closing an idle connection after a second, so that each page is a
-# resumption, which a browser may send its request on as early data.
+# server closing an idle connection after a second, so that a page after the
+# first can be a resumption, which a browser may send its request on as early
+# data. Not every one is.
 ROUND = ("/early/state", "/early/safe", "/early/unsafe", "/early/refuse")
 EARLY_PATHS = ROUND * 4 + ("/early/count",)
 

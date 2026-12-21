@@ -31,6 +31,7 @@ early data accepted waits that long, and one that needs it refused does not.
 import contextlib
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -86,8 +87,15 @@ class Servers:
         with open(self.key, "wb") as f:
             f.write(os.urandom(48))
         os.chmod(self.key, 0o644)
+        # A copy of the certificate, which `reload` changes to see that the
+        # server read it again.
+        self.chain = os.path.join(self.keys, "chain.pem")
+        shutil.copyfile(os.path.join(fixtures(self.tree), "toy.pem"),
+                        self.chain)
+        os.chmod(self.chain, 0o644)
         args = tls_args(self.tree, "--ticket-key", self.key, "--early-bytes",
                         str(ALLOWANCE), "--early-window", str(self.window))
+        args[args.index("--cert") + 1] = self.chain
         if self.store is not None:
             args += ["--early-store-max", str(self.store)]
         args += self.extra
@@ -113,16 +121,60 @@ class Servers:
         if left > 0:
             time.sleep(left)
 
-    def reload(self, n=0):
-        """SIGHUP: the example reloads its TLS settings as they are."""
-        self.servers[n].proc.send_signal(signal.SIGHUP)
-        time.sleep(0.7)
+    def reload(self, work, n=0):
+        """SIGHUP: the example reads its certificate file again and reloads.
+        The file is given the root as well first, so that a reload that
+        happened is seen on the wire: the server has to say it took it, and
+        then to send two certificates where it sent one."""
+        port = self.ports[n]
+        before = chain_sent(work, port)
+        with open(os.path.join(fixtures(self.tree), "root.pem"), "rb") as f:
+            root = f.read()
+        with open(self.chain, "ab") as f:
+            f.write(root)
+        proc = self.servers[n].proc
+        proc.send_signal(signal.SIGHUP)
+        said_ = line_from(proc.stderr, "echo_server: reload: ", 15)
+        if said_ != "echo_server: reload: No error":
+            raise Failure("the reload was not taken: %r" % said_)
+        after = chain_sent(work, port)
+        if (before, after) != (1, 2):
+            raise Failure("the reload did not take: the server sent %d "
+                          "certificates before it and %d after, not 1 and 2"
+                          % (before, after))
 
     def __exit__(self, *exc):
         try:
             self.stack.__exit__(*exc)
         finally:
             shutil.rmtree(self.keys, ignore_errors=True)
+
+
+def line_from(stream, start, seconds):
+    """The next line of @p stream that begins with @p start, or None if none
+    comes in @p seconds."""
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0 or not select.select([stream], [], [], left)[0]:
+            return None
+        line = stream.readline()
+        if not line:
+            return None
+        if line.startswith(start):
+            return line.rstrip("\n")
+
+
+def chain_sent(work, port):
+    """How many certificates the server sends in a full handshake."""
+    out = s_client(work, port, ["-tls1_3", "-showcerts"])
+    # Each entry is "N s:subject"; its PEM follows.
+    listed = out.partition("Certificate chain\n")[2]
+    listed = listed.partition("\nServer certificate")[0]
+    found = re.findall(r"(?m)^ *\d+ s:", listed)
+    if not found:
+        raise Failure("s_client listed no certificate chain: %s" % out[-800:])
+    return len(found)
 
 
 @contextlib.contextmanager
@@ -178,6 +230,24 @@ def answers(out):
         if m:
             found.append((int(m.group(1)), said(block.partition("\r\n\r\n")[2])))
     return found
+
+
+def offers_early(tree, port):
+    """Fails unless the tickets of the listener at @p port carry an allowance
+    for early data (RFC 9846 section 4.7.1), as `openssl sess_id` reads one.
+    A case that expects a client to send none proves nothing without it."""
+    work = workdir(tree)
+    try:
+        session = full(tree, work, port, "offer")
+        _rc, out, err = peer("openssl", work, ["openssl", "sess_id", "-in",
+                                               session, "-noout", "-text"])
+        found = re.search(r"Max Early Data: (\d+)", out)
+        if not found or int(found.group(1)) != ALLOWANCE:
+            raise Failure("the listener's tickets carry no early data: "
+                          "openssl reads %r (%s)"
+                          % (found.group(1) if found else None, err[-500:]))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def one_answer(what, out):
@@ -290,7 +360,7 @@ def s_client_early(tree, prefix, app_dir):
                               % (path, got, facts, ran, code, mark, runs))
 
         # A reload keeps the store and what the tickets carry.
-        srv.reload()
+        srv.reload(work)
         out, ran = one("reloaded", "/early/safe")
         want_fate("after a reload", out, "accepted")
         if ran["safe"] != 1:
@@ -355,7 +425,7 @@ def s_client_early_refused(tree, prefix, app_dir):
 
 # ---- curl ------------------------------------------------------------------------
 
-def curl_two(work, port, second, first="/early/state"):
+def curl_two(work, port, second, first="/early/state", offer=True):
     """curl, in one invocation, fetching @p first and then @p second with
     early data allowed. Each request asks for its connection to close, so that
     the second is on a new connection and resumes the first's session. Only
@@ -367,7 +437,7 @@ def curl_two(work, port, second, first="/early/state"):
     http = "--http1.1"
     command = (["curl", "-sS", "-v", "--cacert", "root.pem", "--resolve",
                 "toy.test:%d:%s" % (port, LOCAL), "--max-time", "30", "-D",
-                "-", http, "--tls-earlydata"] + closing +
+                "-", http] + (["--tls-earlydata"] if offer else []) + closing +
                ["-o", "first", "https://toy.test:%d%s" % (port, first),
                 "-o", "second", "https://toy.test:%d%s" % (port, second)])
     rc, out, err = peer("curl", work, command)
@@ -383,6 +453,23 @@ def curl_two(work, port, second, first="/early/state"):
     return out, bodies, err
 
 
+def curl_fate(err):
+    """Whether curl says its early data was accepted, rejected, or says
+    nothing of it."""
+    if re.search(r"(?i)server accepted \d+ bytes of (TLS )?early data", err):
+        return "accepted"
+    if re.search(r"(?i)rejected[^\n]*early data|early data[^\n]*rejected",
+                 err):
+        return "rejected"
+    return "unreported"
+
+
+def want_curl_fate(what, err, want):
+    if curl_fate(err) != want:
+        raise Failure("%s: curl says its early data was %s, not %s: %s"
+                      % (what, curl_fate(err), want, err[-5000:]))
+
+
 def curl_early(tree, prefix, app_dir):
     """curl's `--tls-earlydata`: the second of two transfers is a resumption.
     Accepted on a safe route, held on an unsafe one; and early data the
@@ -395,6 +482,7 @@ def curl_early(tree, prefix, app_dir):
         out, bodies, err = curl_two(work, port, "/early/safe")
         facts = said(bodies[1])
         ran = delta(before, counts(tree, port))
+        want_curl_fate("a safe route", err, "accepted")
         if " 200" not in status(out):
             raise Failure("curl, a safe route: %r" % status(out))
         if facts.get("early") != "before-handshake" or ran["safe"] != 1:
@@ -403,7 +491,8 @@ def curl_early(tree, prefix, app_dir):
         # The store holds its one entry for 2W + 2 seconds: curl's next
         # resumption is refused, and curl sends the request again.
         before = counts(tree, port)
-        out, bodies, err = curl_two(work, port, "/early/safe")
+        out, bodies, err = curl_two(work, port, "/early/safe", offer=True)
+        want_curl_fate("a full store", err, "rejected")
         facts = said(bodies[1])
         ran = delta(before, counts(tree, port))
         if facts.get("early") != "none" or ran["safe"] != 1:
@@ -414,6 +503,7 @@ def curl_early(tree, prefix, app_dir):
         time.sleep(startup_seconds(WINDOW) + 1)
         before = counts(tree, port)
         out, bodies, err = curl_two(work, port, "/early/unsafe")
+        want_curl_fate("an unsafe route", err, "accepted")
         facts = said(bodies[1])
         ran = delta(before, counts(tree, port))
         if facts.get("early") != "deferred" or ran["unsafe"] != 1:
@@ -449,8 +539,7 @@ def replay_relay_case(tree, prefix, app_dir):
     section 8): to the same server, which has the ticket in its store; and to
     a second server of the same ticket key with an empty store, where only
     what the application called safe runs before a handshake that a replay
-    cannot complete. The relay also loses, doubles and reorders records and
-    sends the flight in pieces."""
+    cannot complete. The relay also sends the flight in pieces."""
     with served(tree, prefix, app_dir, window=REPLAY_WINDOW, count=2,
             extra=["--authority-port", str(AUTHORITY)]) as \
             (srv, work):
@@ -534,28 +623,12 @@ def replay_relay_run(tree, work, srv, relay, a, b):
                       "ran before a handshake that a replay cannot complete"
                       % got_b)
 
-    # ---- a flight with a record lost, doubled or reordered, and one cut in
-    # the middle of a record, to a server that has not seen its ticket.
-    fresh, _ = original("s2", "/early/safe")
-    base = counted(b)
-    for name, mutated in (
-            ("a lost record", replay_relay.drop(fresh, 0)),
-            ("a doubled record", replay_relay.duplicate(fresh, 0)),
-            ("reordered records", replay_relay.swap(fresh, 0))):
-        replay_relay.replay(b, [mutated])
-        time.sleep(0.2)
-        got = delta(base, counted(b))
-        if got["unsafe"] or got["refuse"]:
-            raise Failure("%s: a handler ran, %r" % (name, got))
-    if not fetch(tree, b, "/early/count", AUTHORITY):
-        raise Failure("the second server stopped answering")
-
     # ---- a reload keeps the store: the original's replay to the same server
     # after it is refused, and the second server, the control, takes it.
     flight, _ = original("s3", "/early/safe")
-    srv.reload(0)
+    srv.reload(work)
     base_a, base_b = counted(a), counted(b)
-    replay_relay.replay(a, [flight])
+    psk("a replay after a reload to the same server", a, [flight])
     replay_relay.replay(b, [flight])
     time.sleep(0.3)
     got_a, got_b = delta(base_a, counted(a)), delta(base_b, counted(b))
@@ -567,6 +640,73 @@ def replay_relay_run(tree, work, srv, relay, a, b):
         raise Failure("after a reload, a replay to the same server ran the "
                       "safe handler: the store did not survive the reload")
 
+
+
+# Where a damaged flight is cut in two, and how long between the halves: what
+# is ahead of the damage is read before the damage is.
+DAMAGE_GAP = 0.3
+
+
+def damaged_flight(port):
+    """Three requests sent as one flight of early data: a safe one and an
+    unsafe one, both in its first record, and a long one behind them, so that
+    there are records left to lose, double and reorder."""
+    def one(path, fields="Connection: keep-alive\r\n"):
+        return ("GET %s HTTP/1.1\r\nHost: toy.test:%d\r\n%s\r\n"
+                % (path, port, fields)).encode()
+    return one("/early/safe") + one("/early/unsafe") + \
+        padded(port, "/early/safe")
+
+
+def replay_damaged_case(tree, prefix, app_dir):
+    """A replayed first flight with a record lost, doubled or reordered, to a
+    server with the ticket key and an empty store. Each takes a ticket of its
+    own, so that each is a flight whose early data that server takes. What is
+    ahead of the damage runs if it is safe, which shows that the early data
+    was taken and read; the unsafe request beside it, complete and held, never
+    runs when the connection fails under it."""
+    with served(tree, prefix, app_dir, window=REPLAY_WINDOW, count=2,
+            extra=["--authority-port", str(AUTHORITY)]) as \
+            (srv, work):
+        a, b = srv.ports
+        srv.wait_startup()
+        relay = replay_relay.Relay(a)
+        try:
+            # (what, how, the record it is, the first record that differs)
+            for tag, name, mutate, nth, differs in (
+                    ("d0", "the first record doubled",
+                     replay_relay.duplicate, 0, 1),
+                    ("d1", "a later record doubled",
+                     replay_relay.duplicate, 1, 2),
+                    ("l1", "a record lost", replay_relay.drop, 1, 1),
+                    ("s1", "two records exchanged", replay_relay.swap, 1, 1)):
+                flight, _out = early_flight(tree, work, relay, a, relay.port,
+                                            tag, damaged_flight(AUTHORITY),
+                                            AUTHORITY)
+                if len(replay_relay.early_records(flight)) < 3:
+                    raise Failure("the recorded flight has %d early records, "
+                                  "and the mutations need three"
+                                  % len(replay_relay.early_records(flight)))
+                parts = replay_relay.split_before_early(mutate(flight, nth),
+                                                        differs)
+                base_b = counts(tree, b, AUTHORITY)
+                said_, _closed = replay_relay.replay(b, parts, gap=DAMAGE_GAP)
+                if replay_relay.selected_psk(said_) != 0:
+                    raise Failure("%s: the server did not accept the "
+                                  "pre-shared key, so nothing here was tested"
+                                  % name)
+                time.sleep(0.5)
+                got = delta(base_b, counts(tree, b, AUTHORITY))
+                if got["unsafe"] or got["refuse"]:
+                    raise Failure("%s: the connection failed and ran an unsafe "
+                                  "handler, %r" % (name, got))
+                if got["safe"] != 1:
+                    raise Failure("%s: the safe request ahead of the damage "
+                                  "ran %d times, not once: the early data was "
+                                  "not taken, so the unsafe one was never held"
+                                  % (name, got["safe"]))
+        finally:
+            relay.close()
 
 
 # ---- gnutls-cli ----------------------------------------------------------------------
@@ -582,6 +722,7 @@ def gnutls_early(tree, prefix, app_dir):
     with served(tree, prefix, app_dir, window=WINDOW) as (srv, work):
         port = srv.port
         srv.wait_startup()
+        offers_early(tree, port)
         with open(os.path.join(work, "early.req"), "wb") as f:
             f.write(request(port, "/early/safe"))
         base = ["--priority", "NORMAL:-VERS-ALL:+VERS-TLS1.3",
@@ -768,10 +909,11 @@ BROWSER_MARKS = {"/early/state": ("none", "before-handshake"),
 
 
 def browser_early(name, package):
-    """A browser loading the early routes one after another, each page on a
-    resumption. Every page is answered; a page on the refuse route is one that
-    was not early (whether an early one was refused first does not show here);
-    what ran early was safe, and nothing ran twice."""
+    """A browser loading the early routes one after another, from a server
+    whose tickets carry an allowance; not every load is a resumption. Every
+    page is answered; a page on the refuse route is one that was not early
+    (whether an early one was refused first does not show here); what ran
+    early was safe, and nothing ran twice."""
     def case(tree, prefix, app_dir):
         import json
         from browser_cases import with_browser
@@ -817,11 +959,17 @@ def browser_early(name, package):
             with open(key, "wb") as f:
                 f.write(os.urandom(48))
             os.chmod(key, 0o644)
-            with_browser(tree, prefix, app_dir, name, package,
-                         tls_args(tree, "--ticket-key", key, "--early-bytes",
-                                  str(ALLOWANCE), "--early-window", "1",
-                                  "--idle-ms", "1000"),
-                         run, options=["-v", "%s:%s:z" % (keys, keys)])
+            args = tls_args(tree, "--ticket-key", key, "--early-bytes",
+                            str(ALLOWANCE), "--early-window", "1",
+                            "--idle-ms", "1000")
+            mount = ["-v", "%s:%s:z" % (keys, keys)]
+            # The browser's server is on a network of the browser's own, so
+            # what such a server offers is asked of one started the same way.
+            with EchoServer(tree, prefix, app_dir, args,
+                            options=mount) as offered:
+                offers_early(tree, offered.port)
+            with_browser(tree, prefix, app_dir, name, package, args,
+                         run, options=mount)
         finally:
             shutil.rmtree(keys, ignore_errors=True)
     return case
@@ -832,6 +980,7 @@ CASES = [
     ("s_client-early-refused", s_client_early_refused),
     ("curl-early", curl_early),
     ("replay-relay", replay_relay_case),
+    ("replay-damaged", replay_damaged_case),
     ("gnutls-early", gnutls_early),
     ("haproxy-early", haproxy_early),
     ("chromium-early", browser_early("chromium", "chromium")),

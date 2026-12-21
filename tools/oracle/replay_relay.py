@@ -29,7 +29,7 @@ the client cannot have said more than its first flight by the time the flight
 is taken: a client that sends its early data a moment after its ClientHello is
 still recorded whole. What it forwards is untouched.
 
-records(), drop(), duplicate(), swap() and cut() make the other things a
+records(), drop(), duplicate(), swap(), split_before_early() and cut() make the other things a
 replay can be: a flight with a record lost, doubled or reordered, and one
 that arrives in pieces cut in the middle of a record.
 
@@ -202,6 +202,20 @@ def swap(flight, nth):
         early[nth], early[nth + 1] = early[nth + 1], early[nth]
         return early
     return _edit(flight, swapped)
+
+
+def split_before_early(flight, nth):
+    """@p flight in two parts: what is ahead of its @p nth early record, and
+    the rest."""
+    whole, _ = records(flight)
+    at = seen = 0
+    for kind, raw in whole:
+        if kind == APPLICATION_DATA:
+            if seen == nth:
+                break
+            seen += 1
+        at += len(raw)
+    return [flight[:at], flight[at:]]
 
 
 def _edit(flight, change):

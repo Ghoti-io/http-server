@@ -2442,24 +2442,32 @@ scripted client that keeps its Finished back.
   and 425 on the others. Early data refused during the server's first R seconds
   and by a full store was rejected, sent again by the client after the
   handshake, and run once; the capacity came back when the entry expired; and
-  a TLS reload (SIGHUP to the example) kept accepting it.
+  a TLS reload kept accepting it. The reload is SIGHUP to the example, which
+  reads its certificate file again; the case adds a certificate to that file
+  and requires the server to send the longer chain afterwards.
 - **A replay relay** (`tools/oracle/replay_relay.py`) sits between `s_client`
   and the example, records the first flight, and sends the same octets on a new
   connection to the same server, whose store holds the ticket, and to a second
   server with the same ticket keys and an empty store. The first never ran the
   handler again; the second ran only a safe one, once, and never completed a
   handshake; an unsafe request's replay ran nothing at either. The flight cut
-  into pieces, or with a record dropped, doubled or reordered, ran no unsafe
-  handler; and after a reload the same server still refused the replay.
+  into pieces ran nothing again, and after a reload the same server still
+  refused the replay. A flight with a record lost, doubled or reordered was
+  sent to the second server, each under a ticket of its own, with a safe and
+  an unsafe request complete ahead of the damage: the safe one ran, which shows
+  the early data was taken, and the unsafe one, held for the handshake, never
+  did.
 - **curl** (8.14.1) with `--tls-earlydata` sent the second of two transfers of
   one invocation as early data when the first had left a ticket (the first
   asks for its connection to close). A safe route ran before the handshake, an
-  unsafe one after it, and when the server refused it (a full store) curl sent
-  the request again and the handler ran once. An invocation joined with
+  unsafe one after it, and when the server refused it (a full store) curl said
+  its early data was rejected, sent the request again and the handler ran
+  once. An invocation joined with
   `--next` did not send early data, and curl has no option here to start a new
   HTTP/2 connection for a second transfer, so no case over HTTP/2 was made.
-- **`gnutls-cli`** (3.8.9) resumes a session of an early-data listener, whose
-  tickets carry the allowance. Its `--earlydata` option with `--resume` ends in "error sending early
+- **`gnutls-cli`** (3.8.9) resumes a session of an early-data listener. That
+  its tickets carry the allowance is read from one with `openssl sess_id`, in
+  this case and, from a server started as theirs are, in the browsers'. Its `--earlydata` option with `--resume` ends in "error sending early
   data" before the second connection sends anything, against this example and
   against `openssl s_server -early_data` alike, so it sent no early data; a
   later version that does is held to the same marks.
@@ -2472,13 +2480,16 @@ scripted client that keeps its Finished back.
   list: a safe route is 200, marked forwarded; an unsafe or refused route is
   a 425 to the client and its handler never ran; a request without the field is
   unaffected.
-- **Chromium** (153) sent none of 16 page loads, each on a resumption, as early
-  data. **Firefox ESR** (140) sent 7 of 16 as early data: the safe route ran
-  before the handshake, the unsafe one after it, every page of the refuse route
-  was answered as not early, and no handler ran twice. Whether Firefox sent a
-  refused request early, and so met the 425, is not visible from what it
-  showed. Each case
-  fails if its browser does the other thing, so that a change is looked at.
+- **Chromium** (153) sent none of 16 page loads as early data. **Firefox ESR**
+  (140) sends some of them so: 3 to 7 of the 16, over 40 runs. The safe route
+  ran before the handshake, the unsafe one after it, every page of the refuse
+  route was answered as not early, and no handler ran twice. Whether Firefox
+  sent a refused request early, and so met the 425, is not visible from what
+  it showed. Not every load is on a resumption, so these are counts of loads
+  and not of resumptions: the first load of a new profile cannot be one, and in
+  one run Chromium resumed 3 of its 4 loads of `/early/state` and Firefox at
+  most 2. Each case fails if its browser does the other thing, so that a change
+  is looked at.
 
 A planted defect fails each of these cases (*Plants*): a replay run twice, an
 unsafe request run early, no resend after a refusal, early data taken in
