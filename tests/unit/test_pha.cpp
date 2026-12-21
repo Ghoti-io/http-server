@@ -331,19 +331,22 @@ TEST(Pha, AStopWithAnAnswerPendingEndsTheConnectionAndCancelsTheCall) {
   EXPECT_EQ(s.done.load(), GHSRV_ERR_CANCELLED);
 }
 
-// The default bound, through the real connection: more than 64 KiB of
-// requests sent behind the question, before the client answers, ends the
-// connection (RFC 8446 section 4.6.2 lets a client send more; the server does
-// not read past its bound to find the answer), and the asking call is
-// cancelled.
+// The default bound, through the real connection: an answer sent behind far
+// more than 64 KiB of requests is never read (RFC 8446 section 4.6.2 lets a
+// client send more; the server does not read past its bound to find it). The
+// connection ends when what arrived passes the bound, or at the answer's
+// clock when reading stopped at it, and the asking call is cancelled. The
+// connection layer reads about 64 KiB further than the session, so less than
+// both together may be answered.
 TEST(Pha, MoreThanTheDefaultBoundBehindTheQuestionEndsTheConnection) {
   PhaServer s;
+  s.srv.config.timeouts.pha_answer_ms = 2000;
   s.srv.Start(&s.config);
   tls_loopback::Client c;
   ASSERT_TRUE(c.Connect(s.srv.port, WithCertificate()));
   std::string burst = s.Get("/pha");
   const std::string filler = s.Get("/fill-" + std::string(1000, 'x'));
-  while (burst.size() < (80u << 10)) {
+  while (burst.size() < (256u << 10)) {
     burst += filler;
   }
   ASSERT_TRUE(c.Send(burst));
