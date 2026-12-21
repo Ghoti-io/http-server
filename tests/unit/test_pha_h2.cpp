@@ -34,7 +34,12 @@ struct H2Rig : Rig {
 TEST(PhaH2, TheStreamIsResetHttp11RequiredAndTlsIsNotAsked) {
   H2Rig r;
   GHSRV_Result asked = GHSRV_OK;
+  int told = 0;
   r.on_request = [&](GHSRV_Request * q) {
+    EXPECT_EQ(ghsrv_request_watch_cancel(q,
+                  [](GHSRV_Request *, void * u) { (*static_cast<int *>(u))++; },
+                  &told, nullptr, nullptr),
+        GHSRV_OK);
     asked = ghsrv_request_request_client_auth(
         q, GTLS_CLIENT_AUTH_REQUEST, nullptr);
   };
@@ -42,6 +47,7 @@ TEST(PhaH2, TheStreamIsResetHttp11RequiredAndTlsIsNotAsked) {
   r.Send(Headers(1, Get({}, "/pha")));
   r.Spin();
   EXPECT_EQ(asked, GHSRV_ERR_UNSUPPORTED);
+  EXPECT_EQ(told, 1) << "[check: watch-pha-h2]";
   EXPECT_EQ(r.starts, 0) << "[check: pha-h2-asks-tls]";
   const std::vector<h2rig::Frame> resets = r.wire.Of(GHTTP_H2_RST_STREAM, 1);
   ASSERT_EQ(resets.size(), 1u) << "[check: pha-h2-no-reset]";

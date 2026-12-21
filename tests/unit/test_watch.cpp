@@ -322,6 +322,118 @@ TEST_F(Watch, FiresWhenAWebSocketsStreamIsResetUnderItsRequest) {
   EXPECT_EQ(held.told.calls.load(), 1);
 }
 
+// A WebSocket that ends in either of the other ways: its Close is delivered,
+// and the application lets go of it.
+TEST_F(Watch, FiresWhenAWebSocketEnds) {
+  struct Held {
+    std::atomic<GHSRV_Request *> r{nullptr};
+    std::atomic<int> read{0};
+    Told told;
+    OwnLoop own;
+  };
+  for (bool closed : {true, false}) {
+    SCOPED_TRACE(closed);
+    Held held;
+    loopback::Server s;
+    s.websocket.upgrade = [](GHSRV_Request * r, void * u) {
+      Held * h = static_cast<Held *>(u);
+      EXPECT_EQ(ghsrv_request_watch_cancel(
+                    r, Told::Fn, &h->told, h->own.loop, nullptr),
+          GHSRV_OK);
+      EXPECT_EQ(ghsrv_ws_accept(r, nullptr,
+                    [](GHSRV_Request *, GHSRV_Result, unsigned, void *) {},
+                    nullptr, nullptr),
+          GHSRV_OK);
+      h->r = r;
+    };
+    s.websocket.user = &held;
+    s.Start();
+    Client c;
+    ASSERT_TRUE(c.Connect(s.port));
+    ASSERT_TRUE(c.Send(wssock::Handshake()));
+    ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+    ASSERT_TRUE(wssock::WaitFor([&] { return held.r.load() != nullptr; }));
+    if (closed) {
+      ASSERT_EQ(ghsrv_ws_read(held.r.load(),
+                    [](GHSRV_Request *, GHSRV_Result, const GHSRV_WsEvent * e,
+                        void * u) {
+                      EXPECT_EQ(e->type, GHSRV_WS_EV_CLOSE);
+                      static_cast<Held *>(u)->read++;
+                    }, &held, nullptr),
+          GHSRV_OK);
+      ASSERT_TRUE(c.Send(wsrig::close_frame(1000)));
+      ASSERT_TRUE(wssock::WaitFor([&] { return held.read.load() == 1; }));
+      ASSERT_TRUE(c.ReadToEnd());
+      held.own.Run();
+      EXPECT_EQ(held.told.calls.load(), 1) << "[check: watch-ws-closed]";
+      ghsrv_request_release(held.r.load());
+    } else {
+      ghsrv_request_release(held.r.load());
+      EXPECT_EQ(wssock::FramesAfterHead(c, 1).size(), 1u);
+      held.own.Run();
+      EXPECT_EQ(held.told.calls.load(), 1) << "[check: watch-ws-released]";
+    }
+  }
+}
+
+// A watch that has been removed takes no room, though its post is still on
+// the way.
+TEST_F(Watch, ARemovedWatchMakesRoomBeforeItsPostRuns) {
+  srv.Start();
+  GHSRV_Request * r = Get();
+  ASSERT_NE(r, nullptr);
+  OwnLoop own;
+  Told t;
+  GHSRV_Watch ids[GHSRV_WATCH_MAX];
+  for (GHSRV_Watch & id : ids) {
+    ASSERT_EQ(ghsrv_request_watch_cancel(r, Told::Fn, &t, own.loop, &id),
+        GHSRV_OK);
+  }
+  CancelAll(); // all posted, to a loop that has not run
+  EXPECT_EQ(ghsrv_request_watch_cancel(r, Told::Fn, &t, own.loop, nullptr),
+      GHSRV_ERR_LIMIT);
+  EXPECT_EQ(ghsrv_request_unwatch(r, ids[0]), GHSRV_OK);
+  EXPECT_EQ(ghsrv_request_watch_cancel(r, Told::Fn, &t, own.loop, nullptr),
+      GHSRV_OK) << "[check: watch-removed-counts]";
+  own.Run();
+  EXPECT_EQ(t.calls.load(), GHSRV_WATCH_MAX);
+  ghsrv_request_release(r);
+}
+
+// The connection's loop refuses a post once it is being destroyed: a watch due
+// there is called in place, on the thread that runs that loop, and one due on
+// another loop that refuses is dropped.
+TEST_F(Watch, ALoopBeingDestroyedIsNoReasonNotToBeTold) {
+  GCU_Loop * loop = nullptr;
+  ASSERT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
+  GHSRV_RequestHead head{};
+  head.method = "GET";
+  head.method_len = 3;
+  head.target = "/";
+  head.target_len = 1;
+  GHSRV_Request * r = nullptr;
+  ASSERT_EQ(ghsrv_request_dispatched(nullptr, ghsrv_allocator_default(), loop,
+                1, &head, 1, 1, &r),
+      GHSRV_OK);
+  Told unnamed;
+  Told named;
+  ASSERT_EQ(ghsrv_request_watch_cancel(r, Told::Fn, &unnamed, nullptr, nullptr),
+      GHSRV_OK);
+  ASSERT_EQ(ghsrv_request_watch_cancel(r, Told::Fn, &named, loop, nullptr),
+      GHSRV_OK);
+  // Canceled from an operation the destruction cancels.
+  GCU_Loop_Op op;
+  gcu_loop_op_init(&op, [](GCU_Loop_Op *, void * u) {
+    ghsrv_request_cancelled(static_cast<GHSRV_Request *>(u));
+  }, r);
+  ASSERT_EQ(gcu_loop_post(loop, &op), GCU_LOOP_OK);
+  ASSERT_EQ(gcu_loop_destroy(loop), GCU_LOOP_OK);
+  EXPECT_EQ(unnamed.calls.load(), 1) << "[check: watch-loop-gone]";
+  EXPECT_EQ(named.calls.load(), 1) << "[check: watch-loop-gone-named]";
+  ghsrv_request_library_release(r);
+  ghsrv_request_release(r);
+}
+
 TEST_F(Watch, WatchingAndRemovingRaceTheCancel) {
   for (int round = 0; round < 20; round++) {
     loopback::Server s;

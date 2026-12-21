@@ -2889,8 +2889,10 @@ The list, by the rule each plant breaks:
 - **Cancel watch and label**: a cancel that posts nothing, or only the first
   watch; a late watch never posted; a removed one still called; one called for
   a response that ended; more than the bound; a WebSocket's reset that wakes
-  nothing; a label cut to fit or holding any byte, and one written outside the
-  request's lock.
+  nothing, and nor does its close, its release, or a stream reset for want of
+  client authentication; one lost with the connection's loop; a removed one
+  that still takes room; a label cut to fit or holding any byte, and one
+  written outside the request's lock.
 - **Request fibers**: a completion that never wakes; a wake for a fiber that
   is not parked; an early return from a park taken for the outcome; a record
   never freed, or freed with its call in flight; a park after the cancel; a

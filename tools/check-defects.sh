@@ -8842,6 +8842,43 @@ plant watch-ws-reset-silent src/session/session_ws.c testWatch \
     '    ghsrv_request_watch_fire(wc->r);' \
     '    (void)wc;'
 
+plant watch-ws-closed-silent src/session/session_ws.c testWatch \
+  'Watch.FiresWhenAWebSocketEnds @ watch-ws-closed' \
+    '    wc->state = WSC_ENDED;
+    ghsrv_request_cancelled(r);' \
+    '    wc->state = WSC_ENDED;
+    r->cancelled = 1;'
+
+plant watch-ws-released-silent src/session/session_ws.c testWatch \
+  'Watch.FiresWhenAWebSocketEnds @ watch-ws-released' \
+    '  ghsrv_request_cancelled(r);
+  ghsrv_sess_let_go(s, r);
+  mark_dirty(wc);' \
+    '  r->cancelled = 1;
+  ghsrv_sess_let_go(s, r);
+  mark_dirty(wc);'
+
+plant watch-pha-h2-silent src/session/pha.c testPha_h2 \
+  'PhaH2.TheStreamIsResetHttp11RequiredAndTlsIsNotAsked @ watch-pha-h2' \
+    '      ghsrv_request_cancelled(r);' \
+    '      r->cancelled = 1;'
+
+# The connection's loop is being destroyed, and its watches are lost.
+plant watch-loop-gone-lost src/request/request.c testWatch \
+  'Watch.ALoopBeingDestroyedIsNoReasonNotToBeTold @ watch-loop-gone' \
+    '      if (posted != GCU_LOOP_ERR_STATE || w->loop != NULL) {' \
+    '      if (posted != GCU_LOOP_OK) {'
+
+plant watch-loop-by-name-differs src/request/request.c testWatch \
+  'Watch.ALoopBeingDestroyedIsNoReasonNotToBeTold @ watch-loop-gone-named' \
+    '  if (loop == request->loop) {' \
+    '  if (0) {'
+
+plant watch-removed-still-counted src/request/request.c testWatch \
+  'Watch.ARemovedWatchMakesRoomBeforeItsPostRuns @ watch-removed-counts' \
+    '    held += o->removed ? 0 : 1;' \
+    '    held += 1;'
+
 plant label-long-cut src/request/request.c testWatch \
   'Watch.ALabelIsTheApplicationsPrintableTextAndNoLongerThanItsRoom @ label-long' \
     '      if (n == GHSRV_LABEL_MAX) {
@@ -9031,43 +9068,6 @@ plant fiber-client-auth-swallowed src/request/fiber.c testFiber_ws \
     '      ghsrv_request_request_client_auth(request, mode, &done),' \
     '      ((void)&done, (void)mode, GHSRV_OK),'
 
-# ---- Run what was queued above ---------------------------------------------------
-
-run_queued
-
-# ---- The verdict: the last thing in this file ------------------------------------
-#
-# EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`
-# is read, and it ends the script with `exit`: a plant written below it never
-# runs, and the count below, which is of the `plant` lines in this file against
-# the plants that ran, turns the gate red for it. The S7b block once sat below
-# the verdict, so that a failing one printed its red line and the script still
-# exited 0; "no red line in the log" and "the exit status" are two different
-# readings, and this block exists so that the second is the gate.
-# A tag in the tests of the revocation fetcher, post-handshake
-# authentication and early data must have a plant: a tag is a promise that the test is seen to
-# fail, and one nobody planted is a test never seen to. (The tests older than
-# these keep tags too, some without a plant; they are not read here.)
-untagged=''
-for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
-    tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp; do
-  [ -f "$f" ] || continue
-  for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
-    grep -q " @ $tag'" "$0" || untagged="$untagged $f:$tag"
-  done
-done
-if [ -n "$untagged" ]; then
-  printf 'check-defects: tags with no plant:%s\n' "$untagged" >&2
-  fail=1
-fi
-expected=$(grep -c '^plant ' "$0")
-if [ "$total" -ne "$expected" ]; then
-  printf 'check-defects: %s plant lines in %s, %s of them run: a plant below the verdict, or one that did not run\n' \
-    "$expected" "$0" "$total" >&2
-  fail=1
-fi
-if [ $((caught + skipped + failed_plants)) -ne "$total" ]; then
-  printf 'check-defects: %s plants run, %s caught, %s skipped, %s failed: the counts do not add up\n' \
 # The client is told to send content a posted call is about to refuse.
 plant fiber-refusal-after-the-100 src/session/session.c testFiber \
   'Fiber.AFinalResponseMadeFirstRefusesTheContent @ fiber-refusal-first' \
@@ -9289,6 +9289,43 @@ plant fiber-call-takes-the-stack src/request/fiber.c testFiber_stack \
   }
 '
 
+# ---- Run what was queued above ---------------------------------------------------
+
+run_queued
+
+# ---- The verdict: the last thing in this file ------------------------------------
+#
+# EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`
+# is read, and it ends the script with `exit`: a plant written below it never
+# runs, and the count below, which is of the `plant` lines in this file against
+# the plants that ran, turns the gate red for it. The S7b block once sat below
+# the verdict, so that a failing one printed its red line and the script still
+# exited 0; "no red line in the log" and "the exit status" are two different
+# readings, and this block exists so that the second is the gate.
+# A tag in the tests of the revocation fetcher, post-handshake
+# authentication and early data must have a plant: a tag is a promise that the test is seen to
+# fail, and one nobody planted is a test never seen to. (The tests older than
+# these keep tags too, some without a plant; they are not read here.)
+untagged=''
+for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
+    tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp; do
+  [ -f "$f" ] || continue
+  for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
+    grep -q " @ $tag'" "$0" || untagged="$untagged $f:$tag"
+  done
+done
+if [ -n "$untagged" ]; then
+  printf 'check-defects: tags with no plant:%s\n' "$untagged" >&2
+  fail=1
+fi
+expected=$(grep -c '^plant ' "$0")
+if [ "$total" -ne "$expected" ]; then
+  printf 'check-defects: %s plant lines in %s, %s of them run: a plant below the verdict, or one that did not run\n' \
+    "$expected" "$0" "$total" >&2
+  fail=1
+fi
+if [ $((caught + skipped + failed_plants)) -ne "$total" ]; then
+  printf 'check-defects: %s plants run, %s caught, %s skipped, %s failed: the counts do not add up\n' \
     "$total" "$caught" "$skipped" "$failed_plants" >&2
   fail=1
 fi
