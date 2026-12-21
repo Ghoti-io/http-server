@@ -13,6 +13,7 @@
 #include "tls_loopback.h"
 #include "responder.h"
 #include "counting_allocator.h"
+#include "ws_sock.h"
 
 #include "../../src/server/revocation.h"
 
@@ -32,12 +33,20 @@ namespace {
 using tls_loopback::Offer;
 using tls_loopback::ServerTls;
 
+// What the resolver counts, and how long it takes over each answer.
+struct Lookups : std::atomic<int> {
+  using std::atomic<int>::atomic;
+  std::atomic<int> delay_ms{0};
+};
+
 // The names the certificates carry, answered with loopback.
 GCU_Resolver_Result Query(void * data, const char * name,
     GCU_Socket_Family family, GCU_Socket_Type, GCU_Socket_Address * addresses,
     size_t capacity, size_t * count, int *, int *) {
-  auto * seen = static_cast<std::atomic<int> *>(data);
+  auto * seen = static_cast<Lookups *>(data);
   (*seen)++;
+  std::this_thread::sleep_for(
+      std::chrono::milliseconds(seen->delay_ms.load()));
   *count = 0;
   const std::string n = name;
   if (family != GCU_SOCKET_IPV4 || capacity < 1) {
@@ -96,7 +105,7 @@ struct RevServer {
   TrustRef trust;
   responder::Responder resp;
   GCU_Resolver_Config resolver;
-  std::atomic<int> lookups{0};
+  Lookups lookups{0};
   std::atomic<int> allowed_calls{0};
   std::string allowed_host;
   unsigned allowed_port = 0;
@@ -460,6 +469,117 @@ TEST(RevocationServer, ReloadedClocksApplyToTheNextHandshake) {
   t.join();
   EXPECT_GE(first_took, std::chrono::milliseconds(5000))
      ;
+}
+
+// The limits alone, reloaded, reach the fetcher: the bytes it may hold, which
+// every loop of the server shares.
+TEST(RevocationServer, AReloadedByteCapAppliesToTheNextHandshake) {
+  RevServer s;
+  // Less than the list; the cap on one list may not pass the cap on them all.
+  s.srv.config.limits.revocation_max_crl_bytes = 64;
+  s.srv.config.limits.revocation_max_bytes_in_flight = 64;
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(s.Serve(c, fx().good));
+  }
+  GHSRV_Limits limits;
+  ASSERT_EQ(ghsrv_server_settings(
+                s.srv.server, &limits, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  GHSRV_Limits usual;
+  ghsrv_limits_default(&usual);
+  limits.revocation_max_crl_bytes = usual.revocation_max_crl_bytes;
+  limits.revocation_max_bytes_in_flight = usual.revocation_max_bytes_in_flight;
+  ASSERT_EQ(ghsrv_server_reload_settings(
+                s.srv.server, &limits, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(s.Serve(c, fx().good));
+  }
+  ASSERT_EQ(s.infos.size(), 2u);
+  EXPECT_EQ(s.infos[0].revocation.summary, GTLS_REVOCATION_PARTLY);
+  EXPECT_EQ(s.infos[1].revocation.summary, GTLS_REVOCATION_CHECKED)
+      << "[check: reload-revocation-bytes]";
+}
+
+// A longer URL clock given by a reload is the dial's too, on a loop whose
+// fetcher was made under the shorter one and is still busy.
+TEST(RevocationServer, AReloadedUrlClockIsTheDialsToo) {
+  RevServer s;
+  std::atomic<bool> hold{true};
+  s.resp.answer = [&hold](const std::string & line) {
+    if (hold.exchange(false)) {
+      return std::string("\x01hold");
+    }
+    if (line.find("/rev-ca.crl") != std::string::npos) {
+      return responder::Responder::Ok(
+          std::string(fx().crl.begin(), fx().crl.end()));
+    }
+    return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+                       "Connection: close\r\n\r\n");
+  };
+  s.srv.config.timeouts.revocation_url_ms = 1000;
+  s.srv.config.timeouts.revocation_fetch_ms = 8000;
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  // Its one http: URL, the list's, is held until the clock it was given ends.
+  tls_loopback::Client first;
+  std::thread t([&] { EXPECT_TRUE(s.Serve(first, fx().mixed)); });
+  ASSERT_TRUE(wssock::WaitFor([&] { return s.resp.accepted.load() >= 1; }));
+  GHSRV_Timeouts timeouts;
+  ASSERT_EQ(ghsrv_server_settings(
+                s.srv.server, nullptr, &timeouts, nullptr, nullptr),
+      GHSRV_OK);
+  timeouts.revocation_url_ms = 6000;
+  ASSERT_EQ(ghsrv_server_reload_settings(
+                s.srv.server, nullptr, &timeouts, nullptr, nullptr),
+      GHSRV_OK);
+  // Longer than the dial had, and within what it has now.
+  s.lookups.delay_ms = 1500;
+  {
+    tls_loopback::Client second;
+    EXPECT_TRUE(s.Serve(second, fx().good));
+  }
+  t.join();
+  ASSERT_EQ(s.infos.size(), 2u);
+  EXPECT_EQ(s.infos[0].revocation.summary, GTLS_REVOCATION_PARTLY);
+  EXPECT_EQ(s.infos[1].revocation.summary, GTLS_REVOCATION_CHECKED)
+      << "[check: reload-revocation-dial]";
+}
+
+// Once a destroy has gone ahead, a reload is refused: it would give settings
+// to what is being taken apart.
+TEST(RevocationServer, AReloadDuringTheDestroyIsRefused) {
+  static struct Hook {
+    std::atomic<GHSRV_Server *> server{nullptr};
+    std::atomic<int> result{-1};
+  } hook;
+  hook.server = nullptr;
+  hook.result = -1;
+  GHSRV_Allocator a = *ghsrv_allocator_default();
+  a.free_fn = [](void * ctx, void * p) {
+    // The first thing given back once the destroy has begun.
+    GHSRV_Server * server = hook.server.exchange(nullptr);
+    if (server != nullptr) {
+      hook.result = ghsrv_server_reload_settings(
+          server, nullptr, nullptr, nullptr, nullptr);
+    }
+    ghsrv_allocator_default()->free_fn(ctx, p);
+  };
+  RevServer s;
+  s.srv.config.allocator = &a;
+  s.Start(true);
+  s.srv.StopAndJoin(0);
+  ASSERT_TRUE(wssock::WaitFor(
+      [&] { return ghsrv_revocation_outstanding(s.Rev()) == 0; }));
+  hook.server = s.srv.server;
+  size_t open = 0;
+  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &open), GHSRV_OK) << open;
+  s.srv.server = nullptr;
+  hook.server = nullptr;
+  EXPECT_EQ(hook.result.load(), GHSRV_ERR_REFUSED)
+      << "[check: reload-destroying]";
 }
 
 TEST(RevocationServer, TwoClientsAtOnceShareOneFetch) {

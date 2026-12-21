@@ -8647,24 +8647,24 @@ plant by-name-wraps src/core/settings.c testTimeouts \
 # New limits are accepted and never given to a connection.
 plant reload-limits-not-applied src/server/server.c testServer \
   'Reload.NewConnectionsTakeNewLimitsAndOpenOnesKeepTheirs @ reload-new-limits' \
-    '    server->limits = *limits;' \
-    '    (void)limits;'
+    '    block->limits = limits != NULL ? *limits : server->limits;' \
+    '    block->limits = server->limits;'
 
 plant reload-timeouts-not-applied src/server/server.c testServer \
   'Reload.NewConnectionsTakeNewTimeoutsAndOpenOnesKeepTheirs @ reload-new-timeouts' \
-    '    server->timeouts = *timeouts;' \
-    '    (void)timeouts;'
+    '    block->timeouts = timeouts != NULL ? *timeouts : server->timeouts;' \
+    '    block->timeouts = server->timeouts;'
 
 # This library's limits are changed before `net` has had its say.
 plant reload-applies-half src/server/server.c testServer \
   'Reload.IsAllOrNothing @ reload-partial' \
-    '  GHSRV_Result result = from_net(
-      gnio_server_reconfigure(server->net, net_limits, net_timeouts));' \
+    '  GHSRV_Result result =
+      give_net(server, limits, timeouts, net_limits, net_timeouts);' \
     '  if (limits != NULL) {
     server->limits = *limits;
   }
-  GHSRV_Result result = from_net(
-      gnio_server_reconfigure(server->net, net_limits, net_timeouts));'
+  GHSRV_Result result =
+      give_net(server, limits, timeouts, net_limits, net_timeouts);'
 
 # A lowered cap takes down what is open.
 plant reload-cap-tears-down src/server/server.c testServer \
@@ -8698,6 +8698,74 @@ plant create-fetch-clock-unchecked src/server/server.c testServer \
   'Reload.AFetchClockPastTheHandshakeTimeIsRefusedAtCreation @ create-fetch-fit' \
     '  if (!fetch_fits(&config->timeouts, &config->net_timeouts)) {' \
     '  if (0 && !fetch_fits(&config->timeouts, &config->net_timeouts)) {'
+# A connection accepted before a reload and started after it is given the
+# new settings beside `net`'s old ones.
+plant reload-accept-takes-newest src/server/server.c testServer \
+  'Reload.AConnectionStillToBeStartedKeepsTheSettingsOfItsAccept @ reload-accept-settings' \
+    '  c.limits = &settings->limits;
+  c.timeouts = &settings->timeouts;' \
+    '  (void)settings;
+  c.limits = &s->limits;
+  c.timeouts = &s->timeouts;'
+
+# Only a reload of this library's timeouts is held to the handshake time.
+plant reload-fetch-clock-net-unchecked src/server/server.c testServer \
+  'Reload.AHandshakeTimeAloneIsHeldToTheFetchClockInForce @ reload-fetch-fit-net' \
+    '  if (!fetch_fits(
+          timeouts' \
+    '  if (timeouts != NULL && !fetch_fits(
+          timeouts'
+
+# Want of memory for this library's block leaves `net` changed.
+plant reload-oom-half-applied src/server/server.c testServer \
+  'Reload.WithNoMemoryChangesNothing @ reload-oom-partial' \
+    '    if (block == NULL) {
+' \
+    '    if (block == NULL) {
+      (void)gnio_server_reconfigure(
+          server->net, net_limits, net_timeouts, NULL);
+'
+
+plant reload-refused-block-leaked src/server/server.c testServer \
+  'Reload.WithNoMemoryChangesNothing @ reload-refused-block' \
+    '  if (result != GHSRV_OK && data.data != NULL) {' \
+    '  if (0 && data.data != NULL) {'
+
+plant reload-replaced-block-leaked src/server/server.c testServer \
+  'Reload.AFloodOfReloadsHoldsNoMemory @ reload-memory' \
+    '  gcu_allocator_free(settings->base, settings);' \
+    '  (void)settings;'
+
+plant reload-during-destroy-taken src/server/server.c testRevocation_server \
+  'RevocationServer.AReloadDuringTheDestroyIsRefused @ reload-destroying' \
+    '  if (server->destroying) {
+    return GHSRV_ERR_REFUSED;
+  }
+  // The replay' \
+    '  // The replay'
+
+plant reload-limits-not-told-to-fetcher src/server/server.c testRevocation_server \
+  'RevocationServer.AReloadedByteCapAppliesToTheNextHandshake @ reload-revocation-bytes' \
+    '  if (limits != NULL || timeouts != NULL) {
+    server->revocation_params' \
+    '  if (timeouts != NULL) {
+    server->revocation_params'
+
+# The cap all loops share stays as it was made.
+plant reload-shared-byte-cap-kept src/server/revocation.c testRevocation_server \
+  'RevocationServer.AReloadedByteCapAppliesToTheNextHandshake @ reload-revocation-bytes' \
+    '  gcu_atomic_size_store(
+      &rev->max_bytes, limits->revocation_max_bytes_in_flight);
+' \
+    ''
+
+# The fetch has the new URL clock and its dial the old.
+plant reload-dial-clock-kept src/server/revocation.c testRevocation_server \
+  'RevocationServer.AReloadedUrlClockIsTheDialsToo @ reload-revocation-dial' \
+    '    lf->url_ms = rev->timeouts.revocation_url_ms;
+' \
+    ''
+
 
 # A new size for a store already made is taken and ignored.
 plant reload-store-resize-ignored src/server/server.c testEarly_listener \

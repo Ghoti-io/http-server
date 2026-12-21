@@ -83,6 +83,15 @@ struct GHSRV_Server {
   int destroying;                  ///< A destroy is going ahead.
 };
 
+/** What a connection keeps from its accept to its end. A block of them is held
+ *  by `net`, which gives each accept the one in force with its own settings,
+ *  and never changes once it is given: a reload makes another. */
+typedef struct Settings {
+  const GHSRV_Allocator * base;
+  GHSRV_Limits limits;
+  GHSRV_Timeouts timeouts;
+} Settings;
+
 static GHSRV_Result from_net(GNIO_Result r) {
   switch (r) {
   case GNIO_OK:
@@ -149,6 +158,37 @@ static int fetch_fits(
   return timeouts->revocation_fetch_ms <= handshake_ms;
 }
 
+static void settings_free(void * data) {
+  Settings * settings = data;
+  gcu_allocator_free(settings->base, settings);
+}
+
+// Gives `net` its own settings and, when either of this library's structs is
+// given, a block of both, as one change: an accept takes all of it or none.
+static GHSRV_Result give_net(GHSRV_Server * server,
+    const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
+    const GNIO_Limits * net_limits, const GNIO_Timeouts * net_timeouts) {
+  GNIO_SettingsData data = {NULL, settings_free};
+  if (limits != NULL || timeouts != NULL) {
+    // From the server's own memory, not the budget's: a reload is how an
+    // operator raises a budget that is spent.
+    Settings * block = gcu_allocator_calloc(server->base, 1, sizeof *block);
+    if (block == NULL) {
+      return GHSRV_ERR_OOM;
+    }
+    block->base = server->base;
+    block->limits = limits != NULL ? *limits : server->limits;
+    block->timeouts = timeouts != NULL ? *timeouts : server->timeouts;
+    data.data = block;
+  }
+  const GHSRV_Result result = from_net(gnio_server_reconfigure(server->net,
+      net_limits, net_timeouts, data.data != NULL ? &data : NULL));
+  if (result != GHSRV_OK && data.data != NULL) {
+    settings_free(data.data);
+  }
+  return result;
+}
+
 GHSRV_Result ghsrv_server_settings(GHSRV_Server * server,
     GHSRV_Limits * limits, GHSRV_Timeouts * timeouts,
     GNIO_Limits * net_limits, GNIO_Timeouts * net_timeouts) {
@@ -200,8 +240,8 @@ static GHSRV_Result reload_locked(GHSRV_Server * server,
           timeouts != NULL ? timeouts : &server->timeouts, &waits)) {
     return GHSRV_ERR_INVALID;
   }
-  GHSRV_Result result = from_net(
-      gnio_server_reconfigure(server->net, net_limits, net_timeouts));
+  GHSRV_Result result =
+      give_net(server, limits, timeouts, net_limits, net_timeouts);
   if (result != GHSRV_OK) {
     return result;
   }
@@ -248,18 +288,14 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
     (void)gcu_atomic_size_fetch_add(&s->internal_errors, 1);
     return GNIO_ERR_INTERNAL;
   }
-  // The connection's settings are those in force now, both structs from one
-  // reload; the driver copies them and the connection keeps them.
-  GHSRV_Limits limits;
-  GHSRV_Timeouts timeouts;
-  (void)GCU_MUTEX_LOCK(s->lock);
-  limits = s->limits;
-  timeouts = s->timeouts;
-  (void)GCU_MUTEX_UNLOCK(s->lock);
+  // The settings that were in force when the connection was accepted, with
+  // the ones `net` holds it to, however long ago that was: a reload since is
+  // not this connection's. The driver copies them.
+  const Settings * settings = info->settings;
   GHSRV_DriverConfig c;
   memset(&c, 0, sizeof c);
-  c.limits = &limits;
-  c.timeouts = &timeouts;
+  c.limits = &settings->limits;
+  c.timeouts = &settings->timeouts;
   c.allocator = gnio_budget_allocator(gnio_server_budget(s->net));
   c.loop = loop;
   c.clock = gnio_clock_system();
@@ -388,6 +424,13 @@ GHSRV_Result ghsrv_server_create(
     gcu_allocator_free(base, s);
     return from_net(r);
   }
+  GHSRV_Result made = give_net(s, &s->limits, &s->timeouts, NULL, NULL);
+  if (made != GHSRV_OK) {
+    (void)gnio_server_destroy(s->net, NULL);
+    (void)GCU_MUTEX_DESTROY(s->lock);
+    gcu_allocator_free(base, s);
+    return made;
+  }
   GHSRV_RevocationParams rp;
   memset(&rp, 0, sizeof rp);
   rp.base = base;
@@ -396,7 +439,7 @@ GHSRV_Result ghsrv_server_create(
   rp.timeouts = config->timeouts;
   rp.policy = config->revocation_fetch;
   s->revocation_params = rp;
-  GHSRV_Result made = ghsrv_revocation_create(&rp, &s->revocation);
+  made = ghsrv_revocation_create(&rp, &s->revocation);
   if (made != GHSRV_OK) {
     (void)gnio_server_destroy(s->net, NULL);
     (void)GCU_MUTEX_DESTROY(s->lock);

@@ -389,9 +389,14 @@ GHSRV_API void ghsrv_server_config_default(GHSRV_ServerConfig * config);
  * @param config The configuration, copied.
  * @param out_server Receives the server.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, no handler,
- *         a WebSocket handler with no `upgrade`, limits or timeouts that ::ghsrv_limits_validate or
- *         ::ghsrv_timeouts_validate refuses, or `net` limits that `net`
- *         refuses; ::GHSRV_ERR_OOM.
+ *         a WebSocket handler with no `upgrade`, limits or timeouts that
+ *         ::ghsrv_limits_validate or ::ghsrv_timeouts_validate refuses,
+ *         `net` limits or timeouts that `net` refuses, or a
+ *         `timeouts.revocation_fetch_ms` above `net_timeouts.handshake_ms`
+ *         (whose 0 is `net`'s default, ten seconds): a fetch runs inside a
+ *         handshake. The last holds whether or not any listener fetches,
+ *         since one may be opened that does: to shorten the handshake time
+ *         below the default fetch clock, shorten both; ::GHSRV_ERR_OOM.
  */
 GHSRV_API GHSRV_Result ghsrv_server_create(
     const GHSRV_ServerConfig * config, GHSRV_Server ** out_server);
@@ -622,14 +627,18 @@ GHSRV_API GHSRV_Result ghsrv_server_settings(GHSRV_Server * server,
  *        none. Callable from any thread.
  *
  * **What takes the new values.** A connection accepted from now on takes all
- * of them. A connection already open keeps the values it started with, its
- * requests, streams and WebSockets included, for as long as it lives. Of the
+ * of them. A connection already accepted keeps the values that were in force
+ * at its accept, for its requests, streams and WebSockets and for as long as
+ * it lives, even when it is still waiting for its loop, its PROXY header or
+ * its handshake: it never has some of one reload and some of another. Of the
  * rest:
  *  - a lowered cap on connections closes none that are open;
  *  - a lowered memory budget applies to the next allocation
  *    (gnio_budget_set_limit());
  *  - the revocation fetcher's caps and clocks apply to the next suspended
- *    handshake, and no fetch under way is aborted;
+ *    handshake, and no fetch under way is aborted. The handshake may be of
+ *    a connection accepted before: it keeps its own handshake time, so with
+ *    both lengthened it can run out while a fetch still has time;
  *  - a stop already begun keeps its drain deadline and lingering time.
  *
  * TLS settings and ticket keys are changed by ::ghsrv_server_reload_tls and
@@ -646,6 +655,7 @@ GHSRV_API GHSRV_Result ghsrv_server_settings(GHSRV_Server * server,
  *         ::GHSRV_ERR_UNSUPPORTED for another
  *         ::GHSRV_Limits::early_store_max_entries once a listener has taken
  *         early data, since the replay store is never resized;
+ *         ::GHSRV_ERR_OOM for want of memory for a copy of the settings;
  *         ::GHSRV_ERR_REFUSED for a server being destroyed. Unless
  *         ::GHSRV_OK, nothing has changed.
  */

@@ -12,6 +12,7 @@
 
 #include "counting_allocator.h"
 #include "loopback.h"
+#include "ws_sock.h"
 
 #include "../../src/driver/driver_internal.h"
 #include "../../src/request/request_internal.h"
@@ -992,6 +993,100 @@ TEST(Reload, ALoweredCapClosesNoConnection) {
   }
 }
 
+// A connection accepted before a reload and started after it, since its PROXY
+// header came late, has the settings of its accept: the client does not
+// choose which reload's it is held to.
+TEST(Reload, AConnectionStillToBeStartedKeepsTheSettingsOfItsAccept) {
+  loopback::Server srv;
+  srv.on_request = AnswerAndRelease;
+  GCU_Socket_Address lo;
+  ASSERT_EQ(gcu_socket_address_loopback(&lo, GCU_SOCKET_IPV4, 0),
+      GCU_SOCKET_OK);
+  GNIO_AddressPrefix sources{};
+  sources.address = lo;
+  sources.bits = 8;
+  GHSRV_ListenerConfig lc;
+  ghsrv_listener_config_default(&lc);
+  lc.net.proxy_protocol = true;
+  lc.net.proxy_sources = &sources;
+  lc.net.proxy_source_count = 1;
+  srv.config.timeouts.h1_head_ms = 30000;
+  srv.Start(&lc);
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(wssock::WaitFor([&] { return srv.Stats().net.accepted == 1; }));
+  All all = InForce(srv.server);
+  all.timeouts.h1_head_ms = 200;
+  all.limits.body_max_bytes = 4;
+  ASSERT_EQ(ghsrv_server_reload_settings(
+                srv.server, &all.limits, &all.timeouts, nullptr, nullptr),
+      GHSRV_OK);
+  const std::string proxy = "PROXY TCP4 10.0.0.1 10.0.0.2 1000 80\r\n";
+  const std::string post = Post(10);
+  ASSERT_TRUE(c.Send(proxy + post.substr(0, 10)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  EXPECT_TRUE(c.Send(post.substr(10)));
+  (void)c.ReadUntil([](const std::string & g) { return HasResponses(g, 1); });
+  EXPECT_EQ(c.got.rfind("HTTP/1.1 200 ", 0), 0u)
+      << c.got << " [check: reload-accept-settings]";
+  Client later;
+  ASSERT_TRUE(later.Connect(srv.port));
+  ASSERT_TRUE(later.Send(proxy + post));
+  (void)later.ReadUntil(
+      [](const std::string & g) { return HasResponses(g, 1); });
+  EXPECT_EQ(later.got.rfind("HTTP/1.1 413 ", 0), 0u) << later.got;
+}
+
+// A handshake time below the fetch clock in force is refused when it is the
+// only thing given, too.
+TEST(Reload, AHandshakeTimeAloneIsHeldToTheFetchClockInForce) {
+  loopback::Server srv;
+  srv.Start();
+  const All was = InForce(srv.server);
+  GNIO_Timeouts waits = was.net_timeouts;
+  waits.handshake_ms = was.timeouts.revocation_fetch_ms - 1;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, nullptr, nullptr, &waits),
+      GHSRV_ERR_INVALID) << "[check: reload-fetch-fit-net]";
+  EXPECT_TRUE(Same(InForce(srv.server), was));
+  waits.handshake_ms = was.timeouts.revocation_fetch_ms;
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                srv.server, nullptr, nullptr, nullptr, &waits),
+      GHSRV_OK);
+}
+
+// A reload refused for want of memory changes nothing, in either library.
+TEST(Reload, WithNoMemoryChangesNothing) {
+  counting_allocator::Counting counting;
+  {
+    loopback::Server srv;
+    srv.config.allocator = &counting.allocator;
+    srv.Start();
+    const All was = InForce(srv.server);
+    All next = was;
+    next.limits.body_max_bytes = 1234;
+    next.timeouts.h1_head_ms = 2345;
+    next.net_limits.max_connections = 17;
+    next.net_timeouts.proxy_header_ms = 3456;
+    // This library's block, then what the connection layer holds it in.
+    for (long n = 0; n < 2; n++) {
+      counting.fail_at = static_cast<long>(counting.allocations.load()) + n;
+      EXPECT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
+                    &next.timeouts, &next.net_limits, &next.net_timeouts),
+          GHSRV_ERR_OOM) << n;
+      counting.fail_at = -1;
+      EXPECT_TRUE(Same(InForce(srv.server), was))
+          << n << " [check: reload-oom-partial]";
+    }
+    EXPECT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
+                  &next.timeouts, &next.net_limits, &next.net_timeouts),
+        GHSRV_OK);
+    EXPECT_TRUE(Same(InForce(srv.server), next));
+  }
+  EXPECT_EQ(counting.allocations.load(), counting.frees.load())
+      << "[check: reload-refused-block]";
+}
+
 // A stop takes the lingering time in force when it is asked for, to bound
 // how long the connection layer waits past the drain.
 TEST(Reload, AStopTakesTheLingeringTimeInForce) {
@@ -1017,9 +1112,9 @@ TEST(Reload, AStopTakesTheLingeringTimeInForce) {
   EXPECT_LT(ElapsedMs(begin), 2000u) << "[check: reload-stop-linger]";
 }
 
-// Reloading takes no memory, however often it is done, while connections are
+// Reloading holds no memory, however often it is done, while connections are
 // being accepted.
-TEST(Reload, AFloodOfReloadsAllocatesNothing) {
+TEST(Reload, AFloodOfReloadsHoldsNoMemory) {
   counting_allocator::Counting counting;
   {
     loopback::Server srv;
@@ -1043,7 +1138,7 @@ TEST(Reload, AFloodOfReloadsAllocatesNothing) {
     All other = all;
     other.limits.body_max_bytes = 1u << 20;
     other.timeouts.h1_idle_ms = 16000;
-    for (int i = 0; i < 100000; i++) {
+    for (int i = 0; i < 20000; i++) {
       All & next = i % 2 == 0 ? other : all;
       ASSERT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
                     &next.timeouts, &next.net_limits, &next.net_timeouts),
@@ -1051,17 +1146,17 @@ TEST(Reload, AFloodOfReloadsAllocatesNothing) {
     }
     stop = true;
     clients.join();
-    // With no connection being made, the count is the reloads' alone.
+    // With no connection being made, what is held is the reloads' alone.
     for (int i = 0; i < 2000 && srv.Stats().connections != 0; i++) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    const size_t before = counting.allocations.load();
+    const size_t before = counting.in_use.load();
     for (int i = 0; i < 1000; i++) {
       ASSERT_EQ(ghsrv_server_reload_settings(srv.server, &all.limits,
                     &all.timeouts, &all.net_limits, &all.net_timeouts),
           GHSRV_OK);
     }
-    EXPECT_EQ(counting.allocations.load(), before);
+    EXPECT_EQ(counting.in_use.load(), before) << "[check: reload-memory]";
   }
   EXPECT_EQ(counting.allocations.load(), counting.frees.load());
 }

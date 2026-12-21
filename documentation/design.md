@@ -315,16 +315,29 @@ is given is checked, alone and against what stays, before any is applied.
   to its end. The connection layer's work the same way, but for its limits on
   the whole server, which are in force at once: a lowered cap on connections
   or a lowered budget closes nothing that is open and refuses what comes.
+- No connection has some of one reload and some of another. The driver is made
+  after the accept: on the connection's own loop, and on a PROXY listener only
+  once the header has come, whose delay the client chooses. Settings read then
+  could be newer than the times the connection layer took at the accept, so
+  that layer holds a block of this library's settings beside its own, changes
+  all in one step, and gives each connection the block of its accept.
 - A stop takes the `linger_ms` in force when it is asked for.
 - The revocation fetcher's bytes in flight are capped by the new value at
   once. Each loop takes the new clocks and limits before its next suspended
   handshake; a fetch already timed keeps its deadline, and one begun under
-  shorter clocks ends ahead of it.
+  shorter clocks ends ahead of it. The check that a fetch fits inside the
+  handshake time is made between the settings in force; a connection accepted
+  before a reload that lengthened both keeps the shorter handshake time, and
+  its handshake can end, as any can that suspends late, with a fetch still
+  under way.
 - `early_store_max_entries` sizes a store made with the first listener that
   takes early data and never resized, so a reload that would change it after
   that is refused with `GHSRV_ERR_UNSUPPORTED`, nothing applied.
-- A reload allocates nothing: the settings are copied into the server under
-  its lock, and into each connection under the same lock.
+- A reload that changes this library's limits or timeouts makes one block of
+  them, from the application's allocator and not the budget, which it may be
+  there to raise. The block it replaces is freed when the last connection
+  accepted under it has been started, so reloading, however often, holds no
+  more memory than the connections still to be started need.
 
 The connection layer's own server is reachable (`ghsrv_server_net`), and a
 change made through it directly is not checked against this library's.
@@ -2863,11 +2876,14 @@ The list, by the rule each plant breaks:
   call; a stack smaller than the stated one; a WebSocket handshake or close
   the fiber never hears of.
 - **Reloading settings**: new limits or timeouts that no new connection gets;
-  a refused reload that had already changed something; a lowered cap that
+  a connection given settings later than its accept; a refused reload that had
+  already changed something, for want of memory too; settings never freed; a
+  reload taken while the server is being destroyed; a lowered cap that
   closes what is open; a stop that uses the lingering time the server was made
   with; a fetch clock that no longer fits the handshake, taken at creation or
   at reload; a new size for the replay store taken and ignored; a revocation
-  fetcher never told; and a shorter clock waiting behind a longer one.
+  fetcher never told, of its byte cap or its dial's clock; and a shorter clock
+  waiting behind a longer one.
 - **WebSocket**: each rule of the handshake, the `Origin` comparison, the two
   carriers (the order of `100`, `101` and frames, who closes first, what a
   tunnel holds and for how long), the session's handle and its one final

@@ -1089,6 +1089,7 @@ GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
   if (config->info != NULL) {
     d->has_addresses = 1;
     d->info = *config->info;
+    d->info.settings = NULL; // the accept's alone
     const GHSRV_ListenerRecord * l = config->listener;
     d->from_proxy = l != NULL &&
         gnio_prefix_match(
