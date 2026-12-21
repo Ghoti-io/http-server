@@ -36,6 +36,7 @@
 
 #include <ghoti.io/http-server/core.h>
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -195,6 +196,48 @@ GHSRV_API void ghsrv_timeouts_default(GHSRV_Timeouts * timeouts);
  *         for a rate floor whose rate times its window is less than one byte.
  */
 GHSRV_API GHSRV_Result ghsrv_timeouts_validate(const GHSRV_Timeouts * timeouts);
+
+/**
+ * @brief How many fields ::GHSRV_Timeouts has, for walking them by name.
+ */
+GHSRV_API size_t ghsrv_timeouts_count(void);
+
+/**
+ * @brief The name of a field of ::GHSRV_Timeouts: the member's own name, so that a
+ *        configuration file or an environment can set any timeout without a
+ *        list of its own that could fall behind the struct.
+ *
+ * @param index 0 to ::ghsrv_timeouts_count - 1; the order is the struct's.
+ * @return The name, static; NULL past the end.
+ */
+GHSRV_API const char * ghsrv_timeouts_name(size_t index);
+
+/**
+ * @brief Read a field by name.
+ *
+ * @param timeouts The struct.
+ * @param name A name ::ghsrv_timeouts_name returns.
+ * @param out_value Receives the value.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL or a name no field has,
+ *         and then nothing is written.
+ */
+GHSRV_API GHSRV_Result ghsrv_timeouts_get(
+    const GHSRV_Timeouts * timeouts, const char * name, uint64_t * out_value);
+
+/**
+ * @brief Set a field by name. The value is not judged here: the struct is
+ *        checked as a whole, by ::ghsrv_timeouts_validate, once every field is
+ *        set, since some rules hold between fields.
+ *
+ * @param timeouts The struct.
+ * @param name A name ::ghsrv_timeouts_name returns.
+ * @param value The value.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL or a name no field has;
+ *         ::GHSRV_ERR_LIMIT for a value the field cannot hold (nothing is cut
+ *         short). Nothing is written unless ::GHSRV_OK.
+ */
+GHSRV_API GHSRV_Result ghsrv_timeouts_set(
+    GHSRV_Timeouts * timeouts, const char * name, uint64_t value);
 
 #ifdef __cplusplus
 }

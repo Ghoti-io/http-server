@@ -283,3 +283,64 @@ int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+// Every field can be walked, read and set by its own name, in the struct's
+// order, and a name is the whole key: nothing is settable that is not a field.
+TEST(Limits, EveryFieldIsReachedByName) {
+  ASSERT_EQ(ghsrv_limits_count(), kFields.size())
+      << "[check: by-name-count]";
+  EXPECT_EQ(ghsrv_limits_name(kFields.size()), nullptr);
+  EXPECT_EQ(ghsrv_limits_name(SIZE_MAX), nullptr);
+  GHSRV_Limits l = Defaults();
+  for (size_t i = 0; i < kFields.size(); i++) {
+    const Field & f = kFields[i];
+    const char * name = ghsrv_limits_name(i);
+    ASSERT_NE(name, nullptr) << i;
+    EXPECT_STREQ(name, f.name) << i;
+    uint64_t v = 0;
+    ASSERT_EQ(ghsrv_limits_get(&l, name, &v), GHSRV_OK) << name;
+    EXPECT_EQ(v, f.accepted) << name << " [check: by-name-get]";
+    // A value of its own, so that a set that lands on another field shows.
+    ASSERT_EQ(ghsrv_limits_set(&l, name, 100000 + i), GHSRV_OK) << name;
+  }
+  for (size_t i = 0; i < kFields.size(); i++) {
+    EXPECT_EQ(l.*kFields[i].member, 100000 + i) << kFields[i].name;
+  }
+}
+
+TEST(Limits, AnUnknownNameOrNullIsRefusedAndNothingWritten) {
+  GHSRV_Limits l = Defaults();
+  const GHSRV_Limits before = l;
+  uint64_t v = 7;
+  for (const char * name : {"", "body_max_byte", "body_max_bytes ",
+           "BODY_MAX_BYTES", "h1_head_ms"}) {
+    EXPECT_EQ(ghsrv_limits_get(&l, name, &v), GHSRV_ERR_INVALID)
+        << name << " [check: by-name-unknown]";
+    EXPECT_EQ(ghsrv_limits_set(&l, name, 1), GHSRV_ERR_INVALID) << name;
+  }
+  EXPECT_EQ(ghsrv_limits_get(nullptr, "body_max_bytes", &v),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_limits_get(&l, nullptr, &v), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_limits_get(&l, "body_max_bytes", nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_limits_set(nullptr, "body_max_bytes", 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_limits_set(&l, nullptr, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(v, 7u);
+  EXPECT_EQ(std::memcmp(&l, &before, sizeof l), 0);
+}
+
+// A field takes what it can hold and no less: set judges nothing else, and a
+// value too large for a size_t is refused whole rather than cut.
+TEST(Limits, ByNameSetRefusesWhatTheFieldCannotHold) {
+  GHSRV_Limits l = Defaults();
+  EXPECT_EQ(ghsrv_limits_set(&l, "body_max_bytes", 0), GHSRV_OK);
+  EXPECT_EQ(l.body_max_bytes, 0u);
+  EXPECT_EQ(ghsrv_limits_set(&l, "body_max_bytes", SIZE_MAX), GHSRV_OK);
+  EXPECT_EQ(l.body_max_bytes, SIZE_MAX);
+#if SIZE_MAX < UINT64_MAX
+  EXPECT_EQ(ghsrv_limits_set(
+                &l, "body_max_bytes", static_cast<uint64_t>(SIZE_MAX) + 1),
+      GHSRV_ERR_LIMIT);
+  EXPECT_EQ(l.body_max_bytes, SIZE_MAX);
+#endif
+}

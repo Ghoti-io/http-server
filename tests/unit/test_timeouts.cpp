@@ -198,3 +198,61 @@ int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+// Every field can be walked, read and set by its own name, in the struct's
+// order.
+TEST(Timeouts, EveryFieldIsReachedByName) {
+  ASSERT_EQ(ghsrv_timeouts_count(), kFields.size())
+      << "[check: by-name-count-timeouts]";
+  EXPECT_EQ(ghsrv_timeouts_name(kFields.size()), nullptr);
+  EXPECT_EQ(ghsrv_timeouts_name(SIZE_MAX), nullptr);
+  GHSRV_Timeouts t = Defaults();
+  for (size_t i = 0; i < kFields.size(); i++) {
+    const Field & f = kFields[i];
+    const char * name = ghsrv_timeouts_name(i);
+    ASSERT_NE(name, nullptr) << i;
+    EXPECT_STREQ(name, f.name) << i;
+    uint64_t v = 0;
+    ASSERT_EQ(ghsrv_timeouts_get(&t, name, &v), GHSRV_OK) << name;
+    EXPECT_EQ(v, f.accepted) << name << " [check: by-name-get-timeouts]";
+    ASSERT_EQ(ghsrv_timeouts_set(&t, name, 100000 + i), GHSRV_OK) << name;
+  }
+  for (size_t i = 0; i < kFields.size(); i++) {
+    EXPECT_EQ(t.*kFields[i].member, 100000u + i) << kFields[i].name;
+  }
+}
+
+TEST(Timeouts, AnUnknownNameOrNullIsRefusedAndNothingWritten) {
+  GHSRV_Timeouts t = Defaults();
+  const GHSRV_Timeouts before = t;
+  uint64_t v = 7;
+  for (const char * name : {"", "h1_head_m", "h1_head_ms ", "H1_HEAD_MS",
+           "body_max_bytes"}) {
+    EXPECT_EQ(ghsrv_timeouts_get(&t, name, &v), GHSRV_ERR_INVALID)
+        << name << " [check: by-name-unknown-timeouts]";
+    EXPECT_EQ(ghsrv_timeouts_set(&t, name, 1), GHSRV_ERR_INVALID) << name;
+  }
+  EXPECT_EQ(ghsrv_timeouts_get(nullptr, "h1_head_ms", &v), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_timeouts_get(&t, nullptr, &v), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_timeouts_get(&t, "h1_head_ms", nullptr), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_timeouts_set(nullptr, "h1_head_ms", 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_timeouts_set(&t, nullptr, 1), GHSRV_ERR_INVALID);
+  EXPECT_EQ(v, 7u);
+  EXPECT_EQ(std::memcmp(&t, &before, sizeof t), 0);
+}
+
+// A value a field cannot hold is refused, not cut to what is left of it.
+TEST(Timeouts, ByNameSetRefusesWhatTheFieldCannotHold) {
+  GHSRV_Timeouts t = Defaults();
+  EXPECT_EQ(ghsrv_timeouts_set(&t, "h1_head_ms", UINT32_MAX), GHSRV_OK);
+  EXPECT_EQ(t.h1_head_ms, UINT32_MAX);
+  EXPECT_EQ(ghsrv_timeouts_set(
+                &t, "h1_head_ms", static_cast<uint64_t>(UINT32_MAX) + 2),
+      GHSRV_ERR_LIMIT)
+      << "[check: by-name-wrap]";
+  EXPECT_EQ(t.h1_head_ms, UINT32_MAX);
+  EXPECT_EQ(ghsrv_timeouts_set(&t, "h1_head_ms", UINT64_MAX),
+      GHSRV_ERR_LIMIT);
+  EXPECT_EQ(ghsrv_timeouts_set(&t, "h1_head_ms", 0), GHSRV_OK);
+  EXPECT_EQ(t.h1_head_ms, 0u);
+}

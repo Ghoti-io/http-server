@@ -32,6 +32,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /** The window a connection starts with (RFC 9113 section 6.9.2). */
 #define H2_INITIAL_WINDOW 65535u
@@ -112,6 +113,120 @@ GHSRV_TIMEOUTS_FIELDS(GHSRV_TIMEOUTS_AT)
 _Static_assert(sizeof(GHSRV_Timeouts) ==
         (0 GHSRV_TIMEOUTS_FIELDS(GHSRV_COUNT_FIELD)) * sizeof(uint32_t),
     "GHSRV_TIMEOUTS_FIELDS does not list every field of GHSRV_Timeouts");
+
+// The same lists again, as names and places, for the calls that take a field
+// by name: a field cannot be settable by name and missing from the struct, or
+// the other way about.
+typedef struct Named {
+  const char * name;
+  size_t offset;
+} Named;
+
+static const Named limit_names[] = {
+#define GHSRV_NAME_LIMIT(i, field, value)                                    \
+  {#field, offsetof(GHSRV_Limits, field)},
+    GHSRV_LIMITS_FIELDS(GHSRV_NAME_LIMIT)
+#undef GHSRV_NAME_LIMIT
+};
+
+static const Named timeout_names[] = {
+#define GHSRV_NAME_TIMEOUT(i, field, value)                                  \
+  {#field, offsetof(GHSRV_Timeouts, field)},
+    GHSRV_TIMEOUTS_FIELDS(GHSRV_NAME_TIMEOUT)
+#undef GHSRV_NAME_TIMEOUT
+};
+
+#define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
+
+static const Named * find(
+    const Named * names, size_t count, const char * name) {
+  for (size_t i = 0; i < count; i++) {
+    if (strcmp(names[i].name, name) == 0) {
+      return &names[i];
+    }
+  }
+  return NULL;
+}
+
+size_t ghsrv_limits_count(void) {
+  return COUNT_OF(limit_names);
+}
+
+const char * ghsrv_limits_name(size_t index) {
+  return index < COUNT_OF(limit_names) ? limit_names[index].name : NULL;
+}
+
+GHSRV_Result ghsrv_limits_get(
+    const GHSRV_Limits * limits, const char * name, uint64_t * out_value) {
+  if (limits == NULL || name == NULL || out_value == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const Named * n = find(limit_names, COUNT_OF(limit_names), name);
+  if (n == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  size_t value;
+  memcpy(&value, (const char *)limits + n->offset, sizeof value);
+  *out_value = value;
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_limits_set(
+    GHSRV_Limits * limits, const char * name, uint64_t value) {
+  if (limits == NULL || name == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const Named * n = find(limit_names, COUNT_OF(limit_names), name);
+  if (n == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const size_t field = (size_t)value;
+  if ((uint64_t)field != value) {
+    return GHSRV_ERR_LIMIT;
+  }
+  memcpy((char *)limits + n->offset, &field, sizeof field);
+  return GHSRV_OK;
+}
+
+size_t ghsrv_timeouts_count(void) {
+  return COUNT_OF(timeout_names);
+}
+
+const char * ghsrv_timeouts_name(size_t index) {
+  return index < COUNT_OF(timeout_names) ? timeout_names[index].name : NULL;
+}
+
+GHSRV_Result ghsrv_timeouts_get(const GHSRV_Timeouts * timeouts,
+    const char * name, uint64_t * out_value) {
+  if (timeouts == NULL || name == NULL || out_value == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const Named * n = find(timeout_names, COUNT_OF(timeout_names), name);
+  if (n == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  uint32_t value;
+  memcpy(&value, (const char *)timeouts + n->offset, sizeof value);
+  *out_value = value;
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_timeouts_set(
+    GHSRV_Timeouts * timeouts, const char * name, uint64_t value) {
+  if (timeouts == NULL || name == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const Named * n = find(timeout_names, COUNT_OF(timeout_names), name);
+  if (n == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  if (value > UINT32_MAX) {
+    return GHSRV_ERR_LIMIT;
+  }
+  const uint32_t field = (uint32_t)value;
+  memcpy((char *)timeouts + n->offset, &field, sizeof field);
+  return GHSRV_OK;
+}
 
 void ghsrv_limits_default(GHSRV_Limits * limits) {
   if (limits == NULL) {

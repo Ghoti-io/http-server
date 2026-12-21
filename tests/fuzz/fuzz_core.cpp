@@ -200,6 +200,48 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
           Le32(data + kHeader + kLimitsBytes + 4 * i);
     }
   }
+  // The same values, set and read back by name, make the same structs.
+  GHSRV_Limits named_limits{};
+  for (size_t i = 0; i < kLimitFields.size(); i++) {
+    const char * name = ghsrv_limits_name(i);
+    uint64_t back = 0;
+    if (name == nullptr ||
+        ghsrv_limits_set(&named_limits, name, limits.*kLimitFields[i]) !=
+            GHSRV_OK ||
+        ghsrv_limits_get(&named_limits, name, &back) != GHSRV_OK ||
+        back != limits.*kLimitFields[i]) {
+      std::abort();
+    }
+  }
+  GHSRV_Timeouts named_timeouts{};
+  for (size_t i = 0; i < kTimeoutFields.size(); i++) {
+    const char * name = ghsrv_timeouts_name(i);
+    uint64_t back = 0;
+    if (name == nullptr ||
+        ghsrv_timeouts_set(&named_timeouts, name,
+            timeouts.*kTimeoutFields[i]) != GHSRV_OK ||
+        ghsrv_timeouts_get(&named_timeouts, name, &back) != GHSRV_OK ||
+        back != timeouts.*kTimeoutFields[i]) {
+      std::abort();
+    }
+  }
+  if (std::memcmp(&named_limits, &limits, sizeof limits) != 0 ||
+      std::memcmp(&named_timeouts, &timeouts, sizeof timeouts) != 0) {
+    std::abort();
+  }
+  // A name taken from the input itself: refused unless it is a field's.
+  char typed[40] = {0};
+  if (size > 2) {
+    std::memcpy(typed, data + 2, std::min(size - 2, sizeof typed - 1));
+  }
+  uint64_t ignored = 0;
+  bool is_field = false;
+  for (size_t i = 0; i < ghsrv_limits_count(); i++) {
+    is_field = is_field || std::strcmp(typed, ghsrv_limits_name(i)) == 0;
+  }
+  if ((ghsrv_limits_get(&limits, typed, &ignored) == GHSRV_OK) != is_field) {
+    std::abort();
+  }
   if ((ghsrv_limits_validate(&limits) == GHSRV_OK) != LimitsAreValid(limits) ||
       (ghsrv_timeouts_validate(&timeouts) == GHSRV_OK) !=
           TimeoutsAreValid(timeouts)) {

@@ -296,6 +296,14 @@ connection layer's TLS handshake timeout, which is the connection layer's
 setting, so creating a server will refuse a `revocation_fetch_ms` that does not
 fit inside it; neither struct alone can check that.
 
+**By name.** `ghsrv_limits_count`, `ghsrv_limits_name`, `ghsrv_limits_get`
+and `ghsrv_limits_set`, and the same four for the timeouts, walk, read and set
+a struct's fields by the members' own names, from the same lists, so that a
+configuration file or an environment reaches every setting without keeping a
+list of its own. A name no field has is refused, and so is a value the field
+cannot hold: nothing is cut to fit. `set` judges no other value, since some
+rules hold between two fields; the struct is validated once it is whole.
+
 **A client's waits are not here.** These are a server's timeouts. The waits a
 client makes (for a response's first byte, for the rest of its head, for a
 response to an `Expect: 100-continue`) are planned as the HTTP client
@@ -2757,6 +2765,8 @@ plant breaks:
 - **WebSocket limits**: a part of streamed text allowed above the frame cap
   or below a code point; a fragment or control cap allowed past the 32 bits
   the codec counts in.
+- **Settings by name**: a field the walk does not reach, a name that is no
+  field taken for one, and a value cut to fit its field.
 - **WebSocket**: each rule of the handshake, the `Origin` comparison, the two
   carriers (the order of `100`, `101` and frames, who closes first, what a
   tunnel holds and for how long), the session's handle and its one final

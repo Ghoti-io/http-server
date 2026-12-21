@@ -8388,6 +8388,37 @@ plant early-fuzz-output src/session/session.c fuzz-replay \
         s->engine, ghsrv_sess_now(s), r->exchange, &ok, 1);
     return;'
 
+# ---- Settings by name ------------------------------------------------------------
+
+# The names stop one short of the struct, so a setting cannot be named.
+plant by-name-limit-missing src/core/settings.c testLimits \
+  'Limits.EveryFieldIsReachedByName @ by-name-count' \
+    'size_t ghsrv_limits_count(void) {
+  return COUNT_OF(limit_names);' \
+    'size_t ghsrv_limits_count(void) {
+  return COUNT_OF(limit_names) - 1;'
+
+plant by-name-timeout-missing src/core/settings.c testTimeouts \
+  'Timeouts.EveryFieldIsReachedByName @ by-name-count-timeouts' \
+    'size_t ghsrv_timeouts_count(void) {
+  return COUNT_OF(timeout_names);' \
+    'size_t ghsrv_timeouts_count(void) {
+  return COUNT_OF(timeout_names) - 1;'
+
+# A name is matched by its beginning, so one that is no field is taken.
+plant by-name-unknown-accepted src/core/settings.c testLimits \
+  'Limits.AnUnknownNameOrNullIsRefusedAndNothingWritten @ by-name-unknown' \
+    '    if (strcmp(names[i].name, name) == 0) {' \
+    '    if (strncmp(names[i].name, name, strlen(name)) == 0) {'
+
+# A value past 32 bits keeps what is left of it.
+plant by-name-wraps src/core/settings.c testTimeouts \
+  'Timeouts.ByNameSetRefusesWhatTheFieldCannotHold @ by-name-wrap' \
+    '  if (value > UINT32_MAX) {
+    return GHSRV_ERR_LIMIT;' \
+    '  if (value == UINT64_MAX) {
+    return GHSRV_ERR_LIMIT;'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`
