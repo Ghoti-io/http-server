@@ -219,9 +219,10 @@ struct GHSRV_Request {
   GHSRV_Watch watch_ids;     ///< The last one issued.
   GHSRV_WatchState watch_state;
   char label[GHSRV_LABEL_MAX + 1];
-  /** The wait of a fiber's read, kept past a deadline
+  /** The waits of a fiber's read and WebSocket read, kept past a deadline
    *  until a later one takes them over (request/fiber.c); NULL for none. */
   GHSRV_FiberWait * fiber_read;
+  GHSRV_FiberWait * fiber_ws_read;
 
   // The connection's thread only.
   GHSRV_Session * session;   ///< NULL once the library has let go.
@@ -336,6 +337,10 @@ int ghsrv_request_is_canceled(GHSRV_Request * request);
  *  read, which the public one refuses meanwhile. */
 GHSRV_Result ghsrv_request_read_submit(GHSRV_Request * request,
     GHSRV_ReadFn fn, void * user_data, GCU_Loop * loop);
+
+/** @brief The same for ghsrv_ws_read(). */
+GHSRV_Result ghsrv_request_ws_read_submit(GHSRV_Request * request,
+    GHSRV_WsReadFn fn, void * user_data, GCU_Loop * loop);
 
 /**
  * @brief Whether the application has let go of a request the library still

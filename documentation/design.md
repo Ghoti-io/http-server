@@ -1530,7 +1530,7 @@ application's own can be woken; the calls of this library wake by themselves.
 the application's own on the request, for what is reported about it. The
 library never fills it from the request.
 
-**Request fibers** (`fiber.h`). Each call of `request.h`
+**Request fibers** (`fiber.h`). Each call of `request.h` and `websocket.h`
 that reports by completion has a form that parks the calling fiber until the
 report, so that a handler can be straight-line code. The library creates no
 fiber and runs no scheduler: the application supplies both.
@@ -2850,7 +2850,8 @@ plant breaks:
   not released, or released twice; a timed-out read's content lost, or taken
   by another loop or a second fiber; a record that is not the server's
   memory; a destroy that passes a held request; a stop that leaves a parked
-  call; a stack smaller than the stated one.
+  call; a stack smaller than the stated one; a WebSocket handshake or close
+  the fiber never hears of.
 - **Reloading settings**: new limits or timeouts that no new connection gets;
   a refused reload that had already changed something; a lowered cap that
   closes what is open; a stop that uses the lingering time the server was made

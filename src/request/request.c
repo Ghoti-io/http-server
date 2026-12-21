@@ -55,6 +55,7 @@ static void request_free(GHSRV_Request * r) {
   gcu_allocator_free(a, r->client_node);
   // A call in flight holds a reference, so these are finished and untaken.
   gcu_allocator_free(a, r->fiber_read);
+  gcu_allocator_free(a, r->fiber_ws_read);
   // A posted watch holds a reference, so only armed ones can be left.
   while (r->watches != NULL) {
     GHSRV_WatchRecord * w = r->watches;
@@ -1166,7 +1167,7 @@ GHSRV_Result ghsrv_ws_agreed(
   return GHSRV_OK;
 }
 
-GHSRV_Result ghsrv_ws_read(GHSRV_Request * request,
+GHSRV_Result ghsrv_request_ws_read_submit(GHSRV_Request * request,
     GHSRV_WsReadFn fn, void * user_data, GCU_Loop * loop) {
   if (request == NULL || request->loop == NULL || fn == NULL) {
     return GHSRV_ERR_INVALID;
@@ -1180,6 +1181,19 @@ GHSRV_Result ghsrv_ws_read(GHSRV_Request * request,
   c->read_user = user_data;
   c->read_loop = loop;
   return noted(request, submit(c));
+}
+
+GHSRV_Result ghsrv_ws_read(GHSRV_Request * request, GHSRV_WsReadFn fn,
+    void * user_data, GCU_Loop * loop) {
+  if (request != NULL && request->has_lock) {
+    (void)GCU_MUTEX_LOCK(request->lock);
+    const int held = request->fiber_ws_read != NULL;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+    if (held) {
+      return GHSRV_ERR_INVALID; // a fiber's read waits
+    }
+  }
+  return ghsrv_request_ws_read_submit(request, fn, user_data, loop);
 }
 
 static GHSRV_Result ws_send_call(GHSRV_Request * request, bool binary,

@@ -1,0 +1,286 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * The WebSocket calls and the client-certificate call, from a fiber.
+ */
+
+#include "../fiber_rig.h"
+
+namespace {
+
+using namespace fiberrig;
+using loopback::Client;
+
+#if GHSRV_FIBER_SUPPORTED
+
+struct Seen {
+  std::atomic<int> closes{0};
+  std::atomic<int> after{0};     // reads after the CLOSE that said canceled
+  std::atomic<int> released{0};
+  std::atomic<unsigned> status{0};
+  std::atomic<bool> left{false};
+};
+
+void Release(void * data, void * user) {
+  std::free(data);
+  (*static_cast<std::atomic<int> *>(user))++;
+}
+
+// An echo written as straight-line code: accept, then read and send until the
+// CLOSE.
+void Echo(const GHSRV_FiberEnv & env, GHSRV_Request * r, Seen & seen) {
+  GHSRV_FiberWake why;
+  unsigned status = 0;
+  const auto by = [] { return ghsrv_fiber_deadline_in(10000); };
+  EXPECT_EQ(ghsrv_fiber_ws_accept(&env, r, nullptr, by(), &status, &why),
+      GHSRV_OK);
+  EXPECT_EQ(why, GHSRV_FIBER_READY) << "[check: fiber-ws-accepted]";
+  seen.status = status;
+  for (;;) {
+    GHSRV_WsEvent ev;
+    const GHSRV_Result got =
+        ghsrv_fiber_ws_read(&env, r, by(), &ev, &why);
+    if (got != GHSRV_OK || why != GHSRV_FIBER_READY) {
+      ADD_FAILURE() << "read " << got << " " << why;
+      return;
+    }
+    if (ev.type == GHSRV_WS_EV_CLOSE) {
+      seen.closes++;
+      break;
+    }
+    const std::string data(reinterpret_cast<const char *>(ev.data), ev.len);
+    if (data == "close me") {
+      EXPECT_EQ(ghsrv_fiber_ws_close(&env, r, 1000, "bye", 3, by(), &why),
+          GHSRV_OK);
+      continue;
+    }
+    EXPECT_EQ(ghsrv_fiber_ws_ping(&env, r, "p", 1, by(), &why), GHSRV_OK);
+    EXPECT_EQ(ghsrv_fiber_ws_send(&env, r, ev.binary, data.data(),
+                  data.size(), true, by(), &why),
+        GHSRV_OK);
+    char * copy = static_cast<char *>(std::malloc(4));
+    std::memcpy(copy, "more", 4);
+    EXPECT_EQ(ghsrv_fiber_ws_send_handover(&env, r, false, copy, 4, true,
+                  Release, &seen.released, by(), &why),
+        GHSRV_OK);
+  }
+  GHSRV_WsEvent ev;
+  // The one CLOSE has been delivered: a read after it waits for nothing.
+  if (ghsrv_fiber_ws_read(&env, r, ghsrv_fiber_deadline_in(500), &ev, &why) ==
+          GHSRV_ERR_CANCELLED &&
+      why == GHSRV_FIBER_READY) {
+    seen.after++;
+  }
+}
+
+std::vector<std::string> Messages(const std::vector<wsrig::Frame> & frames) {
+  std::vector<std::string> out;
+  for (const wsrig::Frame & f : frames) {
+    if (f.opcode == 1 || f.opcode == 2) {
+      out.push_back(f.payload);
+    }
+  }
+  return out;
+}
+
+template <typename Link>
+void H2Echo(const GHSRV_ListenerConfig * listener) {
+  FiberServer s;
+  Seen seen;
+  s.srv.websocket.upgrade = [](GHSRV_Request * r, void * u) {
+    auto * both = static_cast<std::pair<FiberServer *, Seen *> *>(u);
+    FiberServer * server = both->first;
+    Seen * out = both->second;
+    server->Go([server, out, r] {
+      Echo(server->env, r, *out);
+      ghsrv_request_release(r);
+    });
+  };
+  std::pair<FiberServer *, Seen *> both{&s, &seen};
+  s.srv.websocket.user = &both;
+  s.Start(listener);
+  {
+    wssock::H2<Link> h;
+    ASSERT_TRUE(h.Start(s.srv.port));
+    ASSERT_EQ(h.OpenTunnel(1), "200");
+    ASSERT_TRUE(h.SendWs(1, wsrig::text("hello")));
+    ASSERT_TRUE(h.Pump([&] { return Messages(h.Frames(1)).size() >= 2; }))
+        << "[check: fiber-ws-echo]";
+    EXPECT_EQ(Messages(h.Frames(1)),
+        (std::vector<std::string>{"hello", "more"}));
+    ASSERT_TRUE(h.SendWs(1, wsrig::text("close me")));
+    ASSERT_TRUE(h.Pump([&] {
+      auto f = h.Frames(1);
+      return !f.empty() && f.back().opcode == 8;
+    }));
+    ASSERT_TRUE(h.SendWs(1, wsrig::close_frame(1000)));
+    EXPECT_TRUE(s.Idle()) << "[check: fiber-ws-ended]";
+  }
+  EXPECT_EQ(seen.status.load(), 200u);
+  EXPECT_EQ(seen.closes.load(), 1);
+  EXPECT_EQ(seen.after.load(), 1) << "[check: fiber-ws-after-close]";
+  EXPECT_EQ(seen.released.load(), 1);
+  s.Destroy();
+}
+
+TEST(FiberWs, AnEchoIsStraightLineCodeOverHttp2) {
+  H2Echo<wssock::PlainLink>(nullptr);
+}
+
+TEST(FiberWs, AnEchoIsStraightLineCodeOverHttp2AndTls) {
+  tls_loopback::ServerTls tls;
+  GHSRV_ListenerConfig listener;
+  ghsrv_listener_config_default(&listener);
+  listener.tls = &tls.settings;
+  H2Echo<wssock::TlsLink>(&listener);
+}
+
+// Over HTTP/1.1, where a read is left at its deadline and taken up again, and
+// a reset wakes the parked one.
+TEST(FiberWs, AReadLeftAtItsDeadlineIsTakenUpAgainOverHttp1) {
+  FiberServer s;
+  Seen seen;
+  std::string message;
+  std::atomic<int> ended{0};
+  s.srv.websocket.upgrade = [](GHSRV_Request * r, void * u) {
+    auto * run = static_cast<std::function<void(GHSRV_Request *)> *>(u);
+    (*run)(r);
+  };
+  std::function<void(GHSRV_Request *)> run = [&](GHSRV_Request * r) {
+    s.Go([&, r] {
+      GHSRV_FiberWake why;
+      GHSRV_WsEvent ev;
+      EXPECT_EQ(ghsrv_fiber_ws_accept(&s.env, r, nullptr,
+                    ghsrv_fiber_deadline_in(10000), nullptr, &why),
+          GHSRV_OK);
+      EXPECT_EQ(ghsrv_fiber_ws_read(
+                    &s.env, r, ghsrv_fiber_deadline_in(20), &ev, &why),
+          GHSRV_OK);
+      EXPECT_EQ(why, GHSRV_FIBER_DEADLINE);
+      EXPECT_EQ(ev.type, GHSRV_WS_EV_NONE);
+      EXPECT_EQ(ghsrv_ws_read(r,
+                    [](GHSRV_Request *, GHSRV_Result, const GHSRV_WsEvent *,
+                        void *) {},
+                    nullptr, nullptr),
+          GHSRV_ERR_INVALID) << "[check: fiber-ws-read-held]";
+      seen.left = true;
+      EXPECT_EQ(ghsrv_fiber_sleep(
+                    &s.env, r, ghsrv_fiber_deadline_in(100), &why),
+          GHSRV_OK);
+      EXPECT_EQ(ghsrv_fiber_ws_read(
+                    &s.env, r, ghsrv_fiber_deadline_in(5000), &ev, &why),
+          GHSRV_OK);
+      if (ev.type == GHSRV_WS_EV_MESSAGE) {
+        message.assign(reinterpret_cast<const char *>(ev.data), ev.len);
+      }
+      seen.left = false;
+      // Parked here when the client goes.
+      const GHSRV_Result got = ghsrv_fiber_ws_read(
+          &s.env, r, GHSRV_FIBER_NO_DEADLINE, &ev, &why);
+      if (got == GHSRV_ERR_CANCELLED || ev.type == GHSRV_WS_EV_CLOSE) {
+        ended++;
+      }
+      ghsrv_request_release(r);
+    });
+  };
+  s.srv.websocket.user = &run;
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send(wssock::Handshake()));
+  ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+  ASSERT_TRUE(wssock::WaitFor([&] { return seen.left.load(); }));
+  ASSERT_TRUE(c.Send(wsrig::text("late")));
+  ASSERT_TRUE(wssock::WaitFor([&] { return !seen.left.load(); }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  c.Close();
+  EXPECT_TRUE(s.Idle()) << "[check: fiber-ws-reset-wakes]";
+  EXPECT_EQ(message, "late") << "[check: fiber-ws-read-kept]";
+  EXPECT_EQ(ended.load(), 1);
+  s.Destroy();
+}
+
+// A refused handshake is the call's outcome, with the status sent; the call
+// for a client certificate is answered through the same wait.
+TEST(FiberWs, ARefusalAndAnUnsupportedRequestAreTheCallsOutcomes) {
+  FiberServer s;
+  Seen seen;
+  std::atomic<int> refused{0};
+  s.srv.websocket.upgrade = [](GHSRV_Request * r, void * u) {
+    auto * run = static_cast<std::function<void(GHSRV_Request *)> *>(u);
+    (*run)(r);
+  };
+  std::function<void(GHSRV_Request *)> run = [&](GHSRV_Request * r) {
+    s.Go([&, r] {
+      GHSRV_FiberWake why;
+      unsigned status = 0;
+      EXPECT_EQ(ghsrv_fiber_ws_accept(&s.env, r, nullptr,
+                    ghsrv_fiber_deadline_in(10000), &status, &why),
+          GHSRV_ERR_REFUSED);
+      seen.status = status;
+      ghsrv_request_release(r);
+    });
+  };
+  s.srv.websocket.user = &run;
+  s.serve = [&](GHSRV_Request * r) {
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_request_client_auth(&s.env, r,
+                  GTLS_CLIENT_AUTH_REQUIRE, ghsrv_fiber_deadline_in(500),
+                  &why),
+        GHSRV_ERR_UNSUPPORTED) << "[check: fiber-client-auth]";
+    EXPECT_EQ(why, GHSRV_FIBER_READY);
+    GHSRV_ResponseHead head{};
+    head.status = 204;
+    EXPECT_EQ(ghsrv_fiber_respond(
+                  &s.env, r, &head, 1, ghsrv_fiber_deadline_in(5000), &why),
+        GHSRV_OK);
+  };
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv.port));
+  ASSERT_TRUE(c.Send("GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"));
+  EXPECT_TRUE(c.ReadUntil(
+      [](const std::string & g) { return g.find(" 204 ") != g.npos; }));
+  Client other;
+  ASSERT_TRUE(other.Connect(s.srv.port));
+  ASSERT_TRUE(other.Send(
+      wssock::Handshake("Origin: http://elsewhere.test\r\n")));
+  EXPECT_TRUE(other.ReadUntil(wssock::HeadIn));
+  EXPECT_NE(other.got.find(" 403 "), std::string::npos) << other.got;
+  EXPECT_TRUE(s.Idle());
+  EXPECT_EQ(seen.status.load(), 403u);
+  s.Destroy();
+}
+
+#endif
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+#ifdef _WIN32
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

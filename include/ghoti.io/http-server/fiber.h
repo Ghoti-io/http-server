@@ -34,11 +34,12 @@
  * environment. Completions are delivered there, so nothing is shared between
  * threads.
  *
- * **What every call does.** It makes the matching call of request.h, parks the running fiber until that call's outcome is
+ * **What every call does.** It makes the matching call of request.h or
+ * websocket.h, parks the running fiber until that call's outcome is
  * reported, and returns it, with ::GHSRV_FIBER_READY in @p out_why. When
  * @p deadline_ms passes first it returns ::GHSRV_OK with
  * ::GHSRV_FIBER_DEADLINE; the call stays in flight and takes its course (for
- * the read, see it). A parked fiber is woken by the
+ * the two reads, see each). A parked fiber is woken by the
  * request's cancellation, and a call on a canceled request answers
  * ::GHSRV_ERR_CANCELLED at once, without parking.
  *
@@ -70,6 +71,7 @@
 
 #include <ghoti.io/http-server/core.h>
 #include <ghoti.io/http-server/request.h>
+#include <ghoti.io/http-server/websocket.h>
 
 #include <ghoti.io/cutil/fiber.h>
 #include <ghoti.io/cutil/loop.h>
@@ -154,6 +156,36 @@ GHSRV_API GHSRV_Result ghsrv_fiber_abort(
     GHSRV_FiberWake * out_why);
 
 /**
+ * @brief ::ghsrv_ws_send, parking until its outcome.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_ws_send(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, bool binary,
+    const void * data, size_t len, bool end, uint64_t deadline_ms,
+    GHSRV_FiberWake * out_why);
+
+/**
+ * @brief ::ghsrv_ws_ping, parking until its outcome.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_ws_ping(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, const void * data,
+    size_t len, uint64_t deadline_ms, GHSRV_FiberWake * out_why);
+
+/**
+ * @brief ::ghsrv_ws_close, parking until its outcome.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_ws_close(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint16_t code,
+    const void * reason, size_t reason_len, uint64_t deadline_ms,
+    GHSRV_FiberWake * out_why);
+
+/**
+ * @brief ::ghsrv_request_request_client_auth, parking until its outcome.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_request_client_auth(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request,
+    GTLS_ClientAuthMode mode, uint64_t deadline_ms, GHSRV_FiberWake * out_why);
+
+/**
  * @brief ::ghsrv_request_write_handover, parking until its outcome.
  *
  * The content is the library's from this call on, whatever it returns:
@@ -165,6 +197,15 @@ GHSRV_API GHSRV_Result ghsrv_fiber_write_handover(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, void * data,
     size_t len, int end, GHSRV_ReleaseFn release, void * release_user,
     uint64_t deadline_ms, GHSRV_FiberWake * out_why);
+
+/**
+ * @brief ::ghsrv_ws_send_handover, parking until its outcome. The content is
+ * taken as by ::ghsrv_fiber_write_handover.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_ws_send_handover(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, bool binary,
+    void * data, size_t len, bool end, GHSRV_ReleaseFn release,
+    void * release_user, uint64_t deadline_ms, GHSRV_FiberWake * out_why);
 
 /**
  * @brief Park until the deadline or the request's cancellation: the wait for
@@ -198,6 +239,28 @@ GHSRV_API GHSRV_Result ghsrv_fiber_read(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
     const uint8_t ** out_data, size_t * out_len, int * out_end,
     GHSRV_FiberWake * out_why);
+
+/**
+ * @brief ::ghsrv_ws_accept, parking until the handshake's outcome.
+ *
+ * @p out_status, which may be NULL, is the status as ::GHSRV_WsAcceptFn
+ * reports it, 0 where there is none.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_ws_accept(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request,
+    const GHSRV_WsOptions * options, uint64_t deadline_ms,
+    unsigned * out_status, GHSRV_FiberWake * out_why);
+
+/**
+ * @brief ::ghsrv_ws_read, parking until a delivery.
+ *
+ * @p out_event is written on ::GHSRV_OK with ::GHSRV_FIBER_READY, its data
+ * valid until the next read, and is zeroed otherwise. A timed-out read stays
+ * the waiting read, as with ::ghsrv_fiber_read.
+ */
+GHSRV_API GHSRV_Result ghsrv_fiber_ws_read(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
+    GHSRV_WsEvent * out_event, GHSRV_FiberWake * out_why);
 
 #ifdef __cplusplus
 }

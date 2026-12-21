@@ -8716,6 +8716,31 @@ plant fiber-stack-halved include/ghoti.io/http-server/fiber.h testFiber_stack \
     '#define GHSRV_FIBER_STACK_MIN ((size_t)16384)' \
     '#define GHSRV_FIBER_STACK_MIN ((size_t)8192)'
 
+plant fiber-ws-accept-not-delivered src/request/fiber.c testFiber_ws \
+  'FiberWs.AnEchoIsStraightLineCodeOverHttp2 @ fiber-ws-accepted' \
+    '  w->status = status;
+  arrived(w, result);' \
+    '  w->status = status;
+  (void)result;'
+
+plant fiber-ws-read-after-close-parks src/request/request.c testFiber_ws \
+  'FiberWs.AnEchoIsStraightLineCodeOverHttp2 @ fiber-ws-after-close' \
+    '  const int gone = request->cancelled;' \
+    '  const int gone = 0;' \
+    '    GHSRV_Result result = r->cancelled ? GHSRV_ERR_CANCELLED
+                                       : GHSRV_ERR_INVALID;
+    call->release = NULL;
+    call_free(call);
+    return result;' \
+    '    call->release = NULL;
+    call_free(call);
+    return GHSRV_OK;'
+
+plant fiber-client-auth-swallowed src/request/fiber.c testFiber_ws \
+  'FiberWs.ARefusalAndAnUnsupportedRequestAreTheCallsOutcomes @ fiber-client-auth' \
+    '      ghsrv_request_request_client_auth(request, mode, &done),' \
+    '      ((void)&done, (void)mode, GHSRV_OK),'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

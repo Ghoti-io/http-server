@@ -21,7 +21,7 @@
 /**
  * @file
  *
- * The fiber calls of fiber.h: each makes the call of request.h
+ * The fiber calls of fiber.h: each makes the call of request.h or websocket.h
  * with a completion that writes a record on the heap and wakes the fiber,
  * which then reads it. A completion never touches the fiber's stack, and both
  * run on the thread of the environment's loop, so the record needs no lock.
@@ -62,9 +62,11 @@ struct GHSRV_FiberWait {
   int abandoned; ///< No fiber waits for it.
   int kept;      ///< A read's: it stays on its request.
   GHSRV_Result result;
+  unsigned status;
   const uint8_t * data;
   size_t len;
   int end;
+  GHSRV_WsEvent event;
 };
 
 static void arrived(GHSRV_FiberWait * w, GHSRV_Result result) {
@@ -95,6 +97,24 @@ static void on_read(GHSRV_Request * request, GHSRV_Result result,
   w->data = data;
   w->len = len;
   w->end = end;
+  arrived(w, result);
+}
+
+static void on_accept(GHSRV_Request * request, GHSRV_Result result,
+    unsigned status, void * user_data) {
+  (void)request;
+  GHSRV_FiberWait * w = (GHSRV_FiberWait *)user_data;
+  w->status = status;
+  arrived(w, result);
+}
+
+static void on_ws_read(GHSRV_Request * request, GHSRV_Result result,
+    const GHSRV_WsEvent * event, void * user_data) {
+  (void)request;
+  GHSRV_FiberWait * w = (GHSRV_FiberWait *)user_data;
+  if (result == GHSRV_OK && event != NULL) {
+    w->event = *event;
+  }
   arrived(w, result);
 }
 
@@ -246,6 +266,48 @@ GHSRV_Result ghsrv_fiber_abort(
       deadline_ms, out_why);
 }
 
+GHSRV_Result ghsrv_fiber_ws_send(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, bool binary,
+    const void * data, size_t len, bool end, uint64_t deadline_ms,
+    GHSRV_FiberWake * out_why) {
+  GHSRV_FIBER_BEGIN
+  const GHSRV_Completion done = GHSRV_FIBER_DONE;
+  return settle(w,
+      ghsrv_ws_send(request, binary, data, len, end, &done),
+      deadline_ms, out_why);
+}
+
+GHSRV_Result ghsrv_fiber_ws_ping(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, const void * data,
+    size_t len, uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
+  GHSRV_FIBER_BEGIN
+  const GHSRV_Completion done = GHSRV_FIBER_DONE;
+  return settle(w,
+      ghsrv_ws_ping(request, data, len, &done),
+      deadline_ms, out_why);
+}
+
+GHSRV_Result ghsrv_fiber_ws_close(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint16_t code,
+    const void * reason, size_t reason_len, uint64_t deadline_ms,
+    GHSRV_FiberWake * out_why) {
+  GHSRV_FIBER_BEGIN
+  const GHSRV_Completion done = GHSRV_FIBER_DONE;
+  return settle(w,
+      ghsrv_ws_close(request, code, reason, reason_len, &done),
+      deadline_ms, out_why);
+}
+
+GHSRV_Result ghsrv_fiber_request_client_auth(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request,
+    GTLS_ClientAuthMode mode, uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
+  GHSRV_FIBER_BEGIN
+  const GHSRV_Completion done = GHSRV_FIBER_DONE;
+  return settle(w,
+      ghsrv_request_request_client_auth(request, mode, &done),
+      deadline_ms, out_why);
+}
+
 GHSRV_Result ghsrv_fiber_write_handover(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, void * data,
     size_t len, int end, GHSRV_ReleaseFn release, void * release_user,
@@ -263,6 +325,33 @@ GHSRV_Result ghsrv_fiber_write_handover(
     const GHSRV_Completion done = GHSRV_FIBER_DONE;
     result = ghsrv_request_write_handover(
         request, data, len, end, release, release_user, &done);
+    if (result == GHSRV_OK) {
+      // The library releases the content when it is done with it.
+      return settle(w, result, deadline_ms, out_why);
+    }
+    gcu_allocator_free(w->allocator, w);
+  }
+  release(data, release_user);
+  return result;
+}
+
+GHSRV_Result ghsrv_fiber_ws_send_handover(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, bool binary,
+    void * data, size_t len, bool end, GHSRV_ReleaseFn release,
+    void * release_user, uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
+  if (release == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_Result result = check(env, request, out_why);
+  GHSRV_FiberWait * w = NULL;
+  if (result == GHSRV_OK) {
+    w = wait_new(env, request);
+    result = w == NULL ? GHSRV_ERR_OOM : GHSRV_OK;
+  }
+  if (result == GHSRV_OK) {
+    const GHSRV_Completion done = GHSRV_FIBER_DONE;
+    result = ghsrv_ws_send_handover(
+        request, binary, data, len, end, release, release_user, &done);
     if (result == GHSRV_OK) {
       // The library releases the content when it is done with it.
       return settle(w, result, deadline_ms, out_why);
@@ -299,12 +388,12 @@ GHSRV_Result ghsrv_fiber_sleep(
   return result;
 }
 
-// ---- The read --------------------------------------------------------------------
+// ---- The two reads ---------------------------------------------------------------
 
 // The record of the request's waiting read in @p slot: the one a timed-out
 // read left, or a new one, submitted.
 static GHSRV_Result read_wait(const GHSRV_FiberEnv * env,
-    GHSRV_Request * request, GHSRV_FiberWait ** slot,
+    GHSRV_Request * request, GHSRV_FiberWait ** slot, int is_ws,
     uint64_t deadline_ms, GHSRV_FiberWake * out_why, GHSRV_FiberWait * out) {
   (void)GCU_MUTEX_LOCK(request->lock);
   GHSRV_FiberWait * w = *slot;
@@ -327,8 +416,9 @@ static GHSRV_Result read_wait(const GHSRV_FiberEnv * env,
     // Taken before the read is made, so that two fibers cannot both take it.
     *slot = w;
     (void)GCU_MUTEX_UNLOCK(request->lock);
-    const GHSRV_Result submitted =
-        ghsrv_request_read_submit(request, on_read, w, w->loop);
+    const GHSRV_Result submitted = is_ws
+        ? ghsrv_request_ws_read_submit(request, on_ws_read, w, w->loop)
+        : ghsrv_request_read_submit(request, on_read, w, w->loop);
     if (submitted != GHSRV_OK) {
       (void)GCU_MUTEX_LOCK(request->lock);
       *slot = NULL;
@@ -366,13 +456,61 @@ GHSRV_Result ghsrv_fiber_read(
   }
   GHSRV_FiberWait got;
   memset(&got, 0, sizeof got);
-  result = read_wait(env, request, &request->fiber_read, deadline_ms,
+  result = read_wait(env, request, &request->fiber_read, 0, deadline_ms,
       out_why, &got);
   if (result == GHSRV_OK && got.done) {
     *out_data = got.data;
     *out_len = got.len;
     *out_end = got.end;
   }
+  return result;
+}
+
+GHSRV_Result ghsrv_fiber_ws_read(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
+    GHSRV_WsEvent * out_event, GHSRV_FiberWake * out_why) {
+  if (out_event == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  memset(out_event, 0, sizeof *out_event);
+  GHSRV_Result result = check(env, request, out_why);
+  if (result != GHSRV_OK) {
+    return result;
+  }
+  GHSRV_FiberWait got;
+  memset(&got, 0, sizeof got);
+  result = read_wait(env, request, &request->fiber_ws_read, 1, deadline_ms,
+      out_why, &got);
+  if (result == GHSRV_OK && got.done) {
+    *out_event = got.event;
+  }
+  return result;
+}
+
+GHSRV_Result ghsrv_fiber_ws_accept(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request,
+    const GHSRV_WsOptions * options, uint64_t deadline_ms,
+    unsigned * out_status, GHSRV_FiberWake * out_why) {
+  if (out_status != NULL) {
+    *out_status = 0;
+  }
+  GHSRV_FIBER_BEGIN
+  GHSRV_Result result =
+      ghsrv_ws_accept(request, options, on_accept, w, w->loop);
+  if (result != GHSRV_OK) {
+    gcu_allocator_free(w->allocator, w);
+    return result;
+  }
+  result = await(w, deadline_ms, out_why);
+  if (!w->done) {
+    w->abandoned = 1;
+    return result;
+  }
+  result = w->result;
+  if (out_status != NULL) {
+    *out_status = w->status;
+  }
+  gcu_allocator_free(w->allocator, w);
   return result;
 }
 
@@ -427,12 +565,81 @@ GHSRV_Result ghsrv_fiber_abort(
   return GHSRV_ERR_UNSUPPORTED;
 }
 
+GHSRV_Result ghsrv_fiber_ws_send(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, bool binary,
+    const void * data, size_t len, bool end, uint64_t deadline_ms,
+    GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)binary;
+  (void)data;
+  (void)len;
+  (void)end;
+  (void)deadline_ms;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_ws_ping(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, const void * data,
+    size_t len, uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)data;
+  (void)len;
+  (void)deadline_ms;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_ws_close(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint16_t code,
+    const void * reason, size_t reason_len, uint64_t deadline_ms,
+    GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)code;
+  (void)reason;
+  (void)reason_len;
+  (void)deadline_ms;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_request_client_auth(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request,
+    GTLS_ClientAuthMode mode, uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)mode;
+  (void)deadline_ms;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
 GHSRV_Result ghsrv_fiber_write_handover(
     const GHSRV_FiberEnv * env, GHSRV_Request * request, void * data,
     size_t len, int end, GHSRV_ReleaseFn release, void * release_user,
     uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
   (void)env;
   (void)request;
+  (void)data;
+  (void)len;
+  (void)end;
+  (void)release;
+  (void)release_user;
+  (void)deadline_ms;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_ws_send_handover(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, bool binary,
+    void * data, size_t len, bool end, GHSRV_ReleaseFn release,
+    void * release_user, uint64_t deadline_ms, GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)binary;
   (void)data;
   (void)len;
   (void)end;
@@ -463,6 +670,30 @@ GHSRV_Result ghsrv_fiber_read(
   (void)out_data;
   (void)out_len;
   (void)out_end;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_ws_read(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request, uint64_t deadline_ms,
+    GHSRV_WsEvent * out_event, GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)deadline_ms;
+  (void)out_event;
+  (void)out_why;
+  return GHSRV_ERR_UNSUPPORTED;
+}
+
+GHSRV_Result ghsrv_fiber_ws_accept(
+    const GHSRV_FiberEnv * env, GHSRV_Request * request,
+    const GHSRV_WsOptions * options, uint64_t deadline_ms,
+    unsigned * out_status, GHSRV_FiberWake * out_why) {
+  (void)env;
+  (void)request;
+  (void)options;
+  (void)deadline_ms;
+  (void)out_status;
   (void)out_why;
   return GHSRV_ERR_UNSUPPORTED;
 }
