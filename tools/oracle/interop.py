@@ -492,6 +492,20 @@ RELOAD_NOTHING = ("ghsrv_server_reload_tls(server, listener, &tls.settings)",
 NO_ALLOWANCE = ("    if (max_early != 0) {\n      b->config.max_early_data",
                 "    if (max_early != 0 && 0) {\n      b->config.max_early_data")
 
+
+# The haproxy case's check @p name, pointed at the example taking early data
+# instead of at the gateway.
+def _forwarding_early(name):
+    indent = " " * 16
+    call = "%s(tree, work, port, behind)\n" % name
+    return (indent + call,
+            indent + "with served(tree, prefix, app_dir, window=WINDOW) as \\\n"
+            + indent + "        (early_srv, early_work):\n"
+            + indent + "    early_srv.wait_startup()\n"
+            + indent + "    %s(\n" % name
+            + indent + "        tree, early_work, early_srv.port,\n"
+            + indent + "        lambda: counts(tree, early_srv.port))\n")
+
 # Each plant: (name, file, case it must fail, [(old, new), ...]). Each takes
 # the mechanism away whole: a timer is both armed (the deadline) and run.
 PLANTS = [
@@ -802,6 +816,14 @@ PLANTS = [
     ("interop-early-h2-unmarked", "src/engine/h2.c", "curl-early-h2",
      [("  h->e->head_early = h->e->input_early || h->early_unit;",
        "  h->e->head_early = 0;")]),
+    # The harness's own: in haproxy's place, something that runs a safe
+    # request before its handshake with the client completes, which is what a
+    # gateway that forwarded early data would show what is behind it. It is
+    # the example itself, taking early data.
+    ("interop-early-gateway-held-client", "tools/oracle/early_cases.py",
+     "haproxy-early", [_forwarding_early("held_client_forwards_nothing")]),
+    ("interop-early-gateway-unseen-flight", "tools/oracle/early_cases.py",
+     "haproxy-early", [_forwarding_early("unseen_flight_forwards_nothing")]),
     # A request that was not early, marked as one that waited.
     ("interop-early-ordinary-marked", "src/early/policy.c", "gnutls-early",
      [("  if (!forwarded && !by_transport) {\n    return d;\n  }\n",
@@ -903,6 +925,8 @@ EXPECT = {
     'interop-early-held-run-on-failure': 'ran an unsafe handler',
     'interop-early-damaged-unsent': 'did not accept the pre-shared key',
     'interop-early-h2-unmarked': 'curl over h2, /early/safe',
+    'interop-early-gateway-held-client': 'Finished was held',
+    'interop-early-gateway-unseen-flight': 'a flight that cannot finish ran',
     'interop-early-curl-offers-none': 'curl says its early data was unreported',
     'interop-early-unoffered-gnutls': 'tickets carry no early data',
     'interop-early-unoffered-chromium': 'tickets carry no early data',

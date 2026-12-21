@@ -37,6 +37,7 @@ import signal
 import socket
 import ssl
 import tempfile
+import threading
 import time
 
 import replay_relay
@@ -824,14 +825,76 @@ def plain_counts(port):
 NONE = {"safe": 0, "unsafe": 0, "refuse": 0}
 
 
+# How long a client's Finished is held back from a gateway, in seconds.
+HELD = 4
+
+
+# What a gateway forwards before its handshake with a client has completed
+# would have to be marked `Early-Data` (RFC 8470 section 5.1), and what it sends
+# on from a replayed flight, whose handshake never completes, would be run. The
+# two checks below fail a gateway, at @p port, that forwards any of it; @p ran
+# says how often the handlers behind it have run.
+
+def held_client_forwards_nothing(tree, work, port, ran):
+    """A live client whose Finished is held back for HELD seconds: nothing of
+    its early data reaches a handler while it is."""
+    session = full(tree, work, port, "held")
+    relay = replay_relay.Relay(port, settle=HELD)
+    before = ran()
+    out = []
+    client = threading.Thread(target=lambda: out.append(early(
+        work, port, session, request(port, "/early/safe"), via=relay.port,
+        hold=HELD + 3)))
+    client.start()
+    try:
+        if not relay.spoke.wait(60):
+            raise Failure("the gateway answered no first flight")
+        time.sleep(HELD - 1)
+        held = delta(before, ran())
+    finally:
+        client.join()
+        relay.close()
+    if held != NONE:
+        raise Failure("the gateway forwarded early data before its handshake "
+                      "completed: ran %r while the client's Finished was held "
+                      "back" % held)
+    # The control: it was early data, and it went on after the handshake.
+    want_fate("the held client", out[0], "accepted")
+    after = delta(before, ran())
+    if after != {"safe": 1, "unsafe": 0, "refuse": 0}:
+        raise Failure("the held client's request ran %r, not once" % after)
+
+
+def unseen_flight_forwards_nothing(tree, work, port, ran):
+    """A first flight the gateway has never seen, from a client that cannot
+    finish: what a recorded flight is to a gateway that has not had it."""
+    for tag, path in (("unseen-s", "/early/safe"),
+                      ("unseen-u", "/early/unsafe")):
+        session = full(tree, work, port, tag)
+        at, take = replay_relay.capture()
+        early(work, port, session, request(port, path), via=at)
+        flight = take()
+        before = ran()
+        said_, _closed = replay_relay.replay(port, [flight], listen=4)
+        if replay_relay.selected_psk(said_) != 0:
+            raise Failure("%s: the gateway did not accept the pre-shared key, "
+                          "so nothing here was tested" % path)
+        got = delta(before, ran())
+        if got != NONE:
+            raise Failure("the gateway forwarded early data before its "
+                          "handshake completed: a flight that cannot finish "
+                          "ran %r" % got)
+
+
 def haproxy_early(tree, prefix, app_dir):
     """haproxy with `allow-0rtt` terminating TLS in front of a cleartext
     listener that lists it as a gateway. haproxy 3.0.11 takes the early data
-    (s_client says so) but does not tell the application: the request reaches
-    it with no `Early-Data` field (`ssl_fc_has_early` is false by then), so
-    the example sees an ordinary request. What a gateway that does add the
-    field gets is run here with the field sent by the client, which haproxy
-    passes on, and from an address the listener does not list."""
+    (s_client says so) and holds the request until its handshake with the
+    client has completed, so there is nothing for it to mark: the request
+    reaches the example with no `Early-Data` field, and a flight that cannot
+    finish reaches it not at all. What a gateway that does add the field gets
+    is run here with the field sent by the client, which haproxy passes on,
+    and from an address the listener does not list."""
     from common import free_port
     from tls_cases import CLIENT, Haproxy, curl, pem_bundle
     work = workdir(tree)
@@ -855,6 +918,10 @@ def haproxy_early(tree, prefix, app_dir):
                     before = plain_counts(origin)
                     got = fn()
                     return got, delta(before, plain_counts(origin))
+
+                behind = lambda: plain_counts(origin)
+                held_client_forwards_nothing(tree, work, port, behind)
+                unseen_flight_forwards_nothing(tree, work, port, behind)
 
                 # The client's early data, through haproxy.
                 for tag, path in (("hs", "/early/safe"),

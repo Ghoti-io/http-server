@@ -2249,7 +2249,10 @@ A request is **early** when any octet of it arrived as early data, or when it
 carries an `Early-Data` field (RFC 8470 section 5.1), whoever sent it. The
 field is believed from every peer, because it can only make processing more
 conservative: a client that sends it harms itself, and a gateway that was not
-listed fails closed, with a 425, not open. Any number of instances with any
+listed fails closed, with a 425, not open. A gateway that forwards early data
+before its own handshake with the client has completed must add the field
+(section 5.1): the server behind it cannot tell otherwise, and runs what a
+replay sends it as an ordinary request. Any number of instances with any
 value is one instance saying 1; a field in a trailer, or named by `Connection`,
 is not read. It is judged whether or not the listener takes early data, so a
 cleartext listener behind a gateway that adds the field is covered, and a
@@ -2475,11 +2478,16 @@ scripted client that keeps its Finished back.
   data" before the second connection sends anything, against this example and
   against `openssl s_server -early_data` alike, so it sent no early data; a
   later version that does is held to the same marks.
-- **haproxy** (3.0.11) with `allow-0rtt`, in front of a cleartext listener that
-  lists it as a gateway, takes the early data of `s_client` at TLS but sends
-  the request on without an `Early-Data` field (`ssl_fc_has_early` is false by
-  then), so the example saw an ordinary request and ran it once. What a
-  gateway that does add the field gets was run with the field sent by the
+- **haproxy** (3.0.11) with `allow-0rtt`, in HTTP mode in front of a cleartext
+  listener that lists it as a gateway, takes the early data of `s_client` at
+  TLS and holds the request until its handshake with the client has completed.
+  While a client's Finished was held back for 4 seconds, nothing reached the
+  example; a first flight haproxy had not seen, from a client that could not
+  finish, reached it not at all, though haproxy accepted its pre-shared key.
+  So a replay did not get past it, and the request it sent on carried no
+  `Early-Data` field, which RFC 8470 section 5.1 does not ask for once the
+  handshake has completed. The case fails a gateway that forwards earlier. What
+  a gateway that does add the field gets was run with the field sent by the
   client, which haproxy passes on, and from an address the listener does not
   list: a safe route is 200, marked forwarded; an unsafe or refused route is
   a 425 to the client and its handler never ran; a request without the field is

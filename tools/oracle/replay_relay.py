@@ -57,6 +57,8 @@ class Relay:
         self.target = target
         self.settle = settle
         self.flights = []
+        # Set when a server's first octet has arrived, and is being held back.
+        self.spoke = threading.Event()
         self.lock = threading.Lock()
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -118,6 +120,7 @@ class Relay:
                         break
                     if first:
                         first = False
+                        self.spoke.set()
                         time.sleep(self.settle)
                         with self.lock:
                             state["frozen"] = True
@@ -159,6 +162,50 @@ class Relay:
             self.listener.close()
         except OSError:
             pass
+
+
+def capture(seconds=1.5):
+    """A server that answers nothing, to take the first flight of a client
+    that no server has yet seen. Returns its port, and a function that waits
+    for the one connection to have been read for @p seconds and closed, and
+    returns what the client sent."""
+    listener = socket.socket()
+    listener.bind((LOCAL, 0))
+    listener.listen(1)
+    listener.settimeout(120)
+    got = []
+
+    def serve():
+        data = b""
+        try:
+            client, _ = listener.accept()
+            client.settimeout(0.1)
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                try:
+                    more = client.recv(65536)
+                except socket.timeout:
+                    continue
+                if not more:
+                    break
+                data += more
+            client.close()
+        except OSError:
+            pass
+        finally:
+            listener.close()
+            got.append(data)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def take():
+        thread.join(150)
+        if not got or not got[0]:
+            raise RuntimeError("no first flight was captured")
+        return got[0]
+
+    return listener.getsockname()[1], take
 
 
 # ---- The flight ----------------------------------------------------------------
