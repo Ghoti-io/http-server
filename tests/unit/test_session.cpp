@@ -249,6 +249,46 @@ const char kGet[] = "GET /a?b HTTP/1.1\r\nHost: example.com\r\n\r\n";
 
 }  // namespace
 
+// A request canceled under the handler stays valid until the handler lets
+// it go, and every call on it then reports CANCELLED.
+//
+// First in this program: a defect that frees a held request makes every test
+// that lets one go free it twice, and the program can abort in one of those
+// before it reaches this one.
+TEST(Session, ARequestHeldByTheHandlerIsNotFreedUnderIt) {
+  Server srv;
+  srv.In(kGet);
+  ASSERT_EQ(srv.got.size(), 1u);
+  GHSRV_Request * r = srv.got[0];
+  const size_t frees_before = srv.counting.frees.load();
+  ghsrv_session_destroy(srv.s);
+  srv.s = nullptr;
+  srv.Spin();
+  // The session's memory and the engine's went; the request's two blocks
+  // (the object and its head) did not. Asserted before the request is
+  // touched again, so that a request freed under its holder fails here.
+  EXPECT_GT(srv.counting.frees.load(), frees_before);
+  const size_t held =
+      srv.counting.allocations.load() - srv.counting.frees.load();
+  if (held != 2u) {
+    // A request that was freed under its holder is not released again when
+    // the test gives up: the second free would abort the program before the
+    // failure is read.
+    srv.got.clear();
+  }
+  ASSERT_EQ(held, 2u);
+  const GHSRV_ResponseHead head = Head(200);
+  EXPECT_EQ(ghsrv_request_respond(r, &head, 1, nullptr), GHSRV_ERR_CANCELLED);
+  EXPECT_EQ(ghsrv_request_write(r, "x", 1, 1, nullptr), GHSRV_ERR_CANCELLED);
+  Reads reads;
+  EXPECT_EQ(Read(r, &reads), GHSRV_ERR_CANCELLED);
+  EXPECT_NE(ghsrv_request_head(r), nullptr);
+  srv.got.clear();
+  ghsrv_request_release(r);
+  srv.Spin();
+  EXPECT_EQ(srv.counting.allocations.load(), srv.counting.frees.load());
+}
+
 // ---- Requests --------------------------------------------------------------
 
 // The handler gets the request with its head, its version, and one
@@ -292,34 +332,6 @@ TEST(Session, TheHeadOutlivesTheConnection) {
   const GHSRV_RequestHead * h = ghsrv_request_head(srv.got[0]);
   ASSERT_NE(h, nullptr);
   EXPECT_EQ(std::string(h->target, h->target_len), "/a?b");
-}
-
-// A request canceled under the handler stays valid until the handler lets
-// it go, and every call on it then reports CANCELLED.
-TEST(Session, ARequestHeldByTheHandlerIsNotFreedUnderIt) {
-  Server srv;
-  srv.In(kGet);
-  ASSERT_EQ(srv.got.size(), 1u);
-  GHSRV_Request * r = srv.got[0];
-  const size_t frees_before = srv.counting.frees.load();
-  ghsrv_session_destroy(srv.s);
-  srv.s = nullptr;
-  srv.Spin();
-  // The session's memory and the engine's went; the request's two blocks
-  // (the object and its head) did not. Asserted before the request is
-  // touched again, so that a request freed under its holder fails here.
-  EXPECT_GT(srv.counting.frees.load(), frees_before);
-  ASSERT_EQ(srv.counting.allocations.load() - srv.counting.frees.load(), 2u);
-  const GHSRV_ResponseHead head = Head(200);
-  EXPECT_EQ(ghsrv_request_respond(r, &head, 1, nullptr), GHSRV_ERR_CANCELLED);
-  EXPECT_EQ(ghsrv_request_write(r, "x", 1, 1, nullptr), GHSRV_ERR_CANCELLED);
-  Reads reads;
-  EXPECT_EQ(Read(r, &reads), GHSRV_ERR_CANCELLED);
-  EXPECT_NE(ghsrv_request_head(r), nullptr);
-  srv.got.clear();
-  ghsrv_request_release(r);
-  srv.Spin();
-  EXPECT_EQ(srv.counting.allocations.load(), srv.counting.frees.load());
 }
 
 // Pipelined requests reach the handler one at a time, each after the
