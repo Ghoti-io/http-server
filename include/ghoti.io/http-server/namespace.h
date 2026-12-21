@@ -399,6 +399,7 @@
 #define ghsrv_fetch_address_allowed GHOTIIO_HTTP_SERVER(ghsrv_fetch_address_allowed)
 #define ghsrv_fetch_begin GHOTIIO_HTTP_SERVER(ghsrv_fetch_begin)
 #define ghsrv_fetch_cancel GHOTIIO_HTTP_SERVER(ghsrv_fetch_cancel)
+#define ghsrv_fetch_configure GHOTIIO_HTTP_SERVER(ghsrv_fetch_configure)
 #define ghsrv_fetch_connected GHOTIIO_HTTP_SERVER(ghsrv_fetch_connected)
 #define ghsrv_fetch_create GHOTIIO_HTTP_SERVER(ghsrv_fetch_create)
 #define ghsrv_fetch_data GHOTIIO_HTTP_SERVER(ghsrv_fetch_data)
