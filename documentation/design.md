@@ -1505,6 +1505,31 @@ are the application's to manage:
   (`Echo.ADeclaredLengthReachesTheHandlerAsOneNumber`,
   `H2Parity.AContentLengthThatIsAListIsRefusedByBothVersions`).
 
+**Cancel watch.** `ghsrv_request_watch_cancel` posts a function, once, when the
+library cancels the request, so that work waiting on something of the
+application's own can be woken; the calls of this library wake by themselves.
+
+- One place cancels a request (`ghsrv_request_cancelled`), and every path
+  that does goes through it: the peer's reset, the connection's end, a
+  deadline, the server's stop, want of memory, and a reset the server makes
+  itself. A WebSocket's carrier reset fires the watches too, while the request
+  is kept for its `CLOSE` to be read.
+- A watch takes no reference until it is posted, so it neither keeps a request
+  alive nor stops the library being told the application has let go. A posted
+  one holds a reference until it has run, so a server is not destroyed under
+  it.
+- A response that ends without a cancel drops what is armed, and a watch asked
+  for after that is refused.
+- Registered after the cancel, it is posted at once, to the loop given. With
+  no loop given and the request already let go, the connection's loop may be
+  gone, and the call answers `GHSRV_ERR_CANCELLED` instead.
+- The watch is named by a number, so removing one that has already run is an
+  error answered and not a use of freed memory.
+
+**Label.** `ghsrv_request_set_label` keeps up to 63 printable ASCII bytes of
+the application's own on the request, for what is reported about it. The
+library never fills it from the request.
+
 ## Serving on sockets
 
 A connection is served by a driver (`src/driver/`, internal): one per `net`
@@ -2792,6 +2817,11 @@ plant breaks:
   the codec counts in.
 - **Settings by name**: a field the walk does not reach, a name that is no
   field taken for one, and a value cut to fit its field.
+- **Cancel watch and label**: a cancel that posts nothing, or only the first
+  watch; a late watch never posted; a removed one still called; one called for
+  a response that ended; more than the bound; a WebSocket's reset that wakes
+  nothing; a label cut to fit or holding any byte, and one written outside the
+  request's lock.
 - **Reloading settings**: new limits or timeouts that no new connection gets;
   a refused reload that had already changed something; a lowered cap that
   closes what is open; a stop that uses the lingering time the server was made

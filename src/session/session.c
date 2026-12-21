@@ -234,7 +234,7 @@ static void drop_unread(GHSRV_Session * s, GHSRV_Request * r) {
 }
 
 static void cancel(GHSRV_Session * s, GHSRV_Request * r) {
-  r->cancelled = 1;
+  ghsrv_request_cancelled(r);
   drop_unread(s, r);
   let_go(s, r);
 }
@@ -242,7 +242,7 @@ static void cancel(GHSRV_Session * s, GHSRV_Request * r) {
 // The exchange is over and the engine keeps its place until the application
 // is done with the request: the waiting calls are told now.
 static void cancel_and_keep(GHSRV_Session * s, GHSRV_Request * r) {
-  r->cancelled = 1;
+  ghsrv_request_cancelled(r);
   if (r->ws != NULL) {
     ghsrv_sessws_gone(s, r);
   }

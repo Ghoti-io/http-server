@@ -606,6 +606,89 @@ GHSRV_API GHSRV_Result ghsrv_request_read(GHSRV_Request * request,
     GHSRV_ReadFn fn, void * user_data, GCU_Loop * loop);
 
 /**
+ * @brief Called when a watched request is canceled.
+ *
+ * @param request The request; valid for the call, which holds a reference.
+ * @param user_data As given to ::ghsrv_request_watch_cancel.
+ */
+typedef void (*GHSRV_CancelFn)(GHSRV_Request * request, void * user_data);
+
+/** @brief Names one cancel watch of one request; never 0. */
+typedef uint64_t GHSRV_Watch;
+
+/** @brief The most cancel watches a request holds at once. */
+#define GHSRV_WATCH_MAX 8
+
+/**
+ * @brief Be told when a request is canceled.
+ *
+ * For work that waits on something of the application's own, which no call of
+ * this library would wake: a database, a file, another thread. @p fn is
+ * posted to @p loop **once**, when the library cancels the request (the peer
+ * reset it or went away, a deadline passed, the server stopped waiting), and
+ * for a WebSocket when the WebSocket has ended or its carrier is gone. It
+ * never runs inside a call into the library, except for a loop that is being
+ * destroyed, as with a completion.
+ *
+ * A response that ends without a cancel drops its watches uncalled. A watch
+ * holds no reference: it neither keeps the request alive nor delays the
+ * library letting go of it, and a request freed drops its watches. Watches
+ * registered on a request already canceled are posted at once.
+ *
+ * Any thread. @p loop must outlive the call of @p fn. NULL means the
+ * connection's loop, which is only known to exist while the library still
+ * holds the request: after that, register on a loop of your own.
+ *
+ * @param request The request.
+ * @param fn What to call.
+ * @param user_data Passed to @p fn.
+ * @param loop Where to call it; NULL for the connection's loop.
+ * @param[out] out_watch For ::ghsrv_request_unwatch; may be NULL. Written
+ *        only on ::GHSRV_OK.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL @p request or @p fn, a
+ *         request no connection made, or a response that has ended;
+ *         ::GHSRV_ERR_CANCELLED for a NULL @p loop on a canceled request the
+ *         library has let go of, and @p fn is not called;
+ *         ::GHSRV_ERR_LIMIT for more than ::GHSRV_WATCH_MAX at once;
+ *         ::GHSRV_ERR_OOM; ::GHSRV_ERR_IO when the post to @p loop failed.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_watch_cancel(GHSRV_Request * request,
+    GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
+    GHSRV_Watch * out_watch);
+
+/**
+ * @brief Remove a cancel watch.
+ *
+ * Any thread. ::GHSRV_OK means the watch's function has not started and will
+ * not be called, even when the cancel had already happened.
+ *
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID when there is no such watch: it has
+ *         been called or is being called, was removed, or was dropped with
+ *         its response.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_unwatch(
+    GHSRV_Request * request, GHSRV_Watch watch);
+
+/** @brief The longest label, in bytes, without its terminator. */
+#define GHSRV_LABEL_MAX 63
+
+/**
+ * @brief Give a request a name of the application's choosing, such as the
+ *        template of the route that serves it, for what is reported about it.
+ *
+ * The label is the application's own text: the library never fills it from
+ * the request. It is copied, may be replaced, and NULL or "" removes it. Any
+ * thread.
+ *
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL @p request, a request no
+ *         connection made, or a byte that is not printable ASCII;
+ *         ::GHSRV_ERR_LIMIT for more than ::GHSRV_LABEL_MAX bytes. A refused
+ *         label leaves the one before it.
+ */
+GHSRV_API GHSRV_Result ghsrv_request_set_label(
+    GHSRV_Request * request, const char * label);
+
+/**
  * @brief Take another reference to a request.
  *
  * Works the same before and after the request is canceled. Callable from any

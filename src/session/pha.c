@@ -79,7 +79,7 @@ GHSRV_Result ghsrv_sess_pha_begin(
     // over. The reset is the server's own, not the peer's.
     if (ghsrv_h2_http11_required(s->engine, ghsrv_sess_now(s), r->exchange) ==
         GHSRV_OK) {
-      r->cancelled = 1;
+      ghsrv_request_cancelled(r);
       ghsrv_sess_let_go(s, r);
     }
     return GHSRV_ERR_UNSUPPORTED;

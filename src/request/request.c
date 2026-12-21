@@ -52,6 +52,12 @@ static void request_free(GHSRV_Request * r) {
   gcu_allocator_free(a, r->trailers);
   gcu_allocator_free(a, r->ws_subprotocol);
   gcu_allocator_free(a, r->client_node);
+  // A posted watch holds a reference, so only armed ones can be left.
+  while (r->watches != NULL) {
+    GHSRV_WatchRecord * w = r->watches;
+    r->watches = w->next;
+    gcu_allocator_free(a, w);
+  }
   ghsrv_tls_record_release(gcu_atomic_ptr_load(&r->tls));
   gcu_allocator_free(a, r);
   // Last, once nothing of the request is left: the count is what lets a
@@ -198,9 +204,220 @@ static void on_released(GCU_Loop_Op * op, void * user_data) {
 void ghsrv_request_library_release(GHSRV_Request * request) {
   (void)GCU_MUTEX_LOCK(request->lock);
   request->attached = 0;
+  if (request->watch_state == GHSRV_WATCH_ARMED) {
+    // The response ended: what is still armed is never called.
+    request->watch_state = GHSRV_WATCH_OVER;
+    GHSRV_WatchRecord ** link = &request->watches;
+    while (*link != NULL) {
+      GHSRV_WatchRecord * w = *link;
+      if (w->posted) {
+        link = &w->next;
+        continue;
+      }
+      *link = w->next;
+      gcu_allocator_free(request->allocator, w);
+    }
+  }
   (void)GCU_MUTEX_UNLOCK(request->lock);
   request->session = NULL;
   clear_bits(request, GHSRV_REF_LIBRARY);
+}
+
+// ---- Cancel watches ------------------------------------------------------------
+
+// Under the request's lock.
+static void watch_unlink(GHSRV_Request * r, const GHSRV_WatchRecord * w) {
+  GHSRV_WatchRecord ** link = &r->watches;
+  while (*link != w) {
+    link = &(*link)->next;
+  }
+  *link = w->next;
+}
+
+static void on_watch(GCU_Loop_Op * op, void * user_data) {
+  (void)op;
+  GHSRV_WatchRecord * w = (GHSRV_WatchRecord *)user_data;
+  GHSRV_Request * r = w->request;
+  (void)GCU_MUTEX_LOCK(r->lock);
+  watch_unlink(r, w);
+  const int removed = w->removed;
+  (void)GCU_MUTEX_UNLOCK(r->lock);
+  const GHSRV_CancelFn fn = w->fn;
+  void * const user = w->user_data;
+  gcu_allocator_free(r->allocator, w);
+  if (!removed) {
+    fn(r, user);
+  }
+  ghsrv_request_release(r);
+}
+
+// Under the request's lock, with a reference the caller took for it.
+static GCU_Loop_Result watch_post(GHSRV_Request * r, GHSRV_WatchRecord * w) {
+  w->posted = 1;
+  gcu_loop_op_init(&w->op, on_watch, w);
+  return post(w->loop != NULL ? w->loop : r->loop, &w->op);
+}
+
+void ghsrv_request_watch_fire(GHSRV_Request * request) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  if (request->watch_state != GHSRV_WATCH_ARMED) {
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+    return;
+  }
+  request->watch_state = GHSRV_WATCH_CANCELED;
+  // A watch whose post fails is told at once where the connection's loop is
+  // being destroyed, and is lost otherwise, as a completion is.
+  for (;;) {
+    GHSRV_WatchRecord * w = request->watches;
+    while (w != NULL && w->posted) {
+      w = w->next;
+    }
+    if (w == NULL) {
+      break;
+    }
+    // The library holds the request here, so a reference can be taken.
+    if (ghsrv_request_retain(request) != GHSRV_OK) {
+      watch_unlink(request, w);
+      gcu_allocator_free(request->allocator, w);
+      continue;
+    }
+    const GCU_Loop_Result posted = watch_post(request, w);
+    if (posted != GCU_LOOP_OK) {
+      const int inline_call =
+          posted == GCU_LOOP_ERR_STATE && w->loop == NULL;
+      (void)GCU_MUTEX_UNLOCK(request->lock);
+      if (!inline_call) {
+        w->removed = 1;
+      }
+      on_watch(&w->op, w);
+      (void)GCU_MUTEX_LOCK(request->lock);
+    }
+  }
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+}
+
+void ghsrv_request_cancelled(GHSRV_Request * request) {
+  request->cancelled = 1;
+  ghsrv_request_watch_fire(request);
+}
+
+GHSRV_Result ghsrv_request_watch_cancel(GHSRV_Request * request,
+    GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
+    GHSRV_Watch * out_watch) {
+  if (request == NULL || fn == NULL || !request->has_lock) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_WatchRecord * w =
+      gcu_allocator_calloc(request->allocator, 1, sizeof *w);
+  if (w == NULL) {
+    gcu_atomic_size_store(&request->memory_refused, 1);
+    return GHSRV_ERR_OOM;
+  }
+  w->request = request;
+  w->fn = fn;
+  w->user_data = user_data;
+  w->loop = loop;
+  GHSRV_Result result = GHSRV_OK;
+  (void)GCU_MUTEX_LOCK(request->lock);
+  size_t held = 0;
+  for (const GHSRV_WatchRecord * o = request->watches; o != NULL;
+      o = o->next) {
+    held += o->removed ? 0 : 1;
+  }
+  if (request->watch_state == GHSRV_WATCH_OVER) {
+    result = GHSRV_ERR_INVALID;
+  } else if (request->watch_state == GHSRV_WATCH_CANCELED && loop == NULL &&
+      !request->attached) {
+    result = GHSRV_ERR_CANCELLED;
+  } else if (held >= GHSRV_WATCH_MAX) {
+    result = GHSRV_ERR_LIMIT;
+  } else {
+    w->id = ++request->watch_ids;
+    w->next = request->watches;
+    request->watches = w;
+    if (request->watch_state == GHSRV_WATCH_CANCELED) {
+      result = ghsrv_request_retain(request);
+      if (result == GHSRV_OK && watch_post(request, w) != GCU_LOOP_OK) {
+        result = GHSRV_ERR_IO;
+        watch_unlink(request, w);
+        (void)GCU_MUTEX_UNLOCK(request->lock);
+        gcu_allocator_free(request->allocator, w);
+        ghsrv_request_release(request);
+        return result;
+      }
+      if (result != GHSRV_OK) {
+        watch_unlink(request, w);
+      }
+    }
+  }
+  if (result == GHSRV_OK && out_watch != NULL) {
+    *out_watch = w->id;
+  }
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  if (result != GHSRV_OK) {
+    gcu_allocator_free(request->allocator, w);
+  }
+  return result;
+}
+
+GHSRV_Result ghsrv_request_unwatch(
+    GHSRV_Request * request, GHSRV_Watch watch) {
+  if (request == NULL || !request->has_lock) {
+    return GHSRV_ERR_INVALID;
+  }
+  GHSRV_WatchRecord * found = NULL;
+  GHSRV_Result result = GHSRV_ERR_INVALID;
+  (void)GCU_MUTEX_LOCK(request->lock);
+  for (GHSRV_WatchRecord * w = request->watches; w != NULL; w = w->next) {
+    if (w->id == watch && !w->removed) {
+      result = GHSRV_OK;
+      if (w->posted) {
+        // Its post is on the way, and frees it.
+        w->removed = 1;
+      } else {
+        watch_unlink(request, w);
+        found = w;
+      }
+      break;
+    }
+  }
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  gcu_allocator_free(request->allocator, found);
+  return result;
+}
+
+// ---- The label -----------------------------------------------------------------
+
+GHSRV_Result ghsrv_request_set_label(
+    GHSRV_Request * request, const char * label) {
+  if (request == NULL || !request->has_lock) {
+    return GHSRV_ERR_INVALID;
+  }
+  size_t n = 0;
+  if (label != NULL) {
+    for (; label[n] != '\0'; n++) {
+      if (n == GHSRV_LABEL_MAX) {
+        return GHSRV_ERR_LIMIT;
+      }
+      if (label[n] < 0x20 || label[n] > 0x7e) {
+        return GHSRV_ERR_INVALID;
+      }
+    }
+  }
+  (void)GCU_MUTEX_LOCK(request->lock);
+  if (n > 0) {
+    memcpy(request->label, label, n);
+  }
+  request->label[n] = '\0';
+  (void)GCU_MUTEX_UNLOCK(request->lock);
+  return GHSRV_OK;
+}
+
+void ghsrv_request_label(
+    GHSRV_Request * request, char out[GHSRV_LABEL_MAX + 1]) {
+  (void)GCU_MUTEX_LOCK(request->lock);
+  memcpy(out, request->label, sizeof request->label);
+  (void)GCU_MUTEX_UNLOCK(request->lock);
 }
 
 // ---- The head ------------------------------------------------------------------

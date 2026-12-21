@@ -140,6 +140,27 @@ typedef struct GHSRV_Call {
   struct GHSRV_Call * next; ///< The request's queue of content to send.
 } GHSRV_Call;
 
+/** @brief What a request's watches wait for. */
+typedef enum GHSRV_WatchState {
+  GHSRV_WATCH_ARMED = 0, ///< The exchange runs.
+  GHSRV_WATCH_CANCELED,  ///< It was canceled; a new watch is posted at once.
+  GHSRV_WATCH_OVER       ///< The response ended: nothing can be canceled.
+} GHSRV_WatchState;
+
+/** @brief One cancel watch, from its registration until it is called or
+ *  dropped. In its request's list, under the request's lock. */
+typedef struct GHSRV_WatchRecord {
+  GCU_Loop_Op op;
+  struct GHSRV_WatchRecord * next;
+  GHSRV_Request * request;
+  GHSRV_CancelFn fn;
+  void * user_data;
+  GCU_Loop * loop; ///< NULL for the connection's.
+  GHSRV_Watch id;
+  int posted;      ///< Its post holds a reference to the request.
+  int removed;     ///< Posted, then removed: not to be called.
+} GHSRV_WatchRecord;
+
 /** @brief A request. */
 struct GHSRV_Request {
   /** The reference word; see the file's description. */
@@ -191,6 +212,12 @@ struct GHSRV_Request {
    * memory, not as a failed handler.
    */
   GCU_Atomic_Size memory_refused;
+
+  // Under `lock`.
+  GHSRV_WatchRecord * watches;
+  GHSRV_Watch watch_ids;     ///< The last one issued.
+  GHSRV_WatchState watch_state;
+  char label[GHSRV_LABEL_MAX + 1];
 
   // The connection's thread only.
   GHSRV_Session * session;   ///< NULL once the library has let go.
@@ -281,6 +308,22 @@ GHSRV_Result ghsrv_request_dispatched(GHSRV_Session * session,
  *        the request when nothing else holds it.
  */
 void ghsrv_request_library_release(GHSRV_Request * request);
+
+/**
+ * @brief The library cancels the request: later calls say so, and its watches
+ *        are posted. On the connection's thread, while it still holds the
+ *        request.
+ */
+void ghsrv_request_cancelled(GHSRV_Request * request);
+
+/** @brief Post the request's watches, without canceling it: a WebSocket's
+ *  carrier is gone and its end is still to be read. On the connection's
+ *  thread. */
+void ghsrv_request_watch_fire(GHSRV_Request * request);
+
+/** @brief Copy the request's label, "" for none. Any thread. */
+void ghsrv_request_label(
+    GHSRV_Request * request, char out[GHSRV_LABEL_MAX + 1]);
 
 /**
  * @brief Whether the application has let go of a request the library still

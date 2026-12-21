@@ -890,7 +890,7 @@ static int deliver(GHSRV_WsConn * wc, int let_go) {
   if (ev.type == GHSRV_WS_EV_CLOSE) {
     // The end: the one CLOSE is delivered, and the request is let go.
     wc->state = WSC_ENDED;
-    r->cancelled = 1;
+    ghsrv_request_cancelled(r);
     // A canceled stream keeps its place in the engine while the application
     // holds the request, so the library keeps it until that is released.
     if (let_go && !wc->carrier_reset) {
@@ -1328,7 +1328,7 @@ int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r) {
   if (wc->carrier_reset) {
     // Nothing to close: the exchange is ended as any canceled one is, which
     // gives the engine its place back.
-    r->cancelled = 1;
+    ghsrv_request_cancelled(r);
     return 0;
   }
   // The application is gone: the closing handshake is begun for it (1011,
@@ -1338,7 +1338,7 @@ int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r) {
   if (ghsrv_ws_phase(wc->ws) == GHSRV_WS_OPEN) {
     (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);
   }
-  r->cancelled = 1;
+  ghsrv_request_cancelled(r);
   ghsrv_sess_let_go(s, r);
   mark_dirty(wc);
   return 1;
@@ -1395,6 +1395,9 @@ int ghsrv_sessws_carrier_gone(GHSRV_Session * s, uint64_t exchange) {
   wc->in_len = 0;
   uncount(wc);
   mark_dirty(wc);
+  if (wc->r != NULL) {
+    ghsrv_request_watch_fire(wc->r);
+  }
   // The application keeps the handle until it has read the CLOSE or let go.
   return wc->r != NULL;
 }

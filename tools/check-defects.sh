@@ -5375,10 +5375,10 @@ plant ws-reset-loses-close src/session/session_ws.c testWs_session_h2 \
 
 plant ws-reset-release-keeps-slot src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2Ends.AResetTunnelReleasedUnreadGivesItsPlaceBack @ reset-unread-keeps-slot' \
-    '    r->cancelled = 1;
+    '    ghsrv_request_cancelled(r);
     return 0;
   }' \
-    '    r->cancelled = 1;
+    '    ghsrv_request_cancelled(r);
   }'
 
 plant ws-reset-release-leaks src/session/session_ws.c testWs_session_h2 \
@@ -8501,6 +8501,80 @@ plant reload-fetch-suspension-order src/fetch/fetch.c testFetch_core \
   'FetchCore.ShorterClocksGivenLaterFireFirst @ reload-fetch-suspension-order' \
     '  while (before != NULL && before->deadline > s->deadline) {' \
     '  while (0 && before->deadline > s->deadline) {'
+
+# ---- A request's cancel watch and label ----------------------------------------
+
+plant watch-not-at-cancel src/request/request.c testWatch \
+  'Watch.FiresOnceWhenThePeerResetsItsStream @ watch-at-cancel' \
+    '  request->cancelled = 1;
+  ghsrv_request_watch_fire(request);' \
+    '  request->cancelled = 1;'
+
+plant watch-only-first src/request/request.c testWatch \
+  'Watch.FiresOnceWhenThePeerResetsItsStream @ watch-every' \
+    '    const GCU_Loop_Result posted = watch_post(request, w);' \
+    '    const GCU_Loop_Result posted = watch_post(request, w);
+    request->watch_state = GHSRV_WATCH_CANCELED;
+    if (posted == GCU_LOOP_OK) {
+      break;
+    }'
+
+plant watch-late-lost src/request/request.c testWatch \
+  'Watch.ALateWatchIsPostedToALoopOfTheCallersOwn @ watch-late-posted' \
+    '    if (request->watch_state == GHSRV_WATCH_CANCELED) {
+      result' \
+    '    if (0) {
+      result'
+
+plant watch-after-unwatch src/request/request.c testWatch \
+  'Watch.AWatchRemovedBeforeItRunsIsNotCalled @ watch-unwatched-posted' \
+    '  if (!removed) {
+    fn(r, user);' \
+    '  if (removed || !removed) {
+    fn(r, user);'
+
+plant watch-fired-at-response-end src/request/request.c testWatch \
+  'Watch.AResponseThatEndsDropsItsWatches @ watch-ended-uncalled' \
+    '  (void)GCU_MUTEX_LOCK(request->lock);
+  request->attached = 0;' \
+    '  ghsrv_request_watch_fire(request);
+  (void)GCU_MUTEX_LOCK(request->lock);
+  request->attached = 0;'
+
+plant watch-unbounded src/request/request.c testWatch \
+  'Watch.ARequestHoldsAtMostEightAndRefusesWhatIsNoWatch @ watch-limit' \
+    '  } else if (held >= GHSRV_WATCH_MAX) {' \
+    '  } else if (held > 1000) {'
+
+plant watch-ws-reset-silent src/session/session_ws.c testWatch \
+  'Watch.FiresWhenAWebSocketsStreamIsResetUnderItsRequest @ watch-ws-reset' \
+    '    ghsrv_request_watch_fire(wc->r);' \
+    '    (void)wc;'
+
+plant label-long-cut src/request/request.c testWatch \
+  'Watch.ALabelIsTheApplicationsPrintableTextAndNoLongerThanItsRoom @ label-long' \
+    '      if (n == GHSRV_LABEL_MAX) {
+        return GHSRV_ERR_LIMIT;' \
+    '      if (n == GHSRV_LABEL_MAX) {
+        break;'
+
+plant label-any-byte src/request/request.c testWatch \
+  'Watch.ALabelIsTheApplicationsPrintableTextAndNoLongerThanItsRoom @ label-bytes' \
+    '      if (label[n] < 0x20 || label[n] > 0x7e) {' \
+    '      if (label[n] == 0) {'
+
+plant label-unlocked src/request/request.c testWatch \
+  'Watch.ALabelIsWrittenUnderTheRequestsLock @ label-locked' \
+    '  (void)GCU_MUTEX_LOCK(request->lock);
+  if (n > 0) {
+    memcpy(request->label, label, n);
+  }
+  request->label[n] = '\''\0'\'';
+  (void)GCU_MUTEX_UNLOCK(request->lock);' \
+    '  if (n > 0) {
+    memcpy(request->label, label, n);
+  }
+  request->label[n] = '\''\0'\'';'
 
 # ---- The verdict: the last thing in this file ------------------------------------
 #
