@@ -572,9 +572,8 @@ def replay_relay_run(tree, work, srv, relay, a, b):
 # ---- gnutls-cli ----------------------------------------------------------------------
 
 def gnutls_early(tree, prefix, app_dir):
-    """gnutls-cli resuming a session of an early-data listener. gnutls-cli
-    3.8.9 reads the ticket's early-data allowance and offers early data in its
-    second ClientHello, and the session resumes; its `--earlydata` option,
+    """gnutls-cli resuming a session of an early-data listener, whose tickets
+    carry the allowance. With gnutls-cli 3.8.9 the `--earlydata` option,
     with `--resume`, ends in "error sending early data" before the second
     connection sends anything, against this example and against `openssl
     s_server -early_data` alike, so no request of its own reaches the server

@@ -2438,9 +2438,8 @@ scripted client that keeps its Finished back.
   the request again and the handler ran once. An invocation joined with
   `--next` did not send early data, and curl has no option here to start a new
   HTTP/2 connection for a second transfer, so no case over HTTP/2 was made.
-- **`gnutls-cli`** (3.8.9) resumes a session of an early-data listener and
-  offers early data in its second ClientHello, reading the allowance from the
-  ticket. Its `--earlydata` option with `--resume` ends in "error sending early
+- **`gnutls-cli`** (3.8.9) resumes a session of an early-data listener, whose
+  tickets carry the allowance. Its `--earlydata` option with `--resume` ends in "error sending early
   data" before the second connection sends anything, against this example and
   against `openssl s_server -early_data` alike, so it sent no early data; a
   later version that does is held to the same marks.
