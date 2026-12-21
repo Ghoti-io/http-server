@@ -2850,7 +2850,7 @@ plant breaks:
   not released, or released twice; a timed-out read's content lost, or taken
   by another loop or a second fiber; a record that is not the server's
   memory; a destroy that passes a held request; a stop that leaves a parked
-  call.
+  call; a stack smaller than the stated one.
 - **Reloading settings**: new limits or timeouts that no new connection gets;
   a refused reload that had already changed something; a lowered cap that
   closes what is open; a stop that uses the lingering time the server was made

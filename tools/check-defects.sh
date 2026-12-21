@@ -8711,6 +8711,11 @@ plant fiber-stop-leaves-it-parked src/server/server.c testFiber_server \
     '    server->drain_deadline = now + (drain_ms < room ? drain_ms : room);' \
     '    server->drain_deadline = now + room;'
 
+plant fiber-stack-halved include/ghoti.io/http-server/fiber.h testFiber_stack \
+  'FiberStack.EveryCallFitsOnAStackOfTheStatedSize' \
+    '#define GHSRV_FIBER_STACK_MIN ((size_t)16384)' \
+    '#define GHSRV_FIBER_STACK_MIN ((size_t)8192)'
+
 # ---- The verdict: the last thing in this file ------------------------------------
 #
 # EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`

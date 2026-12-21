@@ -92,6 +92,12 @@ extern "C" {
 /**
  * @brief The smallest stack a fiber that makes these calls needs for them,
  *        without what the application itself does on it.
+ *
+ * The calls only post work to the connection's loop and wait, so they use
+ * little: about 1 KiB below the caller, measured on x86-64 with GCC at -O3.
+ * The figure here is the smallest stack `cutil` gives a fiber, and the calls
+ * also fit on it in an AddressSanitizer and UndefinedBehaviorSanitizer
+ * build. What the application does on the fiber comes on top.
  */
 #define GHSRV_FIBER_STACK_MIN ((size_t)16384)
 
