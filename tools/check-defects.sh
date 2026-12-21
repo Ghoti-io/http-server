@@ -6423,6 +6423,8 @@ plant fetch-sharing-wired src/server/revocation.c testRevocation_server \
     '  LoopFetch * lf = lf_find(rev, loop);
   if (lf == NULL) {
     lf = lf_make(rev, loop);
+  } else {
+    lf_refresh(lf);
   }' \
     '  LoopFetch * lf = lf_make(rev, loop);'
 
