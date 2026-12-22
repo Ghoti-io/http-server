@@ -84,11 +84,18 @@ def within(slots, argv):
         except OSError:
             os.close(fd)
             continue
-        os.write(fd, b"used")
+        # What it runs, for one that finds no slot to say.
+        os.ftruncate(fd, 0)
+        os.write(fd, " ".join(argv)[-300:].encode())
         os.set_inheritable(fd, True)
         os.execvp(argv[0], argv)
+    said = []
+    for name in sorted(os.listdir(slots)):
+        with open(os.path.join(slots, name), errors="replace") as f:
+            said.append("..." + f.read())
     sys.stderr.write("lifetime: more containers at once than the %d this "
-                     "case said\n" % len(os.listdir(slots)))
+                     "case said; there are: %s\n"
+                     % (len(said), "; ".join(said)))
     return TOO_MANY
 
 
@@ -117,6 +124,15 @@ def command(engine, image, inner, seconds, opts=(), name=None):
             slots] if slots else []
     return (slot + [engine, "run", "--rm", "--init", "--name", name] + list(opts) + [image]
             + bound(seconds) + list(inner))
+
+
+def end(cmd):
+    """End the container of @p cmd, a command line of command()'s whose own
+    process is gone: a client that was killed leaves its container running,
+    and what is in it, a peer, still talking to the server."""
+    engine = cmd[cmd.index("--name") - 4]
+    subprocess.run([engine, "kill", cmd[cmd.index("--name") + 1]],
+                   capture_output=True, timeout=120)
 
 
 def remove_all():

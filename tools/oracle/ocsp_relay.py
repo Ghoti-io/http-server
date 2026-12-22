@@ -26,6 +26,8 @@ import socketserver
 import threading
 import time
 
+from common import helper_failed
+
 Asked = collections.namedtuple("Asked", "method target type body")
 
 
@@ -49,6 +51,7 @@ class Relay:
         class Server(socketserver.ThreadingTCPServer):
             allow_reuse_address = True
             daemon_threads = True
+            handle_error = helper_failed
 
         self.server = Server(("127.0.0.1", port), Handler)
 

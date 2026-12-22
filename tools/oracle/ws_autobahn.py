@@ -37,16 +37,15 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 
 import lifetime
-from common import (AUTOBAHN_PROBE as PROBE, ENGINE, PROBE_LIFETIME,
-                    SERVER_LIFETIME, EchoServer, Failure, engine_args, images,
-                    never_started, pins)
+from common import (AUTOBAHN_PROBE as PROBE, Beside, ENGINE, EchoServer,
+                    Failure, PROBE_LIFETIME, SERVER_LIFETIME, STOPPED,
+                    engine_args, images, never_started, pins)
 from tls_cases import tls_args
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -303,7 +302,7 @@ def selftest():
 
 # ---- The bridge to HTTP/2 ---------------------------------------------------------
 
-class Bridge:
+class Bridge(Beside):
     """ws_h2_bridge.py, running in the h2 peers' image on the host's network:
     the suite connects to its port with RFC 6455 and the example is spoken to
     with RFC 8441."""
@@ -315,19 +314,16 @@ class Bridge:
             shutil.copy2(os.path.join(os.path.dirname(tls_args(tree)[1]), "root.pem"),
                          os.path.join(work, "root.pem"))
             command += ["--tls", "--ca", "/work/root.pem", "--name", NAME]
-        self.cmd = lifetime.command(
+        super().__init__("the bridge", lifetime.command(
             ENGINE, images()["h2"], command, SERVER_LIFETIME,
             ["-i", "--network", "host"] + engine_args(user=False) +
             ["--add-host", "%s:127.0.0.1" % NAME, "-v", "%s:/work:z" % work,
-             "-w", "/work"])
+             "-w", "/work"]), STOPPED)
         shutil.copy2(os.path.join(HERE, "ws_h2_bridge.py"), work)
-        self.proc = None
         self.port = None
-        self.errors = ""
 
     def __enter__(self):
-        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True)
+        self.launch()
         line = self.proc.stdout.readline()
         m = re.match(r"listening (\d+)", line)
         if not m:
@@ -345,21 +341,10 @@ class Bridge:
 
     def check(self):
         """Stops the bridge and fails if it reported anything unexpected."""
-        self.proc.terminate()
-        try:
-            _, err = self.proc.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            _, err = self.proc.communicate()
-        self.errors = err
-        bad = [l for l in err.splitlines() if l.startswith("BRIDGE-ERROR")]
+        self.stop()
+        bad = [l for l in self.words.splitlines() if l.startswith("BRIDGE-ERROR")]
         if bad:
             raise Failure("the bridge reported %d problem(s): %s" % (len(bad), "; ".join(bad[:5])))
-
-    def __exit__(self, *exc):
-        if self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait()
 
 
 # ---- Running one mode -------------------------------------------------------------
@@ -388,6 +373,7 @@ def run_wstest(work, url, patterns, extra, timeout):
             done = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT,
                                   timeout=timeout)
         except subprocess.TimeoutExpired:
+            lifetime.end(cmd)
             raise Failure("wstest did not finish in %d s (%s)" % (timeout, log))
     if done.returncode != 0:
         with open(log) as f:
@@ -441,10 +427,8 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200,
             else:
                 url = "%s://%s:%d/ws/echo" % (scheme, host, server.port)
                 results = run_wstest(work, url, list(patterns), (), timeout)
-            rc, _ = server.stop(signal.SIGTERM)
-            if rc != 0:
-                raise Failure("the echo example exited %d" % rc)
-            ended_1009 = server.proc.stderr.read().split("\n").count("ws-close 1009")
+            server.stop()
+            ended_1009 = server.words.split("\n").count("ws-close 1009")
         for case in set(PINGS) & set(results):
             with open(os.path.join(work, "reports",
                                    results[case]["reportfile"])) as f:

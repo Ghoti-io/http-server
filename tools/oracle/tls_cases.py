@@ -29,8 +29,8 @@ import time
 
 import differences
 import lifetime
-from common import (ENGINE, EchoServer, Failure, engine_args, free_port,
-                    images, NotStarted, never_started)
+from common import (ENGINE, STOPPED, Beside, EchoServer, Failure,
+                    engine_args, free_port, images, NotStarted, never_started)
 
 LOCAL = "127.0.0.1"
 # The address a client behind haproxy connects from, so that it can be told
@@ -64,6 +64,7 @@ def peer(name, work, command, stdin=None, timeout=120, extra=(),
         r = subprocess.run(cmd, input=stdin, capture_output=True,
                            timeout=timeout)
     except subprocess.TimeoutExpired as late:
+        lifetime.end(cmd)
         said = (late.stdout or b"") + (late.stderr or b"")
         raise Failure("%s did not finish in %d s; it had said: %s" % (
             command[0], timeout, said.decode(errors="replace")[:1500]))
@@ -450,34 +451,32 @@ def testssl(tree, prefix, app_dir):
 
 # ---- haproxy ----------------------------------------------------------------------
 
-class Haproxy:
+class Haproxy(Beside):
     """haproxy in the peers' image with the frontends and backends of
     @p config, on the host's network."""
 
     def __init__(self, work, config, ports):
         self.ports = ports
-        self.name = "ghsrv-haproxy-%d-%d" % (os.getpid(), ports[0])
         with open(os.path.join(work, "haproxy.cfg"), "w") as f:
             f.write("global\n  log stdout format raw local0\n"
                     "defaults\n  timeout connect 5s\n  timeout client 30s\n"
                     "  timeout server 30s\n" + config)
         os.chmod(os.path.join(work, "haproxy.cfg"), 0o644)
-        self.cmd = lifetime.command(
+        super().__init__("haproxy", lifetime.command(
             ENGINE, images()["haproxy"],
             ["haproxy", "-db", "-f", "/work/haproxy.cfg"], 1200,
             ["--network", "host"] + engine_args(user=False) +
-            ["-v", "%s:/work:z" % work, "-w", "/work"], name=self.name)
-        self.proc = None
+            ["-v", "%s:/work:z" % work, "-w", "/work"]), STOPPED,
+            subprocess.STDOUT)
 
     def __enter__(self):
         import socket
-        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT)
+        self.launch()
         deadline = time.monotonic() + 30
         for port in self.ports:
             while True:
                 if self.proc.poll() is not None:
-                    why = self.proc.stdout.read().decode(errors="replace")
+                    why = self.proc.stdout.read()
                     never_started("haproxy", self.proc.returncode, why)
                     raise Failure("haproxy did not start: %s" % why[-1500:])
                 try:
@@ -488,14 +487,6 @@ class Haproxy:
                         raise Failure("haproxy is not listening")
                     time.sleep(0.1)
         return self
-
-    def __exit__(self, *exc):
-        subprocess.run([ENGINE, "rm", "-f", self.name], capture_output=True)
-        try:
-            self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
 
 
 def pem_bundle(tree, work):

@@ -19,8 +19,11 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import subprocess
+import sys
+import threading
 import time
 import types
 
@@ -333,22 +336,116 @@ ENGINE_FAILED = 125
 
 def never_started(what, status, said):
     """Raises NotStarted if @p status, of an engine's command line that was to
-    run @p what, says that no container came of it. That is neither the
-    server's failure nor the peer's, and is not to be taken for one."""
-    if status in (ENGINE_FAILED, lifetime.TOO_MANY):
-        if isinstance(said, bytes):
-            said = said.decode(errors="replace")
-        raise NotStarted("the container of %s never started: %s"
-                         % (what, " ".join((said or "").split())[-900:]))
+    run @p what, says that the engine made no container of it. That is neither
+    the server's failure nor the peer's, and is not to be taken for one."""
+    if status not in (ENGINE_FAILED, lifetime.TOO_MANY):
+        return
+    if isinstance(said, bytes):
+        said = said.decode(errors="replace")
+    said = " ".join((said or "").split())[-900:]
+    if status == lifetime.TOO_MANY:
+        # Not the engine's doing: something the case started is still there
+        # that it took to have ended, a client the server did not let go.
+        raise Failure("%s was not started: %s" % (what, said))
+    raise NotStarted("the container of %s never started: %s" % (what, said))
 
 
-class EchoServer:
+# What a text that reports how a server or helper ended has in it, whatever else
+# was wrong, and what follows where it ended by itself. A plant is not caught
+# by that: any defect may end a server.
+ENDED = " ended with status "
+
+# What a helper that does nothing about SIGTERM ends with, or one that does.
+STOPPED = (0, 128 + signal.SIGTERM)
+
+UNASKED = ", and nothing had stopped it"
+
+
+class Beside:
+    """A container that runs beside a case: a server, or a helper of a peer's.
+    Nothing but stop() ends it, which the end of the `with` calls if the case
+    has not. One that ended by itself, or that ends with a status which is not
+    in @p clean, fails the case, whatever the case itself had to say: its last
+    step may be one that a dead server passes, and it says so before anything
+    that only follows from it."""
+
+    def __init__(self, what, cmd, clean=(0,), stderr=subprocess.PIPE):
+        self.what, self.cmd, self.clean = what, cmd, clean
+        self.stderr = stderr
+        self.proc = None
+        # Set by stop(): what it ended with, whether it had before it was
+        # told to, and what it had said on its error output (with its
+        # ordinary output, where the two are one).
+        self.status = None
+        self.unasked = False
+        self.words = ""
+        self.told = False  # to stop, by tell()
+
+    def launch(self):
+        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
+                                     stderr=self.stderr, text=True,
+                                     errors="replace")
+
+    def tell(self, sig=signal.SIGTERM):
+        """Tells it to stop with @p sig (through the engine), for a case that
+        has more to do before it calls stop()."""
+        self.unasked = self.proc.poll() is not None
+        if not self.unasked:
+            self.proc.send_signal(sig)
+        self.told = True
+
+    def stop(self, sig=signal.SIGTERM):
+        """Sends @p sig (through the engine), unless it was told already, and
+        returns the exit status and the seconds it took to exit."""
+        t0 = time.monotonic()
+        if not self.told:
+            self.tell(sig)
+        try:
+            out, err = self.proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            out, err = self.proc.communicate()
+            self.status, self.words = self.proc.returncode, err or out or ""
+            raise Failure("%s did not stop on signal %d" % (self.what, sig))
+        took = time.monotonic() - t0
+        self.words = (out if err is None else err) or ""
+        self.status = self.proc.returncode
+        return self.status, took
+
+    def wrong(self):
+        """What is wrong with how it ended, or None."""
+        if not self.unasked and self.status in self.clean:
+            return None
+        return "%s%s%d%s; the last it said: %s" % (
+            self.what, ENDED, self.status,
+            UNASKED if self.unasked else "",
+            " | ".join(self.words.splitlines()[-12:])[-1500:] or "nothing")
+
+    def __exit__(self, kind, first, _trace):
+        why = None
+        if self.status is None:
+            try:
+                self.stop()
+            except Failure as late:
+                why = str(late)
+        why = why or self.wrong()
+        if why is None:
+            return
+        if first is None:
+            raise Failure(why)
+        if isinstance(first, Exception):
+            # What went wrong first is said first.
+            raise Failure("%s; and %s" % (
+                first if isinstance(first, Failure) else
+                "%s: %s" % (kind.__name__, first), why)) from first
+
+
+class EchoServer(Beside):
     """An example server, the echo example unless @p example names another,
     running in the build image on the host's network."""
 
     def __init__(self, tree, prefix, app_dir, args=(), network="host",
                  name=None, options=(), example="echo_server"):
-        self.what = example
         self.exe = os.path.join(tree, app_dir, "examples", example)
         if not os.path.exists(self.exe):
             raise Failure("%s is not built (make examples)" % self.exe)
@@ -359,15 +456,13 @@ class EchoServer:
         opts = ["--network", network] + engine_args() + list(options) + [
             "-v", "%s:%s:z" % (tree, tree),
         ] + prefix_mount(prefix) + mounts + ["-e", "LD_LIBRARY_PATH=" + libs]
-        self.cmd = lifetime.command(
+        super().__init__(example, lifetime.command(
             ENGINE, BUILD_IMAGE, [self.exe, "--port", "0"] + list(args),
-            SERVER_LIFETIME, opts, name=name)
-        self.proc = None
+            SERVER_LIFETIME, opts, name=name))
         self.port = None
 
     def __enter__(self):
-        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True)
+        self.launch()
         line = self.proc.stdout.readline()
         m = re.match(r"listening on 127\.0\.0\.1:(\d+)", line)
         if not m:
@@ -387,33 +482,28 @@ class EchoServer:
     def url(self, path="/"):
         return "http://127.0.0.1:%d%s" % (self.port, path)
 
-    def stop(self, sig):
-        """Sends @p sig (through the engine, to the example) and returns its
-        exit status and the seconds it took to exit."""
-        t0 = time.monotonic()
-        self.proc.send_signal(sig)
-        try:
-            rc = self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            raise Failure("%s did not stop on signal %d" % (self.what, sig))
-        return rc, time.monotonic() - t0
 
-    def __exit__(self, *exc):
-        if self.proc.poll() is not None:
-            return
-        # SIGTERM reaches the example through the engine; it stops, drains
-        # and destroys its server, and must exit 0.
-        self.proc.terminate()
-        try:
-            rc = self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            # What went wrong first is said first: this may only follow from it.
-            raise Failure("%s%s did not stop on SIGTERM" % (
-                "" if exc[0] is None else "%s; and " % exc[1], self.what))
-        if exc[0] is None and rc != 0:
-            raise Failure("%s exited %d: %s"
-                          % (self.what, rc, self.proc.stderr.read()))
+# ---- Threads of the harness ------------------------------------------------------
+
+# What a thread of this process ended with that nothing expected: a relay's, or
+# one that waits to stop the server. The case is running in another thread and
+# would not hear of it (run_case asks).
+THREADS = []
+
+
+def _thread_ended(args):
+    THREADS.append("a thread of the harness ended with %s: %s"
+                   % (args.exc_type.__name__, args.exc_value))
+    threading.__excepthook__(args)
+
+
+threading.excepthook = _thread_ended
+
+
+def helper_failed(_server, _request, _client):
+    """handle_error of the socketserver servers here: a peer that goes away is
+    the peer's business, anything else is a defect of the helper."""
+    kind, why, _trace = sys.exc_info()
+    if not issubclass(kind, OSError):
+        THREADS.append("a helper's answer ended with %s: %s"
+                       % (kind.__name__, why))

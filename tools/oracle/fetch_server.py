@@ -40,6 +40,8 @@ import platform
 import threading
 import time
 
+from common import helper_failed
+
 
 class FetchServer:
     def __init__(self):
@@ -66,7 +68,10 @@ class FetchServer:
                     pass
                 self.close_connection = True
 
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            handle_error = helper_failed
+
+        self.httpd = Server(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever,

@@ -2287,7 +2287,9 @@ a container engine asked for many at once fails to start some: two for each task
 a server and its peer, unless `--containers N` says otherwise. Each task says how
 many it has at once and can start no more than that, and one the engine did not
 start is reported as `NO CONTAINER`, not as the case's failure, with no second
-try. It prints a line as each task starts and ends, and each minute what is still
+try; one a task may not start, because a client it took to have ended is still
+there, is the case's failure. It prints a line as each task starts and ends, and
+each minute what is still
 running. The cases that judge seconds would be judging their neighbors, so
 they run after all the others have ended, at most four together. Every case has
 a limit; past it the case is stopped with its containers and has failed by name.
@@ -2394,6 +2396,14 @@ authority, TLS 1.2 not offered, a proxy's forwarded authority not checked, no
 listed proxies believed, and, in the fit example or under it, one for each of
 its cases. The early head timer is there for the lower bound:
 every connection still closes inside the upper one.
+
+Every case ends with the example told to stop, and requires it to exit 0. An
+example that has ended by itself fails the case whatever the case itself had
+found, with its exit status and the last it said, since the last step of a case
+may be one that a dead server passes, a refusal most of all; so does a helper
+(haproxy, a responder, the bridge) that ended before it was stopped. Three
+plants kill the example as a connection is torn down, when the case has been
+answered all it asked.
 
 A plant is counted only when its failure is its own. Each case is first run
 with nothing planted and must pass, and each plant names what its case says

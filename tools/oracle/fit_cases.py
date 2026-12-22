@@ -163,7 +163,9 @@ def served(tree, prefix, app_dir, fn, more=(), tls=True, settings=AS_IT_IS,
         with open(os.path.join(work, "stats_port"), "w") as f:
             f.write(str(stats_port))  # for fit_client.py
         fn(site)
-        if server.proc.poll() is None:
+        # A case that stopped the server has no counts to ask for. Any other
+        # does, and one that is dead is found out here or as it is stopped.
+        if server.status is None:
             counted.append(site.settled()["begun"])
     try:
         with_server(tree, prefix, app_dir, args, run, example="fit_server",
@@ -362,7 +364,6 @@ def signals(tree, prefix, app_dir):
             raise Failure("%d reloads, not 0" % counts["reloads.settings"])
 
     def run(site):
-        proc = site.server.proc
         before = Kept(site.port)
         said = reload(site, "h1_idle_ms 700 # soon\n")
         if said != "No error":
@@ -379,7 +380,7 @@ def signals(tree, prefix, app_dir):
                                            counts["timeouts.h1_idle"]))
         if site.ask("/ready") != (200, "ready\n"):
             raise Failure("/ready before the stop: %r" % (site.ask("/ready"),))
-        proc.send_signal(signal.SIGTERM)
+        site.server.tell()
         deadline = time.monotonic() + 3
         while site.ask("/ready")[0] == 200:
             if time.monotonic() > deadline:
@@ -387,7 +388,7 @@ def signals(tree, prefix, app_dir):
             time.sleep(0.02)
         if site.ask("/alive")[0] != 200:
             raise Failure("/alive once it was told to stop")
-        rc = proc.wait(timeout=30)
+        rc, _took = site.server.stop()
         if rc != 0:
             raise Failure("the example exited %d" % rc)
     served(tree, prefix, app_dir, no_good, tls=False)

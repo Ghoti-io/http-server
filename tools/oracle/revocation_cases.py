@@ -23,7 +23,6 @@ the connection was judged to be.
 
 import os
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -31,7 +30,8 @@ import time
 import lifetime
 import ocsp_relay
 import replay_relay
-from common import (ENGINE, EchoServer, Failure, engine_args, free_port,
+from common import (ENGINE, STOPPED, Beside, EchoServer, Failure,
+                    engine_args, free_port,
                     images, never_started)
 from fetch_server import FetchServer
 from tls_cases import (LOCAL, get, peer, s_client, said, tls_args, workdir,
@@ -80,22 +80,21 @@ def pki(tree, work, leaves):
         raise Failure("making the interoperability CA: %s %s" % (out, err))
 
 
-class Responder:
+class Responder(Beside):
     """`openssl ocsp` answering from the index, in the pinned image."""
 
     def __init__(self, work, port):
         self.port = port
         opts = ["--network", "host"] + engine_args(user=False) + [
             "-v", "%s:/work:z" % work, "-w", "/work"]
-        self.cmd = lifetime.command(
+        super().__init__("the OCSP responder", lifetime.command(
             ENGINE, images()["openssl-ocsp"],
             ["openssl", "ocsp", "-index", "index.txt", "-CA", "ca.pem",
              "-rsigner", "ca.pem", "-rkey", "ca.key", "-ndays", "7",
-             "-port", str(port)], 600, opts)
+             "-port", str(port)], 600, opts), STOPPED)
 
     def __enter__(self):
-        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.PIPE, text=True)
+        self.launch()
         # A probe connection would be a request the responder takes in turn
         # (it serves one connection at a time), so it is given time instead,
         # and must still be running.
@@ -105,13 +104,6 @@ class Responder:
             never_started("the OCSP responder", self.proc.returncode, why)
             raise Failure("the OCSP responder did not start: %s" % why[-800:])
         return self
-
-    def __exit__(self, *exc):
-        self.proc.terminate()
-        try:
-            self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
 
 
 def fetch_args(tree, work, hard, allow_loopback=True):

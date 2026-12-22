@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 
+import common
 import replay_relay
 from common import EchoServer, Failure
 from tls_cases import (LOCAL, fixtures, peer, s_client, said, status,
@@ -862,6 +863,9 @@ def held_client_forwards_nothing(tree, work, port, ran):
         raise Failure("the gateway forwarded early data before its handshake "
                       "completed: ran %r while the client's Finished was held "
                       "back" % held)
+    if not out:
+        raise Failure("the held client did not end: %s"
+                      % "; ".join(common.THREADS))
     # The control: it was early data, and it went on after the handshake.
     want_fate("the held client", out[0], "accepted")
     after = delta(before, ran())

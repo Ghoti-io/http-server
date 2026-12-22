@@ -63,6 +63,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -372,7 +373,7 @@ CURL_CASES = [
 # are written down: one that stops being listed, or is added and never counted,
 # fails the gate.
 EXPECTED_CASES = 171
-EXPECTED_PLANTS = 134
+EXPECTED_PLANTS = 137
 
 
 def curl_case(fn):
@@ -443,7 +444,7 @@ BUILD_LIMIT = 1800
 # server and its peer, where nothing else is said.
 CONTAINERS = [
     ("autobahn-h2", 3),         # the bridge to HTTP/2
-    ("haproxy-early", 4),       # two clients, where one is not let go
+    ("haproxy-early", 4),       # with a second example, in its plants
     ("haproxy-", 3),
     ("fit-haproxy", 3),
     ("ws-haproxy-", 3),
@@ -536,6 +537,16 @@ NO_TLS12 = [("  o->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;",
              "  o->config.versions = GTLS_VERSION_TLS13;")]
 ANY_NAME = [("  o->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;",
              "  o->settings.strict_server_name = GNIO_SNI_STRICT_OFF;")]
+
+
+def crash(n):
+    """A server that is killed by its own defect as its @p n'th connection is
+    torn down, when the client has been answered."""
+    return [("  driver_free(d, in_call);\n}\n\n// Leaves what the connection",
+             "  driver_free(d, in_call);\n  static size_t gone_by;\n"
+             "  if (__atomic_add_fetch(&gone_by, 1, __ATOMIC_SEQ_CST) == %d) {\n"
+             "    __builtin_trap();\n  }\n}\n\n// Leaves what the connection"
+             % n)]
 
 
 def worker(line):
@@ -1017,6 +1028,15 @@ PLANTS = [
     ("interop-fit-stop-without-drain", "examples/fit_server.c",
      "fit-h2-goaway", [("    fit_stop(&app, opt_stop_ms(drain_ms));",
                         "    fit_stop(&app, 0);")]),
+    # A server that dies when the case has been answered all it asks: at its
+    # only connection, at the second, whose client is to be refused, and at
+    # the last before the example's counts are asked for.
+    ("interop-crash-at-the-end", "src/driver/driver.c", "curl-expect-100",
+     crash(1)),
+    ("interop-crash-after-a-refusal", "src/driver/driver.c",
+     "openssl-ocsp-responder", crash(2)),
+    ("interop-fit-crash-at-the-end", "src/driver/driver.c", "fit-curl-upload",
+     crash(4)),
     # The clocks that ran out not counted.
     ("interop-fit-body-timeouts-uncounted", "src/engine/engine.c",
      "fit-slow-body", TIMEOUTS_UNCOUNTED),
@@ -1031,13 +1051,18 @@ PLANTS = [
 # What each plant's case says when it fails for the planted defect: without it,
 # a port in use or a peer's timeout would pass for a catch.
 EXPECT = {
+    # 128 and the signal of a trap, which is not the same on every machine.
+    'interop-crash-at-the-end': 'echo_server ended with status 13',
+    'interop-crash-after-a-refusal': 'echo_server ended with status 13',
+    'interop-fit-crash-at-the-end': 'fit_server ended with status 13',
     'interop-chromium-ws-not-offered':
         'use the page\'s HTTP/2 connection for the WebSocket; why its '
         'sessions closed: none that did',
     'interop-container-unstarted':
         'curl-get: NO CONTAINER: the container of echo_server never started',
     'interop-containers-uncounted': (
-        'curl-get: no container', 'more containers at once than the 1 this'),
+        'curl-get: failed', 'curl was not started: lifetime: more containers '
+        'at once than the 1 this case said; there are: '),
     'interop-h2spec-list-wrong': (
         'failed and not listed: http2/5.3.1\tSends HEADERS frame that depends'
         ' on itself',
@@ -1304,12 +1329,20 @@ def verdict(word):
             f.write(word)
 
 
+def expected(name):
+    want = EXPECT.get(name, ("(nothing is expected of it)",))
+    return (want,) if isinstance(want, str) else want
+
+
 def as_expected(name, said):
     """What the plant @p name has to make its case say and @p said does not
     have: an empty list when it has it all."""
-    want = EXPECT.get(name, ("(nothing is expected of it)",))
-    return [w for w in ((want,) if isinstance(want, str) else want)
-            if w not in said]
+    want = expected(name)
+    missing = [w for w in want if w not in said]
+    if common.UNASKED in said and not any(common.ENDED in w for w in want):
+        # Any defect may end a server, and a dead one fails every case.
+        missing.append("a server that was there to the end")
+    return missing
 
 
 def run_case(tree, prefix, app_dir, case):
@@ -1320,13 +1353,20 @@ def run_case(tree, prefix, app_dir, case):
         raise Failure("no case named %s, nothing was tested" % case)
     try:
         note = fn(tree, prefix, app_dir)
+        if common.THREADS:
+            raise Failure("; ".join(common.THREADS))
         ok, said = True, "interop: %s: ok%s" % (
             case, " (%s)" % note if note else "")
     except NotStarted as why:
         # Nothing was learned of the case, or of a plant in it.
         print("interop: %s: NO CONTAINER: %s" % (case, why), flush=True)
         raise
-    except Failure as why:
+    except Exception as why:
+        if not isinstance(why, Failure):
+            traceback.print_exc()
+            why = "%s: %s" % (type(why).__name__, why)
+        why = "; ".join([str(why)] + [t for t in common.THREADS
+                                      if t not in str(why)])
         ok, said = False, "interop: %s: FAILED: %s" % (case, why)
     print(said, flush=True)
     return ok, said
