@@ -1376,11 +1376,20 @@ def expected(name):
     return (want,) if isinstance(want, str) else want
 
 
+# A helper that a plant may end, which is no server of ours: `openssl ocsp`
+# cannot read the long GET this one sends it, answers, and ends by itself with
+# status 1, before the case has stopped it or after.
+MAY_END = {"interop-ocsp-long-get": "the OCSP responder"}
+
+
 def as_expected(name, said):
     """What the plant @p name has to make its case say and @p said does not
     have: an empty list when it has it all."""
     want = expected(name)
     missing = [w for w in want if w not in said]
+    if name in MAY_END:
+        said = re.sub(re.escape(MAY_END[name] + common.ENDED) + r"-?\d+" +
+                      re.escape(common.UNASKED), "", said)
     if common.UNASKED in said and not any(common.ENDED in w for w in want):
         # Any defect may end a server, and a dead one fails every case.
         missing.append("a server that was there to the end")

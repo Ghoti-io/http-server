@@ -2422,7 +2422,9 @@ answered all it asked.
 A plant is counted only when its failure is its own. Each case is first run
 with nothing planted and must pass, and each plant names what its case says
 when it fails for that defect. A server that died is no catch, except for the
-plants that kill it. Nor may the text be one that a server which does nothing
+plants that kill it; nor is a helper that did, but for the one a plant is said
+to end (`openssl ocsp`, which exits when asked what it cannot read). Nor may
+the text be one that a server which does nothing
 produces: each of those cases is run against one too (`tools/oracle/stub.c`,
 which closes every connection it accepts), and must fail there without saying
 any of its plants' texts. `make interop-all` runs every other case against it as
