@@ -174,8 +174,7 @@ def browser_ws(name, package):
                               % (name, want, out[-600:]))
             if not stopped or stopped[0][0] != 0:
                 raise Failure("the example did not stop cleanly: %r" % stopped)
-        with_browser(tree, prefix, app_dir, name, package, args, run,
-                     network="bridge")
+        with_browser(tree, prefix, app_dir, name, package, args, run)
     return case
 
 

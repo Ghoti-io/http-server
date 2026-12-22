@@ -23,7 +23,7 @@ NAMES = ("toy.test", "a.toy.test", "b.toy.test")
 
 
 def with_browser(tree, prefix, app_dir, name, package, args, fn,
-                 network="none", options=(), example="echo_server"):
+                 options=(), example="echo_server"):
     """Starts @p example with @p args and calls @p fn(server, work, drive),
     where drive(*more, timeout=) runs browser_client.py for the browser @p name
     against it, with @p more after its arguments, and returns (exit status,
@@ -31,11 +31,10 @@ def with_browser(tree, prefix, app_dir, name, package, args, fn,
 
     Both browsers close every connection they hold when an address on their
     host's network comes or goes, as one does when any container starts.
-    Chromium and the example therefore share a network of their own, @p network:
-    "none", which has only the loopback, or "bridge", a private one that
-    Chromium takes to be online. With only the loopback, Chromium keeps the
-    sockets of a page that was left open and answering Pings, so the WebSocket
-    case needs the bridge. Firefox ESR stays on the host's: its profile (in
+    Chromium and the example therefore share a network of their own, which has
+    only the loopback: no address can come to it, and Chromium, which asks its
+    maker's servers for updates whatever it is told, reaches none. Firefox ESR
+    stays on the host's: its profile (in
     browser_client.py) turns the watch for changes off, and with only the
     loopback it makes a second connection to the example now and then."""
     holder = "ghsrv-%s-%d" % (name, os.getpid())
@@ -70,12 +69,7 @@ def with_browser(tree, prefix, app_dir, name, package, args, fn,
     if options:
         where["options"] = list(options)
     if alone:
-        where.update({"network": network, "name": holder})
-        if network == "bridge":
-            # An address made for the interface after the start would be a
-            # change on this network too.
-            where["options"] = where.get("options", []) + [
-                "--sysctl", "net.ipv6.conf.all.disable_ipv6=1"]
+        where.update({"network": "none", "name": holder})
     with_server(tree, prefix, app_dir, args, run, **where)
 
 

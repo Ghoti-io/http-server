@@ -367,7 +367,7 @@ CURL_CASES = [
 # are written down: one that stops being listed, or is added and never counted,
 # fails the gate.
 EXPECTED_CASES = 171
-EXPECTED_PLANTS = 133
+EXPECTED_PLANTS = 134
 
 
 def curl_case(fn):
@@ -575,6 +575,10 @@ PLANTS = [
       ("\nws-default\t9.1.5\t", "\nws-default\t9.1.55\t")]),
     ("interop-carriers-list-wrong", "tools/oracle/ws-browser-carriers.tsv",
      "ws-chromium", [("chromium\th2\t", "chromium\th1\t")]),
+    # What Chromium says when the page's HTTP/2 connection does not carry it.
+    ("interop-chromium-ws-not-offered", "src/engine/h2.c", "ws-chromium",
+     [("  cl->enable_connect_protocol = e->ws_enabled != 0;",
+       "  cl->enable_connect_protocol = 0;")]),
     # A container the engine cannot start, and a case that has more of them
     # than it said.
     ("interop-container-unstarted", "tools/oracle/common.py", "curl-get",
@@ -1020,6 +1024,9 @@ PLANTS = [
 # What each plant's case says when it fails for the planted defect: without it,
 # a port in use or a peer's timeout would pass for a catch.
 EXPECT = {
+    'interop-chromium-ws-not-offered':
+        'use the page\'s HTTP/2 connection for the WebSocket; why its '
+        'sessions closed: none that did',
     'interop-container-unstarted':
         'curl-get: NO CONTAINER: the container of echo_server never started',
     'interop-containers-uncounted': (

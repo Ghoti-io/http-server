@@ -122,10 +122,15 @@ class Chromium:
         for db in (".pki/nssdb", ".local/share/pki/nssdb"):
             trust(os.path.join(home, db), root)
         data = os.path.join(home, "chromium")
+        self.log = os.path.join(home, "net-log.json")
         self.proc = subprocess.Popen(
             ["chromium", "--headless=new", "--no-sandbox", "--disable-gpu",
              "--disable-dev-shm-usage", "--no-proxy-server", "--no-first-run",
              "--disable-background-networking", "--disable-quic",
+             # A page that is left is kept for the way back with its sockets
+             # open and answering Pings, for as long as a minute.
+             "--disable-features=BackForwardCache",
+             "--log-net-log=" + self.log,
              "--remote-debugging-port=0", "--user-data-dir=" + data,
              "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -148,6 +153,34 @@ class Chromium:
             fail("chromium has no page")
         self.p = Protocol(pages[0]["webSocketDebuggerUrl"])
         self.p.call("Page.enable")
+
+    def ends(self):
+        """Ends the browser: why its own network log says each HTTP/2 session
+        closed, and what changed on its network."""
+        self.p.call("Browser.close", may_fail=True)
+        try:
+            self.proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        with open(self.log) as f:
+            text = f.read()
+        try:
+            log = json.loads(text)
+        except ValueError:  # cut off in the last event
+            log = json.loads(text[:text.rindex("\n{")].rstrip(",\r\n") + "]}")
+        types = {n: t for t, n in log["constants"]["logEventTypes"].items()}
+        errors = {n: t for t, n in log["constants"]["netError"].items()}
+        why = []
+        for e in log["events"]:
+            kind, p = types.get(e["type"], ""), e.get("params") or {}
+            if kind == "HTTP2_SESSION_CLOSE" and "Closing all" not in \
+                    p.get("description", ""):
+                why.append("%s (%s)" % (p.get("description"), errors.get(
+                    p.get("net_error"), p.get("net_error"))))
+            elif kind.startswith("NETWORK_") and kind.endswith("_CHANGED"):
+                why.append(kind)
+        return why
 
     def evaluate(self, script, moving=False):
         """The value of @p script; with @p moving, '' where the page it was
@@ -434,6 +467,11 @@ def run_ws(browser, port, name):
     need("the carrier is HTTP/1.1 or HTTP/2", carrier in ("h1", "h2")
          and info.get("scheme") in ("https", "wss"), page["info"])
     print("browser_client: %s carries WebSocket over %s" % (name, carrier))
+    if name == "chromium" and carrier == "h1":
+        # It takes HTTP/1.1 when the page's HTTP/2 session is gone, as after a
+        # change of the browser's network, which is not the server's doing.
+        fail("chromium did not use the page's HTTP/2 connection for the "
+             "WebSocket; why its sessions closed: %s" % (browser.ends() or "none that did"))
     need("/ws/info closes 1000", page["info_close"]["code"] == 1000, page)
     need("every message echoed whole", page["echo"] == [0] * 16, page["echo"])
     need("UTF-8 echoed", page["utf8"], page)
