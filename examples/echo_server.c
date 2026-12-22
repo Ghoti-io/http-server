@@ -90,15 +90,10 @@
  * without these options.
  */
 
-// sigwait and the signal sets are POSIX, outside ISO C.
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
-#endif
+#include "options.h"
 
 #include <ghoti.io/http-server/http-server.h>
 
-#include <ghoti.io/certificate/key.h>
-#include <ghoti.io/certificate/pem.h>
 #include <ghoti.io/certificate/trust.h>
 
 #include "echo.h"
@@ -109,55 +104,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-// TODO(windows): this branch (the console handler that sets the stop event,
-// and the wait on it in main) has never been compiled or run.
-#include <windows.h>
-static HANDLE stop_event;
-static BOOL WINAPI on_console(DWORD kind) {
-  (void)kind;
-  SetEvent(stop_event);
-  return TRUE;
-}
-#else
-#include <pthread.h>
-#include <signal.h>
-#endif
-
-static int number(const char * text, uint64_t * out) {
-  char * end = NULL;
-  unsigned long long v = strtoull(text, &end, 10);
-  if (end == text || *end != '\0') {
-    return 0;
-  }
-  *out = (uint64_t)v;
-  return 1;
-}
-
-#define MAX_IDENTITIES 4
-#define MAX_CHAIN 8
-#define MAX_NAMES 8
-#define MAX_PROXIES 8
-#define MAX_PORTS 4
-#define FILE_MAX_BYTES (1u << 20)
-
-// One certificate chain, its key and the names it answers to.
-typedef struct Identity {
-  const char * cert_file;
-  const char * key_file;
-  const char * names[MAX_NAMES];
-  size_t name_count;
-  const void * chain[MAX_CHAIN];
-  size_t lens[MAX_CHAIN];
-  size_t chain_count;
-  GCERT_Key * key;
-} Identity;
-
 #define MAX_ALLOWED_HOSTS 8
 
 typedef struct Tls {
-  Identity id[MAX_IDENTITIES];
-  size_t count;
+  OptListen opt;                 // the listener's options and identities
   const char * client_ca;
   int pha;                       // post-handshake authentication offered
   int revocation_fetch;          // fetch what a client's chain names
@@ -168,82 +118,9 @@ typedef struct Tls {
   GTLS_TicketKey ticket_key;
   GCERT_RevocationStore * store;
   GNIO_TlsRef * store_ref;
-  GTLS_Identity identities[MAX_IDENTITIES];
-  GTLS_ContextConfig config;
-  GNIO_TlsSettings settings;
   GCERT_TrustStore * trust;
   GNIO_TlsRef * trust_ref;
 } Tls;
-
-// The whole of a file; NULL when it cannot be read or is too large.
-static char * read_file(const char * path, size_t * out_len) {
-  FILE * f = fopen(path, "rb");
-  if (f == NULL) {
-    return NULL;
-  }
-  char * data = (char *)malloc(FILE_MAX_BYTES);
-  size_t n = data == NULL ? 0 : fread(data, 1, FILE_MAX_BYTES, f);
-  int bad = data == NULL || ferror(f) != 0 || !feof(f);
-  (void)fclose(f);
-  if (bad) {
-    free(data);
-    return NULL;
-  }
-  *out_len = n;
-  return data;
-}
-
-static int load_chain(Identity * id) {
-  size_t len = 0;
-  char * pem = read_file(id->cert_file, &len);
-  if (pem == NULL) {
-    return 0;
-  }
-  size_t pos = 0;
-  int ok = 1;
-  while (ok) {
-    char label[GCERT_PEM_LABEL_MAX + 1];
-    size_t got = 0;
-    unsigned char * der = (unsigned char *)malloc(len + 1);
-    GCERT_Result r = der == NULL
-        ? GCERT_ERR_OOM
-        : gcert_pem_next(
-              pem, len, &pos, der, len, &got, label, sizeof label);
-    if (r != GCERT_OK || strcmp(label, "CERTIFICATE") != 0) {
-      free(der);
-      ok = r == GCERT_OK;
-      if (r == GCERT_ERR_FORMAT) {
-        break;
-      }
-      continue;
-    }
-    if (id->chain_count == MAX_CHAIN) {
-      free(der);
-      ok = 0;
-      break;
-    }
-    id->chain[id->chain_count] = der;
-    id->lens[id->chain_count] = got;
-    id->chain_count++;
-    ok = 1;
-  }
-  free(pem);
-  return id->chain_count > 0;
-}
-
-static int load_identity(Identity * id) {
-  if (!load_chain(id)) {
-    return 0;
-  }
-  size_t len = 0;
-  char * pem = read_file(id->key_file, &len);
-  if (pem == NULL) {
-    return 0;
-  }
-  GCERT_Result r = gcert_key_from_pem(NULL, pem, len, NULL, 0, NULL, &id->key);
-  free(pem);
-  return r == GCERT_OK;
-}
 
 // The trust store is borrowed by the server until it is destroyed; there is
 // nothing to release when the last context lets go of it.
@@ -277,31 +154,13 @@ static int host_allowed(
 // The settings of the identities given; 0 with a message when a file cannot
 // be used.
 static int load_tls(Tls * t) {
-  gtls_context_config_default(&t->config);
-  gnio_tls_settings_default(&t->settings);
-  for (size_t i = 0; i < t->count; i++) {
-    Identity * id = &t->id[i];
-    if (id->cert_file == NULL || id->key_file == NULL || !load_identity(id)) {
-      fprintf(stderr, "echo_server: cannot load identity %zu\n", i + 1);
-      return 0;
-    }
-    GTLS_Identity * out = &t->identities[i];
-    out->chain = id->chain;
-    out->chain_lens = id->lens;
-    out->chain_count = id->chain_count;
-    out->key = id->key;
-    out->names = id->name_count > 0 ? id->names : NULL;
-    out->name_count = id->name_count;
+  if (!opt_load_tls(&t->opt)) {
+    return 0;
   }
-  t->config.identities = t->identities;
-  t->config.identity_count = t->count;
-  t->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
-  // A name no identity has is refused once any identity has names.
-  t->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;
-  t->settings.config = &t->config;
+  GTLS_ContextConfig * config = &t->opt.config;
   if (t->client_ca != NULL) {
     size_t len = 0;
-    char * pem = read_file(t->client_ca, &len);
+    char * pem = opt_read_file(t->client_ca, &len);
     size_t added = 0;
     size_t skipped = 0;
     int ok = pem != NULL && gcert_trust_new(NULL, NULL, &t->trust) == GCERT_OK &&
@@ -316,17 +175,17 @@ static int load_tls(Tls * t) {
     }
     // With post-handshake authentication the client is asked for a
     // certificate by a route (`/pha`), not at the handshake.
-    t->config.client_auth =
+    config->client_auth =
         t->pha ? GTLS_CLIENT_AUTH_NONE : GTLS_CLIENT_AUTH_REQUEST;
-    t->settings.trust = t->trust_ref;
+    t->opt.settings.trust = t->trust_ref;
   }
-  t->config.post_handshake_auth = t->pha;
+  config->post_handshake_auth = t->pha;
   if (t->revocation_fetch) {
-    t->config.revocation_fetch = t->revocation_nonce
+    config->revocation_fetch = t->revocation_nonce
         ? GTLS_REVOCATION_FETCH_NONCE : GTLS_REVOCATION_FETCH_ON;
   }
   if (t->revocation_fetch || t->revocation_store) {
-    t->config.revocation_mode =
+    config->revocation_mode =
         t->revocation_hard ? GTLS_REVOCATION_HARD : GTLS_REVOCATION_SOFT;
   }
   if (t->early.key_file != NULL) {
@@ -335,8 +194,8 @@ static int load_tls(Tls * t) {
           t->early.key_file);
       return 0;
     }
-    t->config.ticket_keys = &t->ticket_key;
-    t->config.ticket_key_count = 1;
+    config->ticket_keys = &t->ticket_key;
+    config->ticket_key_count = 1;
   }
   if (t->revocation_store) {
     if (gcert_revstore_new(NULL, NULL, &t->store) != GCERT_OK ||
@@ -358,68 +217,19 @@ static void free_tls(Tls * t) {
     (void)gnio_tls_ref_release(t->trust_ref);
   }
   gcert_trust_free(t->trust);
-  for (size_t i = 0; i < t->count; i++) {
-    for (size_t k = 0; k < t->id[i].chain_count; k++) {
-      free((void *)t->id[i].chain[k]);
-    }
-    gcert_key_free(t->id[i].key);
-  }
-}
-
-// Reads each identity's certificate file again, as a server told to reload
-// does; 0, with that identity unchanged, when one cannot be read. The library
-// copies a chain, so the old one can go; a key it borrows, so the keys stay.
-static int reread_chains(Tls * t) {
-  for (size_t i = 0; i < t->count; i++) {
-    Identity next = t->id[i];
-    next.chain_count = 0;
-    const int ok = load_chain(&next);
-    Identity * gone = ok ? &t->id[i] : &next;
-    for (size_t k = 0; k < gone->chain_count; k++) {
-      free((void *)gone->chain[k]);
-    }
-    if (!ok) {
-      return 0;
-    }
-    t->id[i] = next;
-    t->identities[i].chain_count = next.chain_count;
-  }
-  return 1;
-}
-
-// "ADDRESS/BITS".
-static int parse_prefix(const char * text, GNIO_AddressPrefix * out) {
-  char address[64];
-  const char * slash = strchr(text, '/');
-  uint64_t bits = 0;
-  if (slash == NULL || (size_t)(slash - text) >= sizeof address ||
-      !number(slash + 1, &bits) || bits > 128) {
-    return 0;
-  }
-  memcpy(address, text, (size_t)(slash - text));
-  address[slash - text] = '\0';
-  memset(out, 0, sizeof *out);
-  out->bits = (unsigned)bits;
-  return gcu_socket_address_parse(&out->address, address, 0) == GCU_SOCKET_OK;
+  opt_free(&t->opt);
 }
 
 int main(int argc, char ** argv) {
   static Tls tls;
-  GNIO_AddressPrefix proxies[MAX_PROXIES];
-  GNIO_AddressPrefix loopback_source;
-  size_t proxy_count = 0;
-  uint16_t ports[MAX_PORTS];
-  size_t port_count = 0;
   GHSRV_ListenerConfig listen;
   ghsrv_listener_config_default(&listen);
-  const char * address = "127.0.0.1";
   int ws_raised = 0;
   int no_ws = 0;
-  uint64_t port = 0;
-  uint64_t threads = 1;
   uint64_t per_address = 0;
   uint64_t write_stall_ms = 0;
   uint64_t idle_ms = 0;
+  opt_default(&tls.opt, "echo_server");
   EchoConfig echo;
   echo.generate = 0;
   echo.pha_mode = GTLS_CLIENT_AUTH_REQUEST;
@@ -432,19 +242,11 @@ int main(int argc, char ** argv) {
     const char * a = argv[i];
     const char * v = i + 1 < argc ? argv[i + 1] : NULL;
     int ok = v != NULL;
+    const int taken = opt_take(&tls.opt, a, v);
+    if (taken == 1) {
+      continue;
+    }
     // The flags that take no value.
-    if (strcmp(a, "--hsts") == 0) {
-      listen.hsts.enabled = true;
-      continue;
-    }
-    if (strcmp(a, "--proxy") == 0) {
-      listen.net.proxy_protocol = true;
-      continue;
-    }
-    if (strcmp(a, "--gateway") == 0) {
-      listen.trust.gateway = true;
-      continue;
-    }
     if (strcmp(a, "--ws-raised") == 0) {
       ws_raised = 1;
       continue;
@@ -478,27 +280,11 @@ int main(int argc, char ** argv) {
       tls.revocation_store = 1;
       continue;
     }
-    const int early = echo_early_option(&tls.early, a, v);
-    if (early != 0) {
-      ok = early > 0;
-    } else if (strcmp(a, "--cert") == 0 && ok) {
-      ok = tls.count < MAX_IDENTITIES;
-      if (ok) {
-        tls.id[tls.count++].cert_file = v;
-      }
-    } else if (strcmp(a, "--key") == 0 && ok) {
-      ok = tls.count > 0 && tls.id[tls.count - 1].key_file == NULL;
-      if (ok) {
-        tls.id[tls.count - 1].key_file = v;
-      }
-    } else if (strcmp(a, "--name") == 0 && ok) {
-      ok = tls.count > 0 && tls.id[tls.count - 1].name_count < MAX_NAMES;
-      if (ok) {
-        Identity * id = &tls.id[tls.count - 1];
-        id->names[id->name_count++] = v;
-      }
+    const int early = taken != 0 ? 0 : echo_early_option(&tls.early, a, v);
+    if (taken != 0 || early != 0) {
+      ok = taken > 0 || early > 0;
     } else if (strcmp(a, "--idle-ms") == 0 && ok) {
-      ok = number(v, &idle_ms) && idle_ms > 0 && idle_ms <= UINT32_MAX;
+      ok = opt_number(v, &idle_ms) && idle_ms > 0 && idle_ms <= UINT32_MAX;
     } else if (strcmp(a, "--client-ca") == 0 && ok) {
       tls.client_ca = v;
     } else if (strcmp(a, "--pha-mode") == 0 && ok) {
@@ -524,51 +310,24 @@ int main(int argc, char ** argv) {
       } else {
         ok = 0;
       }
-    } else if (strcmp(a, "--trusted-proxy") == 0 && ok) {
-      ok = proxy_count < MAX_PROXIES && parse_prefix(v, &proxies[proxy_count]);
-      proxy_count += ok ? 1 : 0;
-    } else if (strcmp(a, "--authority-port") == 0 && ok) {
-      uint64_t n = 0;
-      ok = port_count < MAX_PORTS && number(v, &n) && n > 0 && n <= 65535;
-      if (ok) {
-        ports[port_count++] = (uint16_t)n;
-      }
-    } else if (strcmp(a, "--forwarded") == 0 && ok) {
-      if (strcmp(v, "forwarded") == 0) {
-        listen.trust.syntax = GHSRV_FORWARDED_FORWARDED;
-      } else if (strcmp(v, "x-forwarded") == 0) {
-        listen.trust.syntax = GHSRV_FORWARDED_X_FORWARDED;
-        listen.trust.x_fields = GHSRV_X_FORWARDED_FOR |
-            GHSRV_X_FORWARDED_PROTO | GHSRV_X_FORWARDED_HOST;
-      } else {
-        ok = 0;
-      }
     } else if (strcmp(a, "--ws-origin") == 0 && ok) {
       ws_echo.allowed_origin = v;
-    } else if (strcmp(a, "--address") == 0 && ok) {
-      address = v;
-    } else if (strcmp(a, "--port") == 0 && ok) {
-      ok = number(v, &port) && port <= 65535;
-    } else if (strcmp(a, "--threads") == 0 && ok) {
-      ok = number(v, &threads) && threads > 0;
     } else if (strcmp(a, "--size") == 0 && ok) {
-      ok = number(v, &echo.generate);
+      ok = opt_number(v, &echo.generate);
     } else if (strcmp(a, "--max-per-address") == 0 && ok) {
-      ok = number(v, &per_address) && per_address > 0;
+      ok = opt_number(v, &per_address) && per_address > 0;
     } else if (strcmp(a, "--write-stall-ms") == 0 && ok) {
-      ok = number(v, &write_stall_ms) && write_stall_ms > 0 &&
+      ok = opt_number(v, &write_stall_ms) && write_stall_ms > 0 &&
            write_stall_ms <= UINT32_MAX;
     } else {
       ok = 0;
     }
     if (!ok) {
       fprintf(stderr,
-          "usage: %s [--address A] [--port P] [--threads N] [--size N] "
+          "usage: %s " OPT_USAGE "[--size N] "
           "[--max-per-address N] [--write-stall-ms N] [--idle-ms N] "
-          "[--cert FILE --key FILE [--name NAME]...]... [--client-ca FILE] "
-          "[--hsts] [--proxy] [--trusted-proxy ADDRESS/BITS]... "
-          "[--forwarded forwarded|x-forwarded] [--gateway] "
-          "[--authority-port N]... [--ws-origin ORIGIN] [--ws-raised] [--no-ws] [--log-closes] "
+          "[--client-ca FILE] [--ws-origin ORIGIN] [--ws-raised] [--no-ws] "
+          "[--log-closes] "
           "[--pha] [--pha-mode request|require] "
           "[--early-bytes N] [--early-store-max N] [--early-window S] "
           "[--ticket-key FILE] "
@@ -582,18 +341,7 @@ int main(int argc, char ** argv) {
     i++;
   }
 
-#ifndef _WIN32
-  // Taken with sigwait below, so they are blocked before any thread starts.
-  sigset_t stop_signals;
-  sigemptyset(&stop_signals);
-  sigaddset(&stop_signals, SIGINT);
-  sigaddset(&stop_signals, SIGTERM);
-  sigaddset(&stop_signals, SIGHUP);
-  pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
-#else
-  stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
-  SetConsoleCtrlHandler(on_console, TRUE);
-#endif
+  opt_watch();
 
   GHSRV_ServerConfig config;
   ghsrv_server_config_default(&config);
@@ -619,44 +367,22 @@ int main(int argc, char ** argv) {
     config.timeouts.h1_idle_ms = (uint32_t)idle_ms;
     config.timeouts.h2_idle_ms = (uint32_t)idle_ms;
   }
-  GCU_Socket_Address where;
-  if (gcu_socket_address_parse(&where, address, (uint16_t)port) !=
-      GCU_SOCKET_OK) {
-    fprintf(stderr, "echo_server: not an address: %s\n", address);
-    return 2;
-  }
-  listen.authority_ports = port_count > 0 ? ports : NULL;
-  listen.authority_port_count = port_count;
-  listen.trust.proxies = proxy_count > 0 ? proxies : NULL;
-  listen.trust.proxy_count = proxy_count;
-  if (listen.net.proxy_protocol) {
-    if (proxy_count > 0) {
-      listen.net.proxy_sources = proxies;
-      listen.net.proxy_source_count = proxy_count;
-    } else {
-      (void)parse_prefix("127.0.0.0/8", &loopback_source);
-      listen.net.proxy_sources = &loopback_source;
-      listen.net.proxy_source_count = 1;
-    }
-  }
-  if (tls.count > 0) {
+  if (tls.opt.id_count > 0) {
     if (!load_tls(&tls)) {
       free_tls(&tls);
       return 2;
     }
-    listen.tls = &tls.settings;
     listen.revocation_store = tls.store_ref;
   }
-  echo_early_apply(&tls.early, &config, &listen, &tls.config);
+  opt_listener(&tls.opt, &listen);
+  echo_early_apply(&tls.early, &config, &listen, &tls.opt.config);
   // What a fetch may be asked to go to: nothing but public addresses unless
   // classes are named, and only the hosts named when any are.
   config.revocation_fetch.address_policy.allow = address_classes;
   if (allowed_host_count > 0) {
     config.revocation_fetch.allow = host_allowed;
   }
-  const char * problem = ghsrv_listener_config_problem(&listen);
-  if (problem != NULL) {
-    fprintf(stderr, "echo_server: %s\n", problem);
+  if (!opt_check(&tls.opt, &listen)) {
     free_tls(&tls);
     return 2;
   }
@@ -672,14 +398,10 @@ int main(int argc, char ** argv) {
   ws_echo.server = server;
   GNIO_Listener * listener = NULL;
   if (r == GHSRV_OK) {
-    r = ghsrv_server_run_threads(server, (size_t)threads);
+    r = ghsrv_server_run_threads(server, (size_t)tls.opt.threads);
   }
   if (r == GHSRV_OK) {
-    r = ghsrv_server_listen(server, &where, &listen, &listener);
-  }
-  GCU_Socket_Address bound;
-  if (r == GHSRV_OK && gnio_listener_address(listener, &bound) != GNIO_OK) {
-    r = GHSRV_ERR_INTERNAL;
+    r = opt_listen(&tls.opt, server, &listen, &listener);
   }
   if (r != GHSRV_OK) {
     fprintf(stderr, "echo_server: %s\n", ghsrv_result_string(r));
@@ -691,32 +413,18 @@ int main(int argc, char ** argv) {
     free_tls(&tls);
     return 1;
   }
-  char text[GCU_SOCKET_ADDRESS_STRING_MAX];
-  (void)gcu_socket_address_format(&bound, text, sizeof text);
-  printf("listening on %s\n", text);
-  fflush(stdout);
 
-#ifndef _WIN32
-  // SIGHUP reads the certificate files again and reloads the TLS settings:
-  // what a reload changes is the chain sent from then on, and what it keeps (a
+  // A reload changes the chain sent from then on, and what it keeps (a
   // listener's store of the tickets whose early data it took) is seen to be
-  // kept. SIGINT and SIGTERM stop the server.
-  int got = 0;
-  for (;;) {
-    sigwait(&stop_signals, &got);
-    if (got != SIGHUP) {
-      break;
-    }
-    if (tls.count > 0) {
-      const GHSRV_Result again = reread_chains(&tls)
-          ? ghsrv_server_reload_tls(server, listener, &tls.settings)
+  // kept.
+  while (opt_wait()) {
+    if (tls.opt.id_count > 0) {
+      const GHSRV_Result again = opt_reread_chains(&tls.opt)
+          ? ghsrv_server_reload_tls(server, listener, &tls.opt.settings)
           : GHSRV_ERR_IO;
       fprintf(stderr, "echo_server: reload: %s\n", ghsrv_result_string(again));
     }
   }
-#else
-  WaitForSingleObject(stop_event, INFINITE);
-#endif
 
   (void)ghsrv_server_stop(server, 5000);
   (void)ghsrv_server_join(server);

@@ -487,7 +487,7 @@ CROSSED_STREAMS = [(
     "  }\n")]
 
 # The example's reload, not made; and a listener's allowance, not set.
-RELOAD_NOTHING = ("ghsrv_server_reload_tls(server, listener, &tls.settings)",
+RELOAD_NOTHING = ("ghsrv_server_reload_tls(server, listener, &tls.opt.settings)",
                   "GHSRV_OK")
 NO_ALLOWANCE = ("    if (max_early != 0) {\n      b->config.max_early_data",
                 "    if (max_early != 0 && 0) {\n      b->config.max_early_data")
@@ -557,7 +557,7 @@ PLANTS = [
     # The request behind the asking one is judged under the identity the
     # connection had before the answer.
     ("interop-pha-pipelined-old-identity", "src/driver/driver.c",
-     "s_client-pha", [("    d->tls = fresh;\n  }", "  }")]),
+     "s_client-pha", [("    hold_tls(d, fresh);\n  }", "  }")]),
     # The asking request keeps the record it began with.
     ("interop-pha-record-stale", "src/session/pha.c", "s_client-pha",
      [("    GHSRV_TlsRecord * fresh = ghsrv_tls_record_retain(record);\n    GHSRV_TlsRecord * old = gcu_atomic_ptr_exchange(&r->tls, fresh);\n    ghsrv_tls_record_release(old);",
@@ -598,9 +598,9 @@ PLANTS = [
        "    (void)gone(d, d->tls != NULL ? gnio_conn_close(c, GNIO_END_LOCAL)\n"
        "        : gnio_conn_close_staged(c, d->timeouts.linger_ms,\n"
        "              d->limits.linger_max_discard_bytes));")]),
-    ("interop-gnutls-any-name", "examples/echo_server.c", "gnutls-unknown-sni",
-     [("  t->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;",
-       "  t->settings.strict_server_name = GNIO_SNI_STRICT_OFF;")]),
+    ("interop-gnutls-any-name", "examples/options.h", "gnutls-unknown-sni",
+     [("  o->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;",
+       "  o->settings.strict_server_name = GNIO_SNI_STRICT_OFF;")]),
     ("interop-testssl-hsts-missing", "src/engine/policy.c", "testssl",
      [("  if (!sts_allowed(https, status) || engine->hsts == NULL) {",
        "  if (!sts_allowed(https, status) || engine != NULL) {")]),
@@ -611,9 +611,9 @@ PLANTS = [
        "return GHSRV_ERR_INVALID;\n      }\n      (void)take_node(trust, "
        "&node, text, out);")]),
     # TLS 1.2 not offered: testssl.sh must say so.
-    ("interop-testssl-no-tls12", "examples/echo_server.c", "testssl",
-     [("  t->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;",
-       "  t->config.versions = GTLS_VERSION_TLS13;")]),
+    ("interop-testssl-no-tls12", "examples/options.h", "testssl",
+     [("  o->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;",
+       "  o->config.versions = GTLS_VERSION_TLS13;")]),
     # What a proxy forwarded not held to the certificate, behind haproxy.
     ("interop-haproxy-authority-unchecked", "src/driver/driver.c",
      "haproxy-reencrypt",
@@ -792,7 +792,7 @@ PLANTS = [
     # A reload that is refused.
     ("interop-early-reload-refused", "examples/echo_server.c",
      "s_client-early",
-     [("(server, listener, &tls.settings)", "(server, listener, NULL)")]),
+     [("(server, listener, &tls.opt.settings)", "(server, listener, NULL)")]),
     # A request held for the handshake, handed over when the connection fails.
     ("interop-early-held-run-on-failure", "src/session/session.c",
      "replay-damaged",
