@@ -30,6 +30,7 @@
 
 #include "request_internal.h"
 #include "../driver/tls_info.h"
+#include "../observe/counts_internal.h"
 #include "../session/session_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
@@ -265,9 +266,13 @@ static void on_watch(GCU_Loop_Op * op, void * user_data) {
   const int removed = w->removed;
   (void)GCU_MUTEX_UNLOCK(r->lock);
   const GHSRV_CancelFn fn = w->fn;
+  const int counted = !w->own && r->counts != NULL;
   void * const user = w->user_data;
   gcu_allocator_free(r->allocator, w);
   if (!removed) {
+    if (counted) {
+      ghsrv_counts_add(&r->counts->cancel_watches_fired, 1);
+    }
     fn(r, user);
   }
   ghsrv_request_release(r);
@@ -340,7 +345,8 @@ void ghsrv_request_cancelled(GHSRV_Request * request) {
 }
 
 static GHSRV_Result watch_add(GHSRV_Request * request, GHSRV_CancelFn fn,
-    void * user_data, GCU_Loop * loop, int at_end, GHSRV_Watch * out_watch) {
+    void * user_data, GCU_Loop * loop, int own, int at_end,
+    GHSRV_Watch * out_watch) {
   if (request == NULL || fn == NULL || !request->has_lock) {
     return GHSRV_ERR_INVALID;
   }
@@ -357,6 +363,7 @@ static GHSRV_Result watch_add(GHSRV_Request * request, GHSRV_CancelFn fn,
     loop = NULL;
   }
   w->loop = loop;
+  w->own = own;
   w->at_end = at_end;
   GHSRV_Result result = GHSRV_OK;
   (void)GCU_MUTEX_LOCK(request->lock);
@@ -404,13 +411,13 @@ static GHSRV_Result watch_add(GHSRV_Request * request, GHSRV_CancelFn fn,
 GHSRV_Result ghsrv_request_watch_cancel(GHSRV_Request * request,
     GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
     GHSRV_Watch * out_watch) {
-  return watch_add(request, fn, user_data, loop, 0, out_watch);
+  return watch_add(request, fn, user_data, loop, 0, 0, out_watch);
 }
 
-GHSRV_Result ghsrv_request_watch_end(GHSRV_Request * request,
+GHSRV_Result ghsrv_request_watch_own(GHSRV_Request * request, int at_end,
     GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
     GHSRV_Watch * out_watch) {
-  return watch_add(request, fn, user_data, loop, 1, out_watch);
+  return watch_add(request, fn, user_data, loop, 1, at_end, out_watch);
 }
 
 GHSRV_Result ghsrv_request_unwatch(

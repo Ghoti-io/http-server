@@ -168,6 +168,7 @@ typedef struct GHSRV_WatchRecord {
   void * user_data;
   GCU_Loop * loop; ///< NULL for the connection's, however it was named.
   int at_end;      ///< Told of the response's end too, and not dropped.
+  int own;         ///< This library's, for a fiber that waits: not counted.
   GHSRV_Watch id;
   int posted;      ///< Its post holds a reference to the request.
   int removed;     ///< Posted, then removed: not to be called.
@@ -225,6 +226,8 @@ struct GHSRV_Request {
   GCU_Atomic_Ptr tls;
   /** Lowered when the request is freed; NULL for none. */
   GCU_Atomic_Size * live_count;
+  /** The server's counts, which outlive every request; NULL for none. */
+  GHSRV_ServerCounts * counts;
   /**
    * Non-zero once a call on the request was refused for want of memory
    * (::GHSRV_ERR_OOM to the application), on any thread. A request released
@@ -373,9 +376,10 @@ int ghsrv_request_calls_posted(GHSRV_Request * request);
 /** @brief What the request's watches wait for. Any thread. */
 GHSRV_WatchState ghsrv_request_watch_state(GHSRV_Request * request);
 
-/** @brief ghsrv_request_watch_cancel(), told also when the response ends
- *  without a cancel (ghsrv_request_watch_state() says which it was). */
-GHSRV_Result ghsrv_request_watch_end(GHSRV_Request * request,
+/** @brief ghsrv_request_watch_cancel() for this library's own use. With
+ *  @p at_end it is told also when the response ends without a cancel
+ *  (ghsrv_request_watch_state() says which it was). */
+GHSRV_Result ghsrv_request_watch_own(GHSRV_Request * request, int at_end,
     GHSRV_CancelFn fn, void * user_data, GCU_Loop * loop,
     GHSRV_Watch * out_watch);
 

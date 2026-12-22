@@ -12,6 +12,7 @@
 #include "h2_rig.h"
 #include "counting_allocator.h"
 
+#include "../counts.h"
 #include "../../src/server/listener.h"
 
 #include <ghoti.io/net/budget.h>
@@ -942,7 +943,7 @@ TEST(TlsListen, AFailedListenLeavesNothingHeld) {
       GHSRV_OK);
   s.srv.StopAndJoin();
   size_t held = 0;
-  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &held), GHSRV_OK)
+  EXPECT_EQ(counts::Destroy(s.srv.server, &held), GHSRV_OK)
       << "[check: failed-listen-freed] " << held;
   EXPECT_EQ(counting.in_use.load(), 0u);
   s.srv.server = nullptr;
@@ -1437,12 +1438,12 @@ TEST(TlsDestroy, RefusedTwiceAndAfterALoopIsDetached) {
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   size_t outstanding = 0;
   ASSERT_EQ(
-      ghsrv_server_destroy(server, &outstanding), GHSRV_ERR_REFUSED);
+      counts::Destroy(server, &outstanding), GHSRV_ERR_REFUSED);
   ASSERT_EQ(
-      ghsrv_server_destroy(server, &outstanding), GHSRV_ERR_REFUSED);
+      counts::Destroy(server, &outstanding), GHSRV_ERR_REFUSED);
   app.StopAndJoin();
   EXPECT_EQ(app.detach_result, GNIO_OK);
-  EXPECT_EQ(ghsrv_server_destroy(server, &outstanding), GHSRV_OK)
+  EXPECT_EQ(counts::Destroy(server, &outstanding), GHSRV_OK)
       << "[check: destroy-after-refusals] " << outstanding;
 }
 
@@ -1685,7 +1686,7 @@ TEST(TlsDestroy, NotWhileAReloadRuns) {
   ASSERT_TRUE(gate->WaitUntilHeld());
   s.srv.StopAndJoin();
   size_t outstanding = 0;
-  const GHSRV_Result destroyed = ghsrv_server_destroy(server, &outstanding);
+  const GHSRV_Result destroyed = counts::Destroy(server, &outstanding);
   EXPECT_EQ(destroyed, GHSRV_ERR_REFUSED)
       << "[check: destroy-waits-for-a-reload]";
   if (destroyed == GHSRV_OK) {
@@ -1888,7 +1889,7 @@ TEST(TlsDestroy, NotWhileAListenRuns) {
   ASSERT_TRUE(gate->WaitUntilHeld());
   s.srv.StopAndJoin();
   size_t outstanding = 0;
-  const GHSRV_Result destroyed = ghsrv_server_destroy(server, &outstanding);
+  const GHSRV_Result destroyed = counts::Destroy(server, &outstanding);
   EXPECT_EQ(destroyed, GHSRV_ERR_REFUSED)
       << "[check: destroy-waits-for-a-listen]";
   if (destroyed == GHSRV_OK) {
@@ -1938,7 +1939,7 @@ TEST(TlsDestroy, NotWhileAReloadReleasesAClosedListener) {
   }
   s.srv.StopAndJoin();
   size_t outstanding = 0;
-  const GHSRV_Result destroyed = ghsrv_server_destroy(server, &outstanding);
+  const GHSRV_Result destroyed = counts::Destroy(server, &outstanding);
   EXPECT_EQ(destroyed, GHSRV_ERR_REFUSED)
       << "[check: destroy-waits-for-a-release]";
   if (destroyed == GHSRV_OK) {
@@ -1972,13 +1973,13 @@ TEST(TlsDestroy, TheServerDestroysItsEndpoints) {
     }
     s.srv.StopAndJoin();
     size_t outstanding = 0;
-    EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding),
+    EXPECT_EQ(counts::Destroy(s.srv.server, &outstanding),
         GHSRV_ERR_REFUSED);
     EXPECT_EQ(outstanding, 1u) << "[check: destroy-counts-the-request]";
     ghsrv_request_release(r);
     server = s.srv.server;
     outstanding = 99;
-    EXPECT_EQ(ghsrv_server_destroy(server, &outstanding), GHSRV_OK)
+    EXPECT_EQ(counts::Destroy(server, &outstanding), GHSRV_OK)
         << "[check: destroy-with-tls] " << outstanding;
     s.srv.server = nullptr;
   }
@@ -2500,10 +2501,10 @@ TEST(TlsH2, AStopAnswersWhatIsInFlightAndDestroyCountsIt) {
   EXPECT_TRUE(t.c.ReadToEnd());
   s.srv.StopAndJoin();
   size_t outstanding = 0;
-  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding),
+  EXPECT_EQ(counts::Destroy(s.srv.server, &outstanding),
       GHSRV_ERR_REFUSED);
   EXPECT_EQ(outstanding, 1u);
   ghsrv_request_release(r);
-  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding), GHSRV_OK);
+  EXPECT_EQ(counts::Destroy(s.srv.server, &outstanding), GHSRV_OK);
   s.srv.server = nullptr;
 }

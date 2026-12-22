@@ -25,6 +25,7 @@
  * charged to.
  */
 
+#include "../counts.h"
 #include "../fiber_rig.h"
 
 namespace {
@@ -71,7 +72,7 @@ TEST(FiberStop, AStopPassesAParkedFiberAndDestroyWaitsForIt) {
     s.Detach();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     size_t open = 0;
-    EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &open), GHSRV_ERR_REFUSED)
+    EXPECT_EQ(counts::Destroy(s.srv.server, &open), GHSRV_ERR_REFUSED)
         << "[check: fiber-destroy-refused]";
     EXPECT_EQ(open, 1u);
     s.OnLoop([&] { EXPECT_EQ(gcu_fiber_switch_to(mine), GCU_FIBER_OK); });

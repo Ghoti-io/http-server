@@ -30,6 +30,7 @@
 
 #include <gtest/gtest.h>
 
+#include "counts.h"
 #include "counting_allocator.h"
 #include "tls_loopback.h"
 #include "ws_sock.h"
@@ -254,7 +255,7 @@ struct FiberServer {
     EXPECT_EQ(gcu_loop_post(loop, &stop_op), GCU_LOOP_OK);
     thread.join();
     size_t open = 0;
-    EXPECT_EQ(ghsrv_server_destroy(srv.server, &open), GHSRV_OK)
+    EXPECT_EQ(counts::Destroy(srv.server, &open), GHSRV_OK)
         << open << " still held";
     srv.server = nullptr;
     EXPECT_EQ(sched.stray_wakes.load(), 0) << "[check: fiber-stray-wake]";

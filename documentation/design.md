@@ -2323,6 +2323,71 @@ both safeguards apply and that no harness starts a container another way;
 those ways, requires the container to go, and removes each safeguard in turn
 to see that control fail.
 
+## Counters
+
+`GHSRV_ServerStats` (`ghsrv_server_stats`) holds every number a server keeps,
+and `ghsrv_stats_visit` gives each by name, so an exporter needs no knowledge
+of the struct: `timeouts.h1_head`, `h2_resets_sent.cancel`. The names are fixed,
+lower case, and always in one order.
+
+- **Each counter only rises**, from 0 when the server is made. An event is
+  counted once, where it is decided, whatever comes of it afterward. A gauge is
+  what is so now: `connections`, `requests`, `websockets`,
+  `early.store_entries`, and the connection layer's three.
+- **No peer chooses a counter.** Every array is indexed by an enumeration of
+  this library's or by an HTTP/2 error code with one slot for all unknown
+  ones, so ten thousand different methods, paths, hosts and field names move
+  the same few numbers and make none.
+- **What they cost.** An engine and a session count in plain memory on their
+  own thread. When the outermost call into a session returns, and once more as
+  it is destroyed, what its counts have risen by is added to the server's, one
+  atomic addition for each number that moved.
+- **They are not one instant's.** Each is read by itself, so two of them may be
+  an event apart while the server works. At rest they add up:
+  `requests_dispatched` is the sum of `requests_ended.*`,
+  `websockets_accepted` that of `websockets_ended.*` and is
+  `requests_ended.websocket`, and `revocation_asked` that of
+  `revocation_ended.*`. The tests hold every server they take down to this.
+
+<!-- counters -->
+
+| Counter | Counts | Not moved by |
+| --- | --- | --- |
+| `connections_by_protocol.*` | A connection, by what it was first given to: ALPN's choice, the listener's one protocol, or in the clear the first octets that decide | A connection that ends before that, a failed handshake, a hook that refuses |
+| `connections` | Gauge: connections with a driver | One that has ended |
+| `requests` | Gauge: requests not yet freed, the application's references among them | An open connection with none |
+| `requests_dispatched` | A request handed to the handler or to the WebSocket hook | One the library refused or answered itself |
+| `requests_ended.*` | The same requests as each ends, by `GHSRV_RequestOutcome` | A later release of the reference |
+| `refusals.*` | A request the library refused, once, by `GHSRV_RefusalCause` | A handler's own 4xx |
+| `responses.*` | A final response head taken from the application or written by the library, by its hundreds | A 1xx, the 101 of a WebSocket, a stream reset before its head |
+| `timeouts.*` | Each firing of a rule of `GHSRV_Timeouts`, by `GHSRV_TimeoutKind`; a kind whose first firing begins a farewell may fire again to end it | The same wait a millisecond before it is due |
+| `h2_resets_sent.*` | An RST_STREAM written, by its code (RFC 9113 section 7) | One received; a stream that ends in order |
+| `h2_resets_received.*` | An RST_STREAM read that ended a stream | One sent; one for a stream already over |
+| `h2_goaways_sent.*` | A GOAWAY written | One received |
+| `h2_goaways_received.*` | A GOAWAY read | One sent |
+| `websockets` | Gauge: WebSockets open | A handshake refused |
+| `websockets_accepted` | A WebSocket opened | A handshake refused, a WebSocket closed |
+| `websockets_ended.*` | The same as each ends, by the class of its Close (`GHSRV_WsEndClass`) | A Close sent and not yet answered |
+| `revocation_asked` | A certificate whose revocation had to be fetched | A handshake with nothing to fetch |
+| `revocation_ended.*` | The same as each is answered, given up, or abandoned with its connection | An address that failed while another is left to try |
+| `revocation_dials` | A connection opened to ask | A question that joined a fetch under way |
+| `revocation_shared` | A question that joined a fetch under way | The question that began it |
+| `early.accepted`, `early.rejected` | A connection's offer of early data, by what became of it | A connection that offered none |
+| `early.replays_refused`, `early.store_full_refusals`, `early.startup_refusals`, `early.clock_refusals`, `early.pressure_refusals` | An offer refused, by why | An offer accepted, or refused for another reason |
+| `early.store_entries` | Gauge: tickets the replay store holds | An offer it refused |
+| `early.requests_deferred`, `early.requests_run_early`, `early.requests_too_early` | A request that came early, by what was done with it | One that came after the handshake |
+| `cancel_watches_fired` | A cancel watch called | One made, taken back, or left when the response ended |
+| `fiber_deadlines` | A fiber call that returned `GHSRV_FIBER_DEADLINE` | One whose outcome came in time |
+| `reloads.*` | A change to the running server applied, by `GHSRV_ReloadKind` | One refused |
+| `reloads_refused.*` | A change refused, whatever for | One applied |
+| `internal_errors` | An invariant of this library found broken | Anything a peer or an application does |
+| `net.*` | The connection layer's own numbers (`GNIO_ServerStats`), which it defines | Anything decided above it |
+
+<!-- /counters -->
+
+`make check-counters` refuses a number with no exact test of its events, no
+control, or no row here.
+
 ## Early data
 
 TLS 1.3 lets a client that is resuming a session send its first flight of

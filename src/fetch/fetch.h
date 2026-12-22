@@ -167,6 +167,10 @@ typedef struct GHSRV_FetchStats {
   uint64_t answered;       ///< Wants answered.
   uint64_t unavailable;    ///< Wants made unavailable.
   uint64_t urls_failed;    ///< URLs that failed.
+  uint64_t asked;          ///< Wants to be fetched for.
+  uint64_t abandoned;      ///< Wants open when their suspension was canceled.
+  uint64_t late;           ///< Suspensions whose whole time ran out.
+  uint64_t urls_late;      ///< URLs whose own time ran out for a want.
   size_t in_flight;        ///< Fetches running now.
   size_t queued;           ///< Wants waiting for a slot now.
   size_t bytes;            ///< Answer bytes held now.

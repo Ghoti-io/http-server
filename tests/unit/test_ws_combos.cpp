@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include "../counts.h"
 #include "../ws_sock.h"
 
 #include <cctype>
@@ -614,7 +615,7 @@ TEST(WsCombos, AServerIsNotDestroyedUnderAHeldWebSocket) {
   ASSERT_TRUE(WaitFor([&] { return t.seen.Held() == 1; }));
   t.srv.StopAndJoin(100);
   size_t outstanding = 0;
-  EXPECT_EQ(ghsrv_server_destroy(t.srv.server, &outstanding),
+  EXPECT_EQ(counts::Destroy(t.srv.server, &outstanding),
       GHSRV_ERR_REFUSED)
       << "[check: destroy-under-a-websocket]";
   EXPECT_EQ(outstanding, 1u);

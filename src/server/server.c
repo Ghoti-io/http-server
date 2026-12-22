@@ -29,6 +29,7 @@
 #include <ghoti.io/http-server/server.h>
 
 #include "../driver/driver_internal.h"
+#include "../observe/counts_internal.h"
 #include "listener.h"
 #include "revocation.h"
 
@@ -58,6 +59,8 @@ struct GHSRV_Server {
   GCU_Atomic_Size connections;     ///< Drivers made and not yet ended.
   GCU_Atomic_Size requests;        ///< Requests made and not yet freed.
   GCU_Atomic_Size internal_errors; ///< This library's own errors.
+  /** The rest of what is counted; each number is added to atomically. */
+  GHSRV_ServerCounts counts;
   /** What the application says of early requests; fixed at creation. */
   GHSRV_EarlyClassifier early_classify;
   void * early_user;
@@ -141,6 +144,15 @@ static void ended(void * user) {
 static int pressed(void * user) {
   GHSRV_Server * s = (GHSRV_Server *)user;
   return gnio_budget_pressed(gnio_server_budget(s->net)) ? 1 : 0;
+}
+
+// Counts what a change asked of the running server came to.
+static GHSRV_Result reloaded(
+    GHSRV_Server * s, GHSRV_ReloadKind kind, GHSRV_Result result) {
+  ghsrv_counts_add(result == GHSRV_OK ? &s->counts.reloads[kind]
+                                      : &s->counts.reloads_refused[kind],
+      1);
+  return result;
 }
 
 // ---- Settings ----------------------------------------------------------------------
@@ -263,14 +275,16 @@ static GHSRV_Result reload_locked(GHSRV_Server * server,
 GHSRV_Result ghsrv_server_reload_settings(GHSRV_Server * server,
     const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
     const GNIO_Limits * net_limits, const GNIO_Timeouts * net_timeouts) {
-  if (server == NULL ||
-      (limits != NULL && ghsrv_limits_validate(limits) != GHSRV_OK) ||
-      (timeouts != NULL && ghsrv_timeouts_validate(timeouts) != GHSRV_OK)) {
+  if (server == NULL) {
     return GHSRV_ERR_INVALID;
   }
+  if ((limits != NULL && ghsrv_limits_validate(limits) != GHSRV_OK) ||
+      (timeouts != NULL && ghsrv_timeouts_validate(timeouts) != GHSRV_OK)) {
+    return reloaded(server, GHSRV_RELOAD_SETTINGS, GHSRV_ERR_INVALID);
+  }
   (void)GCU_MUTEX_LOCK(server->lock);
-  GHSRV_Result result = reload_locked(
-      server, limits, timeouts, net_limits, net_timeouts);
+  GHSRV_Result result = reloaded(server, GHSRV_RELOAD_SETTINGS,
+      reload_locked(server, limits, timeouts, net_limits, net_timeouts));
   (void)GCU_MUTEX_UNLOCK(server->lock);
   return result;
 }
@@ -314,6 +328,7 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.hooks.user = s;
   c.hooks.requests_live = &s->requests;
   c.hooks.internal_errors = &s->internal_errors;
+  c.hooks.counts = &s->counts;
   c.hooks.ws_open = &s->ws_open;
   c.hooks.ws_accepted = &s->ws_accepted;
   c.hooks.pressed = pressed;
@@ -438,6 +453,7 @@ GHSRV_Result ghsrv_server_create(
   rp.limits = config->limits;
   rp.timeouts = config->timeouts;
   rp.policy = config->revocation_fetch;
+  rp.counts = &s->counts;
   s->revocation_params = rp;
   made = ghsrv_revocation_create(&rp, &s->revocation);
   if (made != GHSRV_OK) {
@@ -708,31 +724,38 @@ static void give_back(GHSRV_Server * server, GHSRV_ListenerRecord * r) {
 
 GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
     GNIO_Listener * listener, const GNIO_TlsSettings * settings) {
-  if (server == NULL || listener == NULL || settings == NULL) {
+  if (server == NULL) {
     return GHSRV_ERR_INVALID;
   }
   GHSRV_ListenerRecord * r = NULL;
-  GHSRV_Result result = claim(server, listener, &r);
+  GHSRV_Result result = listener == NULL || settings == NULL
+      ? GHSRV_ERR_INVALID
+      : claim(server, listener, &r);
   if (result != GHSRV_OK) {
-    return result;
+    return reloaded(server, GHSRV_RELOAD_TLS, result);
   }
-  result = ghsrv_listener_reload(
-      r, settings, ghsrv_revocation_fetcher(server->revocation));
+  // Counted while the record is held, which holds the server.
+  result = reloaded(server, GHSRV_RELOAD_TLS,
+      ghsrv_listener_reload(
+          r, settings, ghsrv_revocation_fetcher(server->revocation)));
   give_back(server, r);
   return result;
 }
 
 GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
     GNIO_Listener * listener, const GTLS_TicketKey * key, int64_t now_unix) {
-  if (server == NULL || listener == NULL || key == NULL) {
+  if (server == NULL) {
     return GHSRV_ERR_INVALID;
   }
   GHSRV_ListenerRecord * r = NULL;
-  GHSRV_Result result = claim(server, listener, &r);
+  GHSRV_Result result = listener == NULL || key == NULL
+      ? GHSRV_ERR_INVALID
+      : claim(server, listener, &r);
   if (result != GHSRV_OK) {
-    return result;
+    return reloaded(server, GHSRV_RELOAD_TICKET_KEY, result);
   }
-  result = ghsrv_listener_rotate(r, key, now_unix);
+  result = reloaded(server, GHSRV_RELOAD_TICKET_KEY,
+      ghsrv_listener_rotate(r, key, now_unix));
   give_back(server, r);
   return result;
 }
@@ -891,7 +914,18 @@ GHSRV_Result ghsrv_server_stats(
   st.early.requests_deferred = gcu_atomic_size_load(&server->early_deferred);
   st.early.requests_run_early = gcu_atomic_size_load(&server->early_run);
   st.early.requests_too_early = gcu_atomic_size_load(&server->early_too_early);
+  ghsrv_counts_read(&server->counts, &st.counts);
   *out = st;
+  return GHSRV_OK;
+}
+
+GHSRV_Result ghsrv_stats_visit(
+    GHSRV_Server * server, GHSRV_StatFn fn, void * user_data) {
+  GHSRV_ServerStats st;
+  if (fn == NULL || ghsrv_server_stats(server, &st) != GHSRV_OK) {
+    return GHSRV_ERR_INVALID;
+  }
+  ghsrv_counts_visit(&st, fn, user_data);
   return GHSRV_OK;
 }
 

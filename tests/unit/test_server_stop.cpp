@@ -9,6 +9,7 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#include "../counts.h"
 #include "loopback.h"
 
 #include <atomic>
@@ -182,7 +183,7 @@ TEST(ServerStop, FinishesAtTheDrainDeadlineWithAHandlerThatNeverResponds) {
   EXPECT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_ERR_CANCELLED);
   // Destroy waits for the application's reference, and only for that.
   size_t outstanding = 0;
-  ASSERT_EQ(ghsrv_server_destroy(srv.server, &outstanding), GHSRV_ERR_REFUSED);
+  ASSERT_EQ(counts::Destroy(srv.server, &outstanding), GHSRV_ERR_REFUSED);
   EXPECT_EQ(outstanding, 1u);
   ghsrv_request_release(r);
 }

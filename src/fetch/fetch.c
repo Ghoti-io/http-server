@@ -1126,6 +1126,7 @@ GHSRV_Result ghsrv_fetch_begin(GHSRV_Fetch * c, uint64_t now_ms,
     gcu_allocator_free(c->a, ws);
     for (size_t i = 0; i < count; i++) {
       if (wants[i].state == GTLS_FETCH_NONE) {
+        c->st.asked++;
         host->unavailable(host->ctx, i);
         c->st.unavailable++;
       }
@@ -1166,6 +1167,7 @@ GHSRV_Result ghsrv_fetch_begin(GHSRV_Fetch * c, uint64_t now_ms,
     ws[i].index = i;
     ws[i].w = &wants[i];
     ws[i].state = wants[i].state == GTLS_FETCH_NONE ? W_IDLE : W_CLOSED;
+    c->st.asked += ws[i].state == W_IDLE;
   }
   for (size_t i = 0; i < count && !s->dead; i++) {
     if (ws[i].state == W_IDLE) {
@@ -1205,6 +1207,7 @@ void ghsrv_fetch_cancel(
     Fetch * f = w->f;
     queue_unlink(w);
     waiter_unlink(w);
+    c->st.abandoned += w->state != W_CLOSED;
     w->state = W_CLOSED;
     if (f != NULL && fetch_drop_if_unwanted(f)) {
       freed = 1;
@@ -1241,6 +1244,7 @@ void ghsrv_fetch_tick(GHSRV_Fetch * c, uint64_t now_ms) {
       break;
     }
     late->busy++;
+    c->st.late++;
     for (size_t i = 0; i < late->count && !late->dead; i++) {
       want_unavailable(&late->wants[i], now_ms);
     }
@@ -1266,6 +1270,7 @@ void ghsrv_fetch_tick(GHSRV_Fetch * c, uint64_t now_ms) {
     waiter_unlink(w);
     w->state = W_IDLE;
     c->st.urls_failed++;
+    c->st.urls_late++;
     if (f != NULL) {
       fetch_release_if_unwanted(f, now_ms);
     }

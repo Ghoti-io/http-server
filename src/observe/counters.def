@@ -1,0 +1,294 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * Every number a server's statistics hold: STAT(member, name, kind), where the
+ * member is one of ::GHSRV_ServerStats, the name is what an exporter is given
+ * and never changes, and the kind is COUNTER (it only rises) or GAUGE.
+ * ghsrv_stats_visit() reports them in this order.
+ *
+ * tools/check-counters.py holds each name to a test and to a row of the design
+ * document's table, so a new number is added in all three.
+ */
+
+// Connections.
+STAT(counts.connections_by_protocol[GHSRV_SERVED_HTTP1],
+    "connections_by_protocol.http1", COUNTER)
+STAT(counts.connections_by_protocol[GHSRV_SERVED_HTTP2],
+    "connections_by_protocol.http2", COUNTER)
+STAT(counts.connections_by_protocol[GHSRV_SERVED_HOOK],
+    "connections_by_protocol.hook", COUNTER)
+STAT(connections, "connections", GAUGE)
+
+// Requests.
+STAT(requests, "requests", GAUGE)
+STAT(counts.requests_dispatched, "requests_dispatched", COUNTER)
+STAT(counts.requests_ended[GHSRV_REQUEST_COMPLETE],
+    "requests_ended.complete", COUNTER)
+STAT(counts.requests_ended[GHSRV_REQUEST_FAILED_ANSWERED],
+    "requests_ended.failed_answered", COUNTER)
+STAT(counts.requests_ended[GHSRV_REQUEST_FAILED_CUT],
+    "requests_ended.failed_cut", COUNTER)
+STAT(counts.requests_ended[GHSRV_REQUEST_OUT_OF_MEMORY],
+    "requests_ended.out_of_memory", COUNTER)
+STAT(counts.requests_ended[GHSRV_REQUEST_CANCELED],
+    "requests_ended.canceled", COUNTER)
+STAT(counts.requests_ended[GHSRV_REQUEST_ABORTED],
+    "requests_ended.aborted", COUNTER)
+STAT(counts.requests_ended[GHSRV_REQUEST_WEBSOCKET],
+    "requests_ended.websocket", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_MALFORMED], "refusals.malformed", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_VERSION], "refusals.version", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_TRANSFER_CODING],
+    "refusals.transfer_coding", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_TARGET], "refusals.target", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_METHOD], "refusals.method", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_FIELDS], "refusals.fields", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_BODY], "refusals.body", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_CHUNK_LINE], "refusals.chunk_line", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_TRAILERS], "refusals.trailers", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_OUT_OF_MEMORY],
+    "refusals.out_of_memory", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_INTERNAL], "refusals.internal", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_OVER_BUDGET], "refusals.over_budget", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_DRAINING], "refusals.draining", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_MISDIRECTED], "refusals.misdirected", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_EXPECTATION], "refusals.expectation", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_CONNECT_PROTOCOL],
+    "refusals.connect_protocol", COUNTER)
+STAT(counts.refusals[GHSRV_REFUSE_TOO_EARLY], "refusals.too_early", COUNTER)
+STAT(counts.responses[2], "responses.2xx", COUNTER)
+STAT(counts.responses[3], "responses.3xx", COUNTER)
+STAT(counts.responses[4], "responses.4xx", COUNTER)
+STAT(counts.responses[5], "responses.5xx", COUNTER)
+
+// Time.
+STAT(counts.timeouts[GHSRV_TIMEOUT_H1_HEAD], "timeouts.h1_head", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_H1_IDLE], "timeouts.h1_idle", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_H2_HEADER_BLOCK],
+    "timeouts.h2_header_block", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_H2_PREFACE], "timeouts.h2_preface", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_H2_IDLE], "timeouts.h2_idle", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_H2_SETTINGS_ACK],
+    "timeouts.h2_settings_ack", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_BODY_PROGRESS],
+    "timeouts.body_progress", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_WRITE_PROGRESS],
+    "timeouts.write_progress", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_H2_CONNECTION_WRITE],
+    "timeouts.h2_connection_write", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_PHA_ANSWER], "timeouts.pha_answer", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_REVOCATION_FETCH],
+    "timeouts.revocation_fetch", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_REVOCATION_URL],
+    "timeouts.revocation_url", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_WS_CLOSE], "timeouts.ws_close", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_WS_PING], "timeouts.ws_ping", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_WS_IDLE], "timeouts.ws_idle", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_LINGER], "timeouts.linger", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_DRAIN], "timeouts.drain", COUNTER)
+
+// HTTP/2 frames, by error code (RFC 9113 section 7).
+STAT(counts.h2_resets_sent[0], "h2_resets_sent.no_error", COUNTER)
+STAT(counts.h2_resets_sent[1], "h2_resets_sent.protocol_error", COUNTER)
+STAT(counts.h2_resets_sent[2], "h2_resets_sent.internal_error", COUNTER)
+STAT(counts.h2_resets_sent[3], "h2_resets_sent.flow_control_error", COUNTER)
+STAT(counts.h2_resets_sent[4], "h2_resets_sent.settings_timeout", COUNTER)
+STAT(counts.h2_resets_sent[5], "h2_resets_sent.stream_closed", COUNTER)
+STAT(counts.h2_resets_sent[6], "h2_resets_sent.frame_size_error", COUNTER)
+STAT(counts.h2_resets_sent[7], "h2_resets_sent.refused_stream", COUNTER)
+STAT(counts.h2_resets_sent[8], "h2_resets_sent.cancel", COUNTER)
+STAT(counts.h2_resets_sent[9], "h2_resets_sent.compression_error", COUNTER)
+STAT(counts.h2_resets_sent[10], "h2_resets_sent.connect_error", COUNTER)
+STAT(counts.h2_resets_sent[11], "h2_resets_sent.enhance_your_calm", COUNTER)
+STAT(counts.h2_resets_sent[12], "h2_resets_sent.inadequate_security", COUNTER)
+STAT(counts.h2_resets_sent[13], "h2_resets_sent.http_1_1_required", COUNTER)
+STAT(counts.h2_resets_sent[14], "h2_resets_sent.other", COUNTER)
+STAT(counts.h2_resets_received[0], "h2_resets_received.no_error", COUNTER)
+STAT(counts.h2_resets_received[1], "h2_resets_received.protocol_error", COUNTER)
+STAT(counts.h2_resets_received[2], "h2_resets_received.internal_error", COUNTER)
+STAT(counts.h2_resets_received[3],
+    "h2_resets_received.flow_control_error", COUNTER)
+STAT(counts.h2_resets_received[4],
+    "h2_resets_received.settings_timeout", COUNTER)
+STAT(counts.h2_resets_received[5], "h2_resets_received.stream_closed", COUNTER)
+STAT(counts.h2_resets_received[6],
+    "h2_resets_received.frame_size_error", COUNTER)
+STAT(counts.h2_resets_received[7], "h2_resets_received.refused_stream", COUNTER)
+STAT(counts.h2_resets_received[8], "h2_resets_received.cancel", COUNTER)
+STAT(counts.h2_resets_received[9],
+    "h2_resets_received.compression_error", COUNTER)
+STAT(counts.h2_resets_received[10], "h2_resets_received.connect_error", COUNTER)
+STAT(counts.h2_resets_received[11],
+    "h2_resets_received.enhance_your_calm", COUNTER)
+STAT(counts.h2_resets_received[12],
+    "h2_resets_received.inadequate_security", COUNTER)
+STAT(counts.h2_resets_received[13],
+    "h2_resets_received.http_1_1_required", COUNTER)
+STAT(counts.h2_resets_received[14], "h2_resets_received.other", COUNTER)
+STAT(counts.h2_goaways_sent[0], "h2_goaways_sent.no_error", COUNTER)
+STAT(counts.h2_goaways_sent[1], "h2_goaways_sent.protocol_error", COUNTER)
+STAT(counts.h2_goaways_sent[2], "h2_goaways_sent.internal_error", COUNTER)
+STAT(counts.h2_goaways_sent[3], "h2_goaways_sent.flow_control_error", COUNTER)
+STAT(counts.h2_goaways_sent[4], "h2_goaways_sent.settings_timeout", COUNTER)
+STAT(counts.h2_goaways_sent[5], "h2_goaways_sent.stream_closed", COUNTER)
+STAT(counts.h2_goaways_sent[6], "h2_goaways_sent.frame_size_error", COUNTER)
+STAT(counts.h2_goaways_sent[7], "h2_goaways_sent.refused_stream", COUNTER)
+STAT(counts.h2_goaways_sent[8], "h2_goaways_sent.cancel", COUNTER)
+STAT(counts.h2_goaways_sent[9], "h2_goaways_sent.compression_error", COUNTER)
+STAT(counts.h2_goaways_sent[10], "h2_goaways_sent.connect_error", COUNTER)
+STAT(counts.h2_goaways_sent[11], "h2_goaways_sent.enhance_your_calm", COUNTER)
+STAT(counts.h2_goaways_sent[12], "h2_goaways_sent.inadequate_security", COUNTER)
+STAT(counts.h2_goaways_sent[13], "h2_goaways_sent.http_1_1_required", COUNTER)
+STAT(counts.h2_goaways_sent[14], "h2_goaways_sent.other", COUNTER)
+STAT(counts.h2_goaways_received[0], "h2_goaways_received.no_error", COUNTER)
+STAT(counts.h2_goaways_received[1],
+    "h2_goaways_received.protocol_error", COUNTER)
+STAT(counts.h2_goaways_received[2],
+    "h2_goaways_received.internal_error", COUNTER)
+STAT(counts.h2_goaways_received[3],
+    "h2_goaways_received.flow_control_error", COUNTER)
+STAT(counts.h2_goaways_received[4],
+    "h2_goaways_received.settings_timeout", COUNTER)
+STAT(counts.h2_goaways_received[5],
+    "h2_goaways_received.stream_closed", COUNTER)
+STAT(counts.h2_goaways_received[6],
+    "h2_goaways_received.frame_size_error", COUNTER)
+STAT(counts.h2_goaways_received[7],
+    "h2_goaways_received.refused_stream", COUNTER)
+STAT(counts.h2_goaways_received[8], "h2_goaways_received.cancel", COUNTER)
+STAT(counts.h2_goaways_received[9],
+    "h2_goaways_received.compression_error", COUNTER)
+STAT(counts.h2_goaways_received[10],
+    "h2_goaways_received.connect_error", COUNTER)
+STAT(counts.h2_goaways_received[11],
+    "h2_goaways_received.enhance_your_calm", COUNTER)
+STAT(counts.h2_goaways_received[12],
+    "h2_goaways_received.inadequate_security", COUNTER)
+STAT(counts.h2_goaways_received[13],
+    "h2_goaways_received.http_1_1_required", COUNTER)
+STAT(counts.h2_goaways_received[14], "h2_goaways_received.other", COUNTER)
+
+// WebSockets.
+STAT(websockets, "websockets", GAUGE)
+STAT(websockets_accepted, "websockets_accepted", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_NORMAL],
+    "websockets_ended.normal", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_GOING_AWAY],
+    "websockets_ended.going_away", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_PROTOCOL],
+    "websockets_ended.protocol", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_NO_STATUS],
+    "websockets_ended.no_status", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_ABNORMAL],
+    "websockets_ended.abnormal", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_POLICY],
+    "websockets_ended.policy", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_TOO_BIG],
+    "websockets_ended.too_big", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_INTERNAL],
+    "websockets_ended.internal", COUNTER)
+STAT(counts.websockets_ended[GHSRV_WS_END_OTHER],
+    "websockets_ended.other", COUNTER)
+
+// Revocation.
+STAT(counts.revocation_asked, "revocation_asked", COUNTER)
+STAT(counts.revocation_ended[GHSRV_REVOCATION_ANSWERED],
+    "revocation_ended.answered", COUNTER)
+STAT(counts.revocation_ended[GHSRV_REVOCATION_UNAVAILABLE],
+    "revocation_ended.unavailable", COUNTER)
+STAT(counts.revocation_ended[GHSRV_REVOCATION_ABANDONED],
+    "revocation_ended.abandoned", COUNTER)
+STAT(counts.revocation_dials, "revocation_dials", COUNTER)
+STAT(counts.revocation_shared, "revocation_shared", COUNTER)
+
+// Early data.
+STAT(early.accepted, "early.accepted", COUNTER)
+STAT(early.rejected, "early.rejected", COUNTER)
+STAT(early.replays_refused, "early.replays_refused", COUNTER)
+STAT(early.store_full_refusals, "early.store_full_refusals", COUNTER)
+STAT(early.startup_refusals, "early.startup_refusals", COUNTER)
+STAT(early.clock_refusals, "early.clock_refusals", COUNTER)
+STAT(early.pressure_refusals, "early.pressure_refusals", COUNTER)
+STAT(early.store_entries, "early.store_entries", GAUGE)
+STAT(early.requests_deferred, "early.requests_deferred", COUNTER)
+STAT(early.requests_run_early, "early.requests_run_early", COUNTER)
+STAT(early.requests_too_early, "early.requests_too_early", COUNTER)
+
+// The application.
+STAT(counts.cancel_watches_fired, "cancel_watches_fired", COUNTER)
+STAT(counts.fiber_deadlines, "fiber_deadlines", COUNTER)
+STAT(counts.reloads[GHSRV_RELOAD_SETTINGS], "reloads.settings", COUNTER)
+STAT(counts.reloads[GHSRV_RELOAD_TLS], "reloads.tls", COUNTER)
+STAT(counts.reloads[GHSRV_RELOAD_TICKET_KEY], "reloads.ticket_key", COUNTER)
+STAT(counts.reloads_refused[GHSRV_RELOAD_SETTINGS],
+    "reloads_refused.settings", COUNTER)
+STAT(counts.reloads_refused[GHSRV_RELOAD_TLS], "reloads_refused.tls", COUNTER)
+STAT(counts.reloads_refused[GHSRV_RELOAD_TICKET_KEY],
+    "reloads_refused.ticket_key", COUNTER)
+
+// This library.
+STAT(internal_errors, "internal_errors", COUNTER)
+
+// The connection layer's own.
+STAT(net.connections, "net.connections", GAUGE)
+STAT(net.handoffs, "net.handoffs", GAUGE)
+STAT(net.accepted, "net.accepted", COUNTER)
+STAT(net.refused_total, "net.refused_total", COUNTER)
+STAT(net.refused_address, "net.refused_address", COUNTER)
+STAT(net.refused_proxy, "net.refused_proxy", COUNTER)
+STAT(net.refused_memory, "net.refused_memory", COUNTER)
+STAT(net.refused_pressure, "net.refused_pressure", COUNTER)
+STAT(net.refused_source, "net.refused_source", COUNTER)
+STAT(net.refused_header, "net.refused_header", COUNTER)
+STAT(net.refused_by_protocol, "net.refused_by_protocol", COUNTER)
+STAT(net.refused_stopping, "net.refused_stopping", COUNTER)
+STAT(net.accept_errors, "net.accept_errors", COUNTER)
+STAT(net.backoffs, "net.backoffs", COUNTER)
+STAT(net.stopped_at_deadline, "net.stopped_at_deadline", COUNTER)
+STAT(net.handshakes, "net.handshakes", GAUGE)
+STAT(net.refused_handshakes, "net.refused_handshakes", COUNTER)
+STAT(net.handshakes_started, "net.handshakes_started", COUNTER)
+STAT(net.handshakes_completed, "net.handshakes_completed", COUNTER)
+STAT(net.handshakes_failed, "net.handshakes_failed", COUNTER)
+STAT(net.handshakes_timed_out, "net.handshakes_timed_out", COUNTER)
+STAT(net.ends[GNIO_END_CLOSED], "net.ends.closed", COUNTER)
+STAT(net.ends[GNIO_END_LOCAL], "net.ends.local", COUNTER)
+STAT(net.ends[GNIO_END_RESET], "net.ends.reset", COUNTER)
+STAT(net.ends[GNIO_END_IO], "net.ends.io", COUNTER)
+STAT(net.ends[GNIO_END_OOM], "net.ends.oom", COUNTER)
+STAT(net.ends[GNIO_END_LIMIT], "net.ends.limit", COUNTER)
+STAT(net.ends[GNIO_END_DEADLINE], "net.ends.deadline", COUNTER)
+STAT(net.ends[GNIO_END_READ_STALL], "net.ends.read_stall", COUNTER)
+STAT(net.ends[GNIO_END_READ_RATE], "net.ends.read_rate", COUNTER)
+STAT(net.ends[GNIO_END_WRITE_STALL], "net.ends.write_stall", COUNTER)
+STAT(net.ends[GNIO_END_WRITE_RATE], "net.ends.write_rate", COUNTER)
+STAT(net.ends[GNIO_END_LINGER_TIMEOUT], "net.ends.linger_timeout", COUNTER)
+STAT(net.ends[GNIO_END_LINGER_LIMIT], "net.ends.linger_limit", COUNTER)
+STAT(net.ends[GNIO_END_STOPPED], "net.ends.stopped", COUNTER)
+STAT(net.ends[GNIO_END_TLS_FAILED], "net.ends.tls_failed", COUNTER)
+STAT(net.ends[GNIO_END_TLS_TRUNCATED], "net.ends.tls_truncated", COUNTER)
+STAT(net.ends[GNIO_END_TLS_INJECTED], "net.ends.tls_injected", COUNTER)
+STAT(net.ends[GNIO_END_HANDSHAKE_DEADLINE],
+    "net.ends.handshake_deadline", COUNTER)
+STAT(net.bytes_in, "net.bytes_in", COUNTER)
+STAT(net.bytes_out, "net.bytes_out", COUNTER)

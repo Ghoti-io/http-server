@@ -14,6 +14,7 @@
 #include "loopback.h"
 #include "ws_sock.h"
 
+#include "../counts.h"
 #include "../../src/driver/driver_internal.h"
 #include "../../src/request/request_internal.h"
 #include "../../src/session/session_internal.h"
@@ -77,8 +78,8 @@ TEST(Server, ConfigIsValidatedByBothLayers) {
   EXPECT_EQ(s, nullptr);
   ASSERT_EQ(ghsrv_server_create(&c, &s), GHSRV_OK);
   EXPECT_NE(ghsrv_server_net(s), nullptr);
-  EXPECT_EQ(ghsrv_server_destroy(s, nullptr), GHSRV_OK);
-  EXPECT_EQ(ghsrv_server_destroy(nullptr, nullptr), GHSRV_OK);
+  EXPECT_EQ(counts::Destroy(s, nullptr), GHSRV_OK);
+  EXPECT_EQ(counts::Destroy(nullptr, nullptr), GHSRV_OK);
   EXPECT_EQ(ghsrv_server_net(nullptr), nullptr);
 }
 
@@ -138,7 +139,7 @@ TEST(Server, DestroyIsRefusedWhileConnectionsRun) {
   ASSERT_EQ(st.requests, 0u);
   const size_t net_held = gnio_server_outstanding(ghsrv_server_net(srv.server));
   size_t outstanding = 0;
-  ASSERT_EQ(ghsrv_server_destroy(srv.server, &outstanding), GHSRV_ERR_REFUSED);
+  ASSERT_EQ(counts::Destroy(srv.server, &outstanding), GHSRV_ERR_REFUSED);
   EXPECT_EQ(outstanding, net_held + 1);
 }
 
@@ -524,10 +525,10 @@ TEST(Server, DestroyIsRefusedWhileTheApplicationHoldsARequest) {
   size_t outstanding = 0;
   // ASSERT: a server that answered anything else may have half freed
   // itself, and must not be called again.
-  ASSERT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_ERR_REFUSED);
+  ASSERT_EQ(counts::Destroy(s, &outstanding), GHSRV_ERR_REFUSED);
   EXPECT_EQ(outstanding, 1u);
   ghsrv_request_release(r);
-  EXPECT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_OK);
+  EXPECT_EQ(counts::Destroy(s, &outstanding), GHSRV_OK);
 }
 
 using loopback::AppLoop;
@@ -610,12 +611,12 @@ TEST(Server, AnAttachedLoopServesAndIsWaitedForByDestroy) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
-  ASSERT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_ERR_REFUSED)
+  ASSERT_EQ(counts::Destroy(s, &outstanding), GHSRV_ERR_REFUSED)
       << "[check: destroy-waits-for-attached-loop]";
   EXPECT_GE(outstanding, 1u);
   app.StopAndJoin();
   EXPECT_EQ(app.detach_result, GNIO_OK);
-  EXPECT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_OK);
+  EXPECT_EQ(counts::Destroy(s, &outstanding), GHSRV_OK);
 }
 
 #ifndef _WIN32
@@ -680,7 +681,7 @@ TEST(Server, ADestroyedLoopEndsAConnectionItHadPaused) {
   ghsrv_request_release(r);
   ASSERT_EQ(ghsrv_server_stop(s, 0), GHSRV_OK);
   size_t outstanding = 0;
-  EXPECT_EQ(ghsrv_server_destroy(s, &outstanding), GHSRV_OK) << outstanding;
+  EXPECT_EQ(counts::Destroy(s, &outstanding), GHSRV_OK) << outstanding;
 }
 #endif
 
@@ -741,7 +742,7 @@ TEST(Server, AnAdoptedListenerServes) {
   EXPECT_TRUE(still_open(late));
   loopback::CloseFd(late);
   ASSERT_EQ(ghsrv_server_join(s), GHSRV_OK);
-  EXPECT_EQ(ghsrv_server_destroy(s, nullptr), GHSRV_OK);
+  EXPECT_EQ(counts::Destroy(s, nullptr), GHSRV_OK);
 }
 
 TEST(Server, StatsCountWhatIsHeld) {
@@ -899,7 +900,7 @@ TEST(Reload, AFetchClockPastTheHandshakeTimeIsRefusedAtCreation) {
       << "[check: create-fetch-fit]";
   c.net_timeouts.handshake_ms = c.timeouts.revocation_fetch_ms;
   ASSERT_EQ(ghsrv_server_create(&c, &s), GHSRV_OK);
-  EXPECT_EQ(ghsrv_server_destroy(s, nullptr), GHSRV_OK);
+  EXPECT_EQ(counts::Destroy(s, nullptr), GHSRV_OK);
 }
 
 // A connection accepted after a reload takes the new limits; one already
@@ -1270,7 +1271,7 @@ TEST(Reload, WithNoMemoryChangesNothing) {
                   &next.timeouts, &next.net_limits, &next.net_timeouts),
         GHSRV_OK);
     EXPECT_TRUE(Same(InForce(server), next));
-    EXPECT_EQ(ghsrv_server_destroy(server, nullptr), GHSRV_OK);
+    EXPECT_EQ(counts::Destroy(server, nullptr), GHSRV_OK);
   }
   EXPECT_EQ(counting.allocations.load(), counting.frees.load())
       << "[check: reload-refused-block]";

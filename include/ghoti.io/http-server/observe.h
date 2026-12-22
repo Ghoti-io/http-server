@@ -240,6 +240,39 @@ typedef enum GHSRV_WsEndClass {
 /** @brief Room for an array indexed by ::GHSRV_WsEndClass. */
 #define GHSRV_WS_END_COUNT (GHSRV_WS_END_OTHER + 1)
 
+/** @brief What a connection was given to. */
+typedef enum GHSRV_ServedProtocol {
+  /** Nothing: it ended before ALPN or its first octets decided. */
+  GHSRV_SERVED_NONE = 0,
+  GHSRV_SERVED_HTTP1, ///< HTTP/1.0 and HTTP/1.1.
+  GHSRV_SERVED_HTTP2, ///< HTTP/2, by ALPN or prior knowledge.
+  GHSRV_SERVED_HOOK   ///< An application's own protocol, by ALPN.
+} GHSRV_ServedProtocol;
+
+/** @brief Room for an array indexed by ::GHSRV_ServedProtocol. */
+#define GHSRV_SERVED_COUNT (GHSRV_SERVED_HOOK + 1)
+
+/** @brief What a running server was asked to change. */
+typedef enum GHSRV_ReloadKind {
+  GHSRV_RELOAD_SETTINGS = 1, ///< ::ghsrv_server_reload_settings.
+  GHSRV_RELOAD_TLS,          ///< ::ghsrv_server_reload_tls.
+  GHSRV_RELOAD_TICKET_KEY    ///< ::ghsrv_server_rotate_ticket_key.
+} GHSRV_ReloadKind;
+
+/** @brief Room for an array indexed by ::GHSRV_ReloadKind. */
+#define GHSRV_RELOAD_COUNT (GHSRV_RELOAD_TICKET_KEY + 1)
+
+/** @brief How the question of one certificate's revocation ended, where the
+ *         server had to fetch the answer. */
+typedef enum GHSRV_RevocationEnd {
+  GHSRV_REVOCATION_ANSWERED = 1, ///< An answer was fetched and given to TLS.
+  GHSRV_REVOCATION_UNAVAILABLE,  ///< None could be; the policy decides.
+  GHSRV_REVOCATION_ABANDONED     ///< The connection ended first.
+} GHSRV_RevocationEnd;
+
+/** @brief Room for an array indexed by ::GHSRV_RevocationEnd. */
+#define GHSRV_REVOCATION_END_COUNT (GHSRV_REVOCATION_ABANDONED + 1)
+
 /** @brief Room for an array indexed by the hundreds of a status: slots 2 to
  *         5 are used. */
 #define GHSRV_STATUS_CLASS_COUNT 6
@@ -288,6 +321,47 @@ typedef struct GHSRV_EngineEnd {
   /** HTTP/1.1: the status last written with `Connection: close`; 0 for none. */
   uint16_t status;
 } GHSRV_EngineEnd;
+
+/**
+ * @brief What a server has counted since it was made.
+ *
+ * Each count only rises, and an event is counted once, where it is decided.
+ * A connection's are added when a call into it returns, so a reader sees them
+ * a moment later, and all of them once the connection has ended. Copies of
+ * two counts are not taken at one instant: what must balance (every request
+ * dispatched has ended) does so when the server is at rest.
+ */
+typedef struct GHSRV_ServerCounts {
+  /** Connections by what they were first given to. */
+  uint64_t connections_by_protocol[GHSRV_SERVED_COUNT];
+  /** Requests handed to the handler or to the WebSocket hook. */
+  uint64_t requests_dispatched;
+  /** Those, once ended, by ::GHSRV_RequestOutcome. */
+  uint64_t requests_ended[GHSRV_REQUEST_OUTCOME_COUNT];
+  /** As in ::GHSRV_EngineStats, over every connection. */
+  uint64_t refusals[GHSRV_REFUSAL_COUNT];
+  uint64_t responses[GHSRV_STATUS_CLASS_COUNT];
+  uint64_t timeouts[GHSRV_TIMEOUT_COUNT];
+  uint64_t h2_resets_sent[GHSRV_H2_CODE_COUNT];
+  uint64_t h2_resets_received[GHSRV_H2_CODE_COUNT];
+  uint64_t h2_goaways_sent[GHSRV_H2_CODE_COUNT];
+  uint64_t h2_goaways_received[GHSRV_H2_CODE_COUNT];
+  /** WebSockets that have ended, by ::GHSRV_WsEndClass. */
+  uint64_t websockets_ended[GHSRV_WS_END_COUNT];
+  /** Certificates whose revocation had to be asked for, and how each question
+   *  ended, by ::GHSRV_RevocationEnd. */
+  uint64_t revocation_asked;
+  uint64_t revocation_ended[GHSRV_REVOCATION_END_COUNT];
+  uint64_t revocation_dials;  ///< Connections opened to ask.
+  uint64_t revocation_shared; ///< Questions that joined a fetch under way.
+  /** Cancel watches called (::ghsrv_request_watch_cancel). */
+  uint64_t cancel_watches_fired;
+  /** Fiber calls that returned ::GHSRV_FIBER_DEADLINE. */
+  uint64_t fiber_deadlines;
+  /** Changes applied, and changes refused, by ::GHSRV_ReloadKind. */
+  uint64_t reloads[GHSRV_RELOAD_COUNT];
+  uint64_t reloads_refused[GHSRV_RELOAD_COUNT];
+} GHSRV_ServerCounts;
 
 #ifdef __cplusplus
 }

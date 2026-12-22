@@ -27,6 +27,7 @@
 
 #include "../../src/session/session_internal.h"
 #include "../counting_allocator.h"
+#include "../counts.h"
 #include "../h2_rig.h"
 #include "../ws_rig.h"
 
@@ -64,10 +65,18 @@ struct Rig {
   std::function<void(GHSRV_Request *)> on_request;
   h2rig::Reader frames;
   std::string out;
+  // What the session gives its server, which must be what it counted.
+  GHSRV_ServerCounts counted{};
+  GCU_Atomic_Size internal;
+  GCU_Atomic_Size ws_open;
+  GCU_Atomic_Size ws_accepted;
 
   explicit Rig(GHSRV_EngineKind k = GHSRV_ENGINE_HTTP1) : kind(k) {
     ghsrv_limits_default(&limits);
     ghsrv_timeouts_default(&timeouts);
+    gcu_atomic_size_init(&internal, 0);
+    gcu_atomic_size_init(&ws_open, 0);
+    gcu_atomic_size_init(&ws_accepted, 0);
   }
   void Make() {
     ASSERT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
@@ -91,6 +100,10 @@ struct Rig {
     c.pha_user = this;
     c.now_ms = [](void * u) { return static_cast<Rig *>(u)->now; };
     c.clock_user = this;
+    c.counts = &counted;
+    c.internal_errors = &internal;
+    c.ws_open = &ws_open;
+    c.ws_accepted = &ws_accepted;
     ASSERT_EQ(ghsrv_session_create(&c, &s), GHSRV_OK);
     if (kind == GHSRV_ENGINE_HTTP2) {
       In(h2rig::Preface() + h2rig::SettingsAck());
@@ -107,6 +120,7 @@ struct Rig {
     }
     Spin();
     gcu_loop_destroy(loop);
+    counts::ExpectBalanced(counted, gcu_atomic_size_load(&ws_accepted));
   }
   void Spin() {
     for (int i = 0; i < 100 && gcu_loop_pending(loop) > 0; i++) {
@@ -160,6 +174,25 @@ struct Rig {
     GHSRV_SessionStats st;
     std::memset(&st, 0xA5, sizeof st);
     ghsrv_session_stats(s, &st);
+    const auto same = [](const auto & mine, const auto & theirs,
+                          const char * what) {
+      static_assert(sizeof mine == sizeof theirs);
+      EXPECT_EQ(std::memcmp(mine, theirs, sizeof mine), 0)
+          << what << " are not what the server was given [check: count-fold]";
+    };
+    same(st.requests_ended, counted.requests_ended, "requests ended");
+    same(st.ws_ended, counted.websockets_ended, "WebSockets ended");
+    same(st.engine.refusals, counted.refusals, "refusals");
+    same(st.engine.responses, counted.responses, "responses");
+    same(st.engine.timeouts, counted.timeouts, "timeouts");
+    same(st.engine.h2_resets_sent, counted.h2_resets_sent, "resets sent");
+    same(st.engine.h2_resets_received, counted.h2_resets_received,
+        "resets received");
+    same(st.engine.h2_goaways_sent, counted.h2_goaways_sent, "GOAWAYs sent");
+    same(st.engine.h2_goaways_received, counted.h2_goaways_received,
+        "GOAWAYs received");
+    EXPECT_EQ(st.requests_dispatched, counted.requests_dispatched);
+    EXPECT_EQ(st.engine.internal_errors, gcu_atomic_size_load(&internal));
     return st;
   }
   GHSRV_EngineEnd End() const {
@@ -379,6 +412,9 @@ TEST(CountsSession, EachCancellationSaysWhatItWas) {
     ExpectEnded(r.got[0],
         {GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_CONNECTION_LOST, kNoT, kNoR, 0},
         "destroyed");
+    // What the destroy itself ended is the server's to know too.
+    EXPECT_EQ(r.counted.requests_ended[GHSRV_REQUEST_CANCELED], 1u)
+        << "[check: count-fold-at-destroy]";
   }
 }
 
@@ -714,13 +750,14 @@ TEST(CountsSession, AWebSocketsRequestHasOneOutcome) {
       EXPECT_EQ(r.Stats().engine.responses[4], 1u) << what;
     }
     {
-      // Destroyed while open: one end, and an abnormal one, which a count
-      // read after cannot show; the handle says it was a WebSocket.
+      // Destroyed while open: one end, and an abnormal one.
       WsRig r(kind);
       r.Open();
       ghsrv_session_destroy(r.s);
       r.s = nullptr;
       EXPECT_EQ(HowEnded(r.got[0]).outcome, GHSRV_REQUEST_WEBSOCKET) << what;
+      EXPECT_EQ(r.counted.websockets_ended[GHSRV_WS_END_ABNORMAL], 1u) << what;
+      EXPECT_EQ(counts::Sum(r.counted.websockets_ended), 1u) << what;
     }
   }
 }

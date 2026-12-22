@@ -31,6 +31,7 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include "../counts.h"
 #include "../../src/early/gate.h"
 #include "../../src/early/store.h"
 #include "../../src/server/listener.h"
@@ -570,6 +571,19 @@ TEST(EarlyListener, OneStoreServesEveryListenerAndReload) {
   }
   gtls_session_free(session);
   EXPECT_EQ(s.Stats().startup_refusals, 1u) << "[check: early-listen-startup]";
+  {
+    const counts::Readings all = counts::Read(s.srv.server);
+    COUNTER_READS("early.startup_refusals", all, 1);
+    COUNTER_CONTROL("early.accepted", all);
+    COUNTER_CONTROL("early.store_entries", all);
+    COUNTER_CONTROL("early.replays_refused", all);
+    COUNTER_CONTROL("early.store_full_refusals", all);
+    COUNTER_CONTROL("early.clock_refusals", all);
+    COUNTER_CONTROL("early.pressure_refusals", all);
+    COUNTER_CONTROL("early.requests_run_early", all);
+    COUNTER_CONTROL("early.requests_deferred", all);
+    COUNTER_CONTROL("early.requests_too_early", all);
+  }
   EXPECT_EQ(s.early.load(), 0);
 
   std::this_thread::sleep_for(std::chrono::milliseconds(5100));
@@ -594,12 +608,18 @@ TEST(EarlyListener, OneStoreServesEveryListenerAndReload) {
   EXPECT_EQ(s.Stats().replays_refused, 3u) << "[check: early-listen-reload]";
   EXPECT_EQ(s.early.load(), 1);
   EXPECT_EQ(s.Stats().startup_refusals, 1u);
+  {
+    const counts::Readings all = counts::Read(s.srv.server);
+    COUNTER_READS("early.accepted", all, 1);
+    COUNTER_READS("early.store_entries", all, 1);
+    COUNTER_READS("early.replays_refused", all, 3);
+  }
   gtls_session_free(session);
 
   // What the store holds is given back with the server.
   s.srv.StopAndJoin();
   size_t outstanding = 0;
-  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding), GHSRV_OK)
+  EXPECT_EQ(counts::Destroy(s.srv.server, &outstanding), GHSRV_OK)
       << "[check: early-listen-destroy] " << outstanding;
   s.srv.server = nullptr;
 }
@@ -705,6 +725,14 @@ TEST(EarlyListener, TheSharedCheckAndTheRequestCountsAreTheServers) {
   EXPECT_EQ(st.requests_too_early, 1u)
       << "[check: early-server-too-early-count]";
   EXPECT_EQ(st.store_entries, 1u);
+  {
+    const counts::Readings all = counts::Read(s.srv.server);
+    COUNTER_READS("early.requests_run_early", all, 2);
+    COUNTER_READS("early.requests_deferred", all, 1);
+    COUNTER_READS("early.requests_too_early", all, 1);
+    COUNTER_CONTROL("early.rejected", all);
+    COUNTER_CONTROL("early.startup_refusals", all);
+  }
 
   // The same ticket at the listener with no check: one server, one store.
   {
@@ -812,6 +840,11 @@ TEST(EarlyListener, TheServersStoreTakesItsLimitsAndCountsEachRefusal) {
     EXPECT_EQ(s.Stats().replays_refused, 0u);
     EXPECT_EQ(s.Stats().startup_refusals, 0u);
     EXPECT_TRUE(Reaches([&] { return s.Stats().rejected; }, 3));
+    const counts::Readings all = counts::Read(s.srv.server);
+    COUNTER_READS("early.rejected", all, 3);
+    COUNTER_READS("early.store_full_refusals", all, 1);
+    COUNTER_READS("early.clock_refusals", all, 1);
+    COUNTER_READS("early.pressure_refusals", all, 1);
     for (GTLS_Session * session : {one, two, three, four}) {
       gtls_session_free(session);
     }

@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "../counts.h"
 #include "../ws_sock.h"
 
 #include <ghoti.io/http-server/websocket.h>
@@ -173,7 +174,7 @@ TEST(WsPublic, AHandlerWithNoUpgradeIsRefused) {
   EXPECT_EQ(ghsrv_server_create(&config, &server), GHSRV_ERR_INVALID)
       << "[check: ws-empty-registration]";
   if (server != nullptr) {
-    (void)ghsrv_server_destroy(server, nullptr);
+    (void)counts::Destroy(server, nullptr);
   }
 }
 

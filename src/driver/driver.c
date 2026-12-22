@@ -63,6 +63,7 @@
 
 #include "../authority/authority_internal.h"
 #include "../message/message_internal.h"
+#include "../observe/counts_internal.h"
 #include "../server/dispatch.h"
 #include "../server/listener.h"
 
@@ -95,6 +96,17 @@ static int64_t clock_unix(void * user) {
 static void internal_error(GHSRV_Driver * d) {
   if (d->config.hooks.internal_errors != NULL) {
     (void)gcu_atomic_size_fetch_add(d->config.hooks.internal_errors, 1);
+  }
+}
+
+// What the connection was first given to, counted when that is decided.
+static void served(GHSRV_Driver * d, GHSRV_ServedProtocol protocol) {
+  if (d->served == GHSRV_SERVED_NONE) {
+    d->served = protocol;
+    if (d->config.hooks.counts != NULL) {
+      ghsrv_counts_add(
+          &d->config.hooks.counts->connections_by_protocol[protocol], 1);
+    }
   }
 }
 
@@ -496,6 +508,10 @@ static void apply_stop(GHSRV_Driver * d) {
 static int start_session(
     GHSRV_Driver * d, GNIO_Conn * conn, GHSRV_EngineKind kind) {
   const GHSRV_ListenerRecord * l = d->config.listener;
+  if (!d->sniffing) {
+    served(d, kind == GHSRV_ENGINE_HTTP2 ? GHSRV_SERVED_HTTP2
+                                         : GHSRV_SERVED_HTTP1);
+  }
   GHSRV_SessionConfig sc;
   memset(&sc, 0, sizeof sc);
   sc.kind = kind;
@@ -518,6 +534,8 @@ static int start_session(
   sc.ws_user = d->config.ws_user;
   sc.ws_open = d->config.hooks.ws_open;
   sc.ws_accepted = d->config.hooks.ws_accepted;
+  sc.counts = d->config.hooks.counts;
+  sc.internal_errors = d->config.hooks.internal_errors;
   sc.early_classify = d->config.early_classify;
   sc.early_user = d->config.early_user;
   sc.early_deferred = d->config.hooks.early_deferred;
@@ -599,6 +617,7 @@ static void start_hook(
     return;
   }
   d->is_hook = 1;
+  served(d, GHSRV_SERVED_HOOK);
   d->hook = h;
   d->hook_ctx = ctx;
   if (h.on_open != NULL) {
@@ -662,8 +681,11 @@ static void sniff(
     if (d->session == NULL) {
       d->sniffing = 0;
       close_unanswered(d, conn);
-    } else if (catch_up(d, conn)) {
-      (void)feed(d, conn, data, len);
+    } else {
+      served(d, GHSRV_SERVED_HTTP1);
+      if (catch_up(d, conn)) {
+        (void)feed(d, conn, data, len);
+      }
     }
     return;
   }
@@ -994,6 +1016,11 @@ static void on_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
   d->ended = 1;
   d->conn = NULL;
   enter(d);
+  if (d->session != NULL && d->prefaced > 0) {
+    // It ended within what might have been the preface, which the HTTP/1.1
+    // session standing by was given the first octet of.
+    served(d, GHSRV_SERVED_HTTP1);
+  }
   if (d->is_hook && d->hook.on_end != NULL) {
     d->hook.on_end(conn, d->hook_ctx, reason);
   }

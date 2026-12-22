@@ -29,6 +29,7 @@
 #include "revocation.h"
 
 #include "../fetch/fetch.h"
+#include "../observe/counts_internal.h"
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/mutex.h>
@@ -69,6 +70,7 @@ struct GHSRV_Revocation {
   GNIO_Dialer * dialer;
   LoopFetch * loops;
   GHSRV_RevocationStats totals;
+  GHSRV_ServerCounts * counts; ///< The server's; or NULL.
 };
 
 struct Dial {
@@ -110,6 +112,7 @@ struct LoopFetch {
   size_t nsusp;
   Susp * susp[SUSP_BUCKETS];
   unsigned depth;
+  GHSRV_FetchStats folded; ///< What of the core's counts the server has.
 };
 
 // ---- Time ---------------------------------------------------------------------
@@ -179,6 +182,30 @@ static void lf_arm(LoopFetch * lf) {
   }
 }
 
+// Gives the server what the core has counted since it was last given any.
+static void lf_fold(LoopFetch * lf) {
+  GHSRV_ServerCounts * to = lf->rev->counts;
+  if (to == NULL) {
+    return;
+  }
+  const GHSRV_FetchStats now = ghsrv_fetch_stats(lf->core);
+  const GHSRV_FetchStats * was = &lf->folded;
+  ghsrv_counts_add(&to->revocation_asked, now.asked - was->asked);
+  ghsrv_counts_add(&to->revocation_ended[GHSRV_REVOCATION_ANSWERED],
+      now.answered - was->answered);
+  ghsrv_counts_add(&to->revocation_ended[GHSRV_REVOCATION_UNAVAILABLE],
+      now.unavailable - was->unavailable);
+  ghsrv_counts_add(&to->revocation_ended[GHSRV_REVOCATION_ABANDONED],
+      now.abandoned - was->abandoned);
+  ghsrv_counts_add(&to->revocation_dials, now.dials - was->dials);
+  ghsrv_counts_add(&to->revocation_shared, now.shared - was->shared);
+  ghsrv_counts_add(&to->timeouts[GHSRV_TIMEOUT_REVOCATION_FETCH],
+      now.late - was->late);
+  ghsrv_counts_add(&to->timeouts[GHSRV_TIMEOUT_REVOCATION_URL],
+      now.urls_late - was->urls_late);
+  lf->folded = now;
+}
+
 static void lf_enter(LoopFetch * lf) {
   lf->depth++;
 }
@@ -189,6 +216,7 @@ static void lf_leave(LoopFetch * lf) {
   if (--lf->depth != 0) {
     return;
   }
+  lf_fold(lf);
   lf_arm(lf);
   if (lf_idle(lf)) {
     lf_free(lf);
@@ -558,12 +586,18 @@ static int host_allow(void * ctx, const char * host, size_t len, unsigned port) 
 
 // A handshake that cannot be fetched for: every want is unavailable, and it
 // goes on.
-static void give_up(GNIO_Conn * conn, GTLS_Conn * tls) {
+static void give_up(
+    GHSRV_Revocation * rev, GNIO_Conn * conn, GTLS_Conn * tls) {
   const GTLS_RevocationWant * wants = NULL;
   size_t count = 0;
   if (gtls_conn_revocation_wanted(tls, &wants, &count) == GTLS_OK) {
     for (size_t i = 0; i < count; i++) {
       if (wants[i].state == GTLS_FETCH_NONE) {
+        if (rev->counts != NULL) {
+          ghsrv_counts_add(&rev->counts->revocation_asked, 1);
+          ghsrv_counts_add(
+              &rev->counts->revocation_ended[GHSRV_REVOCATION_UNAVAILABLE], 1);
+        }
         (void)gtls_conn_revocation_unavailable(tls, i);
       }
     }
@@ -646,7 +680,7 @@ static void fetcher_start(void * ctx, GNIO_Conn * conn, GTLS_Conn * tls) {
   GHSRV_Revocation * rev = ctx;
   GCU_Loop * loop = conn_loop(conn);
   if (loop == NULL) {
-    give_up(conn, tls);
+    give_up(rev, conn, tls);
     return;
   }
   LoopFetch * lf = lf_find(rev, loop);
@@ -662,7 +696,7 @@ static void fetcher_start(void * ctx, GNIO_Conn * conn, GTLS_Conn * tls) {
     if (lf != NULL && lf_idle(lf)) {
       lf_free(lf);
     }
-    give_up(conn, tls);
+    give_up(rev, conn, tls);
     return;
   }
   s->lf = lf;
@@ -717,6 +751,7 @@ GHSRV_Result ghsrv_revocation_create(
   }
   rev->base = params->base;
   rev->budget = params->budget;
+  rev->counts = params->counts;
   rev->budget_alloc = gnio_budget_allocator(params->budget);
   rev->limits = params->limits;
   rev->timeouts = params->timeouts;

@@ -190,7 +190,8 @@ fail=0
 
 copy_tree "$SCRATCH/control"
 if ! ( cd "$SCRATCH/control" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= $CARGS \
-    && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $CARGS ) \
+    && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $CARGS \
+    && bounded "$MAKE_CMD" --no-print-directory check-counters $CARGS ) \
     > "$SCRATCH/control.log" 2>&1; then
   printf 'check-defects: the CONTROL (unpatched) copy fails its own tests (or\n' >&2
   printf 'passed the %ss limit), so no\n' "$LIMIT" >&2
@@ -207,7 +208,8 @@ printf 'check-defects: control passes\n'
 #
 # <program> is a unit-test executable, whose <expected failure> is the name of
 # the test that must fail, or `fuzz-replay`, whose <expected failure> is the
-# invariant message the fuzz harness prints before it aborts. Only that one
+# invariant message the fuzz harness prints before it aborts, or
+# `check-counters`, whose <expected failure> is what that gate says. Only that one
 # program is run: `make test` stops at the first executable that fails, so a
 # defect that breaks an earlier one as well would otherwise never reach the
 # test named for it.
@@ -335,6 +337,10 @@ PY
     ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) > "$dir.log" 2>&1
     rc=$?
     pattern="invariant: $expect"
+  elif [ "$exe" = check-counters ]; then
+    ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory check-counters $MARGS ) > "$dir.log" 2>&1
+    rc=$?
+    pattern="check-counters: $expect"
   else
     ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= \
         TEST_EXECUTABLES="$BUILD_DIR/apps/$exe$EXE" $MARGS ) > "$dir.log" 2>&1
@@ -363,7 +369,7 @@ PY
     ok=0
     # What the plant made fail, so a plant caught only by a test's
     # precondition, or by a whole family of tests at once, shows here.
-    if [ "$exe" = fuzz-replay ]; then
+    if [ "$exe" = fuzz-replay ] || [ "$exe" = check-counters ]; then
       printf 'check-defects: %s: caught by %s\n' "$name" "$expect"
     else
       failed=$(grep -o '^\[  FAILED  \] [A-Za-z0-9_/]*\.[A-Za-z0-9_/]*' "$dir.log" |
@@ -6318,6 +6324,7 @@ plant fetch-resume-want-open src/fetch/fetch.c testFetch_core \
 plant fetch-oom-left-open src/fetch/fetch.c testFetch_core \
   'FetchCore.AnAllocationThatFailsLeavesNoWantOpen @ fetch-oom-left-open' \
     '      if (wants[i].state == GTLS_FETCH_NONE) {
+        c->st.asked++;
         host->unavailable(host->ctx, i);
         c->st.unavailable++;
       }' \
@@ -6863,11 +6870,11 @@ plant fetch-totals-kept src/server/revocation.c testRevocation_server \
 
 plant fetch-reload-keeps-fetcher src/server/server.c testRevocation_server \
   'RevocationServer.AReloadedListenerStillFetches @ fetch-reload-keeps-fetcher' \
-    '  result = ghsrv_listener_reload(
-      r, settings, ghsrv_revocation_fetcher(server->revocation));' \
-    '  result = ghsrv_listener_reload(r, settings, NULL);'
+    '      ghsrv_listener_reload(
+          r, settings, ghsrv_revocation_fetcher(server->revocation)));' \
+    '      ghsrv_listener_reload(r, settings, NULL));'
 
-# The two the wiring tests have named since S7b: a URL that is not fetched is
+# The two the wiring tests name: a URL that is not fetched is
 # skipped, and a certificate with none that is fetched follows the policy.
 plant fetch-skip-ldap src/fetch/fetch.c testRevocation_server \
   'RevocationServer.NonHttpUrlsAreSkippedAndTheHttpUrlIsUsed @ fetch-skip-ldap' \
@@ -8881,9 +8888,9 @@ plant watch-late-lost src/request/request.c testWatch \
 plant watch-after-unwatch src/request/request.c testWatch \
   'Watch.AWatchRemovedBeforeItRunsIsNotCalled @ watch-unwatched-posted' \
     '  if (!removed) {
-    fn(r, user);' \
+    if (counted) {' \
     '  if (removed || !removed) {
-    fn(r, user);'
+    if (counted) {'
 
 plant watch-fired-at-response-end src/request/request.c testWatch \
   'Watch.AResponseThatEndsDropsItsWatches @ watch-ended-uncalled' \
@@ -9202,10 +9209,8 @@ plant fiber-sleep-stranded-by-the-end src/request/request.c testFiber \
 
 plant fiber-sleep-cut-short-by-the-end src/request/fiber.c testFiber \
   'Fiber.ASleepIsEndedByTheEndOfTheResponse @ fiber-sleep-goes-on' \
-    '  GHSRV_Result result = deadline_ms == GHSRV_FIBER_NO_DEADLINE
-' \
-    '  GHSRV_Result result = deadline_ms != 0
-'
+    '      deadline_ms == GHSRV_FIBER_NO_DEADLINE, on_over, w,' \
+    '      1, on_over, w,'
 
 plant fiber-sleep-keeps-its-watch src/request/fiber.c testFiber \
   'Fiber.SleepsEndedByTheirDeadlineLeaveNoWatch @ fiber-sleep-unwatches' \
@@ -9378,13 +9383,15 @@ plant fiber-call-takes-the-stack src/request/fiber.c testFiber_stack \
 
 plant fiber-sleep-on-the-connections-loop src/request/fiber.c testFiber \
   'Fiber.ASleepOnAnotherLoopIsWokenThere @ fiber-loop-sleep' \
-    'ghsrv_request_watch_cancel(request, on_over, w, w->loop, &watch)' \
-    'ghsrv_request_watch_cancel(request, on_over, w, NULL, &watch)'
+    'deadline_ms == GHSRV_FIBER_NO_DEADLINE, on_over, w, w->loop, &watch);' \
+    'deadline_ms == GHSRV_FIBER_NO_DEADLINE, on_over, w,
+      deadline_ms == GHSRV_FIBER_NO_DEADLINE ? w->loop : NULL, &watch);'
 
 plant fiber-endless-sleep-on-the-connections-loop src/request/fiber.c testFiber \
   'Fiber.ASleepOnAnotherLoopIsWokenThere @ fiber-loop-sleep-no-deadline' \
-    'ghsrv_request_watch_end(request, on_over, w, w->loop, &watch)' \
-    'ghsrv_request_watch_end(request, on_over, w, NULL, &watch)'
+    'deadline_ms == GHSRV_FIBER_NO_DEADLINE, on_over, w, w->loop, &watch);' \
+    'deadline_ms == GHSRV_FIBER_NO_DEADLINE, on_over, w,
+      deadline_ms == GHSRV_FIBER_NO_DEADLINE ? NULL : w->loop, &watch);'
 
 plant fiber-ws-accept-on-the-connections-loop src/request/fiber.c testFiber_ws \
   'FiberWs.AFiberOnAnotherLoopIsWokenThere @ fiber-loop-ws-accept' \
@@ -9657,6 +9664,229 @@ plant count-fuzz-resets src/engine/h2.c fuzz-replay \
   'a frame written and not counted under its code' \
     '  memcpy(out->h2_resets_sent, c.resets_sent, sizeof c.resets_sent);' ''
 
+# ---- What a server counts, and by which name ------------------------------------
+
+# A request counted ended twice, and one never.
+plant balance-double src/session/session.c testDriver \
+  'Driver @ balance-requests' \
+    '  s->stats.requests_ended[r->end.outcome]++;' \
+    '  s->stats.requests_ended[r->end.outcome] += 2;'
+plant balance-miss src/session/session.c testDriver \
+  'Driver @ balance-requests' \
+    '  s->stats.requests_ended[r->end.outcome]++;' \
+    '  s->stats.requests_ended[r->end.outcome] +=
+      r->end.outcome == GHSRV_REQUEST_COMPLETE;'
+plant balance-websockets src/session/session_ws.c testCounts_session \
+  'CountsSession @ balance-websockets' \
+    '    wc->s->stats.ws_ended[end_class(ghsrv_ws_end_code(wc->ws))]++;' \
+    '    wc->s->stats.ws_ended[end_class(ghsrv_ws_end_code(wc->ws))] += 2;'
+
+# What was folded before is folded again.
+plant count-fold-twice src/observe/counts.c testCounts_session \
+  'CountsSession @ count-fold' \
+    '  *folded = *now;' ''
+# One family left out of the fold.
+plant count-fold-family src/observe/counts.c testCounters \
+  'Counters.EachCountOfASessionReachesItsName @ count-by-name' \
+    '  FOLD(h2_goaways_received, engine.h2_goaways_received);' ''
+# A count that also moves its neighbor.
+plant count-fold-neighbor src/observe/counts.c testCounters \
+  'Counters.EachCountOfASessionReachesItsName @ count-by-name-alone' \
+    '      (void)gcu_atomic_fetch_add_u64(&shared[i], now[i] - folded[i]);' \
+    '      (void)gcu_atomic_fetch_add_u64(&shared[i], now[i] - folded[i]);
+      (void)gcu_atomic_fetch_add_u64(&shared[count - 1], 1);'
+# What the end of the connection counted is lost with the session.
+plant count-fold-at-destroy src/session/session.c testCounts_session \
+  'CountsSession.EachCancellationSaysWhatItWas @ count-fold-at-destroy' \
+    '  // What ended with the connection is counted with the rest.
+  fold(s);' ''
+# Two threads read, add and write back.
+plant count-not-atomic src/observe/counts.c testCounters \
+  'Counters.NoAdditionIsLostBetweenThreads @ count-atomic' \
+    '  if (slot != NULL && n > 0) {
+    (void)gcu_atomic_fetch_add_u64(slot, n);' \
+    '  if (slot != NULL && n > 0) {
+    gcu_atomic_store_relaxed_u64(slot, gcu_atomic_load_relaxed_u64(slot) + n);'
+
+# Two numbers under each other's names.
+plant count-names-swapped src/observe/counters.def testCounters \
+  'Counters.EachCountOfASessionReachesItsName @ count-by-name' \
+    'STAT(counts.timeouts[GHSRV_TIMEOUT_WS_CLOSE], "timeouts.ws_close", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_WS_PING], "timeouts.ws_ping", COUNTER)' \
+    'STAT(counts.timeouts[GHSRV_TIMEOUT_WS_PING], "timeouts.ws_close", COUNTER)
+STAT(counts.timeouts[GHSRV_TIMEOUT_WS_CLOSE], "timeouts.ws_ping", COUNTER)'
+plant count-net-names-swapped src/observe/counters.def testCounters \
+  'Counters.TheConnectionLayersNumbersKeepTheirNames @ count-net-names' \
+    'STAT(net.bytes_in, "net.bytes_in", COUNTER)
+STAT(net.bytes_out, "net.bytes_out", COUNTER)' \
+    'STAT(net.bytes_out, "net.bytes_in", COUNTER)
+STAT(net.bytes_in, "net.bytes_out", COUNTER)'
+plant count-name-twice src/observe/counters.def testCounters \
+  'Counters.EveryNumberHasOneName @ count-names-distinct' \
+    'STAT(counts.revocation_shared, "revocation_shared", COUNTER)' \
+    'STAT(counts.revocation_dials, "revocation_shared", COUNTER)'
+plant count-number-unnamed src/observe/counters.def testCounters \
+  'Counters.EveryNumberHasOneName @ count-every-number' \
+    'STAT(internal_errors, "internal_errors", COUNTER)' ''
+plant count-gauge-for-counter src/observe/counters.def testCounters \
+  'Counters.OnlyWhatIsSoNowIsAGauge @ count-gauges' \
+    'STAT(websockets, "websockets", GAUGE)' \
+    'STAT(websockets, "websockets", COUNTER)'
+
+# A counter added with nothing else, and a row that says nothing of what does
+# not move its counter.
+plant counter-no-test src/observe/counters.def check-counters \
+  'responses.1xx: no test drives an exact number of it' \
+    'STAT(counts.responses[2], "responses.2xx", COUNTER)' \
+    'STAT(counts.responses[1], "responses.1xx", COUNTER)
+STAT(counts.responses[2], "responses.2xx", COUNTER)'
+plant counter-no-control documentation/design.md check-counters \
+  'design.md: the row of fiber_deadlines has no control' \
+    ' | One whose outcome came in time |' ' | |'
+plant counter-no-row documentation/design.md check-counters \
+  'revocation_dials: 0 rows' \
+    '| `revocation_dials` | A connection opened to ask | A question that joined a fetch under way |
+' ''
+
+# Counted when the connection is accepted, not when its octets decide.
+plant count-protocol-at-accept src/driver/driver.c testCounters \
+  'Counters.ACleartextConnectionIsCountedWhenItsOctetsDecide @ count-protocol-h1' \
+    '  if (!d->sniffing) {
+    served(' \
+    '  if (d->session == NULL) {
+    served('
+plant count-protocol-h1-lost src/driver/driver.c testCounters \
+  'Counters.ACleartextConnectionIsCountedWhenItsOctetsDecide @ count-protocol-h1' \
+    '      served(d, GHSRV_SERVED_HTTP1);
+      if (catch_up' '      if (catch_up'
+plant count-protocol-within-preface src/driver/driver.c testCounters \
+  'Counters.ACleartextConnectionIsCountedWhenItsOctetsDecide @ count-protocol-h1' \
+    '  if (d->session != NULL && d->prefaced > 0) {' \
+    '  if (d->session != NULL && d->prefaced > 24) {'
+plant count-protocol-end-as-h1 src/driver/driver.c testCounters \
+  'Counters.ACleartextConnectionIsCountedWhenItsOctetsDecide @ count-protocol-h1' \
+    '  if (d->session != NULL && d->prefaced > 0) {' \
+    '  if (d->session != NULL) {'
+plant count-protocol-h2-as-h1 src/driver/driver.c testCounters \
+  'Counters.ACleartextConnectionIsCountedWhenItsOctetsDecide @ count-protocol-h2' \
+    '    served(d, kind == GHSRV_ENGINE_HTTP2 ? GHSRV_SERVED_HTTP2
+                                         : GHSRV_SERVED_HTTP1);' \
+    '    served(d, GHSRV_SERVED_HTTP1);'
+plant count-hook-lost src/driver/driver.c testCounters \
+  'Counters.ConnectionsByProtocolOverSockets' \
+    '  served(d, GHSRV_SERVED_HOOK);' ''
+plant count-hook-refused src/driver/driver.c testCounters \
+  'Counters.ConnectionsByProtocolOverSockets' \
+    '  void * ctx = NULL;
+  if (hook->accept(' \
+    '  void * ctx = NULL;
+  served(d, GHSRV_SERVED_HOOK);
+  if (hook->accept('
+
+# A request counted at its head, whether or not it is handed over.
+plant count-dispatched-at-head src/session/session.c testCounters \
+  'Counters.WhatHappenedOnTheConnectionsIsWhatIsCounted @ count-whole-account' \
+    '    s->stats.requests_dispatched++;
+    s->config.handler(' \
+    '    s->stats.requests_dispatched += 1 + s->stats.engine.internal_errors +
+        (s->stats.requests_dispatched == 2);
+    s->config.handler('
+# A number a peer picks.
+plant count-by-peer src/session/session.c testCounters \
+  'Counters.NothingAPeerSendsNamesACount @ count-not-by-peer' \
+    '    s->stats.requests_dispatched++;
+    s->config.handler(' \
+    '    s->stats.requests_dispatched++;
+    ghsrv_counts_add(s->config.counts == NULL
+            ? NULL
+            : &s->config.counts->reloads[r->head.target_len % 3 + 1],
+        1);
+    s->config.handler('
+
+# A watch taken back, or called at the end of a response, counted as fired.
+plant count-watch-at-end src/request/request.c testCounters \
+  'Counters.AFibersOwnWatchIsNotCounted @ count-watch-own' \
+    '  const int counted = !w->own && r->counts != NULL;' \
+    '  const int counted = r->counts != NULL;'
+plant count-watch-lost src/request/request.c testCounters \
+  'Counters.CancelWatchesFired' \
+    '      ghsrv_counts_add(&r->counts->cancel_watches_fired, 1);' ''
+plant count-deadline-lost src/request/fiber.c testCounters \
+  'Counters.FiberDeadlines' \
+    '        ghsrv_counts_add(w->deadlines, 1);' ''
+plant count-deadline-every-wait src/request/fiber.c testCounters \
+  'Counters.FiberDeadlines' \
+    '    w->parked = 1;
+    w->woken = 0;' \
+    '    w->parked = 1;
+    w->woken = 0;
+    ghsrv_counts_add(w->deadlines, 1);'
+
+plant count-reload-refused-as-applied src/server/server.c testCounters \
+  'Counters.Reloads' \
+    '  ghsrv_counts_add(result == GHSRV_OK ? &s->counts.reloads[kind]
+                                      : &s->counts.reloads_refused[kind],' \
+    '  ghsrv_counts_add(&s->counts.reloads[kind],'
+plant count-reload-invalid src/server/server.c testCounters \
+  'Counters.Reloads' \
+    '    return reloaded(server, GHSRV_RELOAD_SETTINGS, GHSRV_ERR_INVALID);' \
+    '    return GHSRV_ERR_INVALID;'
+plant count-reload-unclaimed src/server/server.c testCounters \
+  'Counters.Reloads' \
+    '    return reloaded(server, GHSRV_RELOAD_TLS, result);' '    return result;'
+plant count-rotation-unclaimed src/server/server.c testCounters \
+  'Counters.Reloads' \
+    '    return reloaded(server, GHSRV_RELOAD_TICKET_KEY, result);' \
+    '    return result;'
+plant count-rotation-as-tls src/server/server.c testCounters \
+  'Counters.Reloads' \
+    '  result = reloaded(server, GHSRV_RELOAD_TICKET_KEY,' \
+    '  result = reloaded(server, GHSRV_RELOAD_TLS,'
+
+# The revocation questions: each one asked, and its one end.
+plant fetch-asked-lost src/fetch/fetch.c testFetch_core \
+  'FetchCore.OneFetchServesEveryWaiter @ fetch-asked' \
+    '    c->st.asked += ws[i].state == W_IDLE;' ''
+plant fetch-abandoned-lost src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheLastWaiterGoingTakesTheFetchWithIt @ fetch-abandoned' \
+    '    c->st.abandoned += w->state != W_CLOSED;' ''
+plant fetch-abandoned-closed src/fetch/fetch.c testFetch_core \
+  'FetchCore @ fetch-wants-balance' \
+    '    c->st.abandoned += w->state != W_CLOSED;' '    c->st.abandoned++;'
+plant fetch-asked-without-memory src/fetch/fetch.c testFetch_core \
+  'FetchCore @ fetch-wants-balance' \
+    '        c->st.asked++;' ''
+plant fetch-late-lost src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheUrlClockAndTheSuspensionClock @ fetch-late' \
+    '    c->st.late++;' ''
+plant fetch-urls-late-lost src/fetch/fetch.c testFetch_core \
+  'FetchCore.TheUrlClockAndTheSuspensionClock @ fetch-urls-late' \
+    '    c->st.urls_late++;' ''
+plant revocation-end-swapped src/server/revocation.c testRevocation_server \
+  'RevocationServer.AnAnsweredQuestionIsCountedByName' \
+    '  ghsrv_counts_add(&to->revocation_ended[GHSRV_REVOCATION_ANSWERED],' \
+    '  ghsrv_counts_add(&to->revocation_ended[GHSRV_REVOCATION_UNAVAILABLE],'
+plant revocation-clocks-swapped src/server/revocation.c testRevocation_server \
+  'RevocationServer.AQuestionOutOfTimeIsCountedByWhichClock' \
+    '      now.late - was->late);' '      now.urls_late - was->urls_late);' \
+    '  ghsrv_counts_add(&to->timeouts[GHSRV_TIMEOUT_REVOCATION_URL],
+      now.urls_late - was->urls_late);' \
+    '  ghsrv_counts_add(&to->timeouts[GHSRV_TIMEOUT_REVOCATION_URL],
+      now.late - was->late);'
+plant revocation-folded-twice src/server/revocation.c testRevocation_server \
+  'RevocationServer.AnAbandonedAndASharedQuestionAreCountedByName' \
+    '  lf->folded = now;' ''
+plant revocation-shared-as-dial src/server/revocation.c testRevocation_server \
+  'RevocationServer.AnAbandonedAndASharedQuestionAreCountedByName' \
+    '  ghsrv_counts_add(&to->revocation_shared, now.shared - was->shared);' \
+    '  ghsrv_counts_add(&to->revocation_dials, now.shared - was->shared);'
+plant revocation-unmade-uncounted src/server/revocation.c testRevocation_server \
+  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ revocation-unmade-counted' \
+    '        if (rev->counts != NULL) {' '        if (rev->counts != NULL && i > 100) {'
+plant balance-revocation src/server/revocation.c testRevocation_server \
+  'RevocationServer @ balance-revocation' \
+    '          ghsrv_counts_add(&rev->counts->revocation_asked, 1);' ''
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued
@@ -9670,13 +9900,14 @@ run_queued
 # the verdict, so that a failing one printed its red line and the script still
 # exited 0; "no red line in the log" and "the exit status" are two different
 # readings, and this block exists so that the second is the gate.
-# A tag in the tests of the revocation fetcher, post-handshake
+# A tag in the tests of the counters, the revocation fetcher, post-handshake
 # authentication and early data must have a plant: a tag is a promise that the test is seen to
 # fail, and one nobody planted is a test never seen to. (The tests older than
 # these keep tags too, some without a plant; they are not read here.)
 untagged=''
 for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
-    tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp; do
+    tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp \
+    tests/unit/test_count*.cpp tests/counts.h; do
   [ -f "$f" ] || continue
   for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
     grep -q " @ $tag'" "$0" || untagged="$untagged $f:$tag"

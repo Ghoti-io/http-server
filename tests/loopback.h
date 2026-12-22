@@ -31,6 +31,8 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include "counts.h"
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -396,7 +398,7 @@ struct Server {
       ghsrv_request_release(r);
     }
     size_t outstanding = 0;
-    EXPECT_EQ(ghsrv_server_destroy(server, &outstanding), GHSRV_OK)
+    EXPECT_EQ(counts::Destroy(server, &outstanding), GHSRV_OK)
         << outstanding << " still held";
   }
 };

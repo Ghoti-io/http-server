@@ -155,6 +155,10 @@ typedef struct GHSRV_SessionConfig {
   /** The server's counts of WebSockets open and ever opened; NULL for none. */
   GCU_Atomic_Size * ws_open;
   GCU_Atomic_Size * ws_accepted;
+  /** What the session counts is added to these (observe/counts_internal.h);
+   *  `internal_errors` is the engine's, and may be NULL alone. NULL: none. */
+  GHSRV_ServerCounts * counts;
+  GCU_Atomic_Size * internal_errors;
 } GHSRV_SessionConfig;
 
 /** @brief What a session has counted since it was made. */
@@ -193,6 +197,7 @@ struct GHSRV_Session {
   GCU_Atomic_Size unseen;  ///< Releases no notice of which arrived.
   /** What it counts itself; `engine` is unused here. */
   GHSRV_SessionStats stats;
+  GHSRV_SessionStats folded; ///< What of it the server has been given.
   int closed;              ///< The engine reported the connection over.
   int input_ended;         ///< The peer's stream ended.
   int finished;            ///< The engine was told so.

@@ -26,6 +26,7 @@
 
 #include <gtest/gtest.h>
 
+#include "../counts.h"
 #include "../counting_allocator.h"
 #include "../ws_sock.h"
 
@@ -309,7 +310,7 @@ TEST_F(Watch, APostedWatchKeepsItsRequest) {
   CancelAll();
   ghsrv_request_release(r);
   size_t open = 0;
-  EXPECT_EQ(ghsrv_server_destroy(srv.server, &open), GHSRV_ERR_REFUSED)
+  EXPECT_EQ(counts::Destroy(srv.server, &open), GHSRV_ERR_REFUSED)
       << "[check: watch-holds-request]";
   own.Run();
   EXPECT_EQ(t.calls.load(), 1);

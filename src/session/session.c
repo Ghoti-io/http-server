@@ -77,6 +77,7 @@
 
 #include "../driver/tls_info.h"
 #include "../engine/engine_internal.h"
+#include "../observe/counts_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
 
@@ -521,6 +522,7 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     r->live_count = s->config.requests_live;
     (void)gcu_atomic_size_fetch_add(r->live_count, 1);
   }
+  r->counts = s->config.counts;
   r->unseen = &s->unseen;
   live_add(s, r);
   if (r->held) {
@@ -982,15 +984,28 @@ static void enter(GHSRV_Session * s) {
   s->driving++;
 }
 
+// Gives the server what has been counted since it was last given any.
+static void fold(GHSRV_Session * s) {
+  if (s->config.counts != NULL) {
+    GHSRV_SessionStats now_counted;
+    ghsrv_session_stats(s, &now_counted);
+    ghsrv_counts_fold(s->config.counts, s->config.internal_errors,
+        &now_counted, &s->folded);
+  }
+}
+
 static void leave(GHSRV_Session * s) {
-  s->driving--;
+  if (--s->driving == 0) {
+    fold(s);
+  }
 }
 
 // Leaves an application call. The outermost one, which no driver call
 // encloses, tells the driver what changed; the driver may end the
 // connection inside `wake` and free @p s, so nothing may touch it after.
 static void leave_and_wake(GHSRV_Session * s) {
-  if (--s->driving == 0 && s->config.wake != NULL) {
+  leave(s);
+  if (s->driving == 0 && s->config.wake != NULL) {
     s->config.wake(s->config.wake_user);
   }
 }
@@ -1236,6 +1251,8 @@ void ghsrv_session_destroy(GHSRV_Session * s) {
     cancel(s, s->live[s->live_count - 1]);
   }
   ghsrv_sessws_destroy(s);
+  // What ended with the connection is counted with the rest.
+  fold(s);
   ghsrv_engine_destroy(s->engine);
   gcu_allocator_free(s->allocator, s->live);
   gcu_allocator_free(s->allocator, s->in);

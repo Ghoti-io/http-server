@@ -74,6 +74,8 @@ typedef struct GHSRV_RevocationParams {
   GHSRV_Limits limits;
   GHSRV_Timeouts timeouts;
   GHSRV_RevocationFetch policy;
+  /** What the fetches come to is added to these; or NULL. */
+  GHSRV_ServerCounts * counts;
   /**
    * For tests: cutil's settings for the resolver the dialer makes (a query
    * hook that answers names), or NULL for the system's; and a port that

@@ -371,7 +371,28 @@ typedef struct GHSRV_ServerStats {
   uint64_t internal_errors;
   /** Early data (::GHSRV_EarlyDataConfig). */
   GHSRV_EarlyStats early;
+  /** What the connections, their requests and the application's calls came
+   *  to. */
+  GHSRV_ServerCounts counts;
 } GHSRV_ServerStats;
+
+/** @brief What a number of ::GHSRV_ServerStats is. */
+typedef enum GHSRV_StatKind {
+  GHSRV_STAT_COUNTER = 1, ///< It only rises, from 0 when the server is made.
+  GHSRV_STAT_GAUGE        ///< What is so now.
+} GHSRV_StatKind;
+
+/**
+ * @brief Given one number of a server's by ::ghsrv_stats_visit.
+ *
+ * @param user_data What the visitor was given.
+ * @param name Its name, such as `timeouts.h1_head`: lower case, static, and
+ *        chosen by this library, never by a peer.
+ * @param value The number.
+ * @param kind What it is.
+ */
+typedef void (*GHSRV_StatFn)(void * user_data, const char * name,
+    uint64_t value, GHSRV_StatKind kind);
 
 /**
  * @brief Set every field of @p config to its default: the defaults of
@@ -603,6 +624,23 @@ GHSRV_API GHSRV_Result ghsrv_server_destroy(GHSRV_Server * server,
  */
 GHSRV_API GHSRV_Result ghsrv_server_stats(GHSRV_Server * server,
     GHSRV_ServerStats * out);
+
+/**
+ * @brief Read the server's counts by name, for one that writes them out and
+ *        need not know what they are. Callable from any thread.
+ *
+ * Every number of ::GHSRV_ServerStats is given once, from one
+ * ::ghsrv_server_stats, always in the same order. How many there are does not
+ * depend on anything a peer sent. @p fn may call anything but
+ * ::ghsrv_server_destroy.
+ *
+ * @param server The server.
+ * @param fn Called for each.
+ * @param user_data Given to it.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL server or @p fn.
+ */
+GHSRV_API GHSRV_Result ghsrv_stats_visit(
+    GHSRV_Server * server, GHSRV_StatFn fn, void * user_data);
 
 /**
  * @brief The settings in force: this library's two structs and the

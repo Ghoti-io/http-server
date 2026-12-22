@@ -15,6 +15,7 @@
 #include "counting_allocator.h"
 #include "ws_sock.h"
 
+#include "../counts.h"
 #include "../../src/server/revocation.h"
 
 #include <ghoti.io/cutil/socket.h>
@@ -247,7 +248,7 @@ struct RevServer {
       EXPECT_EQ(gnio_server_detach_loop(handles[i]), GNIO_OK);
     }
     size_t outstanding = 0;
-    EXPECT_EQ(ghsrv_server_destroy(srv.server, &outstanding), GHSRV_OK)
+    EXPECT_EQ(counts::Destroy(srv.server, &outstanding), GHSRV_OK)
         << outstanding;
     srv.server = nullptr;
   }
@@ -575,7 +576,7 @@ TEST(RevocationServer, AReloadDuringTheDestroyIsRefused) {
       [&] { return ghsrv_revocation_outstanding(s.Rev()) == 0; }));
   hook.server = s.srv.server;
   size_t open = 0;
-  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &open), GHSRV_OK) << open;
+  EXPECT_EQ(counts::Destroy(s.srv.server, &open), GHSRV_OK) << open;
   s.srv.server = nullptr;
   hook.server = nullptr;
   EXPECT_EQ(hook.result.load(), GHSRV_ERR_REFUSED)
@@ -952,7 +953,7 @@ TEST(RevocationServer, AServerStoppedMidFetchHoldsNothing) {
     EXPECT_EQ(gnio_server_detach_loop(s.handles[i]), GNIO_OK);
   }
   size_t outstanding = 0;
-  EXPECT_EQ(ghsrv_server_destroy(s.srv.server, &outstanding), GHSRV_OK)
+  EXPECT_EQ(counts::Destroy(s.srv.server, &outstanding), GHSRV_OK)
       << outstanding;
   s.srv.server = nullptr;
 }
@@ -1087,6 +1088,7 @@ TEST(RevocationServer, ADialIsEndedByTheClockOfTheFetchThatMadeIt) {
 TEST(RevocationServer, MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld) {
   size_t window = 0;
   int served = 0, refused = 0;
+  int unmade = 0; // fetches there was no memory to make a record of
   for (long n = -1; n < 4000; n++) {
     for (int sticky = 0; sticky < (n < 0 ? 1 : 2); sticky++) {
       if (sticky && n % 5 != 0) {
@@ -1120,6 +1122,11 @@ TEST(RevocationServer, MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld) {
         }
         mem.fail_at = -1;
         mem.sticky = false;
+        s.srv.StopAndJoin();
+        const GHSRV_ServerCounts c = s.srv.Stats().counts;
+        const GHSRV_RevocationStats st = ghsrv_revocation_stats(s.Rev());
+        unmade += c.revocation_ended[GHSRV_REVOCATION_UNAVAILABLE] >
+            st.unavailable;
       }
       EXPECT_EQ(mem.allocations.load(), mem.frees.load())
           << "allocation " << n << " sticky " << sticky
@@ -1130,6 +1137,90 @@ TEST(RevocationServer, MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld) {
     }
   }
   EXPECT_GT(refused, 0) << "no refusal reached the fetch";
+  // Asked for and not to be had, though no fetcher could be made to ask.
+  EXPECT_GT(unmade, 0) << "[check: revocation-unmade-counted]";
+}
+
+// ---- What the server counts --------------------------------------------------------
+
+TEST(RevocationServer, AnAnsweredQuestionIsCountedByName) {
+  RevServer s;
+  s.Start(true);
+  {
+    const counts::Readings none = counts::Read(s.srv.server);
+    COUNTER_CONTROL("revocation_asked", none);
+    COUNTER_CONTROL("revocation_dials", none);
+  }
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(s.Serve(c, fx().good));
+  }
+  s.srv.StopAndJoin();
+  const counts::Readings all = counts::Read(s.srv.server);
+  COUNTER_READS("revocation_asked", all, 1);
+  COUNTER_READS("revocation_ended.answered", all, 1);
+  // The responder that answers 404, and then the list.
+  COUNTER_READS("revocation_dials", all, 2);
+  COUNTER_CONTROL("revocation_ended.unavailable", all);
+  COUNTER_CONTROL("revocation_ended.abandoned", all);
+  COUNTER_CONTROL("revocation_shared", all);
+  counts::ExpectNamed(all, "timeouts.revocation_fetch", 0, "in time");
+  counts::ExpectNamed(all, "timeouts.revocation_url", 0, "in time");
+}
+
+TEST(RevocationServer, AnAbandonedAndASharedQuestionAreCountedByName) {
+  RevServer s;
+  s.resp.answer = kHold;
+  s.srv.config.timeouts.revocation_url_ms = 20000;
+  s.srv.config.timeouts.revocation_fetch_ms = 20000;
+  s.UseOwnLoops(1);
+  s.Start(true, GTLS_REVOCATION_SOFT);
+  Holder h;
+  h.Add(s, fx().good);
+  h.Add(s, fx().good);
+  ASSERT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).suspended == 2; }, 15000));
+  {
+    const counts::Readings waiting = counts::Read(s.srv.server);
+    COUNTER_READS("revocation_asked", waiting, 2);
+    COUNTER_READS("revocation_shared", waiting, 1);
+    COUNTER_READS("revocation_dials", waiting, 1);
+    COUNTER_CONTROL("revocation_ended.answered", waiting);
+    COUNTER_CONTROL("revocation_ended.abandoned", waiting);
+  }
+  h.leave = true;
+  EXPECT_TRUE(s.Pump(
+      [&] { return ghsrv_revocation_stats(s.Rev()).loops == 0; }, 5000));
+  h.Join();
+  const counts::Readings all = counts::Read(s.srv.server);
+  COUNTER_READS("revocation_ended.abandoned", all, 2);
+  COUNTER_CONTROL("revocation_ended.unavailable", all);
+  s.Finish();
+}
+
+// Each address's own time, and the whole wait's: what ends one handshake's
+// question is counted as that and not as the other.
+TEST(RevocationServer, AQuestionOutOfTimeIsCountedByWhichClock) {
+  for (bool whole : {false, true}) {
+    RevServer s;
+    s.resp.answer = kHold;
+    s.srv.config.timeouts.revocation_url_ms = 200;
+    s.srv.config.timeouts.revocation_fetch_ms = whole ? 200 : 20000;
+    s.Start(true, GTLS_REVOCATION_SOFT);
+    {
+      tls_loopback::Client c;
+      ASSERT_TRUE(s.Serve(c, fx().good));
+    }
+    s.srv.StopAndJoin();
+    const counts::Readings all = counts::Read(s.srv.server);
+    COUNTER_READS("revocation_ended.unavailable", all, 1);
+    counts::ExpectNamed(all, "revocation_asked", 1, "one certificate");
+    counts::ExpectNamed(
+        all, "timeouts.revocation_fetch", whole ? 1 : 0, "the whole wait");
+    // The two addresses a certificate names, each cut at its own clock.
+    counts::ExpectNamed(
+        all, "timeouts.revocation_url", whole ? 0 : 2, "each address");
+  }
 }
 
 } // namespace

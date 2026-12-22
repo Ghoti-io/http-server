@@ -16,6 +16,7 @@
 #include <ghoti.io/http-server/http-server.h>
 
 #include "../src/driver/driver_internal.h"
+#include "counts.h"
 
 #include <ghoti.io/net/script.h>
 
@@ -73,6 +74,9 @@ struct Rig {
   std::function<void(GHSRV_Request *)> on_request;
   GCU_Atomic_Size live;
   GCU_Atomic_Size internal;
+  GCU_Atomic_Size ws_open;
+  GCU_Atomic_Size ws_accepted;
+  GHSRV_ServerCounts counted{};
   int ended = 0;
   uint64_t drain_at = 0;
   bool pressed = false; // what the hook reports for the memory budget
@@ -83,6 +87,8 @@ struct Rig {
   const GHSRV_ListenerRecord * listener = nullptr;
   // The connection's allocator (its buffers); NULL for the default.
   const GNIO_Allocator * conn_allocator = nullptr;
+  // A WebSocket handler; none unless its hook is set.
+  GHSRV_WsConfig websocket = {nullptr, nullptr, nullptr};
   GNIO_EndReason end_reason = GNIO_END_OPEN;
   uint64_t deadline_timeouts = 0; // on_timeout(DEADLINE) calls
   uint64_t ticks_at_end = 0;      // the driver's ticks when it ended
@@ -93,6 +99,8 @@ struct Rig {
     gnio_limits_default(&net_limits);
     gcu_atomic_size_init(&live, 0);
     gcu_atomic_size_init(&internal, 0);
+    gcu_atomic_size_init(&ws_open, 0);
+    gcu_atomic_size_init(&ws_accepted, 0);
     EXPECT_EQ(gnio_virtual_clock_create(nullptr, kStart, kWall, &vc),
         GNIO_OK);
     EXPECT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
@@ -128,6 +136,11 @@ struct Rig {
     c.hooks.user = this;
     c.hooks.requests_live = &live;
     c.hooks.internal_errors = &internal;
+    c.hooks.counts = &counted;
+    c.hooks.ws_open = &ws_open;
+    c.hooks.ws_accepted = &ws_accepted;
+    c.ws_upgrade = websocket.upgrade;
+    c.ws_user = websocket.user;
     c.hooks.pressed = [](void * u) {
       return static_cast<Rig *>(u)->pressed ? 1 : 0;
     };
@@ -223,6 +236,7 @@ struct Rig {
     }
     Spin();
     EXPECT_EQ(gcu_atomic_size_load(&live), 0u);
+    counts::ExpectBalanced(counted, gcu_atomic_size_load(&ws_accepted));
     gnio_script_destroy(script);
     if (loop != nullptr) {
       gcu_loop_destroy(loop);

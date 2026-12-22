@@ -36,6 +36,7 @@
 #include <ghoti.io/http-server/fiber.h>
 
 #include "request_internal.h"
+#include "../observe/counts_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/net/clock.h>
@@ -56,6 +57,7 @@ struct GHSRV_FiberWait {
   GNIO_FiberScheduler scheduler;
   const GHSRV_Allocator * allocator;
   GCU_Loop * loop;
+  uint64_t * deadlines; ///< Counts the calls whose deadline passed; or NULL.
   int done;      ///< The outcome is here.
   int parked;    ///< The fiber is in `park`.
   int woken;     ///< And has been woken from it.
@@ -160,6 +162,8 @@ static GHSRV_FiberWait * wait_new(
   w->scheduler = *env->scheduler;
   w->allocator = request->allocator;
   w->loop = env_loop(env, request);
+  w->deadlines =
+      request->counts != NULL ? &request->counts->fiber_deadlines : NULL;
   return w;
 }
 
@@ -186,6 +190,7 @@ static GHSRV_Result await(GHSRV_FiberWait * w, uint64_t deadline_ms,
       const uint64_t now = gnio_clock_monotonic_ms(gnio_clock_system());
       if (now >= deadline_ms) {
         *out_why = GHSRV_FIBER_DEADLINE;
+        ghsrv_counts_add(w->deadlines, 1);
         return GHSRV_OK;
       }
       delay = deadline_ms - now;
@@ -382,9 +387,8 @@ GHSRV_Result ghsrv_fiber_sleep(
   GHSRV_Watch watch = 0;
   // With no deadline the response's end has to be heard of too, or nothing
   // would ever wake the fiber.
-  GHSRV_Result result = deadline_ms == GHSRV_FIBER_NO_DEADLINE
-      ? ghsrv_request_watch_end(request, on_over, w, w->loop, &watch)
-      : ghsrv_request_watch_cancel(request, on_over, w, w->loop, &watch);
+  GHSRV_Result result = ghsrv_request_watch_own(request,
+      deadline_ms == GHSRV_FIBER_NO_DEADLINE, on_over, w, w->loop, &watch);
   if (result == GHSRV_ERR_INVALID && deadline_ms != GHSRV_FIBER_NO_DEADLINE) {
     result = GHSRV_OK; // the response has ended: only the time ends this
   }

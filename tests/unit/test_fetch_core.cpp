@@ -254,6 +254,11 @@ struct Rig {
     EXPECT_EQ(ghsrv_fetch_create(&cfg, &core), GHSRV_OK);
   }
   ~Rig() {
+    const GHSRV_FetchStats st = ghsrv_fetch_stats(core);
+    if (st.suspensions == 0) {
+      EXPECT_EQ(st.asked, st.answered + st.unavailable + st.abandoned)
+          << "every want has one end [check: fetch-wants-balance]";
+    }
     ghsrv_fetch_destroy(core);
     EXPECT_EQ(net.charged, 0u);
     EXPECT_EQ(a.allocations.load(), a.frees.load());
@@ -343,6 +348,10 @@ TEST(FetchCore, OneFetchServesEveryWaiter) {
     ASSERT_EQ(h->answers.size(), 1u);
     EXPECT_EQ(h->resumes, 1);
   }
+  const GHSRV_FetchStats st = ghsrv_fetch_stats(r.core);
+  EXPECT_EQ(st.asked, 50u) << "[check: fetch-asked]";
+  EXPECT_EQ(st.answered, 50u);
+  EXPECT_EQ(st.unavailable + st.abandoned + st.late + st.urls_late, 0u);
 }
 
 TEST(FetchCore, DifferentKeysAreDifferentFetches) {
@@ -387,6 +396,9 @@ TEST(FetchCore, TheLastWaiterGoingTakesTheFetchWithIt) {
   EXPECT_TRUE(r.net.conns[0]->closed) << "[check: fetch-no-cancel-at-zero]";
   EXPECT_EQ(ghsrv_fetch_stats(r.core).in_flight, 0u);
   EXPECT_EQ(a.resumes + b.resumes, 0) << "a canceled suspension is not resumed";
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).asked, 2u);
+  EXPECT_EQ(ghsrv_fetch_stats(r.core).abandoned, 2u)
+      << "[check: fetch-abandoned]";
   EXPECT_EQ(a.answers.size() + b.answers.size(), 0u);
 }
 
@@ -504,6 +516,12 @@ TEST(FetchCore, TheUrlClockAndTheSuspensionClock) {
   EXPECT_EQ(r.net.conns.size(), 2u) << "the third was not reached in time";
   EXPECT_TRUE(r.net.conns[1]->closed);
   EXPECT_EQ(ghsrv_fetch_next_deadline(r.core), GHSRV_DEADLINE_NONE);
+  // The second URL's clock was due with the suspension's, which is what ended
+  // it.
+  const GHSRV_FetchStats st = ghsrv_fetch_stats(r.core);
+  EXPECT_EQ(st.urls_late, 1u) << "[check: fetch-urls-late]";
+  EXPECT_EQ(st.late, 1u) << "[check: fetch-late]";
+  EXPECT_EQ(st.unavailable, 1u);
 }
 
 // New settings are for what begins after them: a suspension and a URL already

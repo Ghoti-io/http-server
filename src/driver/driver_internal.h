@@ -102,6 +102,9 @@ typedef struct GHSRV_DriverHooks {
   GCU_Atomic_Size * requests_live;
   /** Counts the library's own errors the driver met. */
   GCU_Atomic_Size * internal_errors;
+  /** What the connection, its requests and their calls come to
+   *  (observe/counts_internal.h). */
+  GHSRV_ServerCounts * counts;
   /** WebSockets open now, and ever opened. */
   GCU_Atomic_Size * ws_open;
   GCU_Atomic_Size * ws_accepted;
@@ -163,6 +166,7 @@ typedef struct GHSRV_Driver {
   GHSRV_Forwarded forwarded;
   GHSRV_ForwardedScratch scratch;
   /** A connection a protocol hook has: its handler and context. */
+  GHSRV_ServedProtocol served; ///< What it was first given to.
   int is_hook;
   GNIO_ConnHandler hook;
   void * hook_ctx;
