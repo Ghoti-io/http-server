@@ -84,10 +84,13 @@ The texts this design cites, each pinned by SHA-256 in
 that differs from the pin, so a clause cited here is read in the text it was
 cited from. The CVE records are the CVE Program's JSON files from its
 `cvelistV5` repository at one fixed commit (named in `SOURCES`), not from an
-API whose answer changes whenever a record is amended. `make check-specs`
-checks a local copy named by `GHSRV_SPECS_FROM` against the pins, then checks
-the same copy with one byte changed and fails unless that is refused; without
-`GHSRV_SPECS_FROM` it reports itself skipped.
+API whose answer changes whenever a record is amended. The texts come from
+their publishers and from nowhere else: what is trusted is the pin, so a copy
+made by an earlier run, named by `GHSRV_SPECS_FROM`, is as good as a download,
+and no mirror has to be kept. `make check-specs` checks `.specs/`, or that copy,
+against the pins, then checks the same texts with one byte changed and fails
+unless that is refused. Without the texts it fails and names the script;
+`GHSRV_SPECS_SKIP=1` leaves it out, and it says it did not run.
 
 | Text | What it decides here |
 | --- | --- |

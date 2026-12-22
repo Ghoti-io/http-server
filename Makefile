@@ -230,8 +230,8 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 #
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
-# check-specs needs a copy of the pinned texts (GHSRV_SPECS_FROM) and says it
-# was skipped when there is none, so it can sit here without the network.
+# check-specs needs the pinned texts, which tools/specs/fetch.sh fetches once,
+# and fails without them.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-counters check-edges examples check-sanitizer-build \
 	check-specs fuzz-replay check-defects-selftest check-defects check-lifetime-anchors
 
@@ -501,13 +501,24 @@ fuzz-replay: $(FUZZ_REPLAYS) ## Feed every corpus file once through its fuzz har
 # with one byte changed, which must fail: a check never seen to fail would
 # pass a corrupted mirror as readily as a good one.
 SPECS_CHECK_DIR := $(BUILD_DIR)/specs-check
-check-specs: ## Check $GHSRV_SPECS_FROM against tools/specs/SHA256SUMS (skipped when unset)
-	@if [ -z "$${GHSRV_SPECS_FROM:-}" ]; then \
-		printf 'check-specs: skipped, GHSRV_SPECS_FROM is not set\n'; exit 0; \
+#
+# The texts are the ones tools/specs/fetch.sh leaves in .specs/, or a copy that
+# $GHSRV_SPECS_FROM names. Without either this fails: a check that passes over
+# nothing reads as one that passed. GHSRV_SPECS_SKIP=1 leaves it out on purpose,
+# and it says so. tools/specs/SOURCES has the publishers' own URLs; the hash is
+# what is trusted, so any copy will do.
+check-specs: ## Check the cited texts (.specs, or a copy) against tools/specs/SHA256SUMS
+	@from="$${GHSRV_SPECS_FROM:-.specs}"; \
+	if [ ! -d "$$from" ] && [ "$${GHSRV_SPECS_SKIP:-}" = 1 ]; then \
+		printf 'check-specs: NOT RUN: there is no %s, and GHSRV_SPECS_SKIP=1\n' "$$from"; exit 0; \
 	fi; \
-	tools/specs/fetch.sh --check "$$GHSRV_SPECS_FROM" || exit 1; \
+	if [ ! -d "$$from" ]; then \
+		printf 'check-specs: there is no %s. tools/specs/fetch.sh fetches the texts, GHSRV_SPECS_FROM names a copy, and GHSRV_SPECS_SKIP=1 leaves this check out\n' "$$from" >&2; \
+		exit 1; \
+	fi; \
+	tools/specs/fetch.sh --check "$$from" || exit 1; \
 	rm -rf $(SPECS_CHECK_DIR) && mkdir -p $(SPECS_CHECK_DIR) && \
-	cp -R "$$GHSRV_SPECS_FROM/." $(SPECS_CHECK_DIR)/ && \
+	cp -R "$$from/." $(SPECS_CHECK_DIR)/ && \
 	victim=$$(cd $(SPECS_CHECK_DIR) && find . -type f | LC_ALL=C sort | head -n 1) && \
 	printf 'X' | dd of="$(SPECS_CHECK_DIR)/$$victim" bs=1 count=1 conv=notrunc 2>/dev/null || exit 1; \
 	if tools/specs/fetch.sh --check $(SPECS_CHECK_DIR) >/dev/null 2>&1; then \
@@ -515,14 +526,14 @@ check-specs: ## Check $GHSRV_SPECS_FROM against tools/specs/SHA256SUMS (skipped 
 		exit 1; \
 	fi; \
 	rm -rf $(SPECS_CHECK_DIR) && mkdir -p $(SPECS_CHECK_DIR) && \
-	cp -R "$$GHSRV_SPECS_FROM/." $(SPECS_CHECK_DIR)/ && \
+	cp -R "$$from/." $(SPECS_CHECK_DIR)/ && \
 	printf 'unlisted\n' > $(SPECS_CHECK_DIR)/rfc/unlisted.txt || exit 1; \
 	if tools/specs/fetch.sh --check $(SPECS_CHECK_DIR) >/dev/null 2>&1; then \
 		printf 'check-specs: a copy with a file the pins do not list passed, so this check cannot fail\n' >&2; \
 		exit 1; \
 	fi; \
 	rm -rf $(SPECS_CHECK_DIR); \
-	printf 'check-specs: the copy hashes as pinned, a changed byte in %s is refused, and so is a file the pins do not list\n' "$$victim"
+	printf 'check-specs: %s hashes as pinned, a changed byte in %s is refused, and so is a file the pins do not list\n' "$$from" "$$victim"
 
 ####################################################################
 # Symbols

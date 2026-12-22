@@ -38,7 +38,7 @@
 #
 # --check DIR changes nothing: it fails unless DIR holds exactly the pinned
 # files, each with its pinned hash. `make check-specs` runs it against
-# $GHSRV_SPECS_FROM, and runs it once more against a copy with one byte
+# .specs, or $GHSRV_SPECS_FROM, and once more against a copy with one byte
 # changed, which must fail.
 
 set -eu

@@ -267,7 +267,9 @@ client images that `libs/certificate` and `libs/tls` build; neither is part of
 `tools/specs/fetch.sh` downloads the specifications the design cites into
 `.specs/` and checks each against the SHA-256 pinned for it.
 `tools/specs/fetch.sh --check DIR` checks a copy without changing anything, and
-`make check-specs` runs that against `GHSRV_SPECS_FROM` (skipped when unset).
+`make check-specs`, part of `make test`, runs that against `.specs/`, or against
+the copy that `GHSRV_SPECS_FROM` names. Run the download once after a clone:
+without the texts the check fails, unless `GHSRV_SPECS_SKIP=1` leaves it out.
 
 ## License
 
