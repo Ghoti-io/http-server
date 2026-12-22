@@ -348,6 +348,7 @@
 #define ghsrv_h2_over_budget GHOTIIO_HTTP_SERVER(ghsrv_h2_over_budget)
 #define ghsrv_h2_too_early GHOTIIO_HTTP_SERVER(ghsrv_h2_too_early)
 #define ghsrv_h2_out_of_memory GHOTIIO_HTTP_SERVER(ghsrv_h2_out_of_memory)
+#define ghsrv_h2_test_fault GHOTIIO_HTTP_SERVER(ghsrv_h2_test_fault)
 #define ghsrv_h2_test_visits GHOTIIO_HTTP_SERVER(ghsrv_h2_test_visits)
 #define ghsrv_h2_test_disagreements \
   GHOTIIO_HTTP_SERVER(ghsrv_h2_test_disagreements)
