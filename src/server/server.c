@@ -708,6 +708,7 @@ const char * ghsrv_listener_config_problem(
 // Listening on an address, or on a socket already made.
 typedef struct ListenOn {
   const GCU_Socket_Address * address; ///< NULL for a socket.
+  const GCU_Socket_Shared * shared;   ///< One another process described, or NULL.
   GCU_Socket_Native native;
   GCU_Socket_Family family;
 } ListenOn;
@@ -780,6 +781,9 @@ static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
   GNIO_Listener * listener = NULL;
   GNIO_Result r = on->address != NULL
       ? gnio_server_listen(server->net, on->address, &lc, &listener)
+      : on->shared != NULL
+      ? gnio_server_adopt_shared_listener(
+            server->net, on->shared, on->family, &lc, &listener)
       : gnio_server_adopt_listener(
             server->net, on->native, on->family, &lc, &listener);
   if (r != GNIO_OK) {
@@ -826,7 +830,7 @@ GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
   if (server == NULL || address == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
+  const ListenOn on = {address, NULL, (GCU_Socket_Native)0, address->family};
   return listen_on(server, &on, config, out_listener);
 }
 
@@ -836,7 +840,17 @@ GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
   if (server == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  const ListenOn on = {NULL, native, family};
+  const ListenOn on = {NULL, NULL, native, family};
+  return listen_on(server, &on, config, out_listener);
+}
+
+GHSRV_Result ghsrv_server_adopt_shared_listener(GHSRV_Server * server,
+    const GCU_Socket_Shared * shared, GCU_Socket_Family family,
+    const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener) {
+  if (server == NULL || shared == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  const ListenOn on = {NULL, shared, (GCU_Socket_Native)0, family};
   return listen_on(server, &on, config, out_listener);
 }
 

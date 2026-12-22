@@ -264,7 +264,8 @@ curl http://localhost:8080/t/whoami
   host and port first. The fetcher itself is internal.
 - `server.h`: `GHSRV_Server`, a `net` server whose listeners speak HTTP/1.1
   and HTTP/2, in the clear or over TLS, each configured by a `GHSRV_ListenerConfig`
-  (`ghsrv_server_create`, `_listen`, `_adopt_listener`, `_reload_tls`,
+  (`ghsrv_server_create`, `_listen`, `_adopt_listener`,
+  `_adopt_shared_listener`, `_close_listener`, `_reload_tls`,
   `_rotate_ticket_key`), its limits and timeouts changed while it runs
   (`_reload_settings`) and read (`_settings`), run on loops the
   application attaches or on threads of its own (`_attach_loop`,

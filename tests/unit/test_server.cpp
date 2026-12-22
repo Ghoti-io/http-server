@@ -758,6 +758,51 @@ TEST(Server, AnAdoptedListenerServes) {
   EXPECT_EQ(counts::Destroy(s, nullptr), GHSRV_OK);
 }
 
+// A listener another process described: here this process describes one for
+// itself, which Windows treats as any other. `net` tests it between two.
+TEST(Server, ASharedListenerServesWhereThereIsOne) {
+  loopback::Inbox inbox;
+  GHSRV_Server * s = MakeInboxServer(&inbox);
+  ASSERT_NE(s, nullptr);
+  ASSERT_EQ(ghsrv_server_run_threads(s, 1), GHSRV_OK);
+  GCU_Socket_Shared shared;
+  std::memset(&shared, 0, sizeof shared);
+  EXPECT_EQ(ghsrv_server_adopt_shared_listener(
+                nullptr, &shared, GCU_SOCKET_IPV4, nullptr, nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_server_adopt_shared_listener(
+                s, nullptr, GCU_SOCKET_IPV4, nullptr, nullptr),
+      GHSRV_ERR_INVALID);
+#ifndef _WIN32
+  EXPECT_EQ(ghsrv_server_adopt_shared_listener(
+                s, &shared, GCU_SOCKET_IPV4, nullptr, nullptr),
+      GHSRV_ERR_UNSUPPORTED);
+#else
+  GCU_Socket * socket = nullptr;
+  GCU_Socket_Address a;
+  ASSERT_EQ(gcu_socket_create(
+                &socket, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr),
+      GCU_SOCKET_OK);
+  ASSERT_EQ(
+      gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0), GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_bind(socket, &a), GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_listen(socket, 16), GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_local_address(socket, &a), GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_share(socket, GetCurrentProcessId(), &shared),
+      GCU_SOCKET_OK);
+  GNIO_Listener * l = nullptr;
+  EXPECT_EQ(ghsrv_server_adopt_shared_listener(
+                s, &shared, GCU_SOCKET_IPV4, nullptr, &l),
+      GHSRV_OK);
+  EXPECT_NE(l, nullptr);
+  EXPECT_TRUE(Exchange(a.port, inbox));
+  (void)gcu_socket_close(socket);
+#endif
+  ASSERT_EQ(ghsrv_server_stop(s, 0), GHSRV_OK);
+  ASSERT_EQ(ghsrv_server_join(s), GHSRV_OK);
+  EXPECT_EQ(counts::Destroy(s, nullptr), GHSRV_OK);
+}
+
 TEST(Server, StatsCountWhatIsHeld) {
   loopback::Server srv;
   srv.Start();

@@ -199,6 +199,7 @@
 #define ghsrv_request_write_handover GHOTIIO_HTTP_SERVER(ghsrv_request_write_handover)
 #define ghsrv_result_string GHOTIIO_HTTP_SERVER(ghsrv_result_string)
 #define ghsrv_server_adopt_listener GHOTIIO_HTTP_SERVER(ghsrv_server_adopt_listener)
+#define ghsrv_server_adopt_shared_listener GHOTIIO_HTTP_SERVER(ghsrv_server_adopt_shared_listener)
 #define ghsrv_server_attach_loop GHOTIIO_HTTP_SERVER(ghsrv_server_attach_loop)
 #define ghsrv_server_config_default GHOTIIO_HTTP_SERVER(ghsrv_server_config_default)
 #define ghsrv_server_create GHOTIIO_HTTP_SERVER(ghsrv_server_create)

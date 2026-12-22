@@ -202,8 +202,8 @@ build.
   `GHSRV_ServerStats` (*Early data* below).
 - The server, `server.h`: `GHSRV_Server` with `ghsrv_server_config_default`,
   `_create`, `_attach_loop`, `_run_threads`, `_join`, `_listen`,
-  `_adopt_listener`, `_reload_tls`, `_rotate_ticket_key`, `_reload_settings`,
-  `_settings`, `_stop`, `_destroy`, `_stats` and `_net`; `GHSRV_ListenerConfig`
+  `_adopt_listener`, `_adopt_shared_listener`, `_close_listener`,
+  `_reload_tls`, `_rotate_ticket_key`, `_reload_settings`, `_settings`, `_stop`, `_destroy`, `_stats` and `_net`; `GHSRV_ListenerConfig`
   with `ghsrv_listener_config_default` and `ghsrv_listener_config_problem`;
   `ghsrv_stats_visit`; and, internal
   to the library, the connection driver that serves the connection layer
@@ -1812,7 +1812,8 @@ declines new work while draining.
 
 ### Listeners
 
-`ghsrv_server_listen` and `_adopt_listener` take a `GHSRV_ListenerConfig`
+`ghsrv_server_listen`, `_adopt_listener` and, on Windows,
+`_adopt_shared_listener` take a `GHSRV_ListenerConfig`
 (`ghsrv_listener_config_default`; NULL means its defaults, HTTP/1.1 and HTTP/2 in the clear).
 It holds `net`'s `GNIO_ListenerConfig` for the address, the backlog and the
 PROXY protocol, the set of protocols, the TLS settings, protocol hooks, the

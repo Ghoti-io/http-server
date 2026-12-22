@@ -534,6 +534,27 @@ GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
     const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener);
 
 /**
+ * @brief Accept on a listening socket another process described for this one
+ *        with cutil's gcu_socket_share(), as gnio_server_adopt_shared_listener()
+ *        takes it: how a listener is passed between processes on Windows.
+ *        One server can take a socket, once; see there.
+ *
+ * @param server The server.
+ * @param shared The description. It opens one socket: not to be passed again,
+ *        whatever the result, except after ::GHSRV_ERR_REFUSED for a server
+ *        that is stopping or a refused configuration, which open nothing. On
+ *        a failure the other process's socket is not affected.
+ * @param family As for ghsrv_server_adopt_listener().
+ * @param config As for ghsrv_server_listen().
+ * @param out_listener As for ghsrv_server_listen().
+ * @return As ghsrv_server_adopt_listener(), with ::GHSRV_ERR_UNSUPPORTED on
+ *         every platform but Windows.
+ */
+GHSRV_API GHSRV_Result ghsrv_server_adopt_shared_listener(GHSRV_Server * server,
+    const GCU_Socket_Shared * shared, GCU_Socket_Family family,
+    const GHSRV_ListenerConfig * config, GNIO_Listener ** out_listener);
+
+/**
  * @brief Serve a TLS listener with new settings: connections that start from
  *        now on use them, and those open keep the ones they started under.
  *
