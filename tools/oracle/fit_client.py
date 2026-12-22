@@ -27,6 +27,7 @@ import h2.settings
 from h2_client import Client, check, goaway, main
 
 BOUNDARY = "interop"
+SLEEP_MS = 10000
 UPLOAD = (("content-type", "multipart/form-data; boundary=" + BOUNDARY),)
 
 
@@ -39,15 +40,19 @@ def stats():
                 (line.split(" ") for line in r.read().decode().splitlines())}
 
 
-def fibers(want, what):
-    """Asks until @p want fibers are alive."""
-    seen = []
+def fibers(want, what, before=None):
+    """Asks until @p want fibers are alive. An answer that comes at @p before
+    (of the monotonic clock) or later is not looked at: by then the fiber may
+    have ended by itself."""
+    seen = ["nothing in time"]
 
-    def there():
-        seen.append(stats()["fit.fibers"])
-        return seen[-1] == want
-    for _ in range(2000):
-        if there():
+    end = time.monotonic() + 20 if before is None else before
+    while True:
+        now = stats()["fit.fibers"]
+        if time.monotonic() >= end:
+            break
+        seen.append(now)
+        if now == want:
             return
         time.sleep(0.005)
     check(what, seen[-1], want)
@@ -56,11 +61,14 @@ def fibers(want, what):
 def resets(port, cafile):
     """A stream reset while its request's fiber waits: in a read of content
     that has stopped coming, in a write of content that is not taken, and in a
-    sleep far longer than this runs. Each fiber ends, and the connection goes
-    on."""
+    sleep. Each fiber ends, and the connection goes on. The sleep is the
+    longest the example grants, which is not so long that a busy machine could
+    not outlast it: its fiber has to be gone before the time it asked for, and
+    that is counted from before it was asked."""
     c = Client(port, cafile, window=16384)
     fibers(0, "fibers before any")
     for what in ("read", "write", "sleep"):
+        before = None
         if what == "read":
             sid = c.request("/t/upload", method="POST", end=False,
                             fields=UPLOAD)
@@ -74,11 +82,12 @@ def resets(port, cafile):
             c.until(lambda: len(c.streams[sid].body) >= 12288,
                     "most of a window")
         else:
-            sid = c.request("/t/slow?ms=10000")
-        fibers(1, "the fiber of a " + what)
+            before = time.monotonic() + SLEEP_MS / 1000
+            sid = c.request("/t/slow?ms=%d" % SLEEP_MS)
+        fibers(1, "the fiber of a " + what, before)
         c.conn.reset_stream(sid, h2.errors.ErrorCodes.CANCEL)
         c.flush()
-        fibers(0, "fibers after a reset in a " + what)
+        fibers(0, "fibers after a reset in a " + what, before)
     said = stats()
     for _ in range(400):
         # A count is the server's once a call into its connection returns.
