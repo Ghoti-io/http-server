@@ -112,9 +112,23 @@ def process(name, program, cgroup=None):
     raise Failure("no %s in the container %s" % (program, name))
 
 
+def pin(pid, cpus):
+    """Holds each thread of @p pid but the first to a processor of its own of
+    @p cpus, in the order they were made."""
+    made = []
+    for tid in os.listdir("/proc/%d/task" % pid):
+        if int(tid) != pid:
+            with open("/proc/%d/task/%s/stat" % (pid, tid)) as f:
+                made.append((int(f.read().rsplit(")", 1)[1].split()[19]),
+                             int(tid)))
+    for n, (_at, tid) in enumerate(sorted(made)):
+        os.sched_setaffinity(tid, {cpus[n % len(cpus)]})
+
+
 class Server:
     """@p program, a bench_server, with the libraries under @p prefix, held to
-    @p cpus. `port` is in the clear and `tls_port` over TLS."""
+    @p cpus, each loop to one of them. `port` is in the clear and `tls_port`
+    over TLS."""
 
     def __init__(self, program, prefix, settings=None, threads=1, cpus=None,
                  environ=()):
@@ -141,6 +155,7 @@ class Server:
                "LD_LIBRARY_PATH=%s/lib/ghoti.io" % common.pfx(prefix)]
             + [x for e in environ for x in ("-e", e)],
             name=self.name)
+        self.cpus = cpus
         self.proc = self.pid = self.port = self.tls_port = None
 
     def __enter__(self):
@@ -150,6 +165,8 @@ class Server:
             self.port, self.tls_port = self._listening(), self._listening()
             self.cgroup = cgroup_of(self.name)
             self.pid = process(self.name, SERVER, self.cgroup)
+            if self.cpus:
+                pin(self.pid, self.cpus)
         except BaseException:
             self.__exit__(Failure, None, None)
             raise
