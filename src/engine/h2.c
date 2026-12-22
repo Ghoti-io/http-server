@@ -173,6 +173,7 @@ typedef struct H2Order {
 
 typedef struct H2 {
   GHSRV_Engine * e;
+  int fault;         ///< A test's: message.h's rules answer with an error.
   GHTTP_H2Conn * codec;
   int settings_seen; ///< The peer's preface and first SETTINGS are in.
   int settings_acked;
@@ -1191,7 +1192,8 @@ static int run_timers(H2 * h, uint64_t now) {
     state = s->st;
   }
   GHSRV_Outcome o;
-  if (ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
+  if (h->fault ||
+      ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
           due.kind, &state, &o) != GHSRV_OK) {
     h->e->internal_errors++;
     ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_INTERNAL);
@@ -1751,7 +1753,8 @@ static void on_request(
   state.head_byte_seen = 1;
   GHSRV_ExpectAction at_head;
   GHSRV_ExpectAction wanted;
-  if (ghsrv_message_expect(GHSRV_ROLE_SERVER, &info, GHSRV_EXPECT_AT_HEAD,
+  if (h->fault ||
+      ghsrv_message_expect(GHSRV_ROLE_SERVER, &info, GHSRV_EXPECT_AT_HEAD,
           &state, &at_head) != GHSRV_OK ||
       ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
           GHSRV_EXPECT_AT_CONTENT_WANTED, &state, &wanted) != GHSRV_OK) {
@@ -3030,6 +3033,12 @@ static unsigned h2_request_minor(const GHSRV_Engine * e) {
 // What a stream's window lets the client send before any of it is read.
 static size_t h2_unread_bound(const GHSRV_Engine * e) {
   return e->limits.h2_max_stream_buffered_bytes;
+}
+
+void ghsrv_h2_test_fault(GHSRV_Engine * engine) {
+  if (engine != NULL && engine->ops == &ghsrv_h2_server_ops) {
+    state_of(engine)->fault = 1;
+  }
 }
 
 const GHSRV_EngineOps ghsrv_h2_server_ops = {

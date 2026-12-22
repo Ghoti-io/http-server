@@ -508,6 +508,14 @@ typedef enum GHSRV_H1Fault {
 void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault);
 
 /**
+ * @brief Has an HTTP/2 server engine be answered with an error by the shared
+ *        message layer when it asks how to take a request, and what a timeout
+ *        leads to: an error of this library's own, as above. Not for anything
+ *        but tests.
+ */
+void ghsrv_h2_test_fault(GHSRV_Engine * engine);
+
+/**
  * @brief ::ghsrv_engine_create with the protocol's table given rather than
  *        looked up.
  *

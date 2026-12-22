@@ -29,9 +29,13 @@
  * slot, fails as one not raised does.
  */
 
+#include "../../src/engine/engine_internal.h"
 #include "../counting_allocator.h"
 #include "../h2_rig.h"
 
+#include <ghoti.io/http/h2conn.h>
+
+#include <algorithm>
 #include <functional>
 #include <map>
 
@@ -1035,6 +1039,552 @@ TEST(CountsEngine, WantOfMemoryIsItsOwnCause) {
   p.Feed();
   ExpectEnd(p.e, GHSRV_CONNECTION_OUT_OF_MEMORY, kNoTimeout, GHSRV_LIMIT_NONE,
       GHSRV_REFUSE_OUT_OF_MEMORY, 0, 503, "memory");
+}
+
+// ---- What is discarded, and the engine's own failures ---------------------------
+
+// What follows a request already answered is read only to keep the connection:
+// what is wrong with it is no refusal of a request, broken or cut short.
+TEST(CountsEngine, Http1RefusesNothingOfWhatItDiscards) {
+  {
+    H1 p;
+    p.Start();
+    p.Feed(Post1("Transfer-Encoding: chunked\r\n"));
+    ASSERT_EQ(p.Respond(1, 200, 1), GHSRV_OK);
+    p.Feed("zz\r\n");
+    EXPECT_EQ(Of(p.e), (Counts{{"response.2", 1}}));
+    EXPECT_TRUE(p.told.empty());
+  }
+  {
+    H1 p;
+    p.Start();
+    p.Feed(Post1("Content-Length: 5\r\n"));
+    ASSERT_EQ(p.Respond(1, 200, 1), GHSRV_OK);
+    p.Feed("he");
+    p.Finish();
+    EXPECT_EQ(Of(p.e), (Counts{{"response.2", 1}}))
+        << "[check: h1-discard-refusal]";
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_PEER_CLOSED);
+  }
+}
+
+// A mistake of the library's own, made for the test: the codec called wrong,
+// and the shared rules answering with an error.
+TEST(CountsEngine, Http1SaysWhenItFailedItself) {
+  {
+    H1 p;
+    p.Start();
+    p.Feed(Post1("Content-Length: 5\r\n"));
+    ghsrv_h1_test_fault(p.e, GHSRV_H1_FAULT_CODEC);
+    p.Feed("hello");
+    ASSERT_EQ(p.cancels.size(), 1u);
+    EXPECT_EQ(p.cancels[0], (Cancel{1, GHSRV_CANCEL_ENGINE_FAILURE, kNoTimeout,
+                                GHSRV_REFUSE_INTERNAL, 500}))
+        << "[check: h1-internal-cancel]";
+    EXPECT_EQ(Of(p.e), (Counts{{N("refusal", GHSRV_REFUSE_INTERNAL), 1},
+                           {"response.5", 1}, {"internal.0", 1}}));
+    ExpectEnd(p.e, GHSRV_CONNECTION_INTERNAL, kNoTimeout, GHSRV_LIMIT_NONE,
+        GHSRV_REFUSE_INTERNAL, 0, 500, "codec");
+  }
+  {
+    H1 p;
+    p.Start();
+    p.Feed(Get1());
+    ghsrv_h1_test_fault(p.e, GHSRV_H1_FAULT_RULES);
+    // Whatever the call says, the connection says why it ended.
+    (void)p.Respond(1, 200, 1);
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_INTERNAL)
+        << "[check: h1-internal-end]";
+    EXPECT_GT(At(Of(p.e), "internal.0"), 0u);
+  }
+}
+
+// The same of HTTP/2: a request that cannot be judged is refused alone, and a
+// connection whose timeout cannot be is over.
+TEST(CountsEngine, Http2SaysWhenItFailedItself) {
+  H2 p;
+  p.Open();
+  ghsrv_h2_test_fault(p.e);
+  p.Feed(Headers(1, Get()));
+  EXPECT_EQ(p.heads.size(), 0u);
+  Counts c = Of(p.e);
+  EXPECT_EQ(At(c, N("refusal", GHSRV_REFUSE_INTERNAL)), 1u)
+      << "[check: h2-internal-refusal]";
+  EXPECT_EQ(At(c, "internal.0"), 1u);
+  EXPECT_EQ(At(c, "response.5"), 1u);
+  EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_NONE);
+  p.Tick(p.now + p.timeouts.h2_idle_ms);
+  EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_INTERNAL)
+      << "[check: h2-internal-end]";
+  EXPECT_EQ(At(Of(p.e), "internal.0"), 2u);
+}
+
+// ---- Each orderly way out of HTTP/1.1 ---------------------------------------------
+
+TEST(CountsEngine, Http1SaysWhoClosedAtEachPoint) {
+  {
+    // Answered before its end was read; the end then comes with the close.
+    H1 p;
+    p.Start();
+    const std::string get = Get1();
+    size_t used = 0;
+    GHSRV_EngineEvent ev;
+    ASSERT_EQ(ghsrv_engine_feed(p.e, p.now, get.data(), get.size(), &used, &ev),
+        GHSRV_OK);
+    ASSERT_EQ(ev.type, GHSRV_ENGINE_EVENT_HEAD);
+    ASSERT_EQ(used, get.size());
+    ASSERT_EQ(p.Respond(1, 200, 1), GHSRV_OK);
+    p.Finish();
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_PEER_CLOSED)
+        << "[check: h1-close-at-the-end]";
+    EXPECT_EQ(p.closes, 1);
+  }
+  {
+    H1 p;
+    p.Start();
+    p.Feed(Post1("Content-Length: 5\r\n"));
+    ASSERT_EQ(p.Respond(1, 200, 1), GHSRV_OK);
+    ASSERT_EQ(ghsrv_engine_shutdown(p.e, p.now, p.now + 5000), GHSRV_OK);
+    p.Feed("hello");
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_DRAIN)
+        << "[check: h1-drain-at-the-end]";
+  }
+  {
+    // Empty lines are allowed before a request, and are none.
+    H1 p;
+    p.Start();
+    p.Feed("\r\n");
+    p.Finish();
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_PEER_CLOSED)
+        << "[check: h1-close-after-lines]";
+    EXPECT_EQ(Of(p.e), Counts());
+    EXPECT_TRUE(p.told.empty());
+  }
+  {
+    // A client that has said all it will, and is answered.
+    H1 p;
+    p.Start();
+    p.Feed(Get1());
+    p.Finish();
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_NONE);
+    ASSERT_EQ(p.Respond(1, 200, 1), GHSRV_OK);
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_PEER_CLOSED)
+        << "[check: h1-close-after-response]";
+  }
+  {
+    H1 p;
+    p.Start();
+    p.Feed(Get1("Connection: close\r\n"));
+    ASSERT_EQ(p.e->ops->too_early(p.e, p.now, 1), GHSRV_OK);
+    EXPECT_EQ(End(p.e).status, 425) << "[check: h1-too-early-status]";
+  }
+}
+
+// ---- HTTP/2's own refusals ----------------------------------------------------------
+
+namespace {
+
+// A stop that has said its last GOAWAY, with a stream still open.
+void Final(H2 & p) {
+  p.Open();
+  p.Feed(Headers(1, Post(), false));
+  ASSERT_EQ(ghsrv_engine_shutdown(p.e, p.now, p.now + 100000), GHSRV_OK);
+  p.Drain();
+  p.Feed(Ping("ghsrvdrn", true));
+}
+
+// An engine that carries WebSockets.
+void OpenWs(H2 & p) {
+  ASSERT_EQ(ghsrv_engine_create_ws(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
+                ghsrv_engine_ops_for(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2),
+                &p.limits, &p.timeouts, p.now, nullptr, 1, &p.e),
+      GHSRV_OK);
+  ghsrv_engine_set_refused(p.e, Tell, &p.told);
+  p.Drain();
+  p.Feed(Preface() + SettingsAck());
+}
+
+Fields Connect(const std::string & protocol) {
+  return {{":method", "CONNECT"}, {":protocol", protocol}, {":scheme", "http"},
+      {":authority", "example.org"}, {":path", "/"},
+      {"sec-websocket-version", "13"}};
+}
+
+} // namespace
+
+TEST(CountsEngine, Http2TellsItsOwnRefusalsApart) {
+  {
+    H2 p;
+    Final(p);
+    p.Feed(Headers(3, Get()));
+    EXPECT_EQ(At(Of(p.e), N("refusal", GHSRV_REFUSE_DRAINING)), 1u)
+        << "[check: h2-refused-draining]";
+    EXPECT_EQ(At(Of(p.e), N("refusal", GHSRV_REFUSE_OVER_BUDGET)), 0u);
+    EXPECT_EQ(At(Of(p.e), N("reset_out", GHTTP_H2_REFUSED_STREAM)), 1u);
+    ASSERT_EQ(p.told.size(), 1u);
+    EXPECT_EQ(p.told[0].cause, GHSRV_REFUSE_DRAINING);
+  }
+  {
+    // One stream past as many as may be open at once.
+    H2 p;
+    p.limits.h2_max_dispatched_streams = 2;
+    p.Open();
+    p.Feed(Headers(1, Post(), false) + Headers(3, Post(), false));
+    EXPECT_EQ(Of(p.e), Counts());
+    p.Feed(Headers(5, Get()));
+    EXPECT_EQ(Of(p.e), (Counts{{N("refusal", GHSRV_REFUSE_OVER_BUDGET), 1},
+                           {N("reset_out", GHTTP_H2_REFUSED_STREAM), 1}}))
+        << "[check: h2-refused-over-streams]";
+    ASSERT_EQ(p.told.size(), 1u);
+    EXPECT_EQ(p.told[0].cause, GHSRV_REFUSE_OVER_BUDGET);
+  }
+  {
+    // A protocol's name longer than the codec reads.
+    H2 p;
+    OpenWs(p);
+    p.Feed(Headers(
+        1, Connect(std::string(GHTTP_H2_DEFAULT_MAX_PROTOCOL_BYTES + 1, 'p')),
+        false));
+    EXPECT_EQ(Of(p.e), (Counts{{N("refusal", GHSRV_REFUSE_CONNECT_PROTOCOL), 1},
+                           {N("reset_out", GHTTP_H2_ENHANCE_YOUR_CALM), 1}}))
+        << "[check: h2-refused-protocol]";
+    ASSERT_EQ(p.told.size(), 1u);
+    EXPECT_EQ(p.told[0].cause, GHSRV_REFUSE_CONNECT_PROTOCOL);
+  }
+  {
+    Fields many;
+    for (int i = 0; i < 200; i++) {
+      many.push_back({"x-n", "v"});
+    }
+    H2 p;
+    p.Open();
+    p.Feed(Headers(1, Post(), false) + Headers(1, many));
+    EXPECT_EQ(Of(p.e), (Counts{{N("refusal", GHSRV_REFUSE_TRAILERS), 1},
+                           {N("reset_out", GHTTP_H2_ENHANCE_YOUR_CALM), 1}}))
+        << "[check: h2-refused-trailers]";
+    ASSERT_EQ(p.cancels.size(), 1u);
+    EXPECT_EQ(p.cancels[0], (Cancel{1, GHSRV_CANCEL_REFUSED, kNoTimeout,
+                                GHSRV_REFUSE_TRAILERS, 0}));
+    EXPECT_TRUE(p.told.empty());
+  }
+  {
+    // Want of memory, which the caller says: the stream's end carries it.
+    H2 p;
+    p.Open();
+    p.Feed(Headers(1, Post(), false));
+    ASSERT_EQ(p.e->ops->out_of_memory(p.e, p.now, 1), GHSRV_OK);
+    p.Feed();
+    ASSERT_EQ(p.cancels.size(), 1u);
+    EXPECT_EQ(p.cancels[0].cause, GHSRV_CANCEL_REFUSED);
+    EXPECT_EQ(p.cancels[0].refusal, GHSRV_REFUSE_OUT_OF_MEMORY)
+        << "[check: h2-refusal-in-cancel]";
+  }
+}
+
+// A peer refused again and again for want of room is ended for the limit.
+TEST(CountsEngine, Http2EndsAFloodOfPressedRefusalsForTheLimit) {
+  H2 p;
+  p.Open();
+  uint32_t id = 1;
+  for (; id < 200000 && End(p.e).cause == GHSRV_CONNECTION_NONE; id += 2) {
+    p.Feed(Headers(id, Get()));
+    (void)p.e->ops->over_budget(p.e, p.now, id);
+    p.Feed();
+  }
+  ExpectEnd(p.e, GHSRV_CONNECTION_LIMIT, kNoTimeout, GHSRV_LIMIT_H2_CALM,
+      kNoRefusal, GHTTP_H2_ENHANCE_YOUR_CALM, 0,
+      "[check: h2-pressure-end]");
+  EXPECT_EQ(At(Of(p.e), N("goaway_out", GHTTP_H2_ENHANCE_YOUR_CALM)), 1u);
+}
+
+// A response held behind output that is not taken is one response, when it is
+// held and after it has gone: an answer to a CONNECT is one too.
+TEST(CountsEngine, Http2CountsAHeldResponseOnce) {
+  for (int ws : {0, 1}) {
+    H2 p;
+    p.limits.output_max_bytes = 16384;
+    OpenWs(p);
+    p.Feed(Headers(1, Get()) + Headers(3, ws ? Connect("websocket") : Get(), !ws));
+    ASSERT_EQ(p.heads.size(), 2u);
+    p.hold_output = true;
+    ASSERT_EQ(p.Respond(1, 200, 0), GHSRV_OK);
+    ASSERT_EQ(p.Send(1, std::string(60000, 'x'), 0), GHSRV_OK);
+    size_t before = 0;
+    (void)ghsrv_engine_output(p.e, &before);
+    if (ws) {
+      ASSERT_EQ(ghsrv_h2_ws_answer(p.e, p.now, 3, 403, nullptr, 0, 0), GHSRV_OK);
+    } else {
+      ASSERT_EQ(p.Respond(3, 404, 1), GHSRV_OK);
+    }
+    size_t after = 0;
+    (void)ghsrv_engine_output(p.e, &after);
+    EXPECT_EQ(before, after) << "it was not held";
+    EXPECT_EQ(At(Of(p.e), "response.4"), 1u)
+        << (ws ? "[check: h2-held-connect-counted]"
+               : "[check: h2-held-response-counted]");
+    p.hold_output = false;
+    p.Feed();
+    EXPECT_EQ(At(Of(p.e), "response.4"), 1u);
+  }
+}
+
+// ---- HTTP/2's connection: whose cause is kept ------------------------------------------
+
+TEST(CountsEngine, Http2KeepsWhatEndedItFirst) {
+  {
+    // The peer's code is not this end's, whose GOAWAY went first.
+    H2 p;
+    p.Open();
+    p.TickDue();
+    ASSERT_EQ(End(p.e).timeout, GHSRV_TIMEOUT_H2_IDLE);
+    const uint32_t code = End(p.e).h2_code;
+    p.Feed(Goaway(0, GHTTP_H2_INTERNAL_ERROR));
+    EXPECT_EQ(End(p.e).timeout, GHSRV_TIMEOUT_H2_IDLE);
+    EXPECT_EQ(End(p.e).h2_code, code) << "[check: h2-code-is-ours]";
+  }
+  {
+    // Idle time is orderly here too, and gives way.
+    H2 p;
+    p.Open();
+    p.TickDue();
+    ASSERT_EQ(End(p.e).timeout, GHSRV_TIMEOUT_H2_IDLE);
+    ghsrv_engine_note_end(p.e, GHSRV_CONNECTION_CODEC_ERROR);
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_CODEC_ERROR)
+        << "[check: h2-idle-is-orderly]";
+  }
+}
+
+// Streams out of time are resets, and more of them than are allowed end the
+// connection: the one whose reset did it still ran out of time.
+TEST(CountsEngine, Http2KeepsTheTimeoutThatEndedIt) {
+  H2 p;
+  p.limits.h2_max_dispatched_streams = 1000;
+  p.Open();
+  for (uint32_t i = 0; i < 1000; i++) {
+    p.Feed(Headers(1 + 2 * i, Post(), false));
+  }
+  ASSERT_EQ(p.heads.size(), 1000u);
+  for (int i = 0; i < 100000 && End(p.e).cause == GHSRV_CONNECTION_NONE; i++) {
+    GHSRV_EngineEvent ev;
+    p.now = std::max(p.now, ghsrv_engine_next_deadline(p.e));
+    ASSERT_EQ(ghsrv_engine_tick(p.e, p.now, &ev), GHSRV_OK);
+    p.Keep(ev);
+    p.Drain();
+  }
+  ExpectEnd(p.e, GHSRV_CONNECTION_LIMIT, kNoTimeout, GHSRV_LIMIT_H2_CALM,
+      kNoRefusal, GHTTP_H2_ENHANCE_YOUR_CALM, 0, "resets");
+  p.Feed();
+  ASSERT_EQ(p.cancels.size(), 1000u);
+  uint64_t timed = 0;
+  for (const Cancel & c : p.cancels) {
+    timed += c.cause == GHSRV_CANCEL_TIMEOUT;
+    EXPECT_EQ(c.timeout == GHSRV_TIMEOUT_BODY_PROGRESS,
+        c.cause == GHSRV_CANCEL_TIMEOUT)
+        << c << " [check: h2-timeout-kept]";
+  }
+  EXPECT_EQ(timed, At(Of(p.e), N("timeout", GHSRV_TIMEOUT_BODY_PROGRESS)));
+}
+
+// The wait after an orderly end is timed, and is not why it ended.
+TEST(CountsEngine, ALingerThatRunsOutIsNoCause) {
+  {
+    H1 p;
+    p.Start();
+    ASSERT_EQ(ghsrv_engine_shutdown(p.e, p.now, p.now + 100000), GHSRV_OK);
+    p.Drain();
+    p.TickDue();
+    EXPECT_EQ(At(Of(p.e), N("timeout", GHSRV_TIMEOUT_LINGER)), 1u);
+    ExpectEnd(p.e, GHSRV_CONNECTION_DRAIN, kNoTimeout, GHSRV_LIMIT_NONE,
+        kNoRefusal, 0, 0, "h1");
+  }
+  {
+    H2 p;
+    p.Open();
+    ASSERT_EQ(ghsrv_engine_shutdown(p.e, p.now, p.now + 100000), GHSRV_OK);
+    p.Drain();
+    p.Feed(Ping("ghsrvdrn", true));
+    for (int i = 0; i < 20 &&
+         At(Of(p.e), N("timeout", GHSRV_TIMEOUT_LINGER)) == 0; i++) {
+      p.TickDue();
+    }
+    EXPECT_EQ(At(Of(p.e), N("timeout", GHSRV_TIMEOUT_LINGER)), 1u);
+    EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_DRAIN)
+        << "[check: linger-is-no-cause]";
+  }
+}
+
+// ---- HTTP/2's clocks at their edge --------------------------------------------------------
+
+// Each fires at the time it is set to and not a millisecond before.
+TEST(CountsEngine, Http2FiresNoTimeoutEarly) {
+  struct Row {
+    GHSRV_TimeoutKind kind;
+    std::function<void(Peer &)> begin;
+    std::function<uint64_t(const GHSRV_Timeouts &)> ms;
+  };
+  const Row rows[] = {
+      {GHSRV_TIMEOUT_H2_PREFACE, [](Peer & p) { p.Start(); },
+          [](const GHSRV_Timeouts & t) { return t.h2_header_block_ms; }},
+      {GHSRV_TIMEOUT_H2_SETTINGS_ACK,
+          [](Peer & p) {
+            p.settings_ack = false;
+            p.Open();
+            p.Feed(Headers(1, Get()));
+          },
+          [](const GHSRV_Timeouts & t) { return t.h2_settings_ack_ms; }},
+      {GHSRV_TIMEOUT_H2_IDLE, [](Peer & p) { p.Open(); },
+          [](const GHSRV_Timeouts & t) { return t.h2_idle_ms; }},
+      {GHSRV_TIMEOUT_H2_HEADER_BLOCK,
+          [](Peer & p) {
+            p.Open();
+            p.Feed(Headers(1, Get(), true, false));
+          },
+          [](const GHSRV_Timeouts & t) { return t.h2_header_block_ms; }},
+  };
+  for (const Row & row : rows) {
+    const std::string what = "kind " + std::to_string(row.kind);
+    H2 p;
+    row.begin(p);
+    const uint64_t due = p.now + row.ms(p.timeouts);
+    p.Tick(due - 1);
+    EXPECT_EQ(Of(p.e), Counts()) << what << " [check: h2-timeout-early]";
+    p.Tick(due);
+    EXPECT_EQ(At(Of(p.e), N("timeout", row.kind)), 1u) << what;
+  }
+}
+
+// ---- Every code, each way it can come ------------------------------------------------------
+
+// A code read from a frame is counted in its own slot, and one no registry has
+// in the last.
+TEST(CountsEngine, Http2CountsEachCodeReceived) {
+  for (uint32_t code = 0; code <= GHSRV_H2_CODE_OTHER + 2; code++) {
+    const int slot = static_cast<int>(
+        std::min(code, static_cast<uint32_t>(GHSRV_H2_CODE_OTHER)));
+    {
+      H2 p;
+      p.Open();
+      p.Feed(Headers(1, Post(), false) + Rst(1, code));
+      EXPECT_EQ(Of(p.e), (Counts{{N("reset_in", slot), 1}}))
+          << "code " << code << " [check: h2-code-of-reset]";
+    }
+    {
+      H2 p;
+      p.Open();
+      p.Feed(Goaway(0, code));
+      const Counts c = Of(p.e);
+      EXPECT_EQ(At(c, N("goaway_in", slot)), 1u)
+          << "code " << code << " [check: h2-code-of-goaway]";
+      for (const auto & kv : c) {
+        EXPECT_TRUE(kv.first == N("goaway_in", slot) ||
+            kv.first.rfind("goaway_out.", 0) == 0)
+            << kv.first << " by code " << code;
+      }
+    }
+  }
+}
+
+// The codes this end sends, each from the frame that earns it.
+TEST(CountsEngine, Http2CountsEachCodeItSends) {
+  const struct {
+    std::string name;
+    std::string sent;
+    const char * way;
+    uint32_t code;
+  } rows[] = {
+      {"a frame larger than allowed",
+          MakeFrame(0, 0, 1, std::string(16385, 'x')), "goaway_out",
+          GHTTP_H2_FRAME_SIZE_ERROR},
+      {"a window past its bound", WindowUpdate(0, 0x7fffffff), "goaway_out",
+          GHTTP_H2_FLOW_CONTROL_ERROR},
+      {"a header block that is none",
+          MakeFrame(1, 0x5, 1, std::string("\xff\xff\xff\xff\xff\xff", 6)),
+          "goaway_out", GHTTP_H2_COMPRESSION_ERROR},
+      {"DATA after the end", Headers(1, Get()) + Data(1, "x"), nullptr,
+          GHTTP_H2_STREAM_CLOSED},
+      {"a stream's window past its bound",
+          Headers(1, Post(), false) + WindowUpdate(1, 0x7fffffff), "reset_out",
+          GHTTP_H2_FLOW_CONTROL_ERROR},
+  };
+  for (const auto & row : rows) {
+    H2 p;
+    p.Open();
+    p.Feed(row.sent);
+    const Counts c = Of(p.e);
+    const uint64_t n = row.way != nullptr
+        ? At(c, N(row.way, static_cast<int>(row.code)))
+        : At(c, N("goaway_out", static_cast<int>(row.code))) +
+            At(c, N("reset_out", static_cast<int>(row.code)));
+    EXPECT_EQ(n, 1u) << row.name << " [check: h2-code-sent]";
+  }
+}
+
+// ---- Memory refused inside the codec --------------------------------------------------------
+
+// Each allocation refused in turn while a second request arrives. When it is
+// the codec's, the connection ends for want of memory, and so does the stream
+// that was open; a refusal the engine can answer is counted by what went out.
+TEST(CountsEngine, Http2SaysWhenMemoryEndedIt) {
+  int ended = 0;
+  for (long k = 0; k < 400; k++) {
+    Counting counting;
+    H2 p;
+    p.allocator = &counting.allocator;
+    p.Open();
+    p.Feed(Headers(1, Post(), false));
+    ASSERT_EQ(p.heads.size(), 1u);
+    const long before = static_cast<long>(counting.allocations.load());
+    counting.fail_at = before + k;
+    p.Feed(Headers(3, Get({{"x-long", std::string(500, 'v')}})));
+    const bool refused = counting.fail_at.load() < 0;
+    counting.fail_at = -1;
+    if (!refused) {
+      EXPECT_EQ(p.heads.size(), 2u);
+      break;
+    }
+    const GHSRV_EngineEnd end = End(p.e);
+    if (end.cause == GHSRV_CONNECTION_NONE) {
+      continue;
+    }
+    ended++;
+    EXPECT_EQ(end.cause, GHSRV_CONNECTION_OUT_OF_MEMORY)
+        << "allocation " << k << " [check: h2-codec-memory]";
+    ASSERT_GE(p.cancels.size(), 1u) << "allocation " << k;
+    EXPECT_EQ(p.cancels[0], (Cancel{1, GHSRV_CANCEL_ENGINE_FAILURE, kNoTimeout,
+                                kNoRefusal, 0}))
+        << "allocation " << k << " [check: h2-codec-memory-cancels]";
+  }
+  EXPECT_GT(ended, 0) << "no allocation refused was the codec's";
+}
+
+// A refusal's own answer refused memory: no status went, so none is counted
+// and none is told.
+TEST(CountsEngine, Http2TellsNoStatusThatWasNotSent) {
+  int unsent = 0;
+  for (long k = 0; k < 400; k++) {
+    Counting counting;
+    H2 p;
+    p.allocator = &counting.allocator;
+    p.Open();
+    counting.fail_at = static_cast<long>(counting.allocations.load()) + k;
+    p.Feed(Headers(1, Get({{"expect", "a-pony"}})));
+    const bool refused = counting.fail_at.load() < 0;
+    counting.fail_at = -1;
+    const Counts c = Of(p.e);
+    if (!refused) {
+      EXPECT_EQ(At(c, "response.4"), 1u);
+      break;
+    }
+    if (End(p.e).cause != GHSRV_CONNECTION_NONE || p.told.empty()) {
+      continue;
+    }
+    const uint64_t resets = At(c, N("reset_out", GHTTP_H2_INTERNAL_ERROR));
+    EXPECT_EQ(At(c, "response.4") + At(c, "response.5") + resets, 1u)
+        << "allocation " << k << " [check: h2-unsent-status]";
+    EXPECT_EQ(p.told[0].status != 0, resets == 0) << "allocation " << k;
+    unsent += resets != 0;
+  }
+  EXPECT_GT(unsent, 0) << "no answer was refused its memory";
 }
 
 int main(int argc, char ** argv) {
