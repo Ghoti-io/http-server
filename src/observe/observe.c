@@ -541,12 +541,14 @@ static void on_posted(GCU_Loop_Op * op, void * user_data) {
   maybe_free(c);
 }
 
-// Gives what is queued now, or has the loop give it.
-static void deliver(GHSRV_ObservedConn * c) {
+// Gives what is queued now, or has the loop give it. With @p closing, nothing
+// will ask again.
+static void deliver(GHSRV_ObservedConn * c, int in_call, int closing) {
   if ((c->first == NULL && next_error(c) == 0) || c->delivering) {
     return;
   }
-  if (gcu_fiber_current() == NULL) {
+  const int on_fiber = gcu_fiber_current() != NULL;
+  if (!in_call && !on_fiber) {
     drain(c);
     return;
   }
@@ -554,11 +556,20 @@ static void deliver(GHSRV_ObservedConn * c) {
     return;
   }
   gcu_loop_op_init(&c->op, on_posted, c);
-  if (post(c->loop, &c->op) == GCU_LOOP_OK) {
+  const GCU_Loop_Result posted = post(c->loop, &c->op);
+  if (posted == GCU_LOOP_OK) {
     c->posted = 1;
     return;
   }
-  // The loop takes nothing more, and a hook is not run on this stack.
+  if (!closing) {
+    return;
+  }
+  if (posted == GCU_LOOP_ERR_STATE && !on_fiber) {
+    // The loop is being destroyed, and this runs inside that: there is no
+    // later on it, and what it has left is given now.
+    drain(c);
+    return;
+  }
   GHSRV_ReportNode * node;
   while ((node = pop(c)) != NULL) {
     dropped(c);
@@ -570,22 +581,22 @@ static void deliver(GHSRV_ObservedConn * c) {
   }
 }
 
-void ghsrv_observed_deliver(GHSRV_ObservedConn * c) {
+void ghsrv_observed_deliver(GHSRV_ObservedConn * c, int in_call) {
   if (c != NULL) {
-    deliver(c);
+    deliver(c, in_call, 0);
     // A hook's call may have ended the connection.
     maybe_free(c);
   }
 }
 
-void ghsrv_observed_close(GHSRV_ObservedConn * c) {
+void ghsrv_observed_close(GHSRV_ObservedConn * c, int in_call) {
   if (c == NULL) {
     return;
   }
   if (c->has_ended && c->to->config.on_connection != NULL) {
     append(c, &c->ending);
   }
-  deliver(c);
+  deliver(c, in_call, 1);
   c->open = 0;
   c->tls = NULL;
   if ((c->posted || c->delivering) && !c->waited) {

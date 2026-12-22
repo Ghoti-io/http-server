@@ -762,16 +762,6 @@ TEST(Events, ErrorsThatCannotBeToldAreCountedDropped) {
   ASSERT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
   o.Open(loop, &counted);
   OnFiber([&] {
-    ghsrv_observed_errors(o.conn, GHSRV_PLACE_HTTP1, 4);
-    ghsrv_observed_errors(o.conn, GHSRV_PLACE_CONNECTION, 1);
-    ghsrv_observed_test_refuse_posts(1);
-    o.Deliver();
-    ghsrv_observed_test_refuse_posts(0);
-  });
-  EXPECT_EQ(counted.reports_dropped, 2u) << "[check: event-errors-dropped]";
-  EXPECT_EQ(o.seen.Events().size(), 0u);
-  // And one the loop did take.
-  OnFiber([&] {
     ghsrv_observed_errors(o.conn, GHSRV_PLACE_CONNECTION, 1);
     o.Deliver();
     EXPECT_EQ(o.seen.Events().size(), 0u);
@@ -780,10 +770,18 @@ TEST(Events, ErrorsThatCannotBeToldAreCountedDropped) {
     ASSERT_EQ(gcu_loop_run_once(loop, 1000), GCU_LOOP_OK);
   }
   const std::vector<GHSRV_Event> all = o.seen.Events();
-  ASSERT_EQ(all.size(), 1u);
+  ASSERT_EQ(all.size(), 1u) << "the loop took it";
   EXPECT_EQ(all[0].place, GHSRV_PLACE_CONNECTION);
   EXPECT_EQ(all[0].count, 1u);
-  o.Close();
+  OnFiber([&] {
+    ghsrv_observed_errors(o.conn, GHSRV_PLACE_HTTP1, 4);
+    ghsrv_observed_errors(o.conn, GHSRV_PLACE_CONNECTION, 1);
+    ghsrv_observed_test_refuse_posts(1);
+    o.Close();
+    ghsrv_observed_test_refuse_posts(0);
+  });
+  EXPECT_EQ(counted.reports_dropped, 2u) << "[check: event-errors-dropped]";
+  EXPECT_EQ(o.seen.Events().size(), 1u);
   EXPECT_EQ(gcu_loop_destroy(loop), GCU_LOOP_OK);
 }
 

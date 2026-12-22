@@ -26,8 +26,9 @@
  *
  * A connection's reports go through one queue, in order, and are given to the
  * application by ::ghsrv_observed_deliver, which its driver calls when it has
- * nothing half done. On a fiber's stack nothing is given: the queue is
- * posted to the connection's loop and given there. The queue holds the
+ * nothing half done. Inside a call of the application's, and on a fiber's
+ * stack, nothing is given: the queue is posted to the connection's loop and
+ * given there. The queue holds the
  * requests themselves, each with a reference, so that a report needs no memory
  * at the time it falls due; only a request refused before there was a request
  * object needs some, and one that cannot have it is counted as dropped.
@@ -183,9 +184,9 @@ GHSRV_Result ghsrv_observed_open(GHSRV_Observer * observer,
     GHSRV_ObservedConn ** out_conn);
 
 /** @brief The connection is over: give what is queued and, when `facts` were
- *         set, its own report; and free the record when nothing of it is left
- *         to give. NULL does nothing. */
-void ghsrv_observed_close(GHSRV_ObservedConn * conn);
+ *         set, its own report, as ::ghsrv_observed_deliver does; and free the
+ *         record when nothing of it is left to give. NULL does nothing. */
+void ghsrv_observed_close(GHSRV_ObservedConn * conn, int in_call);
 
 /** @brief A number for a request that begins; 0 for a NULL @p conn. */
 uint64_t ghsrv_observed_request_id(GHSRV_ObservedConn * conn);
@@ -202,13 +203,18 @@ GHSRV_RequestReport * ghsrv_observed_refused(
     GHSRV_ObservedConn * conn, GHSRV_RequestFacts * facts);
 
 /**
- * @brief Give what is queued, in order, or post it when on a fiber.
+ * @brief Give what is queued, in order, or have the loop give it.
+ *
+ * With @p in_call, a call of the application's may be on the stack below, and
+ * the hook is not run: it is the loop's to run, once that call has returned.
+ * The same on a fiber. A post that is refused leaves the queue for the next
+ * delivery, the connection's close at the latest.
  *
  * Called with nothing of the connection's on the stack below that a hook's
  * calls could change: they may end the connection, and @p conn with it. NULL
  * does nothing.
  */
-void ghsrv_observed_deliver(GHSRV_ObservedConn * conn);
+void ghsrv_observed_deliver(GHSRV_ObservedConn * conn, int in_call);
 
 /** @brief Invariants found broken on a connection: an event is due. */
 void ghsrv_observed_errors(

@@ -1735,14 +1735,14 @@ plant driver-oom-leaks-the-driver src/driver/driver.c testDriver \
     '  GHSRV_Session * s = d->session;
   d->session = NULL;
   ghsrv_session_destroy(s);
-  driver_free(d);' \
+  driver_free(d, in_call);' \
     '  GHSRV_Session * s = d->session;
   d->session = NULL;
   if (s == NULL) {
     return;
   }
   ghsrv_session_destroy(s);
-  driver_free(d);'
+  driver_free(d, in_call);'
 
 # The accept that cannot make its driver leaving the connection counted, so
 # a server that met it is never destroyed.
@@ -9946,10 +9946,31 @@ plant report-port-made-up src/observe/observe.c testReports \
 # Given on the stack of a fiber.
 plant report-inline-on-fiber src/observe/observe.c testReports \
   'Reports.OnAFiberTheyAreGivenByTheLoop @ report-on-a-fiber' \
-    '  if (gcu_fiber_current() == NULL) {
-    drain(c);' \
-    '  if (1) {
-    drain(c);'
+    '  if (!in_call && !on_fiber) {' '  if (!in_call) {'
+# Given on the stack of the application's own call: a request's, and one that
+# closes a connection of its own protocol.
+plant report-inline-in-a-call src/driver/driver.c testReports \
+  'Reports.AHookNeverRunsInsideTheApplicationsCall @ report-inside-a-call' \
+    '  leave_from(d, 1);' '  leave_from(d, 0);'
+plant report-inline-in-a-close src/driver/driver.c testReports \
+  'Reports.AnotherProtocolsCloseIsReportedAfterIt @ report-inside-a-close' \
+    '  leave_from(d, d->is_hook);' '  leave_from(d, 0);'
+plant report-after-the-call-lost src/observe/observe.c testReports \
+  'Reports.AHookNeverRunsInsideTheApplicationsCall @ report-after-the-call' \
+    '  if (!in_call && !on_fiber) {' '  if (in_call) {
+    return;
+  }
+  if (!on_fiber) {'
+# A post that is refused loses what the next delivery could have given, and
+# what a loop being destroyed has left.
+plant report-refused-post-drops src/observe/observe.c testReports \
+  'Reports.WhatCannotBePostedIsCountedDropped @ report-kept' \
+    '  if (!closing) {
+    return;
+  }' '  (void)closing;'
+plant report-last-chance-missed src/observe/observe.c testReports \
+  'Reports.WhatALoopBeingDestroyedCannotTakeIsGivenInIt @ report-last-chance' \
+    '  if (posted == GCU_LOOP_ERR_STATE && !on_fiber) {' '  if (0) {'
 plant report-posted-once src/observe/observe.c testReports \
   'Reports.OnAFiberTheyAreGivenByTheLoop @ report-posted-again' \
     '  c->posted = 0;
@@ -10001,7 +10022,7 @@ plant report-twice src/session/session.c testReports \
   'Reports @ report-per-request' \
     '    ghsrv_observed_ended(s->config.observed, r);' \
     '    ghsrv_observed_ended(s->config.observed, r);
-    ghsrv_observed_deliver(s->config.observed);
+    ghsrv_observed_deliver(s->config.observed, 0);
     ghsrv_observed_ended(s->config.observed, r);'
 plant report-same-number src/observe/observe.c testReports \
   'Reports @ report-once' \
@@ -10020,7 +10041,7 @@ plant report-number-lost src/observe/observe.c testReports \
   facts->id = ghsrv_observed_request_id(c);'
 plant report-at-release src/driver/driver.c testReports \
   'Reports.ARequestsTimesAndContent @ report-at-end' \
-    '    ghsrv_observed_deliver(d->observed);' ''
+    '    ghsrv_observed_deliver(d->observed, in_call);' ''
 plant report-late-cancel src/session/session.c testReports \
   'Reports.ACanceledRequestIsReportedWhileItIsHeld @ report-at-cancel' \
     '  delivered(s, r);
@@ -10157,14 +10178,14 @@ plant connection-first src/observe/observe.c testReports \
     c->first = &c->ending;'
 plant connection-twice src/driver/driver.c testReports \
   'Reports @ report-connection-once' \
-    '  ghsrv_observed_close(d->observed);' \
+    '  ghsrv_observed_close(d->observed, in_call);' \
     '  if (d->observed != NULL && d->observed->has_ended) {
     GHSRV_ConnectionReport again;
     ghsrv_report_connection(d->observed, &again);
     d->observed->to->config.on_connection(
         d->observed->to->config.user_data, &again);
   }
-  ghsrv_observed_close(d->observed);'
+  ghsrv_observed_close(d->observed, in_call);'
 plant connection-unended src/observe/observe.c testReports \
   'Reports.AConnectionIsReportedAfterItsRequests @ report-connection-unended' \
     '  if (c->has_ended && c->to->config.on_connection != NULL) {' \

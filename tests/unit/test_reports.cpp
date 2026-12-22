@@ -99,7 +99,7 @@ struct Conn {
     }
   }
   void Close() {
-    ghsrv_observed_close(conn);
+    ghsrv_observed_close(conn, 0);
     conn = nullptr;
   }
   std::vector<unsigned> Statuses() {
@@ -358,8 +358,8 @@ TEST(Reports, NothingIsKeptWhenNothingIsAsked) {
   EXPECT_EQ(memory.allocations.load(), 0u);
   EXPECT_EQ(ghsrv_observed_request_id(nullptr), 0u);
   ghsrv_observed_ended(nullptr, nullptr);
-  ghsrv_observed_deliver(nullptr);
-  ghsrv_observed_close(nullptr);
+  ghsrv_observed_deliver(nullptr, 0);
+  ghsrv_observed_close(nullptr, 0);
 }
 
 TEST(Reports, ARecordThatCannotBeMadeSaysSo) {
@@ -381,20 +381,20 @@ TEST(Reports, OnAFiberTheyAreGivenByTheLoop) {
   ASSERT_NE(c.Refused(400), nullptr);
   ASSERT_NE(c.Refused(401), nullptr);
   EXPECT_EQ(c.seen.Count(), 0u) << "before anything asks";
-  ghsrv_observed_deliver(c.conn);
+  ghsrv_observed_deliver(c.conn, 0);
   EXPECT_EQ(c.Statuses(), (std::vector<unsigned>{400, 401}));
   EXPECT_EQ(c.counts.hook_calls[GHSRV_HOOK_REQUEST], 2u);
   OnFiber([&] {
     ASSERT_NE(c.Refused(402), nullptr);
-    ghsrv_observed_deliver(c.conn);
-    ghsrv_observed_deliver(c.conn);
+    ghsrv_observed_deliver(c.conn, 0);
+    ghsrv_observed_deliver(c.conn, 0);
     EXPECT_EQ(c.seen.Count(), 2u) << "[check: report-on-a-fiber]";
   });
   EXPECT_EQ(c.seen.Count(), 2u);
   EXPECT_EQ(gcu_loop_pending(c.loop), 1u) << "one post for them all";
   // What falls due before the loop runs does not pass it.
   ASSERT_NE(c.Refused(403), nullptr);
-  ghsrv_observed_deliver(c.conn);
+  ghsrv_observed_deliver(c.conn, 0);
   EXPECT_EQ(c.Statuses(), (std::vector<unsigned>{400, 401, 402, 403}));
   c.Spin();
   EXPECT_EQ(c.seen.Count(), 4u);
@@ -402,7 +402,7 @@ TEST(Reports, OnAFiberTheyAreGivenByTheLoop) {
   // And the next is posted again.
   OnFiber([&] {
     ASSERT_NE(c.Refused(404), nullptr);
-    ghsrv_observed_deliver(c.conn);
+    ghsrv_observed_deliver(c.conn, 0);
   });
   c.Spin();
   EXPECT_EQ(c.seen.Count(), 5u) << "[check: report-posted-again]";
@@ -443,24 +443,56 @@ TEST(Reports, ALoopThatIsDestroyedGivesWhatItHad) {
   EXPECT_EQ(c.seen.Count(), 1u) << "[check: report-loop-destroyed]";
 }
 
-// A post that is refused leaves no stack to give them on: they are counted.
+// A post that is refused leaves them to the next delivery, in their order; and
+// one refused as the connection closes, on a fiber, leaves no stack to give
+// them on: they are counted.
 TEST(Reports, WhatCannotBePostedIsCountedDropped) {
   Conn c;
   OnFiber([&] {
     ASSERT_NE(c.Refused(400), nullptr);
-    ASSERT_NE(c.Refused(401), nullptr);
     ghsrv_observed_test_refuse_posts(1);
-    ghsrv_observed_deliver(c.conn);
+    ghsrv_observed_deliver(c.conn, 0);
     ghsrv_observed_test_refuse_posts(0);
   });
   c.Spin();
   EXPECT_EQ(c.seen.Count(), 0u);
+  EXPECT_EQ(c.counts.reports_dropped, 0u) << "the connection is open";
+  ASSERT_NE(c.Refused(401), nullptr);
+  ghsrv_observed_deliver(c.conn, 0);
+  EXPECT_EQ(c.Statuses(), (std::vector<unsigned>{400, 401}))
+      << "[check: report-kept]";
+  OnFiber([&] {
+    ASSERT_NE(c.Refused(402), nullptr);
+    ASSERT_NE(c.Refused(403), nullptr);
+    ghsrv_observed_test_refuse_posts(1);
+    c.Close();
+    ghsrv_observed_test_refuse_posts(0);
+  });
+  c.Spin();
+  EXPECT_EQ(c.seen.Count(), 2u);
   EXPECT_EQ(c.counts.reports_dropped, 2u) << "[check: report-drop-counted]";
-  EXPECT_EQ(c.counts.hook_calls[GHSRV_HOOK_REQUEST], 0u);
-  ASSERT_NE(c.Refused(402), nullptr);
-  ghsrv_observed_deliver(c.conn);
-  EXPECT_EQ(c.Statuses(), (std::vector<unsigned>{402}));
-  EXPECT_EQ(c.counts.reports_dropped, 2u);
+  EXPECT_EQ(c.counts.hook_calls[GHSRV_HOOK_REQUEST], 2u);
+}
+
+// A connection that ends inside a call made while its loop is being destroyed:
+// the loop has no later, so what is left is given there and then.
+TEST(Reports, WhatALoopBeingDestroyedCannotTakeIsGivenInIt) {
+  Conn c;
+  ASSERT_NE(c.Refused(400), nullptr);
+  GCU_Loop_Op op;
+  gcu_loop_op_init(&op, [](GCU_Loop_Op * o, void * u) {
+    Conn * self = static_cast<Conn *>(u);
+    EXPECT_EQ(o->result.status, GCU_LOOP_CANCELLED);
+    ghsrv_observed_deliver(self->conn, 1);
+    EXPECT_EQ(self->seen.Count(), 0u) << "its close is still to come";
+    ghsrv_observed_close(self->conn, 1);
+    self->conn = nullptr;
+  }, &c);
+  ASSERT_EQ(gcu_loop_post(c.loop, &op), GCU_LOOP_OK);
+  EXPECT_EQ(gcu_loop_destroy(c.loop), GCU_LOOP_OK);
+  c.loop = nullptr;
+  EXPECT_EQ(c.seen.Count(), 1u) << "[check: report-last-chance]";
+  EXPECT_EQ(c.counts.reports_dropped, 0u);
 }
 
 // What a hook's own calls end is given after it, not inside it, and a hook
@@ -472,14 +504,14 @@ TEST(Reports, AHookIsNotEnteredFromAHook) {
     deepest = std::max(deepest, ++depth);
     if (r.status == 400) {
       ASSERT_NE(c.Refused(401), nullptr);
-      ghsrv_observed_deliver(c.conn);
+      ghsrv_observed_deliver(c.conn, 0);
       EXPECT_EQ(c.seen.Count(), 1u) << "[check: report-reentered]";
       c.Close();
     }
     depth--;
   };
   ASSERT_NE(c.Refused(400), nullptr);
-  ghsrv_observed_deliver(c.conn);
+  ghsrv_observed_deliver(c.conn, 0);
   EXPECT_EQ(c.Statuses(), (std::vector<unsigned>{400, 401}));
   EXPECT_EQ(deepest, 1);
 }
@@ -489,7 +521,7 @@ TEST(Reports, ARefusalWithNoMemoryIsCountedDropped) {
   c.memory.fail_at = static_cast<long>(c.memory.allocations.load());
   EXPECT_EQ(c.Refused(400), nullptr);
   c.memory.fail_at = -1;
-  ghsrv_observed_deliver(c.conn);
+  ghsrv_observed_deliver(c.conn, 0);
   EXPECT_EQ(c.seen.Count(), 0u);
   EXPECT_EQ(c.counts.reports_dropped, 1u) << "[check: report-oom-counted]";
 }
@@ -530,6 +562,7 @@ TEST(Reports, ARequestsTimesAndContent) {
   r.Run();
   EXPECT_EQ(r.reports.Count(), 0u) << "it has not ended";
   ASSERT_EQ(ghsrv_request_write(r.got[0], "89", 2, 1, nullptr), GHSRV_OK);
+  r.Spin();
   // The application holds it still.
   ASSERT_EQ(r.reports.Count(), 1u) << "[check: report-at-end]";
   const Report p = r.reports.Reports()[0];
@@ -769,14 +802,73 @@ TEST(Reports, AHookMayMakeRequestCalls) {
   r.Run();
   ASSERT_EQ(r.got.size(), 3u);
   ASSERT_EQ(Respond(r.got[0], 200, 1), GHSRV_OK);
-  EXPECT_EQ(order, (std::vector<uint64_t>{1, 2, 3}));
   r.Run();
+  EXPECT_EQ(order, (std::vector<uint64_t>{1, 2, 3}));
   EXPECT_EQ(r.d->session->live_count, 0u);
   EXPECT_EQ(r.SessionPending(), 0u) << "what the hook answered was sent";
 }
 
-// A hook that ends the connection it is told of: the call that led to it is
-// the application's, with no other frame of the connection's below it.
+// What the application's own call ends is given once the call has returned, by
+// the loop: the application may hold a lock of its own over the call, and its
+// hook may take the same one.
+TEST(Reports, AHookNeverRunsInsideTheApplicationsCall) {
+  struct Row {
+    const char * what;
+    std::function<GHSRV_Result(GHSRV_Request *)> call;
+    bool last; // the peer has said its last: the connection ends with it
+  } rows[] = {
+      {"respond", [](GHSRV_Request * q) { return Respond(q, 204, 1); }, false},
+      {"the last write",
+          [](GHSRV_Request * q) {
+            EXPECT_EQ(Respond(q, 200, 0), GHSRV_OK);
+            return ghsrv_request_write(q, "x", 1, 1, nullptr);
+          },
+          false},
+      {"finish",
+          [](GHSRV_Request * q) {
+            EXPECT_EQ(Respond(q, 200, 0), GHSRV_OK);
+            return ghsrv_request_finish(q, nullptr, 0, nullptr);
+          },
+          false},
+      {"abort",
+          [](GHSRV_Request * q) { return ghsrv_request_abort(q, nullptr); },
+          false},
+      {"respond, and the connection ends",
+          [](GHSRV_Request * q) { return Respond(q, 204, 1); }, true},
+  };
+  for (const Row & row : rows) {
+    SCOPED_TRACE(row.what);
+    script_rig::Rig r;
+    bool in_call = false;
+    int inside = 0;
+    std::string order;
+    r.reports.then = [&](const Report &) {
+      inside += in_call;
+      order += 'r';
+    };
+    r.reports.then_connection = [&](const GHSRV_ConnectionReport &) {
+      inside += in_call;
+      order += 'c';
+    };
+    r.Start();
+    r.Send(script_rig::Get());
+    if (row.last) {
+      ASSERT_EQ(gnio_script_fin(r.script), GNIO_OK);
+    }
+    r.Run();
+    ASSERT_EQ(r.got.size(), 1u);
+    in_call = true;
+    EXPECT_EQ(row.call(r.got[0]), GHSRV_OK);
+    in_call = false;
+    EXPECT_EQ(inside, 0) << "[check: report-inside-a-call]";
+    r.Spin();
+    EXPECT_EQ(order, row.last ? "rc" : "r")
+        << "[check: report-after-the-call]";
+  }
+}
+
+// A hook that ends the connection it is told of, with no other frame of the
+// connection's below it.
 TEST(Reports, AHookMayEndTheConnection) {
   script_rig::Rig r;
   r.reports.then = [&](const Report &) {
@@ -788,6 +880,8 @@ TEST(Reports, AHookMayEndTheConnection) {
   r.Run();
   ASSERT_EQ(r.got.size(), 1u);
   EXPECT_EQ(Respond(r.got[0], 200, 1), GHSRV_OK);
+  EXPECT_FALSE(r.Ended());
+  r.Spin();
   EXPECT_TRUE(r.Ended());
   EXPECT_EQ(r.reports.Count(), 1u);
 }
@@ -1451,6 +1545,56 @@ TEST(Reports, AFailedHandshakeAndAnotherProtocol) {
   gtls_session_free(session);
 }
 
+// The application closes a connection of its own protocol from its own code,
+// outside any of the protocol's callbacks.
+TEST(Reports, AnotherProtocolsCloseIsReportedAfterIt) {
+  tls_loopback::ServerTls tls;
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  struct Mine {
+    std::atomic<GNIO_Conn *> conn{nullptr};
+    std::atomic<GCU_Loop *> loop{nullptr};
+    std::atomic<bool> in_call{false};
+    std::atomic<int> inside{0};
+    GCU_Loop_Op op;
+  } mine;
+  const GHSRV_ProtocolHook hook = {"mine",
+      [](void * u, const GNIO_ConnInfo * info, GNIO_ConnHandler * h, void ** x) {
+        static_cast<Mine *>(u)->loop = gnio_loop_cutil(info->loop);
+        *x = u;
+        h->on_data = [](GNIO_Conn * c, void * m, const uint8_t *, size_t) {
+          static_cast<Mine *>(m)->conn = c;
+        };
+        return GNIO_OK;
+      },
+      &mine};
+  config.hooks = &hook;
+  config.hook_count = 1;
+  loopback::Server s;
+  s.reports.then_connection = [&](const GHSRV_ConnectionReport &) {
+    mine.inside += mine.in_call.load();
+  };
+  s.Start(&config);
+  tls_loopback::Client c;
+  tls_loopback::Offer offer;
+  offer.alpn = {"mine"};
+  ASSERT_TRUE(c.Connect(s.port, offer));
+  ASSERT_TRUE(c.Send("x"));
+  ASSERT_TRUE(wssock::WaitFor([&] { return mine.conn.load() != nullptr; }));
+  gcu_loop_op_init(&mine.op, [](GCU_Loop_Op *, void * u) {
+    Mine * m = static_cast<Mine *>(u);
+    m->in_call = true;
+    (void)gnio_conn_close(m->conn, GNIO_END_LOCAL);
+    m->in_call = false;
+  }, &mine);
+  ASSERT_EQ(gcu_loop_post(mine.loop, &mine.op), GCU_LOOP_OK);
+  ASSERT_TRUE(
+      wssock::WaitFor([&] { return s.reports.ConnectionCount() == 1; }));
+  s.StopAndJoin();
+  EXPECT_EQ(mine.inside.load(), 0) << "[check: report-inside-a-close]";
+}
+
 // Calls made from fibers end requests, and the hooks run off them.
 TEST(Reports, WhatAFiberEndsIsReportedOffIt) {
   fiberrig::FiberServer f;
@@ -1526,10 +1670,9 @@ TEST(Reports, ADroppedReportIsCountedByName) {
     ASSERT_NE(ghsrv_observed_refused(conn, &f), nullptr);
     ASSERT_NE(ghsrv_observed_refused(conn, &f), nullptr);
     ghsrv_observed_test_refuse_posts(1);
-    ghsrv_observed_deliver(conn);
+    ghsrv_observed_close(conn, 0);
     ghsrv_observed_test_refuse_posts(0);
   });
-  ghsrv_observed_close(conn);
   COUNTER_READS("reports_dropped", counts::Read(s.server), 2);
 }
 
@@ -1550,7 +1693,7 @@ TEST(Reports, AServerWaitsForItsReports) {
     GHSRV_RequestFacts f{};
     f.outcome = GHSRV_REQUEST_ENGINE_ANSWERED;
     ASSERT_NE(ghsrv_observed_refused(conn, &f), nullptr);
-    ghsrv_observed_close(conn);
+    ghsrv_observed_close(conn, 0);
   });
   size_t outstanding = 0;
   ASSERT_EQ(ghsrv_server_destroy(server, &outstanding), GHSRV_ERR_REFUSED)

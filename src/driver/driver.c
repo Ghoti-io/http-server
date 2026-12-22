@@ -113,11 +113,11 @@ static void served(GHSRV_Driver * d, GHSRV_ServedProtocol protocol) {
 
 // ---- Lifetime ----------------------------------------------------------------
 
-static void driver_free(GHSRV_Driver * d) {
+static void driver_free(GHSRV_Driver * d, int in_call) {
   void (*ended)(void *) = d->config.hooks.ended;
   void * user = d->config.hooks.user;
   // Its last reports, while the connection still counts as the server's.
-  ghsrv_observed_close(d->observed);
+  ghsrv_observed_close(d->observed, in_call);
   ghsrv_tls_record_release(d->tls);
   ghsrv_forwarded_scratch_free(d->allocator, &d->scratch);
   gcu_allocator_free(d->allocator, d);
@@ -246,20 +246,28 @@ static void enter(GHSRV_Driver * d) {
 // Leaves a driver call. The outermost gives the application the reports that
 // have fallen due, and, once the connection has ended, ends the session and
 // frees the driver. Nothing may touch @p d after this: a hook's calls may have
-// ended it.
-static void leave(GHSRV_Driver * d) {
+// ended it. With @p in_call the application may be what called, and its hooks
+// wait for the loop.
+static void leave_from(GHSRV_Driver * d, int in_call) {
   if (--d->depth > 0) {
     return;
   }
   if (!d->ended) {
-    ghsrv_observed_deliver(d->observed);
+    ghsrv_observed_deliver(d->observed, in_call);
     return;
   }
   note_http_end(d);
   GHSRV_Session * s = d->session;
   d->session = NULL;
   ghsrv_session_destroy(s);
-  driver_free(d);
+  driver_free(d, in_call);
+}
+
+// Leaves what the connection called. One of the application's own protocol is
+// closed by the application's calls to `net`, which can end it on the spot, so
+// what is below such a one is never known.
+static void leave(GHSRV_Driver * d) {
+  leave_from(d, d->is_hook);
 }
 
 // A connection call returned: whether the connection is gone from under us.
@@ -475,7 +483,7 @@ static void wake(void * user) {
   }
   enter(d);
   flush(d);
-  leave(d);
+  leave_from(d, 1);
 }
 
 // ---- What the connection says of a request ----------------------------------
@@ -1302,6 +1310,6 @@ GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
 
 void ghsrv_driver_discard(GHSRV_Driver * d) {
   if (d != NULL) {
-    driver_free(d);
+    driver_free(d, 0);
   }
 }

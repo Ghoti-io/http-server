@@ -334,10 +334,10 @@ struct Observed {
         GHSRV_OK);
   }
   void Deliver() {
-    ghsrv_observed_deliver(conn);
+    ghsrv_observed_deliver(conn, 0);
   }
   void Close() {
-    ghsrv_observed_close(conn);
+    ghsrv_observed_close(conn, 0);
     conn = nullptr;
   }
 };
