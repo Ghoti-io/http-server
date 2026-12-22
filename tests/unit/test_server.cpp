@@ -620,7 +620,6 @@ TEST(Server, AnAttachedLoopServesAndIsWaitedForByDestroy) {
   EXPECT_EQ(counts::Destroy(s, &outstanding), GHSRV_OK);
 }
 
-#ifndef _WIN32
 // An application's loop destroyed under an upload nothing reads: the
 // connection, paused with nothing in flight and no deadline, is ended and its
 // request canceled, and the server can then be destroyed.
@@ -658,9 +657,10 @@ TEST(Server, ADestroyedLoopEndsAConnectionItHadPaused) {
   // Content until no more is taken: the server has stopped reading.
   const std::string chunk(65536, 'x');
   size_t sent = 0;
+  ASSERT_TRUE(loopback::SetNonBlocking(client.fd));
   for (int quiet = 0; quiet < 100 && sent < length;) {
-    ssize_t n = send(client.fd, chunk.data(), chunk.size(),
-        MSG_DONTWAIT | MSG_NOSIGNAL);
+    const auto n = send(client.fd, chunk.data(),
+        static_cast<int>(chunk.size()), loopback::kSendFlags);
     if (n > 0) {
       sent += static_cast<size_t>(n);
       quiet = 0;
@@ -684,7 +684,6 @@ TEST(Server, ADestroyedLoopEndsAConnectionItHadPaused) {
   size_t outstanding = 0;
   EXPECT_EQ(counts::Destroy(s, &outstanding), GHSRV_OK) << outstanding;
 }
-#endif
 
 // A listening socket made outside the server: adopting it is refused for a
 // socket that is not listening and for the wrong family, and once the

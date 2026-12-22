@@ -805,7 +805,16 @@ TEST(Events, AReloadFromAFiber) {
 
 // ---- Listeners ------------------------------------------------------------------------------
 
-#ifndef _WIN32
+#ifdef _WIN32
+TEST(Events, AListenerThatFailed) {
+  GTEST_SKIP() << "a listening socket's shutdown fails its accepts on Linux; Windows "
+                  "refuses the shutdown (WSAENOTCONN)";
+}
+
+TEST(Events, AnAcceptThatWaits) {
+  GTEST_SKIP() << "no limit on descriptors (RLIMIT_NOFILE) to run an accept out of them";
+}
+#else
 namespace {
 
 // A server on a socket this test made, so that it can break it.
@@ -1062,6 +1071,7 @@ TEST(Events, AnInternalErrorOnTheDestroyIsItsResult) {
 
 // Errors no loop was left to tell of are dropped, one for each place.
 TEST(Events, ErrorsThatCannotBeToldAreCountedDropped) {
+  NEEDS_FIBERS();
   GHSRV_ServerCounts counted{};
   reports::Observed o;
   GCU_Loop * loop = nullptr;
@@ -1071,7 +1081,6 @@ TEST(Events, ErrorsThatCannotBeToldAreCountedDropped) {
     ghsrv_observed_errors(o.conn, GHSRV_PLACE_CONNECTION, 1);
     o.Deliver();
     EXPECT_EQ(o.seen.Events().size(), 0u);
-  NEEDS_FIBERS();
   });
   while (gcu_loop_pending(loop) > 0) {
     ASSERT_EQ(gcu_loop_run_once(loop, 1000), GCU_LOOP_OK);

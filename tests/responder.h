@@ -15,8 +15,6 @@
 
 #include "loopback.h"
 
-#include <fcntl.h>
-
 #include <atomic>
 #include <functional>
 #include <mutex>
@@ -143,7 +141,7 @@ struct Responder {
       while (at < out.size()) {
         int n = static_cast<int>(send(
             fd, out.data() + at, static_cast<int>(out.size() - at),
-            MSG_NOSIGNAL));
+            loopback::kSendFlags));
         if (n <= 0) {
           break;
         }
@@ -215,8 +213,7 @@ struct Blackhole {
       if (fd == loopback::kNoFd) {
         return false;
       }
-      int flags = fcntl(fd, F_GETFL, 0);
-      (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+      (void)loopback::SetNonBlocking(fd);
       struct sockaddr_in to = sin;
       (void)connect(fd, reinterpret_cast<struct sockaddr *>(&to), sizeof to);
       fillers.push_back(fd);

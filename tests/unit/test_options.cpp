@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 
 #include "../../examples/options.h"
+#include "../pipe.h"
 #include "../temp_name.h"
 #include "../tls_files.h"
 #include "../tls_loopback.h"
@@ -38,10 +39,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -295,18 +292,13 @@ TEST(Options, AReloadIsServedToWhoComesNext) {
 
 // ---- The log ----------------------------------------------------------------------
 
-#ifndef _WIN32
-
 namespace {
 
 // A log to a pipe that is read when the test says.
-struct Pipe {
-  int ends[2] = {-1, -1};
-  std::FILE * in = nullptr;
+struct Pipe : TestPipe {
   Log * log = nullptr;
   Pipe() {
-    EXPECT_EQ(pipe(ends), 0);
-    in = fdopen(ends[1], "w");
+    EXPECT_TRUE(Open());
     log = log_open(in);
     EXPECT_NE(log, nullptr);
   }
@@ -320,14 +312,14 @@ struct Pipe {
     std::string all;
     std::thread reads([&] {
       char some[65536];
-      for (ssize_t n = 0; (n = read(ends[0], some, sizeof some)) > 0;) {
-        all.append(some, static_cast<size_t>(n));
+      for (size_t n = 0; (n = Read(some, sizeof some)) > 0;) {
+        all.append(some, n);
       }
     });
     EXPECT_EQ(log_close(log, 20000), 1);
     std::fclose(in);
     reads.join();
-    close(ends[0]);
+    CloseRead();
     return all;
   }
 };
@@ -380,6 +372,7 @@ TEST(Options, ALogHoldsSoManyOctets) {
 // The reader goes away. That is no end of the process, and what could not be
 // written is counted.
 TEST(Options, ALogNobodyHasAnyMore) {
+#ifndef _WIN32 // which has no such signal
   struct sigaction was;
   struct sigaction fallback;
   std::memset(&fallback, 0, sizeof fallback);
@@ -389,12 +382,13 @@ TEST(Options, ALogNobodyHasAnyMore) {
   struct sigaction now;
   ASSERT_EQ(sigaction(SIGPIPE, nullptr, &now), 0);
   ASSERT_EQ(now.sa_handler, SIG_IGN) << "[check: log-sigpipe]";
+#endif
   // Each line lost before the next is there, which then says that lines are
   // missing and is lost too; or all of them at once.
   for (const bool apart : {true, false}) {
     SCOPED_TRACE(apart);
     Pipe p;
-    close(p.ends[0]);
+    p.CloseRead();
     for (uint64_t i = 1; i <= 3; i++) {
       p.Put("line\n");
       const auto until =
@@ -411,10 +405,10 @@ TEST(Options, ALogNobodyHasAnyMore) {
     EXPECT_EQ(log_close(p.log, 20000), 1);
     std::fclose(p.in);
   }
+#ifndef _WIN32
   ASSERT_EQ(sigaction(SIGPIPE, &was, nullptr), 0);
-}
-
 #endif
+}
 
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);

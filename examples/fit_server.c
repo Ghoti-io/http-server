@@ -82,7 +82,7 @@
 
 static int fit_random(void * out, size_t len) {
 #ifdef _WIN32
-  // TODO(windows): this arm has never been compiled or run.
+  // TODO(windows): run under Wine, never on a Windows machine.
   for (size_t i = 0; i < len; i++) {
     unsigned int n = 0;
     if (rand_s(&n) != 0) {

@@ -14,12 +14,13 @@
 
 #ifdef _WIN32
 // TODO(windows): the Winsock branches of these tests (WSAPoll, the reset
-// errors, SD_SEND) have never been compiled or run.
+// errors, SD_SEND) have been run under Wine, and never on a Windows machine.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -37,8 +38,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -62,6 +63,17 @@ inline bool ResetError() {
   int e = WSAGetLastError();
   return e == WSAECONNRESET || e == WSAECONNABORTED;
 }
+inline bool SetNonBlocking(Fd fd) {
+  u_long on = 1;
+  return ioctlsocket(fd, FIONBIO, &on) == 0;
+}
+// Winsock refuses every call until WSAStartup has run, and the library runs it
+// only when it first makes a socket or an address, which a test that starts
+// with a socket of its own has not asked it to.
+inline const bool kSocketsReady = [] {
+  WSADATA data;
+  return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+}();
 #else
 using Fd = int;
 constexpr Fd kNoFd = -1;
@@ -75,7 +87,28 @@ using PollStruct = struct pollfd;
 inline bool ResetError() {
   return errno == ECONNRESET || errno == EPIPE;
 }
+inline bool SetNonBlocking(Fd fd) {
+  const int flags = fcntl(fd, F_GETFL, 0);
+  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
 #endif
+
+// A send to a connection the peer has closed fails rather than raising
+// SIGPIPE, which would end the test program before it could say why.
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+// What a test that measures the clock multiplies its times by: 1, or
+// GHSRV_TEST_SLOW where the tests run many times slower than the clock, as
+// they do on an emulated processor.
+inline int Slower() {
+  const char * by = std::getenv("GHSRV_TEST_SLOW");
+  const int n = by != nullptr ? std::atoi(by) : 1;
+  return n > 0 ? n : 1;
+}
 
 // How a read ended.
 enum class End { kData, kClosed, kReset, kTimeout };
@@ -101,15 +134,6 @@ struct Client {
 
   bool Connect(uint16_t port) {
     fd = socket(AF_INET, SOCK_STREAM, 0);
-// What a test that measures the clock multiplies its times by: 1, or
-// GHSRV_TEST_SLOW where the tests run many times slower than the clock, as
-// they do on an emulated processor.
-inline int Slower() {
-  const char * by = std::getenv("GHSRV_TEST_SLOW");
-  const int n = by != nullptr ? std::atoi(by) : 1;
-  return n > 0 ? n : 1;
-}
-
     if (fd == kNoFd) {
       return false;
     }
@@ -141,18 +165,11 @@ inline int Slower() {
     return true;
   }
 
-  // A send to a connection the server has closed fails rather than raising
-  // SIGPIPE, which would end the test program before it could say why.
   bool Send(const std::string & text) {
-#ifdef MSG_NOSIGNAL
-    const int flags = MSG_NOSIGNAL;
-#else
-    const int flags = 0;
-#endif
     size_t at = 0;
     while (at < text.size()) {
       int n = static_cast<int>(send(fd, text.data() + at,
-          static_cast<int>(text.size() - at), flags));
+          static_cast<int>(text.size() - at), kSendFlags));
       if (n <= 0) {
         return false;
       }

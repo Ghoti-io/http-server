@@ -1709,7 +1709,22 @@ TEST(TlsDestroy, NotWhileAReloadRuns) {
   EXPECT_EQ(reloaded, GHSRV_OK);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+TEST(TlsDestroy, AClosedListenersTlsIsReleased) {
+  GTEST_SKIP() << "a listening socket's shutdown fails its accepts on Linux; Windows "
+                  "refuses the shutdown (WSAENOTCONN)";
+}
+
+TEST(TlsDestroy, AClosedCleartextListenerReleasesItsCopies) {
+  GTEST_SKIP() << "a listening socket's shutdown fails its accepts on Linux; Windows "
+                  "refuses the shutdown (WSAENOTCONN)";
+}
+
+TEST(TlsDestroy, ClosedDuringAReloadIsReleasedAfterIt) {
+  GTEST_SKIP() << "a listening socket's shutdown fails its accepts on Linux; Windows "
+                  "refuses the shutdown (WSAENOTCONN)";
+}
+#else
 // A listening socket the test holds a second descriptor of, to break it
 // under the server: an accept on a socket shut down fails for good, and `net`
 // closes the listener.
@@ -1877,6 +1892,7 @@ TEST(TlsDestroy, ClosedDuringAReloadIsReleasedAfterIt) {
   EXPECT_EQ(ghsrv_server_reload_tls(server, doomed, &next.settings),
       GHSRV_ERR_REFUSED);
 }
+#endif
 
 // A listen holds the server until it returns, whatever else is left of it.
 TEST(TlsDestroy, NotWhileAListenRuns) {
@@ -1911,6 +1927,12 @@ TEST(TlsDestroy, NotWhileAListenRuns) {
   EXPECT_EQ(listened, GHSRV_ERR_REFUSED);
 }
 
+#ifdef _WIN32
+TEST(TlsDestroy, NotWhileAReloadReleasesAClosedListener) {
+  GTEST_SKIP() << "a listening socket's shutdown fails its accepts on Linux; Windows "
+                  "refuses the shutdown (WSAENOTCONN)";
+}
+#else
 // A reload that releases a closed listener holds the server until the release
 // is done, though nothing of the listener is left for `net` to count.
 TEST(TlsDestroy, NotWhileAReloadReleasesAClosedListener) {

@@ -1105,13 +1105,21 @@ TEST(FetchCore, Cve2026_147428_ASilentResponderCannotHoldTheHandshake) {
   EXPECT_EQ(h2.resumes, 1);
 }
 
+void PutEnvironment(const char * name, const char * value) {
+#ifdef _WIN32
+  ASSERT_EQ(_putenv_s(name, value ? value : ""), 0); // "" takes it out
+#else
+  ASSERT_EQ(value ? setenv(name, value, 1) : unsetenv(name), 0);
+#endif
+}
+
 // The fetcher has no proxy, no pool and no TLS: a proxy named in the
 // environment is not dialed, the name in the URL is, and what is sent is
 // plain HTTP/1.1 with the connection closed after one exchange.
 TEST(FetchCore, TheEnvironmentIsNeverConsulted) {
-  ASSERT_EQ(setenv("http_proxy", "http://proxy.test:3128", 1), 0);
-  ASSERT_EQ(setenv("HTTP_PROXY", "http://proxy.test:3128", 1), 0);
-  ASSERT_EQ(setenv("all_proxy", "http://proxy.test:3128", 1), 0);
+  PutEnvironment("http_proxy", "http://proxy.test:3128");
+  PutEnvironment("HTTP_PROXY", "http://proxy.test:3128");
+  PutEnvironment("all_proxy", "http://proxy.test:3128");
   Rig r;
   Host h;
   h.core = r.core;
@@ -1125,9 +1133,9 @@ TEST(FetchCore, TheEnvironmentIsNeverConsulted) {
   EXPECT_EQ(w.compare(0, 18, "GET /ca.crl HTTP/1"), 0) << w;
   EXPECT_NE(w.find("Connection: close\r\n"), std::string::npos);
   EXPECT_EQ(w.find("Proxy"), std::string::npos);
-  unsetenv("http_proxy");
-  unsetenv("HTTP_PROXY");
-  unsetenv("all_proxy");
+  PutEnvironment("http_proxy", nullptr);
+  PutEnvironment("HTTP_PROXY", nullptr);
+  PutEnvironment("all_proxy", nullptr);
 }
 
 // No TLS is offered: an https: URL is refused by the reader, and what is

@@ -50,7 +50,9 @@
 
 #ifdef _WIN32
 // TODO(windows): this branch (the console handler that sets the stop event and
-// waits for the stop, and the wait in opt_wait) has never been run on Windows.
+// waits for the stop, and the wait in opt_wait) has been run under Wine with
+// Ctrl+C. Ctrl+Break, a closed console, a logoff and a shutdown have not been
+// tried, and nothing here has run on a Windows machine.
 #include <windows.h>
 #else
 #include <pthread.h>

@@ -852,15 +852,14 @@ TEST(EarlyListener, TheServersStoreTakesItsLimitsAndCountsEachRefusal) {
   EXPECT_EQ(memory.in_use.load(), 0u) << "[check: early-server-store-freed]";
 }
 
-#ifndef _WIN32
 // A socket handed to the server is offered early data as an address is: its
 // tickets carry the allowance, and the one store is asked about a resumption.
 TEST(EarlyListener, AnAdoptedSocketTakesEarlyDataToo) {
   Served s;
   s.t.tls.config.ticket_age_window = 1;
   s.srv.Start();
-  const int fd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(fd, 0);
+  const loopback::Fd fd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_NE(fd, loopback::kNoFd);
   struct sockaddr_in at{};
   at.sin_family = AF_INET;
   at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -888,7 +887,6 @@ TEST(EarlyListener, AnAdoptedSocketTakesEarlyDataToo) {
   EXPECT_EQ(s.Stats().startup_refusals, 1u) << "[check: early-adopt-gate]";
   gtls_session_free(session);
 }
-#endif
 
 // Behind the PROXY protocol: the address is the line's, and early data is
 // taken after it.
