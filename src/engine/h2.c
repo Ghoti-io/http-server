@@ -1473,8 +1473,6 @@ static unsigned answer(H2 * h, uint32_t id, unsigned status, int ended, int http
     sent = ghttp_h2_conn_send_response(h->codec, id, r, 1);
     ghttp_response_destroy(r);
   }
-  // A request all the same: the connection has not been idle.
-  h->idle_since = h->e->now_ms;
   // A failure past a limit is the codec's, and seen by the caller.
   if (sent != GHTTP_OK) {
     (void)reset_unserved(h, id, GHTTP_H2_INTERNAL_ERROR, counted);
@@ -1514,6 +1512,8 @@ static unsigned refuse_as(H2 * h, uint32_t id, GHSRV_RefusalCause cause,
     int ended, int https, int counted) {
   unsigned status = 0;
   ghsrv_engine_count_refusal(h->e, cause);
+  // A request all the same: the connection has not been idle. One answered
+  // after it was reported ends an exchange, which time_idle() sees.
   h->idle_since = h->e->now_ms;
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);

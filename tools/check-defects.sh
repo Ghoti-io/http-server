@@ -4310,10 +4310,17 @@ plant h2-padding-partial-kept src/engine/h2.c testH2_engine \
 
 plant h2-idle-not-restarted src/engine/h2.c testH2_engine \
     'H2Clocks.ARequestTheEngineAnswersRestartsTheIdleTime @ h2-idle-not-restarted' \
-    '  // A request all the same: the connection has not been idle.
-  h->idle_since = h->e->now_ms;
-' \
-    ''
+    '  h->idle_since = h->e->now_ms;
+  GHSRV_ExchangeState state;' \
+    '  GHSRV_ExchangeState state;'
+plant h2-idle-kept-by-a-reset src/engine/h2.c testH2_engine \
+    'H2Clocks.ARequestTheEngineResetsRestartsTheIdleTime @ h2-idle-after-a-reset' \
+    '  h->idle_since = h->e->now_ms;
+  GHSRV_ExchangeState state;' \
+    '  GHSRV_ExchangeState state;' \
+    '    status = answer(h, id, o.status, ended, https, counted);' \
+    '    h->idle_since = h->e->now_ms;
+    status = answer(h, id, o.status, ended, https, counted);'
 
 plant h2-connect-without-port src/engine/h2.c testH2_engine \
     'H2Head.ARequestThatNamesNoPlaceIs400InBothVersions @ h2-connect-without-port' \
