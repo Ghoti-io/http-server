@@ -583,6 +583,53 @@ TEST(RevocationServer, AReloadDuringTheDestroyIsRefused) {
       << "[check: reload-destroying]";
 }
 
+// A destroy goes ahead once no loop has a fetcher, so one is counted until its
+// memory has been given back: seen from the free itself.
+TEST(RevocationServer, ALoopsFetcherIsCountedUntilItIsFreed) {
+  static struct Hook {
+    std::atomic<GHSRV_Revocation *> rev{nullptr};
+    std::atomic<uintptr_t> fetcher{0};
+    std::atomic<bool> none_left{false};
+    std::atomic<bool> freed{false};
+    bool early = false;
+    std::thread other;
+  } hook;
+  GHSRV_Allocator a = *ghsrv_allocator_default();
+  a.free_fn = [](void * ctx, void * p) {
+    // The server's budget keeps a few octets ahead of what it hands out.
+    const uintptr_t fetcher = hook.fetcher;
+    if (fetcher != 0 && p != nullptr &&
+        fetcher - reinterpret_cast<uintptr_t>(p) < 64) {
+      hook.fetcher = 0;
+      hook.other = std::thread([] {
+        hook.none_left = ghsrv_revocation_outstanding(hook.rev) == 0;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      hook.early = hook.none_left;
+      hook.freed = true;
+    }
+    ghsrv_allocator_default()->free_fn(ctx, p);
+  };
+  RevServer s;
+  s.srv.config.allocator = &a;
+  const auto answer = s.resp.answer;
+  s.resp.answer = [&](const std::string & line) {
+    hook.fetcher =
+        reinterpret_cast<uintptr_t>(ghsrv_revocation_test_loop(s.Rev()));
+    EXPECT_NE(hook.fetcher, 0u);
+    return answer(line);
+  };
+  s.Start(true);
+  hook.rev = s.Rev();
+  {
+    tls_loopback::Client c;
+    EXPECT_TRUE(s.Serve(c, fx().good));
+  }
+  ASSERT_TRUE(wssock::WaitFor([&] { return hook.freed.load(); }));
+  hook.other.join();
+  EXPECT_FALSE(hook.early) << "[check: revocation-freed-counted]";
+}
+
 TEST(RevocationServer, TwoClientsAtOnceShareOneFetch) {
   RevServer s;
   s.resp.answer = [&s](const std::string & line) {

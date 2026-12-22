@@ -539,6 +539,7 @@
 #define ghsrv_revocation_fetcher GHOTIIO_HTTP_SERVER(ghsrv_revocation_fetcher)
 #define ghsrv_revocation_note_loop GHOTIIO_HTTP_SERVER(ghsrv_revocation_note_loop)
 #define ghsrv_revocation_outstanding GHOTIIO_HTTP_SERVER(ghsrv_revocation_outstanding)
+#define ghsrv_revocation_test_loop GHOTIIO_HTTP_SERVER(ghsrv_revocation_test_loop)
 #define ghsrv_revocation_quiesce GHOTIIO_HTTP_SERVER(ghsrv_revocation_quiesce)
 #define ghsrv_revocation_resolver GHOTIIO_HTTP_SERVER(ghsrv_revocation_resolver)
 #define ghsrv_revocation_stats GHOTIIO_HTTP_SERVER(ghsrv_revocation_stats)

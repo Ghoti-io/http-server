@@ -10403,6 +10403,16 @@ plant stop-lets-go-early src/server/server.c testEvents \
   'Events.ADestroyWaitsForAStopToReturn @ stop-holds-server' \
     '  while (server->in_stop) {' '  while (0) {'
 
+# A loop's fetcher off the list before its memory is back.
+plant revocation-freed-uncounted src/server/revocation.c testRevocation_server \
+  'RevocationServer.ALoopsFetcherIsCountedUntilItIsFreed @ revocation-freed-counted' \
+    '  ghsrv_fetch_destroy(lf->core);
+  gcu_allocator_free(rev->budget_alloc, lf);
+  (void)GCU_MUTEX_UNLOCK(rev->lock);' \
+    '  (void)GCU_MUTEX_UNLOCK(rev->lock);
+  ghsrv_fetch_destroy(lf->core);
+  gcu_allocator_free(rev->budget_alloc, lf);'
+
 # Told inside the call that led to it.
 plant event-inline src/server/events.c testEvents \
   'Events.NoneIsToldInsideTheCallThatLedToIt @ event-inside-a-call' \

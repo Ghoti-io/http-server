@@ -130,6 +130,10 @@ size_t ghsrv_revocation_quiesce(GHSRV_Revocation * rev);
  *         living; for tests. */
 size_t ghsrv_revocation_outstanding(GHSRV_Revocation * rev);
 
+/** @brief For tests: a loop's fetcher, to know its memory by; NULL when there
+ *         is none. */
+const void * ghsrv_revocation_test_loop(GHSRV_Revocation * rev);
+
 /** @brief Counts across the loops, for tests: dials made and bytes held. */
 typedef struct GHSRV_RevocationStats {
   size_t loops;       ///< Loops that hold a fetcher now.

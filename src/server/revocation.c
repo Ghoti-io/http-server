@@ -139,9 +139,12 @@ static void lf_free(LoopFetch * lf) {
   if (lf->next != NULL) {
     lf->next->prev = lf->prev;
   }
-  (void)GCU_MUTEX_UNLOCK(rev->lock);
+  // Its memory goes back under the lock: with this loop off the list another
+  // thread may find nothing left and destroy @p rev, and the server's budget
+  // with it, as soon as the lock is let go.
   ghsrv_fetch_destroy(lf->core);
   gcu_allocator_free(rev->budget_alloc, lf);
+  (void)GCU_MUTEX_UNLOCK(rev->lock);
 }
 
 static int lf_idle(const LoopFetch * lf) {
@@ -813,6 +816,13 @@ size_t ghsrv_revocation_outstanding(GHSRV_Revocation * rev) {
   }
   (void)GCU_MUTEX_UNLOCK(rev->lock);
   return n;
+}
+
+const void * ghsrv_revocation_test_loop(GHSRV_Revocation * rev) {
+  (void)GCU_MUTEX_LOCK(rev->lock);
+  const void * lf = rev->loops;
+  (void)GCU_MUTEX_UNLOCK(rev->lock);
+  return lf;
 }
 
 size_t ghsrv_revocation_quiesce(GHSRV_Revocation * rev) {
