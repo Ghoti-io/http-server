@@ -26,12 +26,12 @@
  * appendix A, RFC 5280 section 5).
  *
  * It is sans-I/O like the server's: the caller feeds it bytes and takes its
- * output. It carries one exchange on one connection, sent with
- * `Connection: close`; a second request is refused, so that the connection
+ * output. It carries one exchange on one connection (the fetcher's request
+ * has `Connection: close`); a second request is refused, so that the connection
  * is never reused and nothing from one responder can be read as an answer to
  * another request. It follows no redirect (a response is only reported), and
  * it holds no time of its own: the caller, which knows the whole fetch, sets
- * the deadlines (documentation/design.md, "The fetcher's clocks").
+ * the deadlines (documentation/design.md, "The revocation fetcher").
  *
  * What it reads is bounded before it is parsed: the head by
  * ::GHSRV_Limits::revocation_max_response_head_bytes, the content by

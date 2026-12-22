@@ -1973,7 +1973,7 @@ plant empty-set-accepted src/server/listener.c testListener \
     '  if (c->protocols == 0 || (c->protocols & ~known) != 0) {' \
     '  if ((c->protocols & ~known) != 0) {'
 
-# The public entry takes HTTP/2, which nothing serves.
+# A listener left at its defaults does not serve HTTP/2.
 plant h2-default-left-http1 src/server/server.c testListener \
   'ListenerConfig.ADefaultListenerServesBothProtocols @ h2-on-by-default' \
     '  config->protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;' \

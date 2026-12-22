@@ -473,7 +473,7 @@ GHSRV_API GHSRV_Result ghsrv_server_join(GHSRV_Server * server);
 
 /**
  * @brief Set every field of @p config to its default: `net`'s listener
- *        fields zero, HTTP/1 only, cleartext, no hooks, proxies or authority
+ *        fields zero, HTTP/1.1 and HTTP/2, cleartext, no hooks, proxies or authority
  *        ports, and HSTS off with a `max-age` of one year.
  *
  * @param config The struct to fill; NULL does nothing.

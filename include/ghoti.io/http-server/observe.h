@@ -213,10 +213,10 @@ typedef enum GHSRV_LimitKind {
   /** HTTP/2: more resets, refusals or control frames in an interval than an
    *  honest client sends (`GOAWAY ENHANCE_YOUR_CALM`). */
   GHSRV_LIMIT_H2_CALM,
-  /** A WebSocket frame or message too large (Close 1009). */
+  /** A WebSocket frame or message too large, or a message in too many frames
+   *  (Close 1009). */
   GHSRV_LIMIT_WS_SIZE,
-  /** A WebSocket message in too many frames, or too many control frames in an
-   *  interval (Close 1008). */
+  /** Too many WebSocket control frames in an interval (Close 1008). */
   GHSRV_LIMIT_WS_CALM
 } GHSRV_LimitKind;
 

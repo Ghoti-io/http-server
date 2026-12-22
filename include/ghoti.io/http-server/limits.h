@@ -78,8 +78,8 @@ typedef struct GHSRV_Limits {
   /**
    * HTTP/2: streams whose handler has not finished, counted per connection,
    * a stream the peer has reset included. Past it, a new stream is refused
-   * with `REFUSED_STREAM`, which counts against the reset limits as the
-   * peer's own resets do. It is also advertised as
+   * with `REFUSED_STREAM`, which is not counted with the peer's own resets
+   * and has a limit of its own, ten times theirs. It is also advertised as
    * `SETTINGS_MAX_CONCURRENT_STREAMS`, so it is at most 2^31-1, the number of
    * streams a connection can name (RFC 9113 section 5.1.1), which
    * ::ghsrv_limits_validate checks.
@@ -134,8 +134,9 @@ typedef struct GHSRV_Limits {
   size_t h2_max_connection_buffered_bytes;
   /**
    * HTTP/1.1 over TLS 1.3: plaintext buffered behind a request that waits for
-   * post-handshake authentication, in bytes. Past it, reading stops until
-   * the client's answer completes.
+   * post-handshake authentication, in bytes. At it, reading stops until the
+   * client's answer completes; a read already made that passes it ends the
+   * connection.
    */
   size_t pha_max_buffered_bytes;
   /**
@@ -308,7 +309,10 @@ GHSRV_API void ghsrv_limits_default(GHSRV_Limits * limits);
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, for a field that is
  *         zero, for more than 2^31-1 dispatched HTTP/2 streams, for an HTTP/2
  *         connection buffer below the stream buffer or below 65,535, for a
- *         WebSocket frame cap above the message cap, or for a CRL cap above
+ *         WebSocket frame cap above the message cap, for a WebSocket part
+ *         under 4 octets, for a cap on fragments or on control frames over
+ *         2^32-1, for an output bound over a quarter of `SIZE_MAX`, for a CRL
+ *         cap above
  *         the revocation bytes in flight, or a revocation response head cap
  *         outside ::GHSRV_REVOCATION_HEAD_MIN to ::GHSRV_REVOCATION_HEAD_MAX,
  *         or an early-data store above ::GHSRV_EARLY_STORE_MAX entries.

@@ -78,8 +78,8 @@
  * SETTINGS, the time limits on both, and its end with GOAWAY), requests and
  * responses. The
  * HTTP/1.1 client role is built for one user, the revocation fetcher: one
- * request on one connection, sent with `Connection: close`, and its
- * response read under the bounds in ::GHSRV_Limits; it follows no redirect,
+ * request on one connection, with the fields its caller gives (the fetcher
+ * gives `Connection: close`), and its response read under the bounds in ::GHSRV_Limits; it follows no redirect,
  * keeps no connection and has no deadlines of its own. The HTTP/2 client
  * role is declared and not built: creating such an
  * engine succeeds and reports the role and protocol it was given, it has no
@@ -720,9 +720,9 @@ GHSRV_API GHSRV_Result ghsrv_engine_abort(
  * @brief Say that the application failed on an exchange, and end it so.
  *
  * At a server, with no final response head sent, HTTP/1.1 answers 500 with
- * `Connection: close` and closes the connection after it, and HTTP/2 resets
- * the stream with `INTERNAL_ERROR`; with a head sent, the response is left
- * incomplete, as ::ghsrv_engine_abort leaves it. Either way the peer is never
+ * `Connection: close` and closes the connection after it, and HTTP/2 answers
+ * 500 on the stream; with a head sent, the response is left incomplete:
+ * HTTP/1.1 closes, and HTTP/2 resets the stream with `INTERNAL_ERROR`. Either way the peer is never
  * given a cut-short response for a whole one. At a client it is
  * ::ghsrv_engine_abort.
  *

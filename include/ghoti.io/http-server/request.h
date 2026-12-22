@@ -318,7 +318,7 @@ GHSRV_API const char * ghsrv_request_scheme(const GHSRV_Request * request);
  *        that takes a PROXY header, the client the header names.
  *
  * The client named by a trusted proxy inside HTTP (the `Forwarded` field) is
- * a separate value, given once that support is built; this one never
+ * a separate value, which ::ghsrv_request_client gives; this one never
  * changes meaning.
  *
  * @param request The request.
@@ -379,7 +379,8 @@ GHSRV_API GHSRV_Result ghsrv_request_client(
 
 /**
  * @brief The TLS connection a request arrived on, as it stood when the
- *        connection opened.
+ *        request did: as the connection opened, or as post-handshake
+ *        authentication left it.
  *
  * Every pointer in it points into the record, which the request holds, so it
  * stays readable after the connection has ended.
