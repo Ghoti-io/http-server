@@ -83,6 +83,27 @@ def part_of(part, suite_ids):
         c.startswith(mine) if mine else not c.startswith(others))]
 
 
+def part_problems(part, suite_ids, selected):
+    """What is wrong with @p selected, the cases the suite takes the patterns
+    of @p part for: it is to be the part's own list, each once; and the parts
+    together are to be the suite."""
+    problems = []
+    whole = [c for p in PARTS for c in part_of(p, suite_ids)]
+    if sorted(whole) != sorted(suite_ids):
+        problems.append("the parts have %d cases, %d of them once, and the "
+                        "suite %d" % (len(whole), len(set(whole)),
+                                      len(suite_ids)))
+    mine = part_of(part, suite_ids)
+    for what, ids in (("not selected by the suite", set(mine) - set(selected)),
+                      ("selected and of another part",
+                       set(selected) - set(mine))):
+        problems += ["part %s: %s: %s" % (part, c, what)
+                     for c in sorted(ids, key=case_key)]
+    if len(selected) != len(set(selected)):
+        problems.append("part %s: a case is selected twice" % part)
+    return problems
+
+
 LIST_SCRIPT = (
     "import json, sys\n"
     "from autobahntestsuite import case as c\n"
@@ -296,6 +317,12 @@ def selftest():
     parts = [c for p in PARTS for c in part_of(p, some)]
     if sorted(parts) != sorted(some):
         raise Failure("autobahn self-test: the parts are not the whole: %r" % parts)
+    twelve = part_of("12.1", some)
+    for got, want in ((twelve, 0), ([], 1), (twelve + ["12.10.1"], 1),
+                      (twelve * 2, 1)):
+        if len(part_problems("12.1", some, got)) != want:
+            raise Failure("autobahn self-test: a part selected as %r: %r"
+                          % (got, part_problems("12.1", some, got)))
     if not compare("ws-default", known, counts, ids[:-1], ids[:-1], clean, True):
         raise Failure("autobahn self-test: a suite of the wrong size passed")
 
@@ -412,6 +439,10 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200,
     if part:
         patterns = part_of(part, suite_ids)
     selected = list_cases(list(patterns))
+    if part:
+        wrong = part_problems(part, suite_ids, selected)
+        if wrong:
+            raise Failure("autobahn %s: %s" % (mode, "; ".join(wrong[:20])))
     full = list(patterns) == ["*"]
     work = tempfile.mkdtemp(prefix="ghsrv-autobahn-")
     try:
@@ -476,6 +507,13 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200,
         if problems:
             raise Failure("autobahn %s: %d problem(s):\n  %s" % (
                 mode, len(problems), "\n  ".join(problems[:40])))
+        for case in sorted(set(PINGS) & set(results)):
+            # Which of the two lawful ways it went, since only one is OK to
+            # the suite: a server that changed would show here.
+            e = results[case]
+            print("autobahn %s: %s: %d of %d Pings answered, which the suite "
+                  "calls %s" % (mode, case, len(e["received"]), PINGS_SENT,
+                                e["behavior"]))
         took = sum(e.get("duration") or 0 for e in results.values()) / 1000
         print("autobahn %s: %d cases as listed, %d s of the suite's own time"
               % (mode, len(selected), took))
