@@ -1444,23 +1444,23 @@ def try_plant(name, scratch, prefix, app_dir):
 
 def build_peers(control, scratch, prefix, without):
     """As build_plant, with the plant of every peer of containers/PEERS but
-    @p without."""
+    those of @p without."""
     copy = os.path.join(scratch, "tree")
     subprocess.run(["cp", "-a", control, copy], check=True)
     for path, old, new in peers.edits(
-            [r for r in peers.read() if r[0] != without]):
+            [r for r in peers.read() if r[0] not in without]):
         edit(copy, path, old, new)
     build_example(copy, prefix)
 
 
 def try_peer(name, scratch, prefix, app_dir, without):
     """Whether the peer @p name notices its plant among all the others, or,
-    being @p without, has nothing to say."""
+    being one of @p without, has nothing to say."""
     _peer, case, plant = next(r for r in peers.read() if r[0] == name)
     passed, said = run_case(os.path.join(scratch, "tree"), prefix, app_dir,
                             case)
-    if name == without:
-        print("interop-peers: %s, whose plant was left out, %s"
+    if name in without:
+        print("interop-peers: %s, whose plant alone was left out, %s"
               % (name, "is content" if passed else "FAILED"))
         return passed
     if passed or as_expected(plant, said):
@@ -1485,6 +1485,7 @@ PIN_CONTROLS = {
 
 def run_one(a, tree, prefix):
     """The mode `one`: a task of the scheduler's."""
+    a.without = a.without.split(",") if a.without else []
     if a.case:
         ok, _ = run_case(tree, prefix, a.app_dir, a.case)
     elif a.control_of_pins:
@@ -1562,7 +1563,11 @@ def schedule(a, tree, prefix, scratch):
             add(name, args + built, case, needs=[case], cleanup=gone,
                 cost=60 + times(case)[1])
     rows = peers.read() if a.mode in ("peers", "all") else []
-    for without in (None, rows[0][0]) if rows else ():
+    # All of the defects; and, for each peer, all but its own. Two peers whose
+    # defect is one edit are left out together, and both have to be content.
+    groups = [[]] + peers.groups(rows) if rows else []
+    for group in groups:
+        without = ",".join(group)
         word = "peers-but-%s" % without if without else "peers"
         mine = os.path.join(scratch, word)
         os.mkdir(mine)
@@ -1570,7 +1575,8 @@ def schedule(a, tree, prefix, scratch):
             (["--without", without] if without else [])
         add(word + ":build", args + ["--control", tree], "", build=True,
             cost=2000)
-        for peer_name, case, _plant in rows:
+        last = [r for r in rows if not group or r[0] in group]
+        for peer_name, case, _plant in last:
             add("%s:%s" % (word, peer_name), args + ["--peer", peer_name],
                 case, needs=[word + ":build"])
     for name in PIN_CONTROLS if a.mode in ("plants", "all") else ():

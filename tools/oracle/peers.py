@@ -86,6 +86,18 @@ def edits(rows):
     return out
 
 
+def groups(rows):
+    """The peers of @p rows, each with those whose plant shares an edit with
+    its own: to leave one's defect out is to leave out all of theirs."""
+    out = []
+    for row in rows:
+        mine = set(edits([row]))
+        group = [r[0] for r in rows if mine & set(edits([r]))]
+        if group not in out:
+            out.append(group)
+    return out
+
+
 def spoiled(text):
     lines = text.splitlines(keepends=True)
     at = next(i for i, l in enumerate(lines)

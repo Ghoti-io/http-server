@@ -2276,8 +2276,9 @@ together without an engine (`check-interop-pins`).
 `tools/oracle/containers/PEERS` says of each peer what it can see and what it
 cannot, and names a defect it catches. `make interop-peers` puts all of those
 defects into one copy and requires each peer to say what its own makes it say,
-in one run; in a second copy, with one defect left out, that peer alone must
-have nothing to say.
+in one run. Then, for each peer, a copy has every defect but its own, and that
+peer must have nothing to say there: it is not another's defect that it notices.
+Two peers whose defect is the same edit are left out together.
 
 Each case, and each planted defect, is a process of its own, and
 `tools/oracle/runner.py` runs them side by side: by default one for every four

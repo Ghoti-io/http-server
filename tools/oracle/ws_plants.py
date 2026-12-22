@@ -54,12 +54,15 @@ WS_PLANTS = [
      [("    (void)ghsrv_engine_send_body(\n"
        "        s->engine, t, wc->exchange, &kNone, 0, 1, &took);",
        "    (void)took;")]),
-    # One tunnel's octets delivered to the last one opened.
+    # One tunnel's octets delivered to the last one opened. An ordinary
+    # request's are left alone: those are another peer's to miss.
     ("interop-ws-tunnel-cross", "src/session/session.c", "ws-go-tunnels-tls",
      [("  GHSRV_Request * r = find(s, ev->exchange);\n"
        "  if (r == NULL && ev->len > 0",
-       "  GHSRV_Request * r =\n"
-       "      s->live_count > 0 ? s->live[s->live_count - 1] : NULL;\n"
+       "  GHSRV_Request * r = find(s, ev->exchange);\n"
+       "  if (r != NULL && r->ws != NULL &&\n"
+       "      s->live[s->live_count - 1]->ws != NULL) {\n"
+       "    r = s->live[s->live_count - 1];\n  }\n"
        "  if (r == NULL && ev->len > 0")]),
     # A cross-origin handshake is never refused.
     ("interop-ws-origin-open", "src/message/ws_message.c", "ws-haproxy-origin",
