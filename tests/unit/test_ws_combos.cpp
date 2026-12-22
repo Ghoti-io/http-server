@@ -496,6 +496,8 @@ TEST(WsCombos, AReloadThatDropsANameIs421OnANewTunnelAndTheOpenTunnelIsUntouched
   // not cover the name the new listener serves.
   h.authority_override = "other.test:" + std::to_string(f.ws.srv.port);
   EXPECT_EQ(h.OpenTunnel(3), "421") << "[check: ws-sock-h2-reload-421]";
+  // The application may hear of the first after its client has.
+  ASSERT_TRUE(f.ws.seen.WaitAccepted(1));
   EXPECT_EQ(f.ws.seen.accepted, 1);
   h.authority_override.clear();
   ASSERT_TRUE(h.SendWs(1, wsrig::text("untouched")));
