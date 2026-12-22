@@ -1089,10 +1089,11 @@ TEST(RevocationServer, ADialIsEndedByTheClockOfTheFetchThatMadeIt) {
   ASSERT_TRUE(hole.Start());
   RevServer s;
   s.dial_port = hole.port;
-  constexpr int kUrlMs = 800;
-  constexpr int kJoinMs = 400;
-  s.srv.config.timeouts.revocation_url_ms = kUrlMs;
-  s.srv.config.timeouts.revocation_fetch_ms = 10000;
+  const int kUrlMs = 800 * loopback::Slower();
+  const int kJoinMs = 400 * loopback::Slower();
+  s.srv.config.timeouts.revocation_url_ms = static_cast<uint32_t>(kUrlMs);
+  s.srv.config.timeouts.revocation_fetch_ms = 10000u * loopback::Slower();
+  s.srv.config.net_timeouts.handshake_ms = 30000u * loopback::Slower();
   s.UseOwnLoops(1);
   s.Start(true, GTLS_REVOCATION_SOFT);
   std::atomic<int> first{-1};
@@ -1110,7 +1111,7 @@ TEST(RevocationServer, ADialIsEndedByTheClockOfTheFetchThatMadeIt) {
     second = s.Serve(c, fx().good) ? 1 : 0;
   });
   EXPECT_TRUE(s.Pump(
-      [&] { return first.load() >= 0 && second.load() >= 0; }, 15000));
+      [&] { return first.load() >= 0 && second.load() >= 0; }, 15000 * loopback::Slower()));
   const auto took = std::chrono::steady_clock::now() - begin;
   a.join();
   b.join();

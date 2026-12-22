@@ -38,6 +38,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -100,6 +101,15 @@ struct Client {
 
   bool Connect(uint16_t port) {
     fd = socket(AF_INET, SOCK_STREAM, 0);
+// What a test that measures the clock multiplies its times by: 1, or
+// GHSRV_TEST_SLOW where the tests run many times slower than the clock, as
+// they do on an emulated processor.
+inline int Slower() {
+  const char * by = std::getenv("GHSRV_TEST_SLOW");
+  const int n = by != nullptr ? std::atoi(by) : 1;
+  return n > 0 ? n : 1;
+}
+
     if (fd == kNoFd) {
       return false;
     }

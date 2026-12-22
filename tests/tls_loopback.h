@@ -191,7 +191,7 @@ struct Client {
 
   // Exchanges bytes until @p done, the socket ends, TLS fails or @p ms
   // passes; whether @p done held.
-  bool Until(const std::function<bool()> & done, int ms = 10000) {
+  bool Until(const std::function<bool()> & done, int ms = 10000 * loopback::Slower()) {
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     for (;;) {
       Take();
