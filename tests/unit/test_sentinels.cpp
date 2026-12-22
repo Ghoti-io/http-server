@@ -683,7 +683,7 @@ TEST(Sentinels, NoNumberAPeerChose) {
 
   wssock::WsServer ws;
   loopback::Server & s = ws.srv;
-  s.config.limits.body_max_bytes = uint64_t{1} << 32; // so that it is taken
+  s.config.limits.body_max_bytes = SIZE_MAX; // so that it is taken
   s.on_request = [&](GHSRV_Request * r) {
     if (ghsrv_request_head(r)->method_len == 4) {
       s.inbox.Put(r); // a POST is held until the peer has reset it

@@ -4451,7 +4451,7 @@ TEST(H2Head, AConnectOverTlsIsDispatched) {
 // A length too large to be one reaches no handler.
 TEST(H2Head, ALengthPastAnyCountReachesNoHandler) {
   Rig r;
-  r.limits.body_max_bytes = UINT64_MAX;
+  r.limits.body_max_bytes = SIZE_MAX;
   r.Open();
   r.Feed(Headers(
       1, Post({{"content-length", "99999999999999999999"}}), false));
