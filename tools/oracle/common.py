@@ -13,7 +13,6 @@
 """What the interoperability harnesses share: the container engine, the pins
 of containers/IMAGES, and the echo example run for a case."""
 
-import concurrent.futures
 import functools
 import hashlib
 import os
@@ -293,15 +292,8 @@ def held_problems(want=None):
     """{image: why} for each image of @p want (held()) that is not made of
     what is written there, or has a file its package does not have so."""
     want = want or held()
-    names = sorted(want)
-    # No more at once than this process may have, where that is said.
-    slots = os.environ.get("RUNNER_SLOTS")
-    at_once = max(1, len(os.listdir(slots))) if slots else 4
-    with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
-        # They are asked together, and answer from the cache below.
-        list(pool.map(lambda i: [asked(i, CHANGED), asked(i, PACKAGES)], names))
     wrong = {}
-    for image in names:
+    for image in sorted(want):
         count, base, packages = want[image]
         layers, err = layers_of(image)
         have = hashlib.sha256("".join(

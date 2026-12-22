@@ -2298,11 +2298,14 @@ a server and its peer, unless `--containers N` says otherwise. Each task says ho
 many it has at once and can start no more than that, and one the engine did not
 start is reported as `NO CONTAINER`, not as the case's failure, with no second
 try; one a task may not start, because a client it took to have ended is still
-there, is the case's failure. It prints a line as each task starts and ends, and
-each minute what is still
-running. The cases that judge seconds would be judging their neighbors, so
-they run after all the others have ended, at most four together. Every case has
-a limit; past it the case is stopped with its containers and has failed by name.
+there, is the case's failure. One container of the run starts at a time: beside
+others docker has, about once in a thousand starts, found a file system busy as
+it mounted it, and one at a time makes that rarer, though other users of the
+engine can still cause it. It prints a line as each task starts and ends, and
+each minute what is still running. The cases that judge seconds would be judging
+their neighbors, so they run after all the others have ended, at most four
+together. Every case has a limit; past it the case is stopped with its
+containers and has failed by name.
 The verdicts are counted against the names that were to run, not against what
 came back: a worker that died, a name never started and a name that ran twice
 each fail the run. `make test` runs the scheduler's own controls and plants a

@@ -28,7 +28,15 @@ a directory of slots ($RUNNER_SLOTS), one file for each container it said it
 would have at the same time. A command line then takes a slot and becomes the
 engine's client, which holds the slot's lock until it ends; with none free
 it starts nothing and exits TOO_MANY, so a harness that said too few is
-told of, and none ever waits for another.
+told of, and none ever waits for another's end.
+
+They do wait for each other's start. docker has now and then found the file
+system of a container busy as it mounted it, and started nothing: 3 of some
+2500 starts with others beside them, none of 2200 one at a time. So where the
+scheduler names a file for it ($RUNNER_STARTS) one container of the run starts
+at a time: its lock is held from before the engine is asked until it says that
+the container runs, or is no more. That makes it rarer and does not rule it out:
+the containers of others start when they like.
 
 command() builds an engine command line with both. The bounds are far past any
 legitimate run: they are for a harness that is gone, never a test's timeout.
@@ -72,7 +80,42 @@ CONTROL_GRACE = 40
 # engines' clients use 125 to 127.
 TOO_MANY = 120
 
+# How long one start may keep the others waiting, whatever the engine says.
+START_LIMIT = 15
+
 _names = {}   # name: engine
+
+
+def start_alone(starts, argv):
+    """Wait until no other container of the run is being started, and leave a
+    process that keeps the next one waiting until @p argv's, which this
+    process is about to become, runs or has ended."""
+    fd = os.open(starts, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    client = os.getpid()
+    if os.fork():
+        return      # The descriptor closes as the command line takes over.
+    # Nothing of the client's may stay open here: whoever reads its output
+    # waits for the last one who has it.
+    null = os.open(os.devnull, os.O_RDWR)
+    for n in range(3):
+        os.dup2(null, n)
+    os.closerange(3, fd)
+    os.closerange(fd + 1, 256)
+    try:
+        inspect = [argv[0], "inspect", "-f", "{{.State.Status}}",
+                   argv[argv.index("--name") + 1]]
+        end = time.monotonic() + START_LIMIT
+        while os.getppid() == client and time.monotonic() < end:
+            said = subprocess.run(inspect, capture_output=True, text=True,
+                                  timeout=START_LIMIT).stdout.strip()
+            if said not in ("", "created", "configured", "initialized"):
+                break
+            time.sleep(0.05)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    finally:
+        os._exit(0)
 
 
 def within(slots, argv):
@@ -87,6 +130,8 @@ def within(slots, argv):
         # What it runs, for one that finds no slot to say.
         os.ftruncate(fd, 0)
         os.write(fd, " ".join(argv)[-300:].encode())
+        if os.environ.get("RUNNER_STARTS"):
+            start_alone(os.environ["RUNNER_STARTS"], argv)
         os.set_inheritable(fd, True)
         os.execvp(argv[0], argv)
     said = []

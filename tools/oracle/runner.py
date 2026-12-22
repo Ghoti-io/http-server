@@ -33,7 +33,9 @@ A task also says how many containers it has at the same time at most, and those
 that run together never say more than the run's bound: an engine asked for many
 at once fails some of them, and a bound on the tasks alone does not say how many
 that is. The task is given that many slots ($RUNNER_SLOTS, a directory), and
-lifetime.py starts no container without one, so what it said is held to.
+lifetime.py starts no container without one, so what it said is held to. All
+the tasks of a run, and of a run inside one of them, start their containers
+one at a time ($RUNNER_STARTS, a file).
 
 A task's output goes to a file and is shown when the task ends (all of it when
 it failed). A line is printed when a task starts and ends and, each minute,
@@ -174,6 +176,7 @@ class Run:
         env = dict(os.environ, PYTHONUNBUFFERED="1", **task.env)
         env["RUNNER_VERDICT"] = verdict
         env["RUNNER_SLOTS"] = slots = base + ".slots"
+        env.setdefault("RUNNER_STARTS", os.path.join(self.work, "starts"))
         os.mkdir(slots)
         for n in range(task.containers):
             open(os.path.join(slots, "%02d" % n), "w").close()
@@ -468,6 +471,27 @@ def selftest():
         third = subprocess.run(inside + ["true"], capture_output=True)
         seen = (first.returncode, second.returncode, third.returncode)
         out["slots"] = None if seen == (0, 120, 0) else "%r" % (seen,)
+        # Two tasks at once start their containers one after the other. This
+        # engine says that one runs half a second after it was asked for it,
+        # and the container of the first outlasts the start of the second.
+        engine = os.path.join(scratch, "engine")
+        with open(engine, "w") as f:
+            f.write("#!/bin/sh\ncd %s\nif [ $1 = run ]; then\n"
+                    "echo S >>starts; sleep 0.5; echo R >>starts; >$3.runs\n"
+                    "sleep 1.5; echo E >>starts\n"
+                    "elif [ -e $4.runs ]; then echo running; fi\n" % scratch)
+        os.chmod(engine, 0o755)
+        run([Task("s%d" % n, [sys.executable, "-B", "-c",
+                              "import os, subprocess, sys\n"
+                              "subprocess.run([sys.executable, '-B', %r, "
+                              "'--within', os.environ['RUNNER_SLOTS'], %r, "
+                              "'run', '--name', 'n%d'])" % (
+                                  LIFETIME, engine, n)], 30,
+                  containers=1)
+             for n in range(2)], jobs=2)
+        with open(os.path.join(scratch, "starts")) as f:
+            order = "".join(f.read().split())
+        out["starts"] = None if order == "SRSREE" else "the order was " + order
         sizes = [default_jobs(32, 100), default_jobs(4, 100),
                  default_jobs(1, 0.5), default_jobs(64, 7),
                  default_jobs(256, 999)]
@@ -523,6 +547,9 @@ PLANTS = {
         "                    e[0].containers for e in " "self.running) > ",
         "                    0 * e[0].containers for e in self.running) > ",
         "containers"),
+    "starts-together": (
+        '        env.setdefault("RUNNER_STARTS", ' 'os.path.join(self.work, "starts"))\n',
+        "", "starts"),
     "containers-over-forever": (
         "            if task.containers > " "self.containers:",
         "            if False:", "containers-over"),
