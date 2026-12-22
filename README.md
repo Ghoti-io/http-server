@@ -313,6 +313,7 @@ it. Without them the `check-specs` gate fails.
 | `fuzz-replay` | each fuzz harness, built with the ordinary compiler, passes its committed corpus |
 | `check-gate-tools` | what the heavier gates below are made of tells a fault from none, and each fault planted for them has its place |
 | `check-fuzz-ub` | undefined behavior ends a fuzzing campaign; skipped, with a message, where there is no clang |
+| `check-bench` | the benchmark's judging tells a slowdown from none and from noise |
 | `check-defects-selftest` | the next gate fails when a planted defect is not caught |
 | `check-defects` | of a list of defects, planted one to a copy of the tree, a test catches each (`GHOTI_PLANT_WORKERS` sets how many run at once) |
 | `check-lifetime-anchors` | the interoperability harnesses start no container without the safeguards that bound its life, and the defects planted in those still apply |
@@ -335,6 +336,8 @@ They take longer, so `make test` leaves them out:
 | `fuzz` | each fuzz harness as a campaign of `FUZZ_TIME` seconds (it needs clang) |
 | `coverage` | the lines the tests run, and a list of those they do not |
 | `check-gate-plants` | for each gate above but `coverage`, planted faults it has to report (`GATE` names one gate) |
+| `check-budget` | the memory budget bounds the process by the kernel's account (it needs a container engine and cgroup version 2) |
+| `bench`, `bench-check` | measure a baseline, and compare with a program built from an earlier one's commits |
 
 Each runs every program to its end and names what failed; `TEST_ONLY` (or
 `SWEEP_ONLY`) then runs only that again, and `TEST_FILTER` is a googletest

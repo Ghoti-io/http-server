@@ -3349,6 +3349,55 @@ and the words the gate must say; `make check-gate-plants` plants them one at a
 time, after the unplanted tree has passed. They are apart from the plants of
 `check-defects` because ordinary tests do not see them.
 
+**The memory budget, by the kernel's account.** `make check-budget` does not
+take the budget's word for itself. The measuring server runs alone in a
+container with a budget of 128 MiB, and a crowd in another opens connections
+until the budget refuses them: idle ones over HTTP/1.1, in the clear and over
+TLS 1.3, and over HTTP/2, uploads the application does not consume, and clients
+that ask for a large body and do not read it. The cgroup's `memory.peak`, less
+the kernel's socket buffers and less the process before its first connection,
+must be at most the budget and a slack. The slack is 5 KiB for each connection
+held (the kernel's own objects for it), 5 percent of the budget (the C
+library's headers, rounding and holes) and 2 MiB (page tables, and what each
+processor is charged ahead of need). A run in which the budget's own peak stays
+under its pressure share, or that refuses nobody, is an error and no pass. The
+gate shows each time that a light crowd is that error, and that a copy whose
+TLS contexts are allocated outside the budget is caught.
+
+The C library is told to fill every block it gives, since memory that is asked
+for and never written is not charged and would leave room for memory nobody
+counts. What the gate cannot see: anything uncounted that is smaller than the
+room left under the slack; a path the crowd does not take (WebSocket, early
+data, revocation, client certificates); and the kernel's socket buffers, which
+it prints and does not judge. Those are outside the budget, the kernel's own
+limits size them, and with clients that do not read they can be several times
+the budget.
+
+**The benchmark.** `make bench` writes a baseline: requests per second and
+processor time per request at full load, median and 99th percentile latency at
+a fixed rate, new connections per second with the accepting thread's share of a
+processor, and memory for each of 10,000 idle connections, over HTTP/1.1 and
+HTTP/2, in the clear and over TLS 1.3 where each applies, with the host, the
+compiler and the commit of every library. `make bench-check` does not compare
+with those numbers, which say as much of the machine and the day as of the
+program. It runs a program built from the baseline's commits beside the new
+one. Under full load the two take turns of a tenth of a second; at the fixed
+rate they run at once. Server and load are on different processors, and each
+thread is held to one. Each pair of measurements gives a ratio, and the median
+of the ratios has a 99 percent bootstrap interval. A figure is a regression
+when the whole interval is above 1.10, a pass when all of it is at or below,
+and undecided otherwise; pairs are added until every figure is settled or time
+is up. Undecided is no pass and has an exit status of its own.
+
+What it cannot see: a slowdown under 10 percent, or several small ones, each
+under it, unless the baseline is kept; the 99th percentile and the figures for
+new connections, which are recorded and not judged; anything but a small fixed
+response, so not large bodies, uploads or an application's own work; a network,
+since all of it is on loopback; and a cost that shows only at a rate the load
+could not reach. A slower program also shares processors with the reference at
+the fixed rate and slows it a little, so a latency ratio is slightly
+understated.
+
 ## Plants
 
 The tests are a gate only once they have been seen to fail. `make

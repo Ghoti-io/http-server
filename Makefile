@@ -241,7 +241,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-specs needs the pinned texts, which tools/specs/fetch.sh fetches once,
 # and fails without them.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-counters check-edges examples check-sanitizer-build \
-	check-specs fuzz-replay check-fuzz-ub check-gate-tools check-defects-selftest check-defects check-lifetime-anchors \
+	check-specs fuzz-replay check-fuzz-ub check-gate-tools check-defects-selftest check-defects check-lifetime-anchors check-bench \
 	check-interop-runner check-interop-pins check-interop-differences check-interop-peers
 # Gates of that list to leave out of one run (SKIP_GATES=check-defects).
 SKIP_GATES ?=
@@ -375,6 +375,37 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(EXAMPLE_HEADERS) $(APP_DIR
 		$(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+# The measuring server of tools/bench, built as an example is and never
+# installed. The memory gate and the benchmark run it in containers and read the
+# kernel's account of them, so they need a host with a container engine and
+# cgroup version 2, and are no part of `test`; the benchmark's judging is.
+# BENCH_ARGS goes to whichever is run: each has a --help.
+BENCH_SERVER := $(APP_DIR)/bench/bench_server$(EXE_EXTENSION)
+BENCH_RUN = --prefix $(or $(PREFIX),/usr/local) --program $(CURDIR)/$(BENCH_SERVER) $(BENCH_ARGS)
+
+$(BENCH_SERVER): tools/bench/bench_server.c $(EXAMPLE_HEADERS) $(APP_DIR)/$(STATIC_TARGET) \
+		$(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+.PHONY: bench-server check-budget bench bench-check bench-plant check-bench
+bench-server: $(BENCH_SERVER) ## Build the server that tools/bench measures
+
+check-budget: $(BENCH_SERVER) ## Fail unless the memory budget bounds the process by the kernel's account (needs a container engine)
+	$(PYTHON) -B tools/bench/budget.py check $(BENCH_RUN)
+
+bench: $(BENCH_SERVER) ## Measure a baseline (BENCH_COMMITS names the commits built, BENCH_ARGS='--out FILE')
+	$(PYTHON) -B tools/bench/bench.py run $(BENCH_RUN)
+
+bench-check: $(BENCH_SERVER) ## Fail on a regression against BENCH_REFERENCE, built from BENCH_BASELINE's commits (3: undecided)
+	$(PYTHON) -B tools/bench/bench.py check $(BENCH_RUN)
+
+bench-plant: $(BENCH_SERVER) ## Fail unless bench-check passes this tree against itself and catches a slower copy
+	$(PYTHON) -B tools/bench/bench.py plant $(BENCH_RUN)
+
+check-bench: ## Fail unless the benchmark's judging tells a slowdown from none and from noise
+	$(PYTHON) -B tools/bench/bench.py selftest
 
 .PHONY: test-tsan check-alloc-sweep check-gate-tools check-gate-plants
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-counters check-aliasing check-edges check-specs check-defects check-defects-selftest check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime interop-all interop-peers check-interop-runner check-interop-pins check-interop-differences check-interop-peers
