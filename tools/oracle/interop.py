@@ -352,7 +352,7 @@ CURL_CASES = [
 
 # The cases a whole `check` runs, as a number that is written down: a case
 # that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 124
+EXPECTED_CASES = 125
 PASSED = []
 
 
