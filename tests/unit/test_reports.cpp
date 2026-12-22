@@ -1466,19 +1466,27 @@ TEST(Reports, WhatTheConfigurationAsksFor) {
       // The server has its own copy by now.
       std::memset(&s.config.observe, 0, sizeof s.config.observe);
     };
-    s.on_request = [](GHSRV_Request * r) {
+    std::vector<uint64_t> ids;
+    s.on_request = [&](GHSRV_Request * r) {
+      ids.push_back(ghsrv_request_id(r));
       EXPECT_EQ(Respond(r, 204, 1), GHSRV_OK);
       ghsrv_request_release(r);
     };
     s.Start();
     loopback::Client c;
     ASSERT_TRUE(c.Connect(s.port));
-    ASSERT_TRUE(c.Send(script_rig::Get("Connection: close\r\n")));
+    ASSERT_TRUE(c.Send(script_rig::Get() +
+        script_rig::Get("Connection: close\r\n")));
     ASSERT_TRUE(c.ReadToEnd());
     c.Close();
     ASSERT_TRUE(wssock::WaitFor([&] { return s.Stats().connections == 0; }));
     s.StopAndJoin();
-    ASSERT_EQ(seen.Count(), 1u) << "[check: report-config]";
+    ASSERT_EQ(seen.Count(), 2u) << "[check: report-config]";
+    EXPECT_EQ(ids, (std::vector<uint64_t>{
+                       seen.Reports()[0].request_id, seen.Reports()[1].request_id}))
+        << "[check: report-request-id]";
+    EXPECT_NE(ids[0], 0u);
+    EXPECT_EQ(ghsrv_request_id(nullptr), 0u);
     EXPECT_EQ(seen.ConnectionCount(), 1u) << "[check: report-config-connection]";
     ASSERT_EQ(seen.Events().size(), 1u) << "[check: report-config-event]";
     EXPECT_EQ(seen.Events()[0].kind, GHSRV_EVENT_STOP_BEGUN);
@@ -1492,7 +1500,7 @@ TEST(Reports, AServerThatIsNotAskedReportsNothing) {
   loopback::Server s;
   s.observe = false;
   s.on_request = [](GHSRV_Request * r) {
-    EXPECT_EQ(r->id, 0u);
+    EXPECT_EQ(ghsrv_request_id(r), 0u);
     EXPECT_EQ(Respond(r, 204, 1), GHSRV_OK);
     ghsrv_request_release(r);
   };

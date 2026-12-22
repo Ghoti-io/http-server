@@ -687,6 +687,19 @@ GHSRV_API GHSRV_Result ghsrv_request_watch_cancel(GHSRV_Request * request,
 GHSRV_API GHSRV_Result ghsrv_request_unwatch(
     GHSRV_Request * request, GHSRV_Watch watch);
 
+/**
+ * @brief The request's number, which its report carries
+ *        (GHSRV_RequestReport::request_id): what ties the application's own
+ *        records of a request to the server's.
+ *
+ * It is the same for the life of the request. Any thread.
+ *
+ * @return The number, from 1; 0 for NULL, for a request no connection made,
+ *         and on a server that was asked for no report
+ *         (GHSRV_ServerConfig::observe), which numbers none.
+ */
+GHSRV_API uint64_t ghsrv_request_id(const GHSRV_Request * request);
+
 /** @brief The longest label, in bytes, without its terminator. */
 #define GHSRV_LABEL_MAX 63
 

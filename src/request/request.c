@@ -686,6 +686,10 @@ const GHSRV_TlsInfo * ghsrv_request_tls(const GHSRV_Request * request) {
       : ghsrv_tls_record_info(gcu_atomic_ptr_load(&request->tls));
 }
 
+uint64_t ghsrv_request_id(const GHSRV_Request * request) {
+  return request == NULL ? 0 : request->id;
+}
+
 const char * ghsrv_request_scheme(const GHSRV_Request * request) {
   return request == NULL ? NULL : request->scheme;
 }

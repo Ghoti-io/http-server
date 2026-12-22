@@ -256,6 +256,43 @@ typedef struct GHSRV_ObserveConfig {
   bool include_path;
 } GHSRV_ObserveConfig;
 
+/**
+ * @name Names
+ *
+ * What a report says, in words: each is lower case, static and the same in
+ * every version, and where the server counts the same thing it is the last
+ * part of that count's name (::ghsrv_stats_visit). Never NULL: `none` for the
+ * 0 of a field that does not apply, and `unknown` for a value that is not one
+ * of the enumeration's.
+ * @{
+ */
+/** @brief How a request ended. */
+GHSRV_API const char * ghsrv_request_outcome_name(GHSRV_RequestOutcome value);
+/** @brief What canceled a request. */
+GHSRV_API const char * ghsrv_cancel_cause_name(GHSRV_CancelCause value);
+/** @brief Why a request was refused. */
+GHSRV_API const char * ghsrv_refusal_cause_name(GHSRV_RefusalCause value);
+/** @brief A timeout. */
+GHSRV_API const char * ghsrv_timeout_kind_name(GHSRV_TimeoutKind value);
+/** @brief Why a connection ended. */
+GHSRV_API const char * ghsrv_connection_cause_name(GHSRV_ConnectionCause value);
+/** @brief What a connection was given to. */
+GHSRV_API const char * ghsrv_served_protocol_name(GHSRV_ServedProtocol value);
+/** @brief What a reload was of. */
+GHSRV_API const char * ghsrv_reload_kind_name(GHSRV_ReloadKind value);
+/** @brief An event. */
+GHSRV_API const char * ghsrv_event_kind_name(GHSRV_EventKind value);
+/** @brief Where an invariant was broken. */
+GHSRV_API const char * ghsrv_internal_error_place_name(GHSRV_InternalErrorPlace value);
+/** @brief An HTTP version, as in a request line. */
+GHSRV_API const char * ghsrv_http_version_name(GHSRV_HttpVersion value);
+/** @brief A method; `OTHER` for one that is not in the set. */
+GHSRV_API const char * ghsrv_method_kind_name(GHSRV_MethodKind value);
+/** @brief The cap a connection passed: a setting's name (::ghsrv_limits_name)
+ *         or the protocol layer's. */
+GHSRV_API const char * ghsrv_limit_kind_name(GHSRV_LimitKind value);
+/** @} */
+
 #ifdef __cplusplus
 }
 #endif

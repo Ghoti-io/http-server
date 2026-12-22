@@ -10584,6 +10584,110 @@ plant observe-config-without-the-path src/server/server.c testReports \
   asked.include_path = false;
   ghsrv_observer_init(&s->observer, &asked, &s->counts);'
 
+plant names-outcome-swapped src/observe/names.c testNames \
+  'Names.AreTheCountsOwn @ name-outcome' \
+  '  case GHSRV_REQUEST_FAILED_CUT:
+    return "failed_cut";' \
+  '  case GHSRV_REQUEST_FAILED_CUT:
+    return "failed";'
+
+plant names-refusal-other-word src/observe/names.c testNames \
+  'Names.AreTheCountsOwn @ name-refusal' \
+  '    return "over_budget";' \
+  '    return "budget";'
+
+plant names-timeout-other-word src/observe/names.c testNames \
+  'Names.AreTheCountsOwn @ name-timeout' \
+  '    return "body_progress";' \
+  '    return "body";'
+
+plant names-protocol-other-word src/observe/names.c testNames \
+  'Names.AreTheCountsOwn @ name-protocol' \
+  '  case GHSRV_SERVED_HTTP2:
+    return "http2";' \
+  '  case GHSRV_SERVED_HTTP2:
+    return "h2";'
+
+plant names-reload-other-word src/observe/names.c testNames \
+  'Names.AreTheCountsOwn @ name-reload' \
+  '    return "ticket_key";' \
+  '    return "key";'
+
+plant names-cancel-as-timeout src/observe/names.c testNames \
+  'Names.OfEveryOtherValue @ name-cancel' \
+  '  case GHSRV_CANCEL_DRAIN_DEADLINE:
+    return "drain_deadline";' \
+  '  case GHSRV_CANCEL_DRAIN_DEADLINE:
+    return "timeout";'
+
+plant names-connection-deadline-as-drain src/observe/names.c testNames \
+  'Names.OfEveryOtherValue @ name-connection' \
+  '    return "stopped_at_deadline";' \
+  '    return "drain";'
+
+plant names-event-other-word src/observe/names.c testNames \
+  'Names.OfEveryOtherValue @ name-event' \
+  '    return "accept_backoff";' \
+  '    return "backoff";'
+
+plant names-place-other-word src/observe/names.c testNames \
+  'Names.OfEveryOtherValue @ name-place' \
+  '  case GHSRV_PLACE_DESTROY:
+    return "destroy";' \
+  '  case GHSRV_PLACE_DESTROY:
+    return "accept";'
+
+plant names-version-swapped src/observe/names.c testNames \
+  'Names.OfEveryOtherValue @ name-version' \
+  '    return "HTTP/1.0";' \
+  '    return "HTTP/1.1";'
+
+plant names-method-swapped src/observe/names.c testNames \
+  'Names.OfEveryOtherValue @ name-method' \
+  '    return "PUT";' \
+  '    return "POST";'
+
+plant names-limit-off-by-one src/observe/names.c testNames \
+  'Names.OfTheLimits @ name-limit' \
+  '    return ghsrv_limits_name((size_t)n - 1);' \
+  '    return ghsrv_limits_name((size_t)n % ghsrv_limits_count());'
+
+plant names-limit-fixed-swapped src/observe/names.c testNames \
+  'Names.OfTheLimits @ name-limit-fixed' \
+  '    return "ws_size";' \
+  '    return "ws_calm";'
+
+plant names-limit-past-the-last src/observe/names.c testNames \
+  'Names.OfTheLimits @ name-limit-past' \
+  '(size_t)n <= ghsrv_limits_count()' \
+  '(size_t)n <= ghsrv_limits_count() + 1'
+
+plant names-limit-nonsense src/observe/names.c testNames \
+  'Names.OfNothingAndOfNonsense @ name-limit-nonsense' \
+  '    return "ws_calm";
+  }
+  return UNNAMED;' \
+  '    return "ws_calm";
+  }
+  return "none";'
+
+plant names-nothing-is-unknown src/observe/names.c testNames \
+  'Names.OfNothingAndOfNonsense @ name-none' \
+  '  case GHSRV_REFUSE_TOO_EARLY:
+    return "too_early";
+  }
+  return value == 0 ? "none" : UNNAMED;' \
+  '  case GHSRV_REFUSE_TOO_EARLY:
+    return "too_early";
+  }
+  return UNNAMED;'
+
+plant request-id-lost src/request/request.c testReports \
+  'Reports.WhatTheConfigurationAsksFor @ report-request-id' \
+  '  return request == NULL ? 0 : request->id;' \
+  '  (void)request;
+  return 0;'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued
@@ -10606,6 +10710,7 @@ for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
     tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp \
     tests/unit/test_count*.cpp tests/unit/test_report*.cpp tests/counts.h \
     tests/unit/test_event*.cpp tests/unit/test_sentinel*.cpp \
+    tests/unit/test_names.cpp \
     tests/reports.h; do
   [ -f "$f" ] || continue
   for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
