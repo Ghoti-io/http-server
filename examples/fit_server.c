@@ -307,7 +307,6 @@ int main(int argc, char ** argv) {
   if (server != NULL) {
     size_t held = 0;
     fit_stop(&app, opt_stop_ms(drain_ms));
-    fit_stats_stop(&app);
     r = ghsrv_server_destroy(server, &held);
     if (r != GHSRV_OK) {
       log_say(say, "fit_server: %s (%llu held)\n", ghsrv_result_string(r),

@@ -11155,6 +11155,10 @@ plant fit-ready-in-stop examples/fit.h testFit \
   'Fit.AStop @ fit-ready-in-stop' \
     '  if (gcu_atomic_size_load(&call->app->stopping) != 0) {' \
     '  if (gcu_atomic_size_load(&call->app->stopping) > 1) {'
+plant fit-stats-past-the-stop examples/fit.h testFit \
+  'Fit.TheCountsEndWithTheStop @ fit-stats-ended' \
+    '  fit_stats_stop(app);
+  app->loop_count = 0;' '  app->loop_count = 0;'
 plant fit-stop-at-once examples/fit.h testFit \
   'Fit.AStop @ fit-stop-finishes' \
     '  (void)ghsrv_server_stop(app->server, drain_ms);' \

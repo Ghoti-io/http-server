@@ -1525,8 +1525,8 @@ static inline GHSRV_Result fit_stats_start(
   return r;
 }
 
-/** Ends what fit_stats_start() began, if it did. Before the application's own
- *  server is destroyed, which it reads. */
+/** Ends what fit_stats_start() began, if it did; it reads the application's
+ *  server and its loops. fit_stop() does it, once they have ended. */
 static inline void fit_stats_stop(FitApp * app) {
   if (app->stats != NULL) {
     (void)ghsrv_server_stop(app->stats, 0);
@@ -1576,7 +1576,8 @@ static inline void fit_unready(FitApp * app) {
 }
 
 /** Stops the server, which has @p drain_ms to finish what it is doing, and
- *  waits for the loops to end. `/ready` says no from the start. */
+ *  waits for the loops to end; then the counts' server, if there is one.
+ *  `/ready` says no from the start. */
 static inline void fit_stop(FitApp * app, uint64_t drain_ms) {
   fit_unready(app);
   (void)ghsrv_server_stop(app->server, drain_ms);
@@ -1588,6 +1589,9 @@ static inline void fit_stop(FitApp * app, uint64_t drain_ms) {
   for (size_t i = 0; i < app->loop_count; i++) {
     (void)gcu_thread_join(app->loops[i].thread);
   }
+  // The counts are served until here, and their server's thread reads what
+  // is written next.
+  fit_stats_stop(app);
   app->loop_count = 0;
 }
 

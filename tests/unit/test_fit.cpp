@@ -797,6 +797,34 @@ TEST(Fit, AStop) {
   EXPECT_EQ(s.srv->Stats().counts.timeouts[GHSRV_TIMEOUT_DRAIN], 0u);
 }
 
+// The counts are asked for all through a stop, and are served until the loops
+// have ended: their own server has ended when the stop returns, and nothing it
+// reads was written under it.
+TEST(Fit, TheCountsEndWithTheStop) {
+  Site s;
+  s.Start();
+  const uint16_t port = s.StatsPort();
+  EXPECT_EQ(Status(Ask(port, Request("GET /_stats", "localhost"))), 200);
+  std::atomic<bool> done{false};
+  std::thread asks([&] {
+    while (!done) {
+      Client c;
+      if (c.Connect(port) && c.Send(Request("GET /_stats", "localhost"))) {
+        (void)c.ReadToEnd();
+      }
+    }
+  });
+  fit_stop(&s.app, 0);
+  s.stopped = true;
+  s.srv->stopped = true;
+  EXPECT_EQ(s.app.stats, nullptr) << "[check: fit-stats-ended]";
+  Client late;
+  EXPECT_FALSE(late.Connect(port));
+  done = true;
+  asks.join();
+  fit_stats_stop(&s.app); // nothing is left to end
+}
+
 // The drain's time is what it was given, and a fiber that is parked through it
 // is woken by its end.
 TEST(Fit, AStopThatRunsOut) {

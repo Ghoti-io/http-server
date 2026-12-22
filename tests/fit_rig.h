@@ -161,7 +161,7 @@ struct Site {
     if (made && !stopped) {
       stopped = true;
       fit_stop(&app, drain_ms);
-      fit_stats_stop(&app);
+      fit_stats_stop(&app); // which fit_stop() has done
       srv->stopped = true;
     }
   }
