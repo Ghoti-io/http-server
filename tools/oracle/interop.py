@@ -68,6 +68,7 @@ import common  # noqa: E402
 import early_cases  # noqa: E402
 import fit_cases  # noqa: E402
 import h2_cases  # noqa: E402
+import handshake_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
 import lifetime  # noqa: E402
 import runner  # noqa: E402
@@ -81,6 +82,7 @@ from common import (ENGINE, EchoServer, Failure, NotStarted,  # noqa: E402
                     check_pins, engine_args, never_started, peers_image)
 
 # The revocation, post-handshake and early data cases run as TLS cases.
+tls_cases.CASES.extend(handshake_cases.CASES)
 tls_cases.CASES.extend(revocation_cases.CASES)
 tls_cases.CASES.extend(early_cases.CASES)
 
@@ -364,8 +366,8 @@ CURL_CASES = [
 # The cases a whole `check` runs and the plants `plants` does, as numbers that
 # are written down: one that stops being listed, or is added and never counted,
 # fails the gate.
-EXPECTED_CASES = 155
-EXPECTED_PLANTS = 119
+EXPECTED_CASES = 162
+EXPECTED_PLANTS = 124
 
 
 def curl_case(fn):
@@ -579,6 +581,21 @@ PLANTS = [
      [('opts = ["--network", ' 'network]', 'opts = ["--network", "nowhere-" + network]')]),
     ("interop-containers-uncounted", "tools/oracle/interop.py", "curl-get",
      [('    ("", 2),' '\n', '    ("", 1),\n')]),
+    # What a handshake settles.
+    ("interop-client-cert-lost", "src/driver/tls_info.c", "curl-client-cert",
+     [("  info->client_auth = auth;\n",
+       "  info->client_auth = GTLS_CLIENT_AUTH_NOT_REQUESTED;\n")]),
+    ("interop-s_client-no-tls12", "examples/options.h", "s_client-versions",
+     NO_TLS12),
+    ("interop-s_client-any-name", "examples/options.h", "s_client-sni",
+     ANY_NAME),
+    ("interop-renegotiation-unheard", "src/driver/driver.c",
+     "s_client-renegotiation",
+     [("  } else if (d->session != NULL &&\n      ghsrv_session_renegotiation",
+       "  } else if (d->session != NULL && d->conn == NULL &&\n"
+       "      ghsrv_session_renegotiation")]),
+    ("interop-testssl-nist-ignored", "examples/options.h", "testssl-nist",
+     [("  if (o->nist) {\n", "  if (o->nist && o->id_count == 0) {\n")]),
     # Revocation fetching.
     ("interop-fetch-addr-open", "src/fetch/fetch.c", "crl-address-policy",
      [("    if (family != 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {",
@@ -999,6 +1016,11 @@ EXPECT = {
     'interop-case-stuck': 'curl-get: stuck: it did not end in 5 s',
     'interop-name-skipped': 'curl-get: 0 verdicts, not 1',
     'interop-name-twice': 'curl-get: 2 verdicts, not 1',
+    'interop-client-cert-lost': "client-certificate is 'none'",
+    'interop-s_client-no-tls12': 's_client -tls1_2 was not served',
+    'interop-s_client-any-name': 'an unknown server name was not refused',
+    'interop-renegotiation-unheard': 'did not end its connection',
+    'interop-testssl-nist-ignored': "the NIST preset's suites",
     'interop-fetch-addr-open': 'a fetch to loopback was allowed',
     'interop-fetch-nonhttp-dialed': 'mixed: /',
     'interop-fetch-answer-dropped-ocsp': 'OCSP good:',
