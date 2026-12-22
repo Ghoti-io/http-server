@@ -80,6 +80,7 @@ struct Site {
     ASSERT_NE(log, nullptr);
     ASSERT_EQ(fit_init(&app, &config, &srv->config), 1);
     made = true;
+    srv->websocket = *srv->config.websocket;
     srv->observe = false; // the application's own hooks
     srv->threads = 0;
     srv->before_listen = [this](GHSRV_Server * server) {

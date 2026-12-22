@@ -11127,6 +11127,105 @@ plant export-kept-out-of-time examples/fit.h testFit_upload \
     }
     fit_call_free(call);'
 
+# ---- The fit example's WebSocket and settings ----
+
+plant fit-ws-echo-short examples/fit.h testFit_socket \
+  'FitSocket.EachMessageComesBack @ fit-ws-echo' \
+    '      (void)ghsrv_fiber_ws_send(env, call->request, event.binary, event.data,
+          event.len,' \
+    '      (void)ghsrv_fiber_ws_send(env, call->request, event.binary, event.data,
+          event.len / 2,'
+plant fit-ws-as-text examples/fit.h testFit_socket \
+  'FitSocket.EachMessageComesBack @ fit-ws-kind' \
+    '      (void)ghsrv_fiber_ws_send(env, call->request, event.binary,' \
+    '      (void)ghsrv_fiber_ws_send(env, call->request, 1,'
+plant fit-ws-bye-of-any-kind examples/fit.h testFit_socket \
+  'FitSocket.EachMessageComesBack @ fit-ws-bye-binary' \
+    '    if (!event.binary && fit_same(' '    if (fit_same('
+plant fit-ws-bye-ignored examples/fit.h testFit_socket \
+  'FitSocket.EachMessageComesBack @ fit-ws-close' \
+    '"bye")) {' '"BYE")) {'
+plant fit-ws-unlabeled examples/fit.h testFit_socket \
+  'FitSocket.EachMessageComesBack @ fit-ws-label' \
+    '    (void)ghsrv_request_set_label(request, "/ws");' ''
+plant fit-ws-kept-when-closed examples/fit.h testFit_socket \
+  'FitSocket.HowItEnds @ fit-ws-closed' \
+    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    fit_call_free(call);' \
+    '    if (call->head->target_len != 3) {
+      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    }
+    fit_call_free(call);'
+plant fit-ws-kept-when-gone examples/fit.h testFit_socket \
+  'FitSocket.HowItEnds @ fit-ws-gone' \
+    '        event.type != GHSRV_WS_EV_MESSAGE) {' \
+    '        event.type != GHSRV_WS_EV_MESSAGE) {
+      if (event.type == GHSRV_WS_EV_CLOSE && !event.clean) {
+        (void)gcu_atomic_size_fetch_add(&call->app->fibers, 1);
+      }'
+plant fit-ws-any-path examples/fit.h testFit_socket \
+  'FitSocket.WhoMayHaveOne @ fit-ws-path' \
+    '  if (fit_same(head->target,
+          mark == NULL' \
+    '  if (head->target_len == 4 || fit_same(head->target,
+          mark == NULL'
+plant fit-ws-any-origin examples/fit.h testFit_socket \
+  'FitSocket.WhoMayHaveOne @ fit-ws-origin' \
+    '  app->websocket.user = app;' \
+    '  app->websocket.user = app;
+  app->websocket.origin_allowed = fit_any_origin;' \
+    '/**
+ * A WebSocket, for as long as it lasts' \
+    'static inline bool fit_any_origin(
+    GHSRV_Request * request, const char * origin, size_t len, void * user) {
+  return request != NULL && (origin != NULL || len == 0 || user == NULL);
+}
+
+/**
+ * A WebSocket, for as long as it lasts'
+plant fit-ws-uncapped examples/fit.h testFit_socket \
+  'FitSocket.WhoMayHaveOne @ fit-ws-cap' \
+    '  if (now > app->config.fibers_max) {' '  if (now > app->config.fibers_max + 1) {'
+plant settings-timeout-unset examples/fit_settings.h testFit_socket \
+  'FitSettings.AFile @ settings-timeouts' \
+    '      : ghsrv_timeouts_set(&s->timeouts, name, value);' \
+    '      : ghsrv_timeouts_set(&s->timeouts, name, value + 1);'
+plant settings-first-counts examples/fit_settings.h testFit_socket \
+  'FitSettings.AFile @ settings-later' \
+    '      ? ghsrv_limits_set(&s->limits, name, value)' \
+    '      ? ghsrv_limits_set(&s->limits, name, old == 99 ? 99 : value)'
+plant settings-net-swapped examples/fit_settings.h testFit_socket \
+  'FitSettings.AFile @ settings-net' \
+    '      ? &s->net.max_connections_per_address' \
+    '      ? &s->net.max_connections_per_proxy'
+plant settings-kept examples/fit_settings.h testFit_socket \
+  'FitSettings.AFile @ settings-defaults' \
+    '  fit_settings_default(&s);
+  for (' \
+    '  s = *out;
+  for ('
+plant settings-limit-unset examples/fit_settings.h testFit_socket \
+  'FitSettings.EveryName @ settings-limits' \
+    '      ? ghsrv_limits_set(&s->limits, name, value)' \
+    '      ? ghsrv_limits_set(&s->limits, name, value == 77 ? 78 : value)'
+plant settings-bad-passed-over examples/fit_settings.h testFit_socket \
+  'FitSettings.ALineThatIsNone @ settings-bad' \
+    '        fit_settings_set(&s, name, value) != GHSRV_OK) {
+      return number;' \
+    '        fit_settings_set(&s, name, value) != GHSRV_OK) {
+      continue;'
+plant settings-half-applied examples/fit_settings.h testFit_socket \
+  'FitSettings.ALineThatIsNone @ settings-whole' \
+    '        fit_settings_set(&s, name, value) != GHSRV_OK) {
+      return number;' \
+    '        fit_settings_set(&s, name, value) != GHSRV_OK) {
+      *out = s;
+      return number;'
+plant settings-idle-ignored examples/fit_settings.h testFit_socket \
+  'FitSettings.AreForNewConnections @ settings-new' \
+    '      : ghsrv_timeouts_set(&s->timeouts, name, value);' \
+    '      : ghsrv_timeouts_set(&s->timeouts, name, value * 1000);'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued

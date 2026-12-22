@@ -52,6 +52,8 @@
  *    - `GET /t/export?rows=N`: that many rows, written as the client takes
  *      them.
  *    - `GET /t/slow?ms=N`: an answer that takes that long.
+ *  - `/ws`, a WebSocket of the same origin: each message comes back as it is,
+ *    but for the text `bye`, on which this end closes.
  *
  * **The log** is written from the server's report of each request (::fit_log),
  * one line to a request, and never from the request itself. Everything in a
@@ -156,6 +158,7 @@ typedef struct FitLoop {
 /** The application. */
 typedef struct FitApp {
   FitConfig config;
+  GHSRV_WsConfig websocket;
   GHSRV_Server * server;
   FitLoop loops[FIT_LOOPS_MAX];
   size_t loop_count;
@@ -1089,6 +1092,39 @@ static inline void fit_slow(FitCall * call) {
   }
 }
 
+/**
+ * A WebSocket, for as long as it lasts: what has it end is a message, a close
+ * from the other side, the library's clocks, or the server's stop. A read that
+ * is no message is the end, and nothing is sent after it.
+ */
+static inline void fit_socket(FitCall * call) {
+  const GHSRV_FiberEnv * env = &call->home->env;
+  GHSRV_FiberWake why = GHSRV_FIBER_READY;
+  if (!fit_went(call,
+          ghsrv_fiber_ws_accept(
+              env, call->request, NULL, call->deadline, NULL, &why),
+          why)) {
+    return;
+  }
+  for (;;) {
+    GHSRV_WsEvent event;
+    if (ghsrv_fiber_ws_read(env, call->request, GHSRV_FIBER_NO_DEADLINE,
+            &event, &why) != GHSRV_OK ||
+        event.type != GHSRV_WS_EV_MESSAGE) {
+      return;
+    }
+    if (!event.binary && fit_same((const char *)event.data, event.len, "bye")) {
+      // What the other side sends before it knows is read and, since the
+      // library sends nothing after a close, not answered.
+      (void)ghsrv_ws_close(call->request, 1000, "bye", 3, NULL);
+    } else {
+      // The data is the read's, and is good until the next one.
+      (void)ghsrv_fiber_ws_send(env, call->request, event.binary, event.data,
+          event.len, !event.more, GHSRV_FIBER_NO_DEADLINE, &why);
+    }
+  }
+}
+
 /** A route: the path is whole, and is what the log calls it. */
 typedef struct FitRoute {
   const char * method; ///< `GET` serves HEAD too.
@@ -1242,6 +1278,29 @@ static inline void fit_handler(GHSRV_Request * request, void * user_data) {
   ghsrv_request_release(request);
 }
 
+/** The server's WebSocket handler: a request that asks for one comes here in
+ *  place of fit_handler(). */
+static inline void fit_upgrade(GHSRV_Request * request, void * user_data) {
+  FitCall call;
+  fit_call_init(&call, (FitApp *)user_data, request);
+  const GHSRV_RequestHead * head = call.head;
+  const char * mark =
+      (const char *)memchr(head->target, '?', head->target_len);
+  if (fit_same(head->target,
+          mark == NULL ? head->target_len : (size_t)(mark - head->target),
+          "/ws")) {
+    (void)ghsrv_request_set_label(request, "/ws");
+    call.run = fit_socket;
+    if (fit_go(&call)) {
+      return;
+    }
+    fit_busy(&call);
+  } else {
+    fit_say(&call, 404, "no such page\n");
+  }
+  ghsrv_request_release(request);
+}
+
 // ---- The application's life ---------------------------------------------------
 
 /** Sets @p app up and @p server to be served by it; 0 when it cannot be. Both
@@ -1263,6 +1322,9 @@ static inline int fit_init(
   }
   server->handler = fit_handler;
   server->handler_user = app;
+  app->websocket.upgrade = fit_upgrade;
+  app->websocket.user = app;
+  server->websocket = &app->websocket;
   if (config->log != NULL) {
     server->observe.on_request = fit_log;
     server->observe.on_connection = fit_log_connection;

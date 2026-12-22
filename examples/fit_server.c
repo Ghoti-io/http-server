@@ -48,6 +48,9 @@
  *    unless given.
  *  - `--log FILE`: append the log there instead of writing it to standard
  *    error. `--log-path`: log each request's path, less its query.
+ *  - `--config FILE`: limits and timeouts by name (fit_settings.h). On SIGHUP
+ *    it is read again, as the certificate files are, and new connections take
+ *    what it then says; one that cannot be used changes nothing.
  *  - `--unready-ms N`: on being told to stop, answer `/ready` with 503 and go
  *    on serving for this long first, so that a balancer has seen it.
  *  - `--drain-ms N`: the time what is under way then has to finish (5000).
@@ -60,6 +63,7 @@
 #include "options.h"
 
 #include "fit.h"
+#include "fit_settings.h"
 
 static int fit_random(void * out, size_t len) {
 #ifdef _WIN32
@@ -85,11 +89,26 @@ static int fit_random(void * out, size_t len) {
 #endif
 }
 
+// 0, having said why, when the file cannot be used.
+static int read_settings(const char * path, FitSettings * out) {
+  FILE * f = fopen(path, "r");
+  if (f == NULL) {
+    fprintf(stderr, "fit_server: cannot read %s\n", path);
+    return 0;
+  }
+  const unsigned long bad = fit_settings_read(f, out);
+  (void)fclose(f);
+  if (bad != 0) {
+    fprintf(stderr, "fit_server: %s:%lu: not a setting\n", path, bad);
+  }
+  return bad == 0;
+}
+
 static int usage(const char * program) {
   fprintf(stderr,
       "usage: %s " OPT_USAGE
       "[--tenant HOST=ID]... [--fibers-max N] [--request-deadline-ms N] "
-      "[--log FILE] [--log-path] [--unready-ms N] [--drain-ms N]\n",
+      "[--log FILE] [--log-path] [--config FILE] [--unready-ms N] [--drain-ms N]\n",
       program);
   return 2;
 }
@@ -100,6 +119,8 @@ int main(int argc, char ** argv) {
   static FitTenant tenants[FIT_TENANTS_MAX];
   FitConfig fit;
   const char * log_file = NULL;
+  const char * settings_file = NULL;
+  FitSettings settings;
   uint64_t fibers_max = 1024;
   uint64_t unready_ms = 0;
   uint64_t drain_ms = 5000;
@@ -142,6 +163,8 @@ int main(int argc, char ** argv) {
       ok = ok && opt_number(v, &fit.request_deadline_ms);
     } else if (strcmp(a, "--log") == 0) {
       log_file = v;
+    } else if (strcmp(a, "--config") == 0) {
+      settings_file = v;
     } else if (strcmp(a, "--unready-ms") == 0) {
       ok = ok && opt_number(v, &unready_ms) && unready_ms <= UINT32_MAX;
     } else if (strcmp(a, "--drain-ms") == 0) {
@@ -155,6 +178,10 @@ int main(int argc, char ** argv) {
     i += 2;
   }
   fit.fibers_max = (size_t)fibers_max;
+  fit_settings_default(&settings);
+  if (settings_file != NULL && !read_settings(settings_file, &settings)) {
+    return 2;
+  }
   opt_watch();
 
   if (log_file != NULL) {
@@ -170,6 +197,9 @@ int main(int argc, char ** argv) {
   }
   GHSRV_ServerConfig config;
   ghsrv_server_config_default(&config);
+  config.limits = settings.limits;
+  config.timeouts = settings.timeouts;
+  config.net_limits = settings.net;
   GHSRV_ListenerConfig listener_config;
   ghsrv_listener_config_default(&listener_config);
   opt_listener(&listen, &listener_config);
@@ -197,8 +227,17 @@ int main(int argc, char ** argv) {
     drain_ms = 0;
   } else {
     while (opt_wait()) {
+      GHSRV_Result again = GHSRV_OK;
+      if (settings_file != NULL) {
+        again = !read_settings(settings_file, &settings)
+            ? GHSRV_ERR_INVALID
+            : ghsrv_server_reload_settings(server, &settings.limits,
+                  &settings.timeouts, &settings.net, NULL);
+        fprintf(stderr, "fit_server: settings: %s\n",
+            ghsrv_result_string(again));
+      }
       if (listen.id_count > 0) {
-        const GHSRV_Result again = !opt_reread_chains(&listen)
+        again = !opt_reread_chains(&listen)
             ? GHSRV_ERR_IO
             : ghsrv_server_reload_tls(server, listener, &listen.settings);
         fprintf(stderr, "fit_server: certificates: %s\n",
