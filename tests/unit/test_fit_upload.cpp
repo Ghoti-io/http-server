@@ -28,6 +28,7 @@
 
 #include "../counting_allocator.h"
 #include "../fit_rig.h"
+#include "../needs_fibers.h"
 
 #include <cstring>
 
@@ -364,6 +365,7 @@ TEST(FitUpload, NamesAreAsSent) {
 // ---- Over sockets ----------------------------------------------------------------
 
 TEST(FitStreams, AnUpload) {
+  NEEDS_FIBERS();
   Site s;
   s.Start();
   const uint16_t port = s.srv->port;
@@ -404,6 +406,7 @@ TEST(FitStreams, AnUpload) {
 
 // 64 MiB, of which the server never holds more than a fixed share.
 TEST(FitStreams, ALargeUploadIsNotHeld) {
+  NEEDS_FIBERS();
   counting_allocator::Counting memory;
   constexpr size_t kPiece = 1 << 20;
   constexpr size_t kPieces = 64;
@@ -454,6 +457,7 @@ TEST(FitStreams, ALargeUploadIsNotHeld) {
 // library's own clocks over the content end the exchange, which wakes the
 // fiber that waits for more.
 TEST(FitStreams, ATrickledUpload) {
+  NEEDS_FIBERS();
   for (const bool trickles : {false, true}) {
     SCOPED_TRACE(trickles);
     Site s;
@@ -523,6 +527,7 @@ std::string Unchunked(const std::string & s) {
 } // namespace
 
 TEST(FitStreams, AnExport) {
+  NEEDS_FIBERS();
   Site s;
   s.Start();
   struct Case {
@@ -565,6 +570,7 @@ TEST(FitStreams, AnExport) {
 // A client that takes nothing: the export stops where the library has no more
 // room, however much there is of it, and goes with the client.
 TEST(FitStreams, AnExportNobodyReads) {
+  NEEDS_FIBERS();
   counting_allocator::Counting memory;
   Site s;
   s.srv->config.allocator = &memory.allocator;
@@ -596,6 +602,7 @@ TEST(FitStreams, AnExportNobodyReads) {
 }
 
 TEST(FitStreams, AnAnswerThatTakesItsTime) {
+  NEEDS_FIBERS();
   Site s;
   s.config.request_deadline_ms = 400;
   s.Start();
@@ -629,6 +636,7 @@ TEST(FitStreams, AnAnswerThatTakesItsTime) {
 // Out of time with its response begun: there is no status left to say so, and
 // the client must not take what it has for the whole.
 TEST(FitStreams, AnExportOutOfTime) {
+  NEEDS_FIBERS();
   Site s;
   s.config.request_deadline_ms = 300;
   s.Start();

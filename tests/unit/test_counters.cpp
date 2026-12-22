@@ -38,6 +38,7 @@
 #include "../script_rig.h"
 
 #include "../../src/server/listener.h"
+#include "../needs_fibers.h"
 
 #include <cstddef>
 #include <ctime>
@@ -935,6 +936,7 @@ TEST(Counters, CancelWatchesFired) {
 // A fiber's wait watches for the cancel too, by the library's own watch: what
 // wakes it is not one of the application's.
 TEST(Counters, AFibersOwnWatchIsNotCounted) {
+  NEEDS_FIBERS();
   fiberrig::FiberServer s;
   std::atomic<bool> parked{false};
   std::atomic<int> result{GHSRV_OK};
@@ -963,6 +965,7 @@ TEST(Counters, AFibersOwnWatchIsNotCounted) {
 }
 
 TEST(Counters, FiberDeadlines) {
+  NEEDS_FIBERS();
   fiberrig::FiberServer s;
   std::atomic<int> late{0};
   s.serve = [&](GHSRV_Request * r) {

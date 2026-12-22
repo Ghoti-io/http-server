@@ -27,6 +27,7 @@
 
 #include "../fit_rig.h"
 #include "../h2_rig.h"
+#include "../needs_fibers.h"
 #include "../tls_loopback.h"
 
 #include <algorithm>
@@ -73,6 +74,7 @@ std::string Word(const std::string & line, const std::string & name) {
   return line.substr(from, line.find(' ', from) - from);
 }
 
+  NEEDS_FIBERS();
 } // namespace
 
 TEST(Fit, TheRoutes) {
@@ -133,6 +135,7 @@ TEST(Fit, TheRoutes) {
       Field(head, "Content-Length"), std::to_string(page.body.size()));
   EXPECT_EQ(head.body, "");
 }
+  NEEDS_FIBERS();
 
 // A listed proxy says who the client is; anyone else's word is not taken.
 TEST(Fit, WhoAsksThroughAProxy) {
@@ -169,6 +172,7 @@ TEST(Fit, WhoAsksThroughAProxy) {
 }
 
 // HTTP/2 over TLS behind a PROXY header, with a fiber parked on a stream while
+  NEEDS_FIBERS();
 // a reload takes the site's certificate away: what is under way is answered,
 // and the connection keeps the certificate it began with.
 TEST(Fit, AReloadUnderAParkedFiber) {
@@ -243,6 +247,7 @@ TEST(Fit, AReloadUnderAParkedFiber) {
       << "a certificate for the site is still given";
 }
 
+  NEEDS_FIBERS();
 // By a server of their own, to who asks for this machine by a name that is
 // nobody else's.
 TEST(Fit, WhoMayReadTheCounts) {
@@ -280,6 +285,7 @@ TEST(Fit, WhoMayReadTheCounts) {
   EXPECT_EQ(
       Status(Ask(s.srv->port, "GET /t/whoami HTTP/1.0\r\n\r\n")), 404);
 }
+  NEEDS_FIBERS();
 
 // Every count of the server's by its name, and the application's own.
 TEST(Fit, TheCounts) {
@@ -314,6 +320,7 @@ TEST(Fit, TheCounts) {
       << "[check: fit-fibers-most]";
   EXPECT_NE(all.find("\nfit.refused 0\n"), std::string::npos);
   EXPECT_NE(all.find("\nfit.log_dropped 0\n"), std::string::npos);
+  NEEDS_FIBERS();
 }
 
 TEST(Fit, ASession) {
@@ -377,6 +384,7 @@ TEST(Fit, ASession) {
         << "[check: fit-session]";
   }
 }
+  NEEDS_FIBERS();
 
 // The table is as large as it is: the oldest session makes room.
 TEST(Fit, TheOldestSessionGivesWay) {
@@ -396,6 +404,7 @@ TEST(Fit, TheOldestSessionGivesWay) {
   ASSERT_EQ(Status(Post(s.srv->port, "name=last")), 200);
   EXPECT_EQ(name(first), "no session\n") << "[check: fit-session-oldest]";
   EXPECT_EQ(name(second), "name=second\n");
+  NEEDS_FIBERS();
 }
 
 TEST(Fit, WhichFormsAreTaken) {
@@ -431,6 +440,7 @@ TEST(Fit, WhichFormsAreTaken) {
       typed("Content-Type: Application/X-WWW-Form-Urlencoded;charset=a\r\n"),
       200);
 }
+  NEEDS_FIBERS();
 
 // No randomness, no session: never one whose cookie can be guessed.
 TEST(Fit, NoRandomnessNoSession) {
@@ -445,6 +455,7 @@ TEST(Fit, NoRandomnessNoSession) {
   EXPECT_EQ(Field(r, "set-cookie"), "");
 }
 
+  NEEDS_FIBERS();
 // What another site's page can have a browser send changes nothing here.
 // A client that asks before it sends is refused without being asked for more.
 TEST(Fit, AFormRefusedBeforeItIsSent) {
@@ -464,6 +475,7 @@ TEST(Fit, AFormRefusedBeforeItIsSent) {
   EXPECT_EQ(begun("http://two.test"), "HTTP/1.1 403 Forbidden")
       << "[check: fit-refused-unasked]";
   EXPECT_EQ(begun("http://one.test"), "HTTP/1.1 100 Continue");
+  NEEDS_FIBERS();
 }
 
 TEST(Fit, WhoseFormItIs) {
@@ -500,6 +512,7 @@ TEST(Fit, WhoseFormItIs) {
 
 // ---- Fibers ---------------------------------------------------------------------
 
+  NEEDS_FIBERS();
 // At the cap a request is refused without a stack, and what needs none is
 // still served; a place given back is taken again.
 TEST(Fit, NoMoreFibersThanAsked) {
@@ -538,6 +551,7 @@ TEST(Fit, NoMoreFibersThanAsked) {
       << "[check: fit-fiber-canceled]";
 }
 
+  NEEDS_FIBERS();
 // One client may have so many of them, however it comes, and the next client is
 // served all the same.
 TEST(Fit, OneClientsShareOfTheFibers) {
@@ -630,6 +644,7 @@ TEST(Fit, EveryRouteHasATime) {
 }
 
 // A request's time runs out while its fiber waits: it is answered, and the
+  NEEDS_FIBERS();
 // fiber is no more. One that is done in time never hears of it, and the timer
 // it was given is not left behind.
 TEST(Fit, ARequestThatIsOutOfTime) {
@@ -662,6 +677,7 @@ TEST(Fit, ARequestThatIsOutOfTime) {
       << "[check: fit-out-of-time]";
   EXPECT_TRUE(WaitFor([&] { return s.Fibers() == 0; }));
 }
+  NEEDS_FIBERS();
 
 // Several loops, many connections: each fiber runs on its connection's.
 TEST(Fit, FibersOnSeveralLoops) {
@@ -691,6 +707,7 @@ TEST(Fit, FibersOnSeveralLoops) {
   EXPECT_TRUE(WaitFor([&] { return s.Fibers() == 0; }));
 }
 
+  NEEDS_FIBERS();
 // A hundred streams of one connection, each parked in its fiber, and all of
 // them reset at once: each fiber ends once, and the connection goes on.
 TEST(Fit, AStormOfResetsOverFibers) {
@@ -723,6 +740,7 @@ TEST(Fit, AStormOfResetsOverFibers) {
       static_cast<uint64_t>(kStreams));
 }
 
+  NEEDS_FIBERS();
 // A fiber lasts as long as its request, and one that cannot be made is a
 // request refused, whose place is another's.
 TEST(Fit, AFiberIsGivenBack) {
@@ -740,6 +758,7 @@ TEST(Fit, AFiberIsGivenBack) {
   EXPECT_TRUE(WaitFor([&] { return s.Fibers() == 0; }, 2000))
       << "[check: fit-refused-place]";
   EXPECT_EQ(Status(Ask(port, Request("GET /t/page", "one.test"))), 200);
+  NEEDS_FIBERS();
 }
 
 TEST(Fit, WhatCannotBeStarted) {
@@ -764,6 +783,7 @@ TEST(Fit, WhatCannotBeStarted) {
 
 // ---- Stopping -------------------------------------------------------------------
 
+  NEEDS_FIBERS();
 // `/ready` says no before anything else changes, and what is under way when the
 // stop comes is finished.
 TEST(Fit, AStop) {
@@ -798,6 +818,7 @@ TEST(Fit, AStop) {
 }
 
 // The counts are asked for all through a stop, and are served until the loops
+  NEEDS_FIBERS();
 // have ended: their own server has ended when the stop returns, and nothing it
 // reads was written under it.
 TEST(Fit, TheCountsEndWithTheStop) {
@@ -825,6 +846,7 @@ TEST(Fit, TheCountsEndWithTheStop) {
   fit_stats_stop(&s.app); // nothing is left to end
 }
 
+  NEEDS_FIBERS();
 // The drain's time is what it was given, and a fiber that is parked through it
 // is woken by its end.
 TEST(Fit, AStopThatRunsOut) {
@@ -854,6 +876,7 @@ TEST(Fit, AStopThatRunsOut) {
 // Whoever has the log stops reading it, for good: requests are answered as
 // before on every loop, and the server stops.
 TEST(Fit, ALogNobodyReadsHoldsNothingUp) {
+  NEEDS_FIBERS();
   int ends[2];
   ASSERT_EQ(pipe(ends), 0);
   std::FILE * in = fdopen(ends[1], "w");
@@ -940,6 +963,7 @@ TEST(Fit, ALineIsOneRequest) {
   s.OpenLog();
   fit_log(&s.app, &r);
   EXPECT_EQ(s.Logged(),
+  NEEDS_FIBERS();
       "request id=7 connection=3 listener=\"a \\\"b\\\"\\x0A\" client=- "
       "source=direct protocol=HTTP/2 tls=1 method=POST route=\"/t/form\" "
       "status=200 outcome=complete cancel=none timeout=none refusal=none "
@@ -991,6 +1015,7 @@ TEST(Fit, TheLogOfWhatIsAsked) {
     EXPECT_EQ(Word(lines[i], "client").substr(0, 10), "127.0.0.1:");
     EXPECT_EQ(lines[i].find("path="), std::string::npos)
         << "[check: log-path-unasked]";
+  NEEDS_FIBERS();
   }
   EXPECT_EQ(Word(lines[2], "in"), std::to_string(5 + secret.size()));
   const std::vector<std::string> connections = s.Lines("connection");

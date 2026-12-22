@@ -35,6 +35,7 @@
 
 #include "../../src/request/request_internal.h"
 #include "../../src/server/listener.h"
+#include "../needs_fibers.h"
 
 #include <ghoti.io/cutil/fiber.h>
 #include <ghoti.io/tls/session.h>
@@ -380,6 +381,7 @@ TEST(Reports, ARecordThatCannotBeMadeSaysSo) {
 
 // Off a fiber, at once and in order. On one, from the loop and not before.
 TEST(Reports, OnAFiberTheyAreGivenByTheLoop) {
+  NEEDS_FIBERS();
   Conn c;
   ASSERT_NE(c.Refused(400), nullptr);
   ASSERT_NE(c.Refused(401), nullptr);
@@ -414,6 +416,7 @@ TEST(Reports, OnAFiberTheyAreGivenByTheLoop) {
 // A connection that ends on a fiber is reported after it, and until then the
 // server is still needed.
 TEST(Reports, AnEndedConnectionsReportsHoldTheServer) {
+  NEEDS_FIBERS();
   Conn c;
   OnFiber([&] {
     ASSERT_NE(c.Refused(400), nullptr);
@@ -436,6 +439,7 @@ TEST(Reports, AnEndedConnectionsReportsHoldTheServer) {
 
 // A loop destroyed with reports still posted to it gives them all the same.
 TEST(Reports, ALoopThatIsDestroyedGivesWhatItHad) {
+  NEEDS_FIBERS();
   Conn c;
   OnFiber([&] {
     ASSERT_NE(c.Refused(400), nullptr);
@@ -450,6 +454,7 @@ TEST(Reports, ALoopThatIsDestroyedGivesWhatItHad) {
 // one refused as the connection closes, on a fiber, leaves no stack to give
 // them on: they are counted.
 TEST(Reports, WhatCannotBePostedIsCountedDropped) {
+  NEEDS_FIBERS();
   Conn c;
   OnFiber([&] {
     ASSERT_NE(c.Refused(400), nullptr);
@@ -1018,6 +1023,7 @@ TEST(Reports, EveryFieldOfAConnectionIsItsOwnFact) {
 
 // It comes last, from a fiber's stack too, and only for one that ended.
 TEST(Reports, AConnectionIsReportedAfterItsRequests) {
+  NEEDS_FIBERS();
   for (bool fiber : {false, true}) {
     Conn c;
     std::vector<int> order;
@@ -1747,6 +1753,7 @@ TEST(Reports, AnotherProtocolsCloseIsReportedAfterIt) {
 
 // Calls made from fibers end requests, and the hooks run off them.
 TEST(Reports, WhatAFiberEndsIsReportedOffIt) {
+  NEEDS_FIBERS();
   fiberrig::FiberServer f;
   f.serve = [&](GHSRV_Request * r) {
     GHSRV_ResponseHead h = script_rig::Sized(200, 0);
@@ -1804,6 +1811,7 @@ TEST(Reports, EachIsCountedByName) {
 
 // Two requests end on a fiber whose loop then takes no post.
 TEST(Reports, ADroppedReportIsCountedByName) {
+  NEEDS_FIBERS();
   Conn c;
   loopback::Server s;
   s.observe = false;
@@ -1828,6 +1836,7 @@ TEST(Reports, ADroppedReportIsCountedByName) {
 
 // A server with reports still to give is not destroyed under them.
 TEST(Reports, AServerWaitsForItsReports) {
+  NEEDS_FIBERS();
   Conn c;
   GHSRV_ServerConfig config;
   ghsrv_server_config_default(&config);

@@ -27,6 +27,7 @@
 
 #include "../../examples/fit_settings.h"
 #include "../fit_rig.h"
+#include "../needs_fibers.h"
 
 #include <cstring>
 
@@ -60,6 +61,7 @@ unsigned long ReadText(const std::string & text, FitSettings * out) {
 // ---- The WebSocket -----------------------------------------------------------------
 
 TEST(FitSocket, EachMessageComesBack) {
+  NEEDS_FIBERS();
   Site s;
   s.Start();
   Client c;
@@ -93,6 +95,7 @@ TEST(FitSocket, EachMessageComesBack) {
 }
 
 TEST(FitSocket, HowItEnds) {
+  NEEDS_FIBERS();
   Site s;
   s.Start();
   const auto open = [&](Client & c) {
@@ -138,6 +141,7 @@ TEST(FitSocket, HowItEnds) {
 }
 
 TEST(FitSocket, WhoMayHaveOne) {
+  NEEDS_FIBERS();
   Site s;
   s.config.fibers_max = 1;
   s.Start();
@@ -167,6 +171,7 @@ TEST(FitSocket, WhoMayHaveOne) {
 // A client that says nothing for as long as it may is closed, and its fiber is
 // another's.
 TEST(FitSocket, OneThatSaysNothing) {
+  NEEDS_FIBERS();
   Site s;
   s.config.request_deadline_ms = 300; // in place of the example's minutes
   s.Start();
@@ -287,6 +292,7 @@ TEST(FitSettings, ANulIsNoPartOfOne) {
 // A server's settings changed as it runs: what connects from then on has the
 // new ones, and what was open keeps its own.
 TEST(FitSettings, AreForNewConnections) {
+  NEEDS_FIBERS();
   Site s;
   s.srv->config.timeouts.h1_idle_ms = 60000;
   s.Start();

@@ -35,6 +35,7 @@
 #include "../../src/request/request_internal.h"
 #include "../../src/session/session_internal.h"
 #include "../../src/session/session_private.h"
+#include "../needs_fibers.h"
 
 #include <ghoti.io/cutil/fiber.h>
 
@@ -790,6 +791,7 @@ TEST(Events, EachReload) {
 
 // Asked from a fiber of a loop's: told by the loop, off it.
 TEST(Events, AReloadFromAFiber) {
+  NEEDS_FIBERS();
   OneLoop o;
   o.Attach();
   OnFiber([&] {
@@ -1069,6 +1071,7 @@ TEST(Events, ErrorsThatCannotBeToldAreCountedDropped) {
     ghsrv_observed_errors(o.conn, GHSRV_PLACE_CONNECTION, 1);
     o.Deliver();
     EXPECT_EQ(o.seen.Events().size(), 0u);
+  NEEDS_FIBERS();
   });
   while (gcu_loop_pending(loop) > 0) {
     ASSERT_EQ(gcu_loop_run_once(loop, 1000), GCU_LOOP_OK);
