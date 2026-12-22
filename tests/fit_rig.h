@@ -64,6 +64,7 @@ struct Site {
   FitApp app{};
   std::unique_ptr<loopback::Server> srv = std::make_unique<loopback::Server>();
   std::FILE * log = std::tmpfile();
+  Log * writer = nullptr; // of the log; made when it is wanted
   size_t loops = 1;
   bool made = false;
   bool stopped = false;
@@ -73,11 +74,29 @@ struct Site {
     config.tenants = kTenants;
     config.tenant_count = 3;
     config.random = Random;
-    config.log = log;
+  }
+
+  // Has what is logged from here on written to the file.
+  void OpenLog() {
+    if (writer == nullptr) {
+      writer = log_open(log);
+      ASSERT_NE(writer, nullptr);
+      config.log = app.config.log = writer;
+    }
+  }
+
+  // And all of it there.
+  void CloseLog() {
+    if (writer != nullptr) {
+      EXPECT_EQ(log_close(writer, 20000), 1);
+      writer = nullptr;
+      config.log = app.config.log = nullptr;
+    }
   }
 
   void Start(const GHSRV_ListenerConfig * listener = nullptr) {
     ASSERT_NE(log, nullptr);
+    OpenLog();
     ASSERT_EQ(fit_init(&app, &config, &srv->config), 1);
     made = true;
     srv->websocket = *srv->config.websocket;
@@ -103,7 +122,10 @@ struct Site {
     }
   }
 
-  std::string Log() {
+  // What has been logged, once nothing is still to write.
+  std::string Logged() {
+    EXPECT_TRUE(stopped || !made) << "the server is still writing";
+    CloseLog();
     std::string all;
     std::fseek(log, 0, SEEK_END);
     all.resize(static_cast<size_t>(std::ftell(log)));
@@ -118,7 +140,7 @@ struct Site {
   std::vector<std::string> Lines(const std::string & kind) {
     Stop();
     std::vector<std::string> found;
-    const std::string all = Log();
+    const std::string all = Logged();
     for (size_t at = 0; at < all.size();) {
       const size_t end = all.find('\n', at);
       if (end == std::string::npos) {
@@ -143,6 +165,7 @@ struct Site {
       }
     }
     srv.reset();
+    CloseLog();
     if (made) {
       fit_free(&app);
     }

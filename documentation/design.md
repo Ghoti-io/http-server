@@ -2096,9 +2096,9 @@ it as it is. It is not a framework to build on.
 | Sites by name | a tenant for each authority; an unknown one is 404 | the authority, checked against the certificate |
 | Sessions and forms | a `__Host-` cookie; a form from another origin is 403; two session cookies are none | `ghsrv_request_client`, the scheme |
 | A WebSocket | `/ws`, of the same origin | `GHSRV_WsConfig`, `ghsrv_fiber_ws_*` |
-| A log | one line for each request, connection and event, every string quoted and escaped, no query and by default no path | the hooks and the names |
+| A log | one line for each request, connection and event, every string quoted and escaped, no query and by default no path; written by a thread of its own from a bounded queue | the hooks and the names |
 | Health and metrics | `/alive`, `/ready`, and `/_stats` to the loopback address, never to a client a proxy speaks for | `ghsrv_stats_visit` |
-| Settings | a file of names and numbers over the defaults, taken whole or not at all | `ghsrv_limits_set`, `ghsrv_timeouts_set` |
+| Settings | a file of names and numbers over the defaults, taken whole or not at all; an empty one is refused | `ghsrv_limits_set`, `ghsrv_timeouts_set` |
 | Reloading and stopping | SIGHUP reads the certificates and the settings again; SIGTERM turns `/ready` to 503, waits `--unready-ms`, then drains | `ghsrv_server_reload_tls`, `_reload_settings`, `_stop` |
 
 A multipart delimiter's CRLF belongs to the delimiter, so an empty part may
@@ -2106,7 +2106,27 @@ share it with the empty line that ends its head (RFC 2046 section 5.1.1). An
 application that runs its own loops learns that a stop is over by detaching
 them, which is refused until then.
 
-`examples/options.h` holds the listener's options, which both programs take.
+**The log.** A hook must not block, and a file can: a pipe nobody reads, a disk
+that hangs. `examples/log.h` has a hook put its line in a queue of 16,384 lines
+and 8 MiB, which one thread writes. Past that a line is dropped, counted
+(`fit.log_dropped`) and missed in the log itself (`log dropped=N`). What the
+program says of its own goes the same way, so a reload or a stop does not wait
+either; at the end the last lines have two seconds, and then the process ends
+without them. `SIGPIPE` is ignored.
+
+**Files read again.** A certificate file is taken only when every block in it
+decodes, each certificate parses, and there are no more than are supported; all
+the files of a reload are read before any is used, and what was in force stays
+otherwise, with the file and the reason in the log. A settings file with a NUL or
+with no setting is refused. Neither check sees a file cut exactly between two
+certificates or two lines, so replace such files by renaming a new one over the
+old, never by writing in place.
+
+`examples/options.h` holds the listener's options, which both programs take. On
+Windows a console that is closed, a logoff and a shutdown leave a process some
+five seconds after its handler was told, whatever it is doing; the handler waits
+for the stop, whose drain is then cut to three seconds. This has not been run on
+Windows.
 
 ### Memory pressure
 
@@ -2356,8 +2376,9 @@ the Go client uploads on many streams at once, each part's hash that of its own
 octets, and cancels some; Python's `h2` resets a stream while its fiber waits
 in a read, in a write and in a sleep, plays with windows under an export, and
 is told of a stop with fibers parked; slowhttptest sends and reads slowly;
-haproxy stands in front; and the two browsers send the page's forms, are
-refused one from another origin, and use the WebSocket. After each, the
+haproxy stands in front; a certificate file is caught half written; and the two
+browsers send the page's forms, are refused one from another origin, and use
+the WebSocket. After each, the
 example's own counts must settle with no fiber and no request left and with
 every request dispatched counted ended, its log must have one line for each
 request and none of what the client sent, and it must exit 0.
@@ -3166,7 +3187,10 @@ The list, by the rule each plant breaks:
   counted down, over the cap, or never woken; a boundary found wherever it is
   not or missed where it is cut; an upload or an export held; a cookie's
   attributes; a log line that is two; a settings file half taken; a stop that
-  leaves something behind.
+  leaves something behind; a
+  log written by a loop, or short with no word of it.
+- **What the example programs read**: a number with a sign or past its type, a
+  chain that is cut, damaged or too long served in part, half of a reload.
 - **WebSocket**: each rule of the handshake, the `Origin` comparison, the two
   carriers (the order of `100`, `101` and frames, who closes first, what a
   tunnel holds and for how long), the session's handle and its one final

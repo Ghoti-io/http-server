@@ -48,9 +48,11 @@ struct File {
   }
 };
 
+// The line that was refused; 0 for none.
 unsigned long ReadText(const std::string & text, FitSettings * out) {
   File file(text);
-  return fit_settings_read(file.f, out);
+  unsigned long line = 0;
+  return fit_settings_read(file.f, out, &line) == nullptr ? 0 : line;
 }
 
 } // namespace
@@ -187,7 +189,7 @@ TEST(FitSettings, AFile) {
   EXPECT_EQ(std::memcmp(&s.net, &want.net, sizeof s.net), 0)
       << "[check: settings-net]";
   // Read over what was: a line that is gone is the default again.
-  ASSERT_EQ(ReadText("", &s), 0u);
+  ASSERT_EQ(ReadText("body_max_bytes 5", &s), 0u);
   fit_settings_default(&want);
   EXPECT_EQ(s.timeouts.h1_idle_ms, want.timeouts.h1_idle_ms)
       << "[check: settings-defaults]";
@@ -229,6 +231,38 @@ TEST(FitSettings, ALineThatIsNone) {
     EXPECT_EQ(ReadText("# one\nbody_max_bytes 9\n" + bad + "\n", &s), 3u)
         << "[check: settings-bad]";
     EXPECT_EQ(s.limits.body_max_bytes, 31u) << "[check: settings-whole]";
+  }
+}
+
+// A file that is being written, or was emptied, is not one that asks for every
+// default.
+TEST(FitSettings, AFileThatSetsNothing) {
+  for (const std::string & bad :
+      {std::string(), std::string("\n"), std::string("# h1_idle_ms 5\n"),
+          std::string(" \n\t\n#")}) {
+    SCOPED_TRACE(bad);
+    FitSettings s;
+    fit_settings_default(&s);
+    s.limits.body_max_bytes = 31;
+    File file(bad);
+    unsigned long line = 0;
+    const char * problem = fit_settings_read(file.f, &s, &line);
+    ASSERT_NE(problem, nullptr) << "[check: settings-empty]";
+    EXPECT_STREQ(problem, "it sets nothing");
+    EXPECT_EQ(s.limits.body_max_bytes, 31u);
+  }
+}
+
+// What follows a NUL is not dropped without a word.
+TEST(FitSettings, ANulIsNoPartOfOne) {
+  using namespace std::string_literals;
+  for (const std::string & bad :
+      {"h1_idle_ms 5\0 6\n"s, "h1_idle_ms 5\0"s, "h1_idle_ms 5 #\0\n"s,
+          "\0h1_idle_ms 5\n"s, "h1_idle_ms 5\0\nh1_idle_ms 6\n"s}) {
+    SCOPED_TRACE(bad);
+    FitSettings s;
+    EXPECT_EQ(ReadText("body_max_bytes 9\n" + bad, &s), 2u)
+        << "[check: settings-nul]";
   }
 }
 

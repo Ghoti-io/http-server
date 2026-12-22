@@ -165,12 +165,12 @@ static int load_tls(Tls * t) {
     size_t skipped = 0;
     int ok = pem != NULL && gcert_trust_new(NULL, NULL, &t->trust) == GCERT_OK &&
         gcert_trust_add_pem(t->trust, pem, len, &added, &skipped) == GCERT_OK &&
-        added > 0 &&
+        added > 0 && skipped == 0 &&
         gnio_tls_ref_create(NULL, t->trust, trust_released, NULL,
             &t->trust_ref) == GNIO_OK;
     free(pem);
     if (!ok) {
-      fprintf(stderr, "echo_server: cannot load %s\n", t->client_ca);
+      log_say(t->opt.log, "echo_server: cannot load %s\n", t->client_ca);
       return 0;
     }
     // With post-handshake authentication the client is asked for a
@@ -190,7 +190,7 @@ static int load_tls(Tls * t) {
   }
   if (t->early.key_file != NULL) {
     if (!echo_ticket_key(t->early.key_file, &t->ticket_key)) {
-      fprintf(stderr, "echo_server: %s does not hold a ticket key\n",
+      log_say(t->opt.log, "echo_server: %s does not hold a ticket key\n",
           t->early.key_file);
       return 0;
     }
@@ -201,7 +201,7 @@ static int load_tls(Tls * t) {
     if (gcert_revstore_new(NULL, NULL, &t->store) != GCERT_OK ||
         gnio_tls_ref_create(NULL, t->store, store_released, NULL,
             &t->store_ref) != GNIO_OK) {
-      fprintf(stderr, "echo_server: cannot make the revocation store\n");
+      log_say(t->opt.log, "echo_server: cannot make the revocation store\n");
       return 0;
     }
   }
@@ -342,6 +342,15 @@ int main(int argc, char ** argv) {
   }
 
   opt_watch();
+  // From here on nothing is written by the thread that says it: standard error
+  // may be a pipe that nobody reads.
+  Log * log = log_open(stderr);
+  if (log == NULL) {
+    fprintf(stderr, "echo_server: no memory\n");
+    return 1;
+  }
+  tls.opt.log = log;
+  ws_echo.log = log;
 
   GHSRV_ServerConfig config;
   ghsrv_server_config_default(&config);
@@ -370,7 +379,7 @@ int main(int argc, char ** argv) {
   if (tls.opt.id_count > 0) {
     if (!load_tls(&tls)) {
       free_tls(&tls);
-      return 2;
+      return opt_end(log, 2);
     }
     listen.revocation_store = tls.store_ref;
   }
@@ -384,7 +393,7 @@ int main(int argc, char ** argv) {
   }
   if (!opt_check(&tls.opt, &listen)) {
     free_tls(&tls);
-    return 2;
+    return opt_end(log, 2);
   }
   GHSRV_Server * server = NULL;
   GHSRV_WsConfig ws;
@@ -404,14 +413,14 @@ int main(int argc, char ** argv) {
     r = opt_listen(&tls.opt, server, &listen, &listener);
   }
   if (r != GHSRV_OK) {
-    fprintf(stderr, "echo_server: %s\n", ghsrv_result_string(r));
+    log_say(log, "echo_server: %s\n", ghsrv_result_string(r));
     if (server != NULL) {
       (void)ghsrv_server_stop(server, 0);
       (void)ghsrv_server_join(server);
       (void)ghsrv_server_destroy(server, NULL);
     }
     free_tls(&tls);
-    return 1;
+    return opt_end(log, 1);
   }
 
   // A reload changes the chain sent from then on, and what it keeps (a
@@ -419,14 +428,12 @@ int main(int argc, char ** argv) {
   // kept.
   while (opt_wait()) {
     if (tls.opt.id_count > 0) {
-      const GHSRV_Result again = opt_reread_chains(&tls.opt)
-          ? ghsrv_server_reload_tls(server, listener, &tls.opt.settings)
-          : GHSRV_ERR_IO;
-      fprintf(stderr, "echo_server: reload: %s\n", ghsrv_result_string(again));
+      const GHSRV_Result again = opt_reload_tls(&tls.opt, server, listener);
+      log_say(log, "echo_server: reload: %s\n", ghsrv_result_string(again));
     }
   }
 
-  (void)ghsrv_server_stop(server, 5000);
+  (void)ghsrv_server_stop(server, opt_stop_ms(5000));
   (void)ghsrv_server_join(server);
   // A `/slow/N` thread holds its request until its time is up.
   while (gcu_atomic_size_load(echo_slow_running()) > 0) {
@@ -438,10 +445,10 @@ int main(int argc, char ** argv) {
   size_t held = 0;
   r = ghsrv_server_destroy(server, &held);
   if (r != GHSRV_OK) {
-    fprintf(stderr, "echo_server: %s (%zu held)\n", ghsrv_result_string(r),
-        held);
-    return 1;
+    log_say(log, "echo_server: %s (%llu held)\n", ghsrv_result_string(r),
+        (unsigned long long)held);
+    return opt_end(log, 1);
   }
   free_tls(&tls);
-  return 0;
+  return opt_end(log, 0);
 }

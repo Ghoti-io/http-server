@@ -32,6 +32,11 @@
 #include <algorithm>
 #include <cstring>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 using namespace fitrig;
@@ -297,13 +302,14 @@ TEST(Fit, TheCounts) {
                 &seen),
       GHSRV_OK);
   EXPECT_EQ(static_cast<size_t>(std::count(all.begin(), all.end(), '\n')),
-      seen.count + 1 + 3)
+      seen.count + 1 + 4)
       << "[check: fit-stats-whole]";
   EXPECT_NE(all.find("\nrequests_ended.complete 1\n"), std::string::npos);
   EXPECT_NE(all.find("\nfit.fibers 0\n"), std::string::npos);
   EXPECT_NE(all.find("\nfit.fibers_most 1\n"), std::string::npos)
       << "[check: fit-fibers-most]";
   EXPECT_NE(all.find("\nfit.refused 0\n"), std::string::npos);
+  EXPECT_NE(all.find("\nfit.log_dropped 0\n"), std::string::npos);
 }
 
 TEST(Fit, ASession) {
@@ -699,6 +705,58 @@ TEST(Fit, AStopThatRunsOut) {
 
 // ---- The log ----------------------------------------------------------------------
 
+#ifndef _WIN32
+// Whoever has the log stops reading it, for good: requests are answered as
+// before on every loop, and the server stops.
+TEST(Fit, ALogNobodyReadsHoldsNothingUp) {
+  int ends[2];
+  ASSERT_EQ(pipe(ends), 0);
+  std::FILE * in = fdopen(ends[1], "w");
+  ASSERT_NE(in, nullptr);
+  // No room for so much as a line.
+  ASSERT_EQ(fcntl(ends[1], F_SETFL, O_NONBLOCK), 0);
+  const std::string some(4096, 'x');
+  while (write(ends[1], some.data(), some.size()) > 0) {
+  }
+  while (write(ends[1], some.data(), 1) > 0) {
+  }
+  ASSERT_EQ(fcntl(ends[1], F_SETFL, 0), 0);
+  std::atomic<bool> done{false};
+  bool in_time = false;
+  std::thread reads([&] {
+    in_time = WaitFor([&] { return done.load(); });
+    // Whatever waits for the pipe waits no more.
+    char all[65536];
+    while (read(ends[0], all, sizeof all) > 0) {
+    }
+  });
+  Log * log = log_open(in);
+  ASSERT_NE(log, nullptr);
+  {
+    Site s;
+    s.loops = 2;
+    s.config.log = s.app.config.log = log;
+    s.writer = log;
+    s.Start();
+    for (int i = 0; i < 50; i++) {
+      EXPECT_EQ(Status(Ask(s.srv->port, Request("GET /alive", "x"))), 200);
+    }
+    s.Stop();
+    s.writer = nullptr;
+    done = !log_close(log, 100);
+  }
+  const bool left = done.exchange(true);
+  EXPECT_TRUE(left) << "nobody read it: it cannot have been written";
+  if (left) {
+    EXPECT_EQ(log_close(log, 20000), 1);
+  }
+  std::fclose(in);
+  reads.join();
+  close(ends[0]);
+  EXPECT_TRUE(in_time) << "[check: fit-log-blocks]";
+}
+#endif
+
 TEST(Fit, AQuotedValueIsOneWordOfOneLine) {
   EXPECT_EQ(Quoted("plain /a%20b"), " v=\"plain /a%20b\"");
   EXPECT_EQ(Quoted(""), " v=\"\"");
@@ -734,9 +792,9 @@ TEST(Fit, ALineIsOneRequest) {
   r.has_path = true;
   r.path_truncated = true;
   std::strcpy(r.path, "/x\r\nrequest id=8 connection=3 status=200");
-  s.app.config = s.config;
+  s.OpenLog();
   fit_log(&s.app, &r);
-  EXPECT_EQ(s.Log(),
+  EXPECT_EQ(s.Logged(),
       "request id=7 connection=3 listener=\"a \\\"b\\\"\\x0A\" client=- "
       "source=direct protocol=HTTP/2 tls=1 method=POST route=\"/t/form\" "
       "status=200 outcome=complete cancel=none timeout=none refusal=none "
@@ -768,7 +826,7 @@ TEST(Fit, TheLogOfWhatIsAsked) {
   EXPECT_EQ(Status(Ask(port, "GET / HTTP/1.1\r\n" + secret + "\r\n\r\n")),
       400);
   const std::vector<std::string> lines = s.Lines("request");
-  const std::string all = s.Log();
+  const std::string all = s.Logged();
   ASSERT_EQ(lines.size(), 4u) << all << "[check: log-one-each]";
   EXPECT_EQ(all.find(secret), std::string::npos)
       << "[check: log-nothing-of-the-client]" << all;
@@ -815,22 +873,23 @@ TEST(Fit, TheLogWithPaths) {
   EXPECT_NE(lines[1].find(" path=\"/t/page%0d%0a\" path_whole=1"),
       std::string::npos)
       << "[check: log-path]" << lines[1];
-  EXPECT_EQ(s.Log().find("SENTINEL"), std::string::npos);
+  EXPECT_EQ(s.Logged().find("SENTINEL"), std::string::npos);
 }
 
 // The server's own events, each a line.
 TEST(Fit, TheLogOfEvents) {
   Site s;
-  s.app.config = s.config;
   const auto line = [&](void (*fill)(GHSRV_Event *)) {
     GHSRV_Event e;
     std::memset(&e, 0, sizeof e);
     e.size = sizeof e;
     std::strcpy(e.listener, "l\n");
-    const size_t before = s.Log().size();
+    const size_t before = s.Logged().size();
+    std::fseek(s.log, 0, SEEK_END);
+    s.OpenLog();
     fill(&e);
     fit_log_event(&s.app, &e);
-    return s.Log().substr(before);
+    return s.Logged().substr(before);
   };
   EXPECT_EQ(line([](GHSRV_Event * e) {
     e->kind = GHSRV_EVENT_LISTENER_FAILED;

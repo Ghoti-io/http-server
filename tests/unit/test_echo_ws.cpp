@@ -20,7 +20,7 @@ namespace {
 using namespace wssock;
 
 struct EchoWs {
-  EchoWsConfig config;
+  EchoWsConfig config{};
   loopback::Server srv;
 
   explicit EchoWs(const char * origin = nullptr) {

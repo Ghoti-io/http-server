@@ -144,8 +144,7 @@ curl --data-binary @file http://127.0.0.1:8080/
 `examples/fit_server.c` is an application: a small framework
 (`examples/fit.h`) that runs each request on a fiber, with sites by name,
 sessions, streamed uploads and downloads, a WebSocket, a log written from the
-server's reports, counts at `/_stats`, and settings and certificates read again
-on SIGHUP.
+server's reports, counts at `/_stats`, and settings and certificates read again on SIGHUP.
 
 ```bash
 build/linux/release/apps/examples/fit_server --port 8080 --tenant localhost=first

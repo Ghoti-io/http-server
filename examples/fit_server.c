@@ -47,13 +47,22 @@
  *  - `--request-deadline-ms N`: the time a request has in its fiber; no bound
  *    unless given.
  *  - `--log FILE`: append the log there instead of writing it to standard
- *    error. `--log-path`: log each request's path, less its query.
+ *    error. `--log-path`: log each request's path, less its query. A reader
+ *    that falls behind loses lines, which are counted, and holds nothing up.
  *  - `--config FILE`: limits and timeouts by name (fit_settings.h). On SIGHUP
  *    it is read again, as the certificate files are, and new connections take
- *    what it then says; one that cannot be used changes nothing.
+ *    what it then says; one that cannot be used changes nothing, and it is
+ *    said why. Replace any of these files by renaming a new one over it: one
+ *    that is written in place may be read half written.
  *  - `--unready-ms N`: on being told to stop, answer `/ready` with 503 and go
  *    on serving for this long first, so that a balancer has seen it.
  *  - `--drain-ms N`: the time what is under way then has to finish (5000).
+ *
+ * On Windows, Ctrl+C and Ctrl+Break stop it as SIGINT does. When the console
+ * window is closed, the user logs off or the system shuts down, Windows ends
+ * the process a few seconds later whatever it is doing, so `/ready` is not
+ * waited for and the drain is cut to 3 seconds. That has not been run on
+ * Windows yet.
  */
 
 #ifdef _WIN32
@@ -90,25 +99,37 @@ static int fit_random(void * out, size_t len) {
 }
 
 // 0, having said why, when the file cannot be used.
-static int read_settings(const char * path, FitSettings * out) {
-  FILE * f = fopen(path, "r");
+static int read_settings(Log * log, const char * path, FitSettings * out) {
+  FILE * f = fopen(path, "rb");
   if (f == NULL) {
-    fprintf(stderr, "fit_server: cannot read %s\n", path);
+    log_say(log, "fit_server: cannot read %s\n", path);
     return 0;
   }
-  const unsigned long bad = fit_settings_read(f, out);
+  unsigned long line = 0;
+  const char * problem = fit_settings_read(f, out, &line);
   (void)fclose(f);
-  if (bad != 0) {
-    fprintf(stderr, "fit_server: %s:%lu: not a setting\n", path, bad);
+  if (problem != NULL) {
+    log_say(log, "fit_server: %s:%lu: %s\n", path, line, problem);
   }
-  return bad == 0;
+  return problem == NULL;
+}
+
+// The program's end: the last of both logs.
+static int end(const FitConfig * fit, Log * say, int status) {
+  const int written = fit->log == say || log_close(fit->log, LOG_CLOSE_MS);
+  status = opt_end(say, status);
+  if (!written) {
+    _Exit(status);
+  }
+  return status;
 }
 
 static int usage(const char * program) {
   fprintf(stderr,
       "usage: %s " OPT_USAGE
-      "[--tenant HOST=ID]... [--fibers-max N] [--request-deadline-ms N] "
-      "[--log FILE] [--log-path] [--config FILE] [--unready-ms N] [--drain-ms N]\n",
+      "[--tenant HOST=ID]... [--fibers-max N] "
+      "[--request-deadline-ms N] [--log FILE] [--log-path] "
+      "[--config FILE] [--unready-ms N] [--drain-ms N]\n",
       program);
   return 2;
 }
@@ -127,7 +148,6 @@ int main(int argc, char ** argv) {
   memset(&fit, 0, sizeof fit);
   fit.tenants = tenants;
   fit.random = fit_random;
-  fit.log = stderr;
   opt_default(&listen, "fit_server");
   for (int i = 1; i < argc;) {
     const char * a = argv[i];
@@ -179,21 +199,28 @@ int main(int argc, char ** argv) {
   }
   fit.fibers_max = (size_t)fibers_max;
   fit_settings_default(&settings);
-  if (settings_file != NULL && !read_settings(settings_file, &settings)) {
+  if (settings_file != NULL && !read_settings(NULL, settings_file, &settings)) {
     return 2;
   }
   opt_watch();
 
-  if (log_file != NULL) {
-    fit.log = fopen(log_file, "a");
-    if (fit.log == NULL) {
-      fprintf(stderr, "fit_server: cannot write %s\n", log_file);
-      return 2;
-    }
+  FILE * file = log_file != NULL ? fopen(log_file, "a") : stderr;
+  if (file == NULL) {
+    fprintf(stderr, "fit_server: cannot write %s\n", log_file);
+    return 2;
   }
+  // From here on what this program itself has to say is queued too: standard
+  // error may be a pipe that nobody reads, and a stop would wait for it.
+  Log * say = log_open(stderr);
+  fit.log = log_file != NULL ? log_open(file) : say;
+  if (say == NULL || fit.log == NULL) {
+    fprintf(stderr, "fit_server: no memory\n");
+    return 1;
+  }
+  listen.log = say;
   if (listen.id_count > 0 && !opt_load_tls(&listen)) {
     opt_free(&listen);
-    return 2;
+    return end(&fit, say, 2);
   }
   GHSRV_ServerConfig config;
   ghsrv_server_config_default(&config);
@@ -205,62 +232,62 @@ int main(int argc, char ** argv) {
   opt_listener(&listen, &listener_config);
   if (!opt_check(&listen, &listener_config)) {
     opt_free(&listen);
-    return 2;
+    return end(&fit, say, 2);
   }
   if (!fit_init(&app, &fit, &config)) {
-    fprintf(stderr, "fit_server: no fibers on this platform, or no memory\n");
+    log_say(say, "fit_server: no fibers on this platform, or no memory\n");
     opt_free(&listen);
-    return 1;
+    return end(&fit, say, 1);
   }
   GHSRV_Server * server = NULL;
   GNIO_Listener * listener = NULL;
   GHSRV_Result r = ghsrv_server_create(&config, &server);
   if (r == GHSRV_OK) {
     r = fit_start(&app, server, (size_t)listen.threads)
-        ? opt_listen(&listen, server, &listener_config, &listener)
+        ? GHSRV_OK
         : GHSRV_ERR_OOM;
+  }
+  if (r == GHSRV_OK) {
+    r = opt_listen(&listen, server, &listener_config, &listener);
   }
   int status = 0;
   if (r != GHSRV_OK) {
-    fprintf(stderr, "fit_server: %s\n", ghsrv_result_string(r));
+    log_say(say, "fit_server: %s\n", ghsrv_result_string(r));
     status = 1;
     drain_ms = 0;
   } else {
     while (opt_wait()) {
       GHSRV_Result again = GHSRV_OK;
       if (settings_file != NULL) {
-        again = !read_settings(settings_file, &settings)
+        again = !read_settings(say, settings_file, &settings)
             ? GHSRV_ERR_INVALID
             : ghsrv_server_reload_settings(server, &settings.limits,
                   &settings.timeouts, &settings.net, NULL);
-        fprintf(stderr, "fit_server: settings: %s\n",
+        log_say(say, "fit_server: settings: %s\n",
             ghsrv_result_string(again));
       }
       if (listen.id_count > 0) {
-        again = !opt_reread_chains(&listen)
-            ? GHSRV_ERR_IO
-            : ghsrv_server_reload_tls(server, listener, &listen.settings);
-        fprintf(stderr, "fit_server: certificates: %s\n",
+        again = opt_reload_tls(&listen, server, listener);
+        log_say(say, "fit_server: certificates: %s\n",
             ghsrv_result_string(again));
       }
     }
     fit_unready(&app);
-    gcu_thread_sleep((unsigned long)unready_ms);
+    if (!opt_hurried()) {
+      gcu_thread_sleep((unsigned long)unready_ms);
+    }
   }
   if (server != NULL) {
     size_t held = 0;
-    fit_stop(&app, drain_ms);
+    fit_stop(&app, opt_stop_ms(drain_ms));
     r = ghsrv_server_destroy(server, &held);
     if (r != GHSRV_OK) {
-      fprintf(stderr, "fit_server: %s (%zu held)\n", ghsrv_result_string(r),
-          held);
-      return 1; // What is held may still be used: nothing is freed.
+      log_say(say, "fit_server: %s (%llu held)\n", ghsrv_result_string(r),
+          (unsigned long long)held);
+      return end(&fit, say, 1); // What is held is not freed.
     }
   }
   fit_free(&app);
   opt_free(&listen);
-  if (log_file != NULL) {
-    (void)fclose(fit.log);
-  }
-  return status;
+  return end(&fit, say, status);
 }

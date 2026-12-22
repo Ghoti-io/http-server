@@ -53,6 +53,8 @@
 #ifndef GHSRV_EXAMPLES_ECHO_WS_H
 #define GHSRV_EXAMPLES_ECHO_WS_H
 
+#include "log.h"
+
 #include <ghoti.io/http-server/http-server.h>
 
 #include <ghoti.io/cutil/atomic.h>
@@ -70,8 +72,9 @@ typedef struct EchoWsConfig {
   const char * allowed_origin;
   /** The server, for `/ws/count`; set once it is made. */
   GHSRV_Server * server;
-  /** Each WebSocket's end is written to standard error as `ws-close CODE`. */
+  /** Each WebSocket's end is written to `log` as `ws-close CODE`. */
   int log_closes;
+  Log * log;
 } EchoWsConfig;
 
 typedef enum EchoWsKind {
@@ -187,7 +190,7 @@ static void echo_ws_read(GHSRV_Request * request, GHSRV_Result result,
   EchoWsConn * c = (EchoWsConn *)user;
   if (result == GHSRV_OK && event != NULL &&
       event->type == GHSRV_WS_EV_CLOSE && c->config->log_closes) {
-    fprintf(stderr, "ws-close %u\n", event->code);
+    log_say(c->config->log, "ws-close %u\n", event->code);
   }
   if (result != GHSRV_OK || event == NULL ||
       event->type == GHSRV_WS_EV_CLOSE) {

@@ -58,13 +58,15 @@
  * **The log** is written from the server's report of each request (::fit_log),
  * one line to a request, and never from the request itself. Everything in a
  * line that is not a number or a fixed word is quoted, with quotes, control
- * characters and anything outside ASCII escaped (::fit_quoted).
+ * characters and anything outside ASCII escaped (::fit_quoted). A thread of its
+ * own writes it (log.h).
  */
 
 #ifndef GHSRV_EXAMPLES_FIT_H
 #define GHSRV_EXAMPLES_FIT_H
 
 #include "fit_upload.h"
+#include "log.h"
 
 #include <ghoti.io/http-server/http-server.h>
 
@@ -119,7 +121,7 @@ typedef struct FitConfig {
   uint64_t request_deadline_ms; ///< A request's time in its fiber; 0 for none.
   const FitTenant * tenants;    ///< Borrowed.
   size_t tenant_count;
-  FILE * log;                   ///< Where the log goes; NULL for none.
+  Log * log;                    ///< Where the log goes; NULL for none.
   bool log_path;                ///< Log each request's path, less its query.
   /** Fills @p out from the system's random generator; 0 when it cannot. */
   int (*random)(void * out, size_t len);
@@ -318,14 +320,15 @@ static inline const GHSRV_Field * fit_field(
 
 // ---- The log ------------------------------------------------------------------
 
-// One call for the whole line, so that no other thread's falls inside it.
+// Hands the line to the log's thread: a hook runs on a loop, which waits for no
+// file.
 static inline void fit_log_line(const FitApp * app, FitText * line) {
   fit_put(line, "\n", 1);
-  if (!line->failed) {
-    (void)fwrite(line->data, 1, line->len, app->config.log);
-    (void)fflush(app->config.log);
+  if (line->failed) {
+    free(line->data);
+    line->data = NULL;
   }
-  free(line->data);
+  log_put(app->config.log, line->data, line->len);
 }
 
 /** The server's `on_request`: one line. */
@@ -593,7 +596,10 @@ static inline int fit_read(
 
 /** The host of an authority: up to the port, brackets and all. */
 static inline size_t fit_host_len(const char * authority, size_t len) {
-  if (len > 0 && authority[0] == '[') {
+  if (len == 0) {
+    return 0; // No authority was given, and there is no text to look at.
+  }
+  if (authority[0] == '[') {
     const char * end = (const char *)memchr(authority, ']', len);
     return end == NULL ? len : (size_t)(end - authority) + 1;
   }
@@ -876,6 +882,9 @@ static inline void fit_stats(FitCall * call) {
       GHSRV_STAT_GAUGE);
   fit_stat(&text, "fit.refused", gcu_atomic_size_load(&app->refused),
       GHSRV_STAT_COUNTER);
+  fit_stat(&text, "fit.log_dropped",
+      app->config.log == NULL ? 0 : log_dropped(app->config.log),
+      GHSRV_STAT_COUNTER);
   if (r == GHSRV_OK && !text.failed) {
     fit_answer(call, 200, "text/plain; charset=utf-8", text.data, text.len,
         NULL);
@@ -1015,7 +1024,7 @@ static inline void fit_upload(FitCall * call) {
   FitText text = {NULL, 0, 0, 0};
   for (size_t i = 0; i < form.part_count; i++) {
     const FitPart * part = &form.parts[i];
-    fit_printf(&text, "part=%zu", i + 1);
+    fit_printf(&text, "part=%llu", (unsigned long long)(i + 1));
     fit_quoted(&text, "name", part->name);
     if (part->has_filename) {
       fit_quoted(&text, "filename", part->filename);

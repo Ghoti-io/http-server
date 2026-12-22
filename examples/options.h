@@ -38,6 +38,10 @@
 
 #include <ghoti.io/certificate/key.h>
 #include <ghoti.io/certificate/pem.h>
+#include <ghoti.io/certificate/x509.h>
+
+#include "log.h"
+#include "number.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -45,8 +49,8 @@
 #include <string.h>
 
 #ifdef _WIN32
-// TODO(windows): this branch (the console handler that sets the stop event,
-// and the wait on it in opt_wait) has never been compiled or run.
+// TODO(windows): this branch (the console handler that sets the stop event and
+// waits for the stop, and the wait in opt_wait) has never been run on Windows.
 #include <windows.h>
 #else
 #include <pthread.h>
@@ -76,6 +80,7 @@ typedef struct OptIdentity {
 /** Where and how to listen. */
 typedef struct OptListen {
   const char * program; ///< For messages.
+  Log * log;            ///< Where they go; NULL for standard error, at once.
   const char * address;
   uint64_t port;
   uint64_t threads;
@@ -108,17 +113,6 @@ static inline void opt_default(OptListen * o, const char * program) {
   o->program = program;
   o->address = "127.0.0.1";
   o->threads = 1;
-}
-
-/** The whole of @p text as a number. */
-static inline int opt_number(const char * text, uint64_t * out) {
-  char * end = NULL;
-  const unsigned long long v = strtoull(text, &end, 10);
-  if (end == text || *end != '\0') {
-    return 0;
-  }
-  *out = (uint64_t)v;
-  return 1;
 }
 
 /** `ADDRESS/BITS`. */
@@ -223,55 +217,95 @@ static inline void opt_free_chain(OptIdentity * id) {
   id->chain_count = 0;
 }
 
-static inline int opt_load_chain(OptIdentity * id) {
-  size_t len = 0;
-  char * pem = opt_read_file(id->cert_file, &len);
-  if (pem == NULL) {
-    return 0;
-  }
+/** Why a file of certificates will not do; NULL when the chain has all of it.
+ *  Blocks that are no certificate, such as a key, are passed over. */
+static inline const char * opt_read_chain(
+    OptIdentity * id, const char * pem, size_t len) {
   size_t pos = 0;
-  int ok = 1;
   id->chain_count = 0;
-  while (ok) {
+  for (;;) {
     char label[GCERT_PEM_LABEL_MAX + 1];
     size_t got = 0;
+    GCERT_X509 parsed;
     unsigned char * der = (unsigned char *)malloc(len + 1);
-    const GCERT_Result r = der == NULL
-        ? GCERT_ERR_OOM
-        : gcert_pem_next(
-              pem, len, &pos, der, len, &got, label, sizeof label);
-    if (r != GCERT_OK || strcmp(label, "CERTIFICATE") != 0) {
+    if (der == NULL) {
+      return "no memory";
+    }
+    const GCERT_Result r = gcert_pem_next(
+        pem, len, &pos, der, len, &got, label, sizeof label);
+    const char * problem = NULL;
+    int keep = 0;
+    if (r == GCERT_ERR_FORMAT) {
+      // No block is left. The beginning of one that was cut is no block.
       free(der);
-      ok = r == GCERT_OK;
-      if (r == GCERT_ERR_FORMAT) {
-        break;
+      for (; pos + 5 <= len; pos++) {
+        if (memcmp(pem + pos, "-----", 5) == 0) {
+          return "it is cut short";
+        }
       }
-      continue;
+      return id->chain_count == 0 ? "it holds no certificate" : NULL;
     }
-    if (id->chain_count == OPT_CHAIN_MAX) {
+    if (r != GCERT_OK) {
+      problem = "a block of it is damaged or cut short";
+    } else if (strcmp(label, "CERTIFICATE") == 0) {
+      if (id->chain_count == OPT_CHAIN_MAX) {
+        problem = "it holds too many certificates";
+      } else if (gcert_x509_parse(der, got, &parsed) != GCERT_OK) {
+        problem = "a certificate in it cannot be read";
+      } else {
+        keep = 1;
+      }
+    }
+    if (keep) {
+      id->chain[id->chain_count] = der;
+      id->lens[id->chain_count] = got;
+      id->chain_count++;
+    } else {
       free(der);
-      break;
     }
-    id->chain[id->chain_count] = der;
-    id->lens[id->chain_count] = got;
-    id->chain_count++;
+    if (problem != NULL) {
+      return problem;
+    }
   }
-  free(pem);
-  return id->chain_count > 0;
 }
 
-static inline int opt_load_identity(OptIdentity * id) {
-  if (id->cert_file == NULL || id->key_file == NULL || !opt_load_chain(id)) {
+/** Loads the identity's certificates, all of the file's or, having said why,
+ *  none: a server that sent part of a chain would be refused by the clients
+ *  that lack the rest. */
+static inline int opt_load_chain(const OptListen * o, OptIdentity * id) {
+  size_t len = 0;
+  char * pem = opt_read_file(id->cert_file, &len);
+  id->chain_count = 0;
+  const char * problem = pem == NULL ? "it cannot be read, or is too large"
+                                     : opt_read_chain(id, pem, len);
+  free(pem);
+  if (problem != NULL) {
+    opt_free_chain(id);
+    log_say(o->log, "%s: %s: %s\n", o->program, id->cert_file, problem);
+    return 0;
+  }
+  return 1;
+}
+
+static inline int opt_load_identity(const OptListen * o, OptIdentity * id) {
+  if (id->key_file == NULL) {
+    log_say(o->log, "%s: %s: no --key goes with it\n", o->program,
+        id->cert_file);
+    return 0;
+  }
+  if (!opt_load_chain(o, id)) {
     return 0;
   }
   size_t len = 0;
   char * pem = opt_read_file(id->key_file, &len);
-  if (pem == NULL) {
-    return 0;
-  }
-  const GCERT_Result r =
-      gcert_key_from_pem(NULL, pem, len, NULL, 0, NULL, &id->key);
+  const GCERT_Result r = pem == NULL
+      ? GCERT_ERR_IO
+      : gcert_key_from_pem(NULL, pem, len, NULL, 0, NULL, &id->key);
   free(pem);
+  if (r != GCERT_OK) {
+    log_say(o->log, "%s: %s: no key can be read from it: %s\n", o->program,
+        id->key_file, gcert_result_string(r));
+  }
   return r == GCERT_OK;
 }
 
@@ -283,8 +317,7 @@ static inline int opt_load_tls(OptListen * o) {
   gnio_tls_settings_default(&o->settings);
   for (size_t i = 0; i < o->id_count; i++) {
     OptIdentity * id = &o->id[i];
-    if (!opt_load_identity(id)) {
-      fprintf(stderr, "%s: cannot load identity %zu\n", o->program, i + 1);
+    if (!opt_load_identity(o, id)) {
       return 0;
     }
     GTLS_Identity * out = &o->identities[i];
@@ -314,21 +347,41 @@ static inline void opt_free(OptListen * o) {
 }
 
 /**
- * Reads each identity's certificate file again, for a reload; 0, with that
- * identity unchanged, when one cannot be read. The library copies a chain, so
- * the old one can go; a key it borrows, so the keys stay.
+ * Reads each identity's certificate file again and has @p listener use them.
+ * When one of the files will not do, or the library refuses what they hold,
+ * the reason is said and everything in force stays. The library copies a
+ * chain, so the old ones can go; a key it borrows, so the keys stay.
  */
-static inline int opt_reread_chains(OptListen * o) {
-  for (size_t i = 0; i < o->id_count; i++) {
-    OptIdentity next = o->id[i];
-    if (!opt_load_chain(&next)) {
-      return 0;
+static inline GHSRV_Result opt_reload_tls(
+    OptListen * o, GHSRV_Server * server, GNIO_Listener * listener) {
+  OptIdentity other[OPT_IDENTITIES_MAX];
+  size_t loaded = 0;
+  GHSRV_Result r = GHSRV_OK;
+  for (; loaded < o->id_count; loaded++) {
+    other[loaded] = o->id[loaded];
+    if (!opt_load_chain(o, &other[loaded])) {
+      r = GHSRV_ERR_INVALID;
+      break;
     }
-    opt_free_chain(&o->id[i]);
-    o->id[i] = next;
-    o->identities[i].chain_count = next.chain_count;
   }
-  return 1;
+  for (int back = 0; back < 2 && loaded == o->id_count; back++) {
+    for (size_t i = 0; i < o->id_count; i++) {
+      const OptIdentity was = o->id[i];
+      o->id[i] = other[i];
+      other[i] = was;
+      o->identities[i].chain_count = o->id[i].chain_count;
+    }
+    if (back == 0) {
+      r = ghsrv_server_reload_tls(server, listener, &o->settings);
+      if (r == GHSRV_OK) {
+        break;
+      }
+    }
+  }
+  for (size_t i = 0; i < loaded; i++) {
+    opt_free_chain(&other[i]); // The old ones, or those refused.
+  }
+  return r;
 }
 
 /** Fills a listener's configuration, which borrows from @p o. */
@@ -365,12 +418,12 @@ static inline int opt_check(
     OptListen * o, const GHSRV_ListenerConfig * config) {
   if (gcu_socket_address_parse(&o->where, o->address, (uint16_t)o->port) !=
       GCU_SOCKET_OK) {
-    fprintf(stderr, "%s: not an address: %s\n", o->program, o->address);
+    log_say(o->log, "%s: not an address: %s\n", o->program, o->address);
     return 0;
   }
   const char * problem = ghsrv_listener_config_problem(config);
   if (problem != NULL) {
-    fprintf(stderr, "%s: %s\n", o->program, problem);
+    log_say(o->log, "%s: %s\n", o->program, problem);
     return 0;
   }
   return 1;
@@ -400,17 +453,46 @@ static inline GHSRV_Result opt_listen(const OptListen * o,
 // ---- Being told what to do ------------------------------------------------------
 
 #ifdef _WIN32
+/** The most a server may take to stop when Windows is ending the process
+ *  itself: it waits some 5 seconds, less what the rest of the end takes. */
+#define OPT_CLOSING_MS 3000
+
 static HANDLE opt_stop_event;
+static HANDLE opt_done_event;
+static volatile LONG opt_closing;
+
 static BOOL WINAPI opt_on_console(DWORD kind) {
-  (void)kind;
+  const BOOL closing = kind == CTRL_CLOSE_EVENT ||
+      kind == CTRL_LOGOFF_EVENT || kind == CTRL_SHUTDOWN_EVENT;
+  if (closing) {
+    (void)InterlockedExchange(&opt_closing, 1);
+  }
   SetEvent(opt_stop_event);
+  if (closing) {
+    // The process is ended as soon as this returns, so not before the program
+    // is done. Windows ends it after its own time in any case.
+    (void)WaitForSingleObject(opt_done_event, INFINITE);
+  }
   return TRUE;
 }
 #endif
 
+/** A write to a pipe or socket nobody reads any more fails, and no signal
+ *  ends the process for it. */
+static inline void opt_ignore_pipe(void) {
+#ifndef _WIN32
+  struct sigaction ignore;
+  memset(&ignore, 0, sizeof ignore);
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  (void)sigaction(SIGPIPE, &ignore, NULL);
+#endif
+}
+
 /** Before any thread starts, so that every one of them leaves the signals to
  *  opt_wait(). */
 static inline void opt_watch(void) {
+  opt_ignore_pipe();
 #ifndef _WIN32
   sigset_t set;
   sigemptyset(&set);
@@ -420,8 +502,52 @@ static inline void opt_watch(void) {
   pthread_sigmask(SIG_BLOCK, &set, NULL);
 #else
   opt_stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+  opt_done_event = CreateEventA(NULL, TRUE, FALSE, NULL);
   SetConsoleCtrlHandler(opt_on_console, TRUE);
 #endif
+}
+
+/** How long something of a stop may take that was to take @p ms: less when the
+ *  console was closed, the user logs off or Windows shuts down, which leave
+ *  the process a few seconds. */
+static inline uint64_t opt_stop_ms(uint64_t ms) {
+#ifdef _WIN32
+  if (InterlockedCompareExchange(&opt_closing, 0, 0) != 0 &&
+      ms > OPT_CLOSING_MS) {
+    return OPT_CLOSING_MS;
+  }
+#endif
+  return ms;
+}
+
+/** Whether Windows is ending the process, with no time for more than the
+ *  stop. */
+static inline int opt_hurried(void) {
+#ifdef _WIN32
+  return InterlockedCompareExchange(&opt_closing, 0, 0) != 0;
+#else
+  return 0;
+#endif
+}
+
+/**
+ * The program's end, with its exit @p status. The last lines of @p log, which
+ * may be NULL, are written if anyone takes them within a moment; if not, its
+ * thread still holds its file, which `exit` would wait for, so the process is
+ * ended without it.
+ */
+static inline int opt_end(Log * log, int status) {
+  const int written = log_close(log, LOG_CLOSE_MS);
+#ifdef _WIN32
+  if (opt_done_event != NULL) {
+    SetEvent(opt_done_event);
+  }
+#endif
+  if (!written) {
+    (void)fflush(stdout);
+    _Exit(status);
+  }
+  return status;
 }
 
 /** Waits to be told something: 1 to reload (SIGHUP), 0 to stop (SIGINT,

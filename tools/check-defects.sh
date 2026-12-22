@@ -10865,8 +10865,8 @@ plant fit-tenant-with-port examples/fit.h testFit 'Fit.TheRoutes @ fit-route' \
     '  return colon == NULL ? len : (size_t)(colon - authority);' \
     '  return colon == NULL ? len : len;'
 plant fit-tenant-literal examples/fit.h testFit 'Fit.TheRoutes @ fit-route' \
-    "  if (len > 0 && authority[0] == '[') {" \
-    "  if (len > 0 && authority[0] == ']') {"
+    "  if (authority[0] == '[') {" \
+    "  if (authority[0] == ']') {"
 plant fit-tenant-late examples/fit.h testFit 'Fit.TheRoutes @ fit-route-says' \
     '    if (call.tenant == NULL) {' '    if (call.tenant == NULL && route != NULL) {'
 plant fit-query-in-the-route examples/fit.h testFit 'Fit.TheRoutes @ fit-route' \
@@ -10898,6 +10898,94 @@ plant fit-stats-mapped examples/fit.h testFit \
   'Fit.WhichAddressesAreThisMachine @ fit-stats-address' \
     '      (memcmp(b, mapped, sizeof mapped) == 0 && b[12] == 127);' \
     '      memcmp(b, mapped, sizeof mapped) == 0;'
+# A loop that writes the log itself waits for whoever reads it.
+plant fit-log-in-the-hook examples/fit.h testFit \
+  'Fit.ALogNobodyReadsHoldsNothingUp @ fit-log-blocks' \
+    '  log_put(app->config.log, line->data, line->len);' \
+    '  (void)fwrite(line->data, 1, line->len, app->config.log->file);
+  (void)fflush(app->config.log->file);
+  free(line->data);'
+plant log-close-for-ever examples/log.h testOptions \
+  'Options.ALogThatIsNotReadDropsLines @ log-close-waits' \
+    '  if (!closed) {
+    return 0;
+  }' '  if (!closed) {
+    return 1;
+  }'
+plant log-drop-unsaid examples/log.h testOptions \
+  'Options.ALogThatIsNotReadDropsLines @ log-says-dropped' \
+    '      last.dropped = log->missing;' ''
+plant log-octets-unbounded examples/log.h testOptions \
+  'Options.ALogHoldsSoManyOctets @ log-octets' \
+    '  if (data == NULL || log->count == LOG_LINES_MAX ||
+      len > LOG_BYTES_MAX - log->bytes) {' \
+    '  if (data == NULL || log->count == LOG_LINES_MAX) {'
+plant log-lost-uncounted examples/log.h testOptions \
+  'Options.ALogNobodyHasAnyMore @ log-lost' \
+    '      log->dropped += lines;' ''
+plant log-sigpipe-ends-it examples/options.h testOptions \
+  'Options.ALogNobodyHasAnyMore @ log-sigpipe' \
+    '  ignore.sa_handler = SIG_IGN;' '  ignore.sa_handler = SIG_DFL;'
+plant option-number-wraps examples/number.h testOptions \
+  'Options.ANumberIsDigitsAlone @ option-number' \
+    '    if (digit > 9 || value > (UINT64_MAX - digit) / 10) {' \
+    '    if (digit > 9) {'
+plant option-number-signed examples/number.h testOptions \
+  'Options.ANumberIsDigitsAlone @ option-number' \
+    '  if (*text == '"'\0'"') {
+    return 0;
+  }' \
+    '  if (*text == '"'\0'"') {
+    return 0;
+  }
+  text += *text == '"'+'"' && text[1] != '"'\0'"';'
+plant option-number-kept examples/number.h testOptions \
+  'Options.ANumberIsDigitsAlone @ option-number-value' \
+    '  *out = value;' '  *out = value == 0 ? *out : value;'
+# Part of a chain served as if it were all of it.
+plant chain-cut-taken examples/options.h testOptions \
+  'Options.AChainIsTheWholeFile @ chain-cut' \
+    '          return "it is cut short";' '          break;'
+plant chain-damage-ends-it examples/options.h testOptions \
+  'Options.AChainIsTheWholeFile @ chain-damaged' \
+    '      problem = "a block of it is damaged or cut short";' \
+    '      free(der);
+      return id->chain_count > 0 ? NULL : "damaged";'
+plant chain-unread examples/options.h testOptions \
+  'Options.AChainIsTheWholeFile @ chain-not-one' \
+    '      } else if (gcert_x509_parse(der, got, &parsed) != GCERT_OK) {' \
+    '      } else if (((void)parsed, 0)) {'
+plant chain-rest-dropped examples/options.h testOptions \
+  'Options.AChainIsTheWholeFile @ chain-too-many' \
+    '        problem = "it holds too many certificates";' \
+    '        free(der);
+        return NULL;'
+plant chain-first-only examples/options.h testOptions \
+  'Options.AChainIsTheWholeFile @ chain-whole' \
+    '      id->chain_count++;' '      id->chain_count += id->chain_count == 0;'
+plant chain-file-unnamed examples/options.h testOptions \
+  'Options.AReloadIsOfEveryFileOrNone @ chain-says-which' \
+    '    log_say(o->log, "%s: %s: %s\n", o->program, id->cert_file, problem);' \
+    '    log_say(o->log, "%s: %s\n", o->program, problem);'
+plant reload-first-taken examples/options.h testOptions \
+  'Options.AReloadIsOfEveryFileOrNone @ reload-half' \
+    '      r = GHSRV_ERR_INVALID;
+      break;' \
+    '      r = GHSRV_ERR_INVALID;
+      o->identities[0].chain_count = other[0].chain_count;
+      break;'
+plant reload-refused-kept examples/options.h testOptions \
+  'Options.AReloadIsOfEveryFileOrNone @ reload-refused' \
+    '  for (int back = 0; back < 2 && loaded == o->id_count; back++) {' \
+    '  for (int back = 0; back < 1 && loaded == o->id_count; back++) {'
+plant settings-empty-taken examples/fit_settings.h testFit_socket \
+  'FitSettings.AFileThatSetsNothing @ settings-empty' \
+    '  if (given == 0) {' '  if (0) {'
+plant settings-nul-taken examples/fit_settings.h testFit_socket \
+  'FitSettings.ANulIsNoPartOfOne @ settings-nul' \
+    '      if (c == '"'\0'"') {
+        return "a NUL octet";
+      }' ''
 plant fit-stats-cut examples/fit.h testFit 'Fit.TheCounts @ fit-stats-whole' \
     '  fit_stat(&text, "fit.refused", gcu_atomic_size_load(&app->refused),
       GHSRV_STAT_COUNTER);' ''
@@ -11313,9 +11401,9 @@ plant settings-net-swapped examples/fit_settings.h testFit_socket \
 plant settings-kept examples/fit_settings.h testFit_socket \
   'FitSettings.AFile @ settings-defaults' \
     '  fit_settings_default(&s);
-  for (' \
+  *out_line' \
     '  s = *out;
-  for ('
+  *out_line'
 plant settings-limit-unset examples/fit_settings.h testFit_socket \
   'FitSettings.EveryName @ settings-limits' \
     '      ? ghsrv_limits_set(&s->limits, name, value)' \
@@ -11323,16 +11411,16 @@ plant settings-limit-unset examples/fit_settings.h testFit_socket \
 plant settings-bad-passed-over examples/fit_settings.h testFit_socket \
   'FitSettings.ALineThatIsNone @ settings-bad' \
     '        fit_settings_set(&s, name, value) != GHSRV_OK) {
-      return number;' \
+      return "not a setting";' \
     '        fit_settings_set(&s, name, value) != GHSRV_OK) {
       continue;'
 plant settings-half-applied examples/fit_settings.h testFit_socket \
   'FitSettings.ALineThatIsNone @ settings-whole' \
     '        fit_settings_set(&s, name, value) != GHSRV_OK) {
-      return number;' \
+      return "not a setting";' \
     '        fit_settings_set(&s, name, value) != GHSRV_OK) {
       *out = s;
-      return number;'
+      return "not a setting";'
 plant settings-idle-ignored examples/fit_settings.h testFit_socket \
   'FitSettings.AreForNewConnections @ settings-new' \
     '      : ghsrv_timeouts_set(&s->timeouts, name, value);' \

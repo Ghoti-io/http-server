@@ -907,7 +907,7 @@ PLANTS = [
      WINDOW_UNHEARD),
     # Stopped with no time for what is under way.
     ("interop-fit-stop-without-drain", "examples/fit_server.c",
-     "fit-h2-goaway", [("    fit_stop(&app, drain_ms);",
+     "fit-h2-goaway", [("    fit_stop(&app, opt_stop_ms(drain_ms));",
                         "    fit_stop(&app, 0);")]),
     # The clocks that ran out not counted.
     ("interop-fit-body-timeouts-uncounted", "src/engine/engine.c",

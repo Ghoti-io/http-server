@@ -36,6 +36,8 @@
 #ifndef GHSRV_EXAMPLES_FIT_SETTINGS_H
 #define GHSRV_EXAMPLES_FIT_SETTINGS_H
 
+#include "number.h"
+
 #include <ghoti.io/http-server/http-server.h>
 
 #include <stdint.h>
@@ -75,21 +77,38 @@ static inline GHSRV_Result fit_settings_set(
 
 /**
  * Reads the whole file into @p out over the defaults, so that a line taken out
- * of it is undone by reading it again. 0 when every line was good; else the
- * number of the first that was not, with @p out as it was. Whether the
- * settings go together is the library's to say, when they are used.
+ * of it is undone by reading it again. NULL when every line was good; else what
+ * was wrong, with @p out as it was and @p out_line the line it was in. A file
+ * that sets nothing is refused: it is one that is being written, or was
+ * emptied by mistake, and would undo every limit. A file cut between two lines
+ * cannot be told from a whole one, so a new one is written beside the old and
+ * renamed over it. Whether the settings go together is the library's to say,
+ * when they are used.
  */
-static inline unsigned long fit_settings_read(FILE * f, FitSettings * out) {
+static inline const char * fit_settings_read(
+    FILE * f, FitSettings * out, unsigned long * out_line) {
+  static const char blank[] = " \t\r";
   FitSettings s;
-  char line[256];
+  size_t given = 0;
+  int end = 0;
   fit_settings_default(&s);
-  for (unsigned long number = 1; fgets(line, sizeof line, f) != NULL;
-       number++) {
-    static const char blank[] = " \t\r\n";
-    size_t len = strlen(line);
-    if (len == sizeof line - 1 && line[len - 1] != '\n') {
-      return number; // Longer than any line needs to be.
+  *out_line = 0;
+  while (!end) {
+    char line[256];
+    size_t len = 0;
+    int c = 0;
+    ++*out_line;
+    while ((c = fgetc(f)) != EOF && c != '\n') {
+      if (c == '\0') {
+        return "a NUL octet";
+      }
+      if (len == sizeof line - 1) {
+        return "longer than any setting";
+      }
+      line[len++] = (char)c;
     }
+    line[len] = '\0';
+    end = c == EOF;
     char * name = line + strspn(line, blank);
     name[strcspn(name, "#")] = '\0';
     if (*name == '\0') {
@@ -100,25 +119,24 @@ static inline unsigned long fit_settings_read(FILE * f, FitSettings * out) {
       *text++ = '\0';
       text += strspn(text, blank);
     }
+    char * after = text + strcspn(text, blank);
+    const int more = after[strspn(after, blank)] != '\0';
+    *after = '\0';
     uint64_t value = 0;
-    size_t digits = 0;
-    for (; text[digits] >= '0' && text[digits] <= '9'; digits++) {
-      const uint64_t digit = (uint64_t)(text[digits] - '0');
-      if (value > (UINT64_MAX - digit) / 10) {
-        return number;
-      }
-      value = value * 10 + digit;
-    }
-    if (digits == 0 || text[digits + strspn(text + digits, blank)] != '\0' ||
+    if (more || !opt_number(text, &value) ||
         fit_settings_set(&s, name, value) != GHSRV_OK) {
-      return number;
+      return "not a setting";
     }
+    given++;
   }
   if (ferror(f)) {
-    return 1;
+    return "it cannot be read";
+  }
+  if (given == 0) {
+    return "it sets nothing";
   }
   *out = s;
-  return 0;
+  return NULL;
 }
 
 #endif // GHSRV_EXAMPLES_FIT_SETTINGS_H

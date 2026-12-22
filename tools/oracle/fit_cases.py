@@ -140,14 +140,15 @@ def log_of(logs):
     return asked
 
 
-def served(tree, prefix, app_dir, fn, more=(), tls=True, settings=""):
+def served(tree, prefix, app_dir, fn, more=(), tls=True, settings="",
+           tls_from=None, options=()):
     """Runs @p fn(site) with @p settings in the example's file of them, and
     returns the log's requests."""
     logs = tempfile.mkdtemp(prefix="ghsrv-fit-")
     with open(os.path.join(logs, "settings"), "w") as f:
         f.write(settings)
-    args = (tls_args(tree) if tls else []) + list(TENANTS) + \
-        ["--threads", "2", "--log", os.path.join(logs, "log"),
+    args = list(tls_from or (tls_args(tree) if tls else [])) + \
+        list(TENANTS) + ["--threads", "2", "--log", os.path.join(logs, "log"),
          "--config", os.path.join(logs, "settings")] + list(more)
     counted = []
 
@@ -158,7 +159,7 @@ def served(tree, prefix, app_dir, fn, more=(), tls=True, settings=""):
             counted.append(site.settled()["begun"])
     try:
         with_server(tree, prefix, app_dir, args, run, example="fit_server",
-                    options=["-v", "%s:%s:z" % (logs, logs)])
+                    options=["-v", "%s:%s:z" % (logs, logs)] + list(options))
         asked = log_of(logs)
         if counted and len(asked) != counted[0]:
             raise Failure("the log has %d requests, and there were %d"
@@ -333,6 +334,13 @@ def signals(tree, prefix, app_dir):
         site.server.proc.send_signal(signal.SIGHUP)
         return line_with(site.server.proc.stderr, "fit_server: settings: ")
 
+    def emptied(site):
+        said = reload(site, "")
+        if said == "No error":
+            raise Failure("an empty file was taken")
+        if Kept(site.port).closed_within(2):
+            raise Failure("a file that was refused changed something")
+
     def no_good(site):
         before = Kept(site.port)
         said = reload(site, "h1_idle_ms 700\nno_such_setting 1\n")
@@ -376,8 +384,42 @@ def signals(tree, prefix, app_dir):
         if rc != 0:
             raise Failure("the example exited %d" % rc)
     served(tree, prefix, app_dir, no_good, tls=False)
+    served(tree, prefix, app_dir, emptied, tls=False,
+           settings="h1_idle_ms 60000\n")
     served(tree, prefix, app_dir, run, tls=False,
            more=("--unready-ms", "4000"))
+
+
+def chain_half_written(tree, prefix, app_dir):
+    """A certificate file cut by whoever writes it, and a SIGHUP: refused by
+    name, with the chain that was served served still."""
+    keep = tempfile.mkdtemp(prefix="ghsrv-fit-")
+    try:
+        given = list(tls_args(tree))
+        at = given.index("--cert") + 1
+        path = os.path.join(keep, "chain.pem")
+        with open(given[at]) as f:
+            whole = f.read()
+        with open(path, "w") as f:
+            f.write(whole)
+        given[at] = path
+
+        def run(site):
+            want = site.ask("/alive")
+            with open(path, "w") as f:
+                f.write(whole + whole[:len(whole) // 2])
+            site.server.proc.send_signal(signal.SIGHUP)
+            why = line_with(site.server.proc.stderr, "fit_server: " + path)
+            said = line_with(site.server.proc.stderr,
+                             "fit_server: certificates: ")
+            if said == "No error" or "cut short" not in why:
+                raise Failure("half a chain: %r, %r" % (why, said))
+            if site.ask("/alive") != want:
+                raise Failure("the site after a chain that was refused")
+        served(tree, prefix, app_dir, run, tls_from=given,
+               options=["-v", "%s:%s:z" % (keep, keep)])
+    finally:
+        shutil.rmtree(keep, ignore_errors=True)
 
 
 # ---- h2load, the Go client and Python's h2 ---------------------------------------------
@@ -538,6 +580,7 @@ CASES = [
     ("fit-curl-refused", curl_refused),
     ("fit-curl-export", curl_export),
     ("fit-signals", signals),
+    ("fit-chain-half-written", chain_half_written),
     ("fit-h2load-page", load("/t/page", "/t/page")),
     ("fit-h2load-export", load("/t/export?rows=100", "/t/export")),
     ("fit-go-uploads", fit_case(go_uploads)),

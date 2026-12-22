@@ -32,6 +32,8 @@
 #ifndef GHSRV_EXAMPLES_ECHO_EARLY_H
 #define GHSRV_EXAMPLES_ECHO_EARLY_H
 
+#include "number.h"
+
 #include <ghoti.io/http-server/http-server.h>
 
 #include <stdint.h>
@@ -49,12 +51,11 @@ typedef struct EchoEarlyOptions {
 
 static inline int echo_early_number(
     const char * text, uint64_t most, uint64_t * out) {
-  char * end = NULL;
-  unsigned long long v = strtoull(text, &end, 10);
-  if (end == text || *end != '\0' || v == 0 || v > most) {
+  uint64_t v = 0;
+  if (!opt_number(text, &v) || v == 0 || v > most) {
     return 0;
   }
-  *out = (uint64_t)v;
+  *out = v;
   return 1;
 }
 
