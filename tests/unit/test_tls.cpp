@@ -1577,12 +1577,21 @@ TEST(TlsReload, ReloadsAndRotationsRunAtOnce) {
       }
     }
   });
+  // Whoever is let in is served, and its report is folded into the counts,
+  // whichever settings are being taken up meanwhile.
+  int served = 0;
   for (int i = 0; i < 20; i++) {
     tls_loopback::Client c;
     Offer offer;
     offer.name = i % 2 == 0 ? "toy.test" : "other.test";
-    (void)c.Connect(s.srv.port, offer);
+    if (c.Connect(s.srv.port, offer)) {
+      EXPECT_TRUE(c.Send("GET / HTTP/1.1\r\nHost: " + offer.name + ":" +
+          std::to_string(s.srv.port) + "\r\n\r\n"));
+      EXPECT_TRUE(c.ReadResponses(1)) << c.got;
+      served++;
+    }
   }
+  EXPECT_GT(served, 0);
   one.join();
   two.join();
   three.join();

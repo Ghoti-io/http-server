@@ -11793,6 +11793,26 @@ plant fit-cookie-any-prefix examples/fit.h testFit \
   'Fit.ASession @ fit-session' \
     '          memcmp(p, FIT_COOKIE, name_len) == 0) {' \
     '          memcmp(p + 2, &FIT_COOKIE[2], name_len - 2) == 0) {'
+plant reload-reaches-a-request src/server/server.c testServer \
+  'Reload.ARequestUnderWayKeepsItsSettings @ reload-under-way' \
+    '  *out_conn_ctx = d;
+  return GNIO_OK;' \
+    '  *out_conn_ctx = d;
+  last_driver = d;
+  return GNIO_OK;' \
+    'static void ended(void * user) {' \
+    'static GHSRV_Driver * last_driver;
+static void ended(void * user) {
+  last_driver = NULL;' \
+    '    result = reload_locked(server, limits, timeouts, net_limits, net_timeouts);' \
+    '    result = reload_locked(server, limits, timeouts, net_limits, net_timeouts);
+    if (last_driver != NULL && last_driver->session != NULL && limits != NULL) {
+      last_driver->session->engine->limits = *limits;
+    }' \
+    '#include "events.h"' \
+    '#include "../session/session_internal.h"
+#include "../session/session_private.h"
+#include "events.h"'
 plant reload-certificates-kept examples/options.h testOptions \
   'Options.AReloadIsServedToWhoComesNext @ reload-served' \
     '      r = ghsrv_server_reload_tls(server, listener, &o->settings);' \

@@ -15,6 +15,7 @@
 #include "ws_sock.h"
 
 #include "../counts.h"
+#include "../h2_rig.h"
 #include "../../src/driver/driver_internal.h"
 #include "../../src/request/request_internal.h"
 #include "../../src/session/session_internal.h"
@@ -933,6 +934,65 @@ TEST(Reload, NewConnectionsTakeNewLimitsAndOpenOnesKeepTheirs) {
       << "[check: reload-open-kept]";
 }
 
+// A request whose content is on its way when the settings change is held to
+// the ones it began with, on either protocol.
+TEST(Reload, ARequestUnderWayKeepsItsSettings) {
+  for (bool h2 : {false, true}) {
+    SCOPED_TRACE(h2);
+    loopback::Server srv;
+    std::atomic<int> read{-1};
+    srv.on_request = [&](GHSRV_Request * r) {
+      struct Next {
+        static void Read(GHSRV_Request * q, std::atomic<int> * sum) {
+          if (ghsrv_request_read(q, On, sum, nullptr) != GHSRV_OK) {
+            ghsrv_request_release(q);
+          }
+        }
+        static void On(GHSRV_Request * q, GHSRV_Result result,
+            const uint8_t *, size_t n, int end, void * u) {
+          auto * sum = static_cast<std::atomic<int> *>(u);
+          if (result != GHSRV_OK) {
+            ghsrv_request_release(q);
+            return;
+          }
+          *sum += static_cast<int>(n) + end;
+          if (end) {
+            AnswerAndRelease(q);
+          } else {
+            Read(q, sum);
+          }
+        }
+      };
+      Next::Read(r, &read);
+    };
+    GHSRV_ListenerConfig config;
+    ghsrv_listener_config_default(&config);
+    config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+    srv.Start(&config);
+    Client c;
+    ASSERT_TRUE(c.Connect(srv.port));
+    ASSERT_TRUE(c.Send(h2 ? h2rig::Preface() + h2rig::SettingsAck() +
+                h2rig::Headers(1, h2rig::Post(), false) +
+                h2rig::Data(1, "12345", false)
+                          : "POST / HTTP/1.1\r\nHost: x\r\n"
+                            "Transfer-Encoding: chunked\r\n\r\n"
+                            "5\r\n12345\r\n"));
+    ASSERT_TRUE(wssock::WaitFor([&] { return read.load() == 4; }));
+    GHSRV_Limits l = InForce(srv.server).limits;
+    l.body_max_bytes = 6;
+    ASSERT_EQ(ghsrv_server_reload_settings(
+                  srv.server, &l, nullptr, nullptr, nullptr),
+        GHSRV_OK);
+    ASSERT_TRUE(c.Send(
+        h2 ? h2rig::Data(1, "67890", true) : "5\r\n67890\r\n0\r\n\r\n"));
+    EXPECT_TRUE(wssock::WaitFor([&] { return read.load() == 10; }, 3000))
+        << read.load() << " [check: reload-under-way]";
+    c.Close();
+    srv.StopAndJoin();
+    EXPECT_EQ(srv.reports.Reports().at(0).outcome, GHSRV_REQUEST_COMPLETE);
+  }
+}
+
 // The same for the waits.
 TEST(Reload, NewConnectionsTakeNewTimeoutsAndOpenOnesKeepTheirs) {
   loopback::Server srv;
@@ -1328,7 +1388,7 @@ TEST(Reload, AFloodOfReloadsHoldsNoMemory) {
     All other = all;
     other.limits.body_max_bytes = 1u << 20;
     other.timeouts.h1_idle_ms = 16000;
-    for (int i = 0; i < 20000; i++) {
+    for (int i = 0; i < 100000; i++) {
       All & next = i % 2 == 0 ? other : all;
       ASSERT_EQ(ghsrv_server_reload_settings(srv.server, &next.limits,
                     &next.timeouts, &next.net_limits, &next.net_timeouts),
