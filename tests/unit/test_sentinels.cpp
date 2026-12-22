@@ -504,6 +504,145 @@ TEST(Sentinels, OverAWebSocket) {
   t.Search(1, 1);
 }
 
+namespace {
+
+// Every number of a report, an event: the fields wider than an octet, and no
+// address, which is the client's by design.
+std::vector<uint64_t> Numbers(const GHSRV_RequestReport & r) {
+  return {r.request_id, r.connection_id, r.request_bytes, r.response_bytes,
+      r.duration_ms, r.first_byte_ms, static_cast<uint64_t>(r.version),
+      static_cast<uint64_t>(r.method), static_cast<uint64_t>(r.outcome),
+      static_cast<uint64_t>(r.cancel), static_cast<uint64_t>(r.timeout),
+      static_cast<uint64_t>(r.refusal), r.status, r.tls_version, r.tls_suite,
+      static_cast<uint64_t>(r.client_auth), static_cast<uint64_t>(r.early),
+      static_cast<uint64_t>(r.client_source)};
+}
+std::vector<uint64_t> Numbers(const GHSRV_ConnectionReport & r) {
+  return {r.connection_id, r.requests, r.bytes_in, r.bytes_out, r.duration_ms,
+      static_cast<uint64_t>(r.protocol), static_cast<uint64_t>(r.reason),
+      static_cast<uint64_t>(r.timer), static_cast<uint64_t>(r.cause),
+      static_cast<uint64_t>(r.timeout), static_cast<uint64_t>(r.limit),
+      static_cast<uint64_t>(r.refusal), r.h2_code,
+      static_cast<uint64_t>(r.tls_failure), r.tls_alert,
+      static_cast<uint64_t>(r.client_auth), r.status, r.tls_version,
+      r.tls_suite};
+}
+std::vector<uint64_t> Numbers(const GHSRV_Event & e) {
+  return {static_cast<uint64_t>(e.kind), static_cast<uint64_t>(e.os_error),
+      e.delay_ms, e.drain_ms, e.connections, e.requests, e.count,
+      static_cast<uint64_t>(e.reload), static_cast<uint64_t>(e.result),
+      static_cast<uint64_t>(e.place)};
+}
+
+// The numbers of @p chosen that @p report says, as a field's value or as four
+// octets in a row of it, in either order.
+template <class T>
+std::vector<uint32_t> Told(
+    const T & report, const std::vector<uint32_t> & chosen) {
+  std::vector<uint32_t> found;
+  const std::string raw(reinterpret_cast<const char *>(&report), sizeof report);
+  const std::vector<uint64_t> numbers = Numbers(report);
+  for (const uint32_t n : chosen) {
+    const std::string big = h2rig::U32(n);
+    const std::string little(big.rbegin(), big.rend());
+    const bool wide = n > 0xffff &&
+        (raw.find(big) != std::string::npos ||
+            raw.find(little) != std::string::npos);
+    if (wide || std::count(numbers.begin(), numbers.end(), n) != 0) {
+      found.push_back(n);
+    }
+  }
+  return found;
+}
+
+} // namespace
+
+// The numbers a peer chooses, each a marked one: none is in a report, an event
+// or a counter.
+TEST(Sentinels, NoNumberAPeerChose) {
+  constexpr uint32_t kGoaway = 0xDEADBEEF, kReset = 0xBADDCAFE,
+                     kWindow = 0x2BCDEF01, kFrameSize = 0x00ABCDEF,
+                     kList = 0x3ABCDEF1, kTable = 0x1BADCAFE,
+                     kStreams = 0x4D5E6F71, kOwnValue = 0xC001D00D,
+                     kUpdate = 0x00C0FFEE, kLast = 0x0FACADE2,
+                     kStream = 0x05EED001, kLength = 1122334455,
+                     kOwnSetting = 0x5A5B, kClose = 4242;
+  const std::vector<uint32_t> chosen = {kGoaway, kReset, kWindow, kFrameSize,
+      kList, kTable, kStreams, kOwnValue, kUpdate, kLast, kStream, kLength,
+      kOwnSetting, kClose};
+  const std::vector<uint32_t> none;
+  // The search finds one that is there, in a field and across two.
+  GHSRV_ConnectionReport planted;
+  std::memset(&planted, 0, sizeof planted);
+  planted.h2_code = kGoaway;
+  planted.status = kClose;
+  EXPECT_EQ(Told(planted, chosen), (std::vector<uint32_t>{kGoaway, kClose}));
+  std::memset(&planted, 0, sizeof planted);
+  std::memcpy(&planted.listener[3], h2rig::U32(kUpdate).data(), 4);
+  EXPECT_EQ(Told(planted, chosen), (std::vector<uint32_t>{kUpdate}));
+
+  wssock::WsServer ws;
+  loopback::Server & s = ws.srv;
+  s.config.limits.body_max_bytes = uint64_t{1} << 32; // so that it is taken
+  s.on_request = [&](GHSRV_Request * r) {
+    if (ghsrv_request_head(r)->method_len == 4) {
+      s.inbox.Put(r); // a POST is held until the peer has reset it
+      return;
+    }
+    GHSRV_ResponseHead h{};
+    h.status = 204;
+    EXPECT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_OK);
+    ghsrv_request_release(r);
+  };
+  ws.Start();
+  {
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.port));
+    ASSERT_TRUE(c.Send(h2rig::Preface({{1, kTable}, {3, kStreams},
+                           {4, kWindow}, {5, kFrameSize}, {6, kList},
+                           {kOwnSetting, kOwnValue}}) +
+        h2rig::SettingsAck() + h2rig::WindowUpdate(0, kUpdate) +
+        h2rig::Headers(1, h2rig::Get()) +
+        h2rig::Headers(kStream,
+            h2rig::Post({{"content-length", std::to_string(kLength)}}), false) +
+        h2rig::Rst(kStream, kReset) + h2rig::Goaway(kLast, kGoaway)));
+    c.ShutWrite();
+    ASSERT_TRUE(c.ReadToEnd());
+  }
+  ASSERT_TRUE(WaitFor([&] { return s.reports.ConnectionCount() == 1; }));
+  ghsrv_request_release(s.inbox.Take());
+  {
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.port));
+    ASSERT_TRUE(c.Send(wssock::Handshake()));
+    ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+    ASSERT_TRUE(c.Send(wsrig::close_frame(kClose)));
+    ASSERT_TRUE(c.ReadToEnd());
+  }
+  ASSERT_TRUE(WaitFor([&] { return s.reports.ConnectionCount() == 2; }));
+  const counts::Readings named = counts::Read(s.server);
+  s.StopAndJoin();
+  // They did arrive: each frame was taken for what it is.
+  ASSERT_EQ(s.reports.Count(), 3u);
+  EXPECT_EQ(s.reports.Connections()[0].cause, GHSRV_CONNECTION_GOAWAY_RECEIVED);
+  EXPECT_EQ(named.at("h2_goaways_received.other"), 1u);
+  EXPECT_EQ(named.at("h2_resets_received.other"), 1u);
+  EXPECT_EQ(named.at("websockets_ended.other"), 1u);
+  for (const GHSRV_RequestReport & r : s.reports.Reports()) {
+    EXPECT_EQ(Told(r, chosen), none) << "[check: sentinel-request-number]";
+  }
+  for (const GHSRV_ConnectionReport & r : s.reports.Connections()) {
+    EXPECT_EQ(Told(r, chosen), none) << "[check: sentinel-connection-number]";
+  }
+  for (const GHSRV_Event & e : s.reports.Events()) {
+    EXPECT_EQ(Told(e, chosen), none);
+  }
+  for (const auto & reading : named) {
+    EXPECT_EQ(std::count(chosen.begin(), chosen.end(), reading.second), 0)
+        << reading.first;
+  }
+}
+
 // A request in TLS early data, and one held for the handshake to end.
 TEST(Sentinels, InEarlyData) {
   Scan t;

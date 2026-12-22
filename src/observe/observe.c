@@ -246,7 +246,9 @@ void ghsrv_report_connection(
   out->timeout = f->end.timeout;
   out->limit = f->end.limit;
   out->refusal = f->end.refusal;
-  out->h2_code = f->end.h2_code;
+  // The client's own number may be anything; which one is not said.
+  out->h2_code = f->end.h2_code < GHSRV_H2_CODE_OTHER ? f->end.h2_code
+                                                      : GHSRV_H2_CODE_OTHER;
   out->status = f->end.status;
   out->upgraded = f->upgraded != 0;
   out->tls = f->tls != 0;

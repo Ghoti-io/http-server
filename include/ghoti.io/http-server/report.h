@@ -191,7 +191,10 @@ typedef struct GHSRV_ConnectionReport {
   GHSRV_TimeoutKind timeout;  ///< With ::GHSRV_CONNECTION_TIMEOUT; else 0.
   GHSRV_LimitKind limit;      ///< With ::GHSRV_CONNECTION_LIMIT; else 0.
   GHSRV_RefusalCause refusal; ///< The refusal that ended it; 0 for none.
-  uint32_t h2_code;           ///< As GHSRV_EngineEnd::h2_code.
+  /** HTTP/2: the error code of the GOAWAY that ended it, the client's with
+   *  ::GHSRV_CONNECTION_GOAWAY_RECEIVED: a registered one, or
+   *  ::GHSRV_H2_CODE_OTHER for any other. */
+  uint32_t h2_code;
   /** Why TLS failed; `GTLS_OK` when it did not, or in the clear. */
   GTLS_Result tls_failure;
   unsigned tls_alert; ///< The alert this end sent when it did; 0 for none.

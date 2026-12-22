@@ -321,9 +321,14 @@ typedef enum GHSRV_RevocationEnd {
  *         5 are used. */
 #define GHSRV_STATUS_CLASS_COUNT 6
 
-/** @brief Room for an array indexed by an HTTP/2 error code (RFC 9113
- *         section 7): 0 to 13, and 14 for every other. */
-#define GHSRV_H2_CODE_COUNT 15
+/** @brief Every HTTP/2 error code but the registered ones (RFC 9113 section
+ *         7), which are 0 to 13. A code is a number the sender chooses, so one
+ *         a client made up is counted, and reported, as this one value. */
+#define GHSRV_H2_CODE_OTHER 14
+
+/** @brief Room for an array indexed by an HTTP/2 error code: a registered one,
+ *         or ::GHSRV_H2_CODE_OTHER. */
+#define GHSRV_H2_CODE_COUNT (GHSRV_H2_CODE_OTHER + 1)
 
 /**
  * @brief What one engine has counted since it was made.
@@ -361,7 +366,8 @@ typedef struct GHSRV_EngineEnd {
   GHSRV_LimitKind limit;      ///< With ::GHSRV_CONNECTION_LIMIT; else 0.
   GHSRV_RefusalCause refusal; ///< The refusal that ended it; 0 for none.
   /** HTTP/2: the error code of the GOAWAY that ended it: the client's with
-   *  ::GHSRV_CONNECTION_GOAWAY_RECEIVED, the server's with every other. */
+   *  ::GHSRV_CONNECTION_GOAWAY_RECEIVED, and then any number at all; the
+   *  server's with every other. */
   uint32_t h2_code;
   /** HTTP/1.1: the status last written with `Connection: close`; 0 for none. */
   uint16_t status;

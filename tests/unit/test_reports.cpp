@@ -888,6 +888,30 @@ TEST(Reports, AHookMayEndTheConnection) {
 
 // ---- A connection ----------------------------------------------------------------------
 
+// The peer chooses the error code of its GOAWAY. A report has the registered
+// ones (RFC 9113 section 7) by their numbers and all others as one.
+TEST(Reports, AnErrorCodeOfNoRegistryIsOther) {
+  for (const uint32_t code :
+      {0u, 1u, 8u, 13u, 14u, 15u, 255u, 0xDEADBEEFu, 0xFFFFFFFFu}) {
+    SCOPED_TRACE(code);
+    script_rig::Rig r;
+    GHSRV_ListenerRecord listener;
+    std::memset(&listener, 0, sizeof listener);
+    listener.protocols = GHSRV_PROTOCOL_HTTP2;
+    r.listener = &listener;
+    r.Start();
+    r.Send(h2rig::Preface() + h2rig::SettingsAck() + h2rig::Goaway(0, code));
+    r.Run();
+    ASSERT_EQ(gnio_script_fin(r.script), GNIO_OK);
+    r.Run();
+    ASSERT_EQ(r.reports.ConnectionCount(), 1u);
+    const GHSRV_ConnectionReport p = r.reports.Connections()[0];
+    EXPECT_EQ(p.cause, GHSRV_CONNECTION_GOAWAY_RECEIVED);
+    EXPECT_EQ(p.h2_code, code <= 13 ? code : GHSRV_H2_CODE_OTHER)
+        << "[check: report-h2-code]";
+  }
+}
+
 TEST(Reports, EveryFieldOfAConnectionIsItsOwnFact) {
   Conn c;
   GHSRV_ConnectionFacts & f = c.conn->facts;

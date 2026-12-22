@@ -2464,11 +2464,16 @@ fields it sets.
 content; no pointer. A report is what ends up in files that are kept, copied
 and read by others, so the client's text stays out of it by construction and
 not by care: numbers, enumerations, flags and binary addresses, and strings
-that are the application's. The one exception is asked for: with
+that are the application's. A number can carry as much as a word, so one the
+client chooses is not given either: the error code of a GOAWAY is a registered
+one (RFC 9113 section 7) or `GHSRV_H2_CODE_OTHER`, as it is counted, and the
+status code of a WebSocket's Close, a setting's value and a declared length are
+in no report. The one exception is asked for: with
 `include_path`, the path up to its query, since a path can carry a secret as
 easily as a page's name. The tests send requests whose every part holds a
 marked string and look for it in every report, every event, every counter name
-and the fit example's log.
+and the fit example's log; and frames whose every number is a marked one, which
+they look for in either byte order.
 
 **Every request has one.** One the application was handed is reported as its
 response ends or as it is canceled, whether or not the application has let go

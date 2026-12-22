@@ -10540,6 +10540,31 @@ plant obs-in-a-number src/observe/observe.c testSentinels \
 plant obs-connection-sni src/driver/driver.c testSentinels \
   'Sentinels.OverTls @ sentinel-connection' \
     '  f->bytes_out = gnio_conn_bytes_out(conn);' \
+# A number the peer chose, as it was sent: its error code, and the length it
+# declared.
+plant report-h2-code-raw src/observe/observe.c testReports \
+  'Reports.AnErrorCodeOfNoRegistryIsOther @ report-h2-code' \
+    '  out->h2_code = f->end.h2_code < GHSRV_H2_CODE_OTHER ? f->end.h2_code
+                                                      : GHSRV_H2_CODE_OTHER;' \
+    '  out->h2_code = f->end.h2_code;'
+plant obs-h2-code src/observe/observe.c testSentinels \
+  'Sentinels.NoNumberAPeerChose @ sentinel-connection-number' \
+    '  out->h2_code = f->end.h2_code < GHSRV_H2_CODE_OTHER ? f->end.h2_code
+                                                      : GHSRV_H2_CODE_OTHER;' \
+    '  out->h2_code = f->end.h2_code;'
+plant obs-declared-length src/observe/observe.c testSentinels \
+  'Sentinels.NoNumberAPeerChose @ sentinel-request-number' \
+    '  out->request_bytes = f->request_bytes;' \
+    '  out->request_bytes = f->request_bytes;
+  for (size_t i = 0; f->head != NULL && i < f->head->field_count; i++) {
+    const GHSRV_Field * field = &f->head->fields[i];
+    if (field->name_len == 14 && field->value_len == 10) {
+      for (size_t k = 0; k < 10; k++) {
+        out->request_bytes =
+            out->request_bytes * 10 + (uint64_t)(field->value[k] - 48);
+      }
+    }
+  }'
     '  f->bytes_out = gnio_conn_bytes_out(conn);
   const GHSRV_TlsInfo * info = ghsrv_tls_record_info(d->tls);
   char * name = d->observed->listener;
