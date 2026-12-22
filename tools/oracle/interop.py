@@ -282,8 +282,9 @@ def case_http10(server, work):
 
 
 def stop_case(sig, busy):
-    """The example stopped by @p sig, idle or with a download under way. It
-    stops with five seconds for exchanges under way: idle, it exits 0 at
+    """The example stopped by @p sig, idle or with a download under way: idle,
+    it has answered a request and the client has gone. It stops with five
+    seconds for exchanges under way: idle, it exits 0 at
     once; busy, the download (STOP_SIZE at STOP_RATE, about two seconds)
     finishes whole and the example then exits 0, having waited for it. The
     download's head went out before the stop, as a kept connection's, so it
@@ -317,6 +318,9 @@ def stop_case(sig, busy):
                     if not os.path.exists(body) or os.path.getsize(body) == 0:
                         dl.kill()
                         raise Failure("%s: the download never began" % label)
+                else:
+                    [block] = responses(curl(work, server.url("/"))[0])
+                    expect_common(label, block)
                 rc, took = server.stop(sig)
                 if busy and took < 1.0:
                     raise Failure("%s: the example exited %.1f s after the "

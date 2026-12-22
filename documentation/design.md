@@ -2312,9 +2312,10 @@ upload of half the drain bound (32 KiB) must keep its connection; one of
 300 KB, and chunked content of 200 KB, may keep it or say `close` and close
 it, since a response begun with more than the drain bound still to come
 says close (*The echo example*), and whichever happened is checked for
-what it claims. Four cases stop the example with SIGINT or SIGTERM, idle
-and with a 2 MB download at 1 MB a second under way: idle, it exits 0
-within 5 s; busy, it exits 0 no sooner than a second after the signal, and
+what it claims. Four cases stop the example with SIGINT or SIGTERM, idle,
+after a request it has answered, and with a 2 MB download at 1 MB a second under
+way: idle, it exits 0 within 5 s; busy, it exits 0 no sooner than a second after
+the signal, and
 the download arrives whole. `interop.py --repeat N` runs the chosen cases N
 times, which is how their stability is measured.
 
