@@ -487,7 +487,7 @@ GHSRV_Result ghsrv_server_create(
   gcu_atomic_size_init(&s->internal_errors, 0);
   gcu_atomic_size_init(&s->ws_open, 0);
   gcu_atomic_size_init(&s->ws_accepted, 0);
-  ghsrv_observer_init(&s->observer, NULL, &s->counts);
+  ghsrv_observer_init(&s->observer, &config->observe, &s->counts);
   s->early_classify = config->early_classify;
   s->early_user = config->early_user;
   GCU_Atomic_Size * const early[] = {&s->early_accepted, &s->early_rejected,
@@ -561,11 +561,6 @@ GHSRV_Result ghsrv_server_revocation_resolver(GHSRV_Server * server,
   server->revocation = made;
   // The params keep no pointer past this call: the config is copied.
   return GHSRV_OK;
-}
-
-void ghsrv_server_observe(
-    GHSRV_Server * server, const GHSRV_ObserveConfig * config) {
-  ghsrv_observer_init(&server->observer, config, &server->counts);
 }
 
 GHSRV_Observer * ghsrv_server_observer(GHSRV_Server * server) {

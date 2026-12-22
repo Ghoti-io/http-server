@@ -69,6 +69,7 @@
 #include <ghoti.io/http-server/allocator.h>
 #include <ghoti.io/http-server/core.h>
 #include <ghoti.io/http-server/limits.h>
+#include <ghoti.io/http-server/report.h>
 #include <ghoti.io/http-server/request.h>
 #include <ghoti.io/http-server/revocation.h>
 #include <ghoti.io/http-server/timeouts.h>
@@ -146,6 +147,15 @@ typedef struct GHSRV_ServerConfig {
   GHSRV_EarlyClassifier early_classify;
   /** Passed to ::GHSRV_ServerConfig.early_classify. */
   void * early_user;
+  /**
+   * What the server tells the application of as it happens (`report.h`): each
+   * request's end, each connection's end, and the server's own events. Copied,
+   * and fixed for the life of the server. The zero value, which
+   * ::ghsrv_server_config_default leaves, asks for nothing; the server's
+   * counts (::ghsrv_server_stats) are kept either way. The `user_data` in it
+   * must be good until ::ghsrv_server_destroy has returned ::GHSRV_OK.
+   */
+  GHSRV_ObserveConfig observe;
 } GHSRV_ServerConfig;
 
 /** @brief Serve HTTP/1.0 and HTTP/1.1 (::GHSRV_ListenerConfig). */

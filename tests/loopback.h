@@ -324,7 +324,7 @@ struct Server {
   std::function<void(GHSRV_Request *)> on_request;
   bool stopped = false;
   int threads = 1; // the server's own threads, each with a loop
-  bool observe = true;       // whether the reports are asked for
+  bool observe = true;       // reports to `reports`; else config.observe's
   bool include_path = false; // and with the path
   reports::Collector reports;
   // Runs between the server's creation and its threads, for a test that
@@ -352,11 +352,10 @@ struct Server {
   // Makes it, runs it and listens; @p listener_config may be NULL.
   void Start(const GHSRV_ListenerConfig * listener_config = nullptr) {
     config.websocket = websocket.upgrade != nullptr ? &websocket : nullptr;
-    ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
     if (observe) {
-      const GHSRV_ObserveConfig asked = reports.Config(include_path);
-      ghsrv_server_observe(server, &asked);
+      config.observe = reports.Config(include_path);
     }
+    ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
     if (after_create) {
       after_create(server);
     }

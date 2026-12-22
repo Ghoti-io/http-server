@@ -369,10 +369,9 @@ TEST(Events, AStopHoldsTheServerItTellsOf) {
   GHSRV_ServerConfig config;
   ghsrv_server_config_default(&config);
   config.handler = [](GHSRV_Request *, void *) {};
+  config.observe = seen.Config();
   GHSRV_Server * server = nullptr;
   ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
-  const GHSRV_ObserveConfig asked = seen.Config();
-  ghsrv_server_observe(server, &asked);
   seen.then_event = [&](const GHSRV_Event &) {
     size_t held = 0;
     const GHSRV_Result r = ghsrv_server_destroy(server, &held);
@@ -734,10 +733,9 @@ TEST(Events, AnInternalErrorOnTheDestroy) {
   ghsrv_server_config_default(&config);
   config.handler = [](GHSRV_Request *, void *) {};
   config.allocator = &arena.allocator;
+  config.observe = seen.Config();
   GHSRV_Server * server = nullptr;
   ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
-  const GHSRV_ObserveConfig asked = seen.Config();
-  ghsrv_server_observe(server, &asked);
   GNIO_Server * net = ghsrv_server_net(server);
   GNIO_SettingsData data = {gnio_server_budget(net), [](void * u) {
                               const GNIO_Allocator * a =
@@ -794,12 +792,9 @@ TEST(Events, TheOnlyHook) {
   loopback::Server s;
   s.observe = false;
   reports::Collector seen;
-  s.after_create = [&](GHSRV_Server * server) {
-    GHSRV_ObserveConfig c = seen.Config();
-    c.on_request = nullptr;
-    c.on_connection = nullptr;
-    ghsrv_server_observe(server, &c);
-  };
+  s.config.observe = seen.Config();
+  s.config.observe.on_request = nullptr;
+  s.config.observe.on_connection = nullptr;
   s.Start();
   loopback::Client c;
   ASSERT_TRUE(c.Connect(s.port));

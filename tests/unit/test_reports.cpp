@@ -1396,10 +1396,9 @@ TEST(Reports, ADroppedReportIsCountedByName) {
   Conn c;
   loopback::Server s;
   s.observe = false;
+  s.config.observe = c.seen.Config();
   s.Start();
   // The server's own observer, over a connection of this test's.
-  const GHSRV_ObserveConfig config = c.seen.Config();
-  ghsrv_server_observe(s.server, &config);
   GHSRV_ObservedConn * conn = nullptr;
   ASSERT_EQ(ghsrv_observed_open(ghsrv_server_observer(s.server),
                 ghsrv_allocator_default(), c.loop, "l", &conn),
@@ -1423,10 +1422,9 @@ TEST(Reports, AServerWaitsForItsReports) {
   GHSRV_ServerConfig config;
   ghsrv_server_config_default(&config);
   config.handler = [](GHSRV_Request *, void *) {};
+  config.observe = c.seen.Config();
   GHSRV_Server * server = nullptr;
   ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
-  const GHSRV_ObserveConfig asked = c.seen.Config();
-  ghsrv_server_observe(server, &asked);
   GHSRV_ObservedConn * conn = nullptr;
   ASSERT_EQ(ghsrv_observed_open(ghsrv_server_observer(server),
                 ghsrv_allocator_default(), c.loop, "l", &conn),
@@ -1444,6 +1442,49 @@ TEST(Reports, AServerWaitsForItsReports) {
   c.Spin();
   EXPECT_EQ(c.seen.Count(), 1u);
   EXPECT_EQ(ghsrv_server_destroy(server, &outstanding), GHSRV_OK);
+}
+
+// What the application asks for goes in with the server's configuration, which
+// is copied; a filled-in default asks for nothing, the path least of all.
+TEST(Reports, WhatTheConfigurationAsksFor) {
+  GHSRV_ServerConfig plain;
+  std::memset(&plain, 0xff, sizeof plain);
+  ghsrv_server_config_default(&plain);
+  EXPECT_EQ(plain.observe.on_request, nullptr);
+  EXPECT_EQ(plain.observe.on_connection, nullptr);
+  EXPECT_EQ(plain.observe.on_event, nullptr);
+  EXPECT_EQ(plain.observe.user_data, nullptr);
+  EXPECT_FALSE(plain.observe.include_path);
+
+  for (const bool path : {false, true}) {
+    SCOPED_TRACE(path);
+    reports::Collector seen;
+    loopback::Server s;
+    s.observe = false;
+    s.config.observe = seen.Config(path);
+    s.after_create = [&](GHSRV_Server *) {
+      // The server has its own copy by now.
+      std::memset(&s.config.observe, 0, sizeof s.config.observe);
+    };
+    s.on_request = [](GHSRV_Request * r) {
+      EXPECT_EQ(Respond(r, 204, 1), GHSRV_OK);
+      ghsrv_request_release(r);
+    };
+    s.Start();
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.port));
+    ASSERT_TRUE(c.Send(script_rig::Get("Connection: close\r\n")));
+    ASSERT_TRUE(c.ReadToEnd());
+    c.Close();
+    ASSERT_TRUE(wssock::WaitFor([&] { return s.Stats().connections == 0; }));
+    s.StopAndJoin();
+    ASSERT_EQ(seen.Count(), 1u) << "[check: report-config]";
+    EXPECT_EQ(seen.ConnectionCount(), 1u) << "[check: report-config-connection]";
+    ASSERT_EQ(seen.Events().size(), 1u) << "[check: report-config-event]";
+    EXPECT_EQ(seen.Events()[0].kind, GHSRV_EVENT_STOP_BEGUN);
+    EXPECT_STREQ(seen.Reports()[0].path, path ? "/" : "") << "[check: report-config-path]";
+    seen.ExpectMatches(s.Stats().counts);
+  }
 }
 
 // A server nobody asked reports of: the same, and no hook is called.

@@ -378,7 +378,6 @@
 #define ghsrv_session_is_upgraded GHOTIIO_HTTP_SERVER(ghsrv_session_is_upgraded)
 #define ghsrv_session_stats GHOTIIO_HTTP_SERVER(ghsrv_session_stats)
 #define ghsrv_observer_init GHOTIIO_HTTP_SERVER(ghsrv_observer_init)
-#define ghsrv_server_observe GHOTIIO_HTTP_SERVER(ghsrv_server_observe)
 #define ghsrv_server_observer GHOTIIO_HTTP_SERVER(ghsrv_server_observer)
 #define ghsrv_observer_wants GHOTIIO_HTTP_SERVER(ghsrv_observer_wants)
 #define ghsrv_observed_open GHOTIIO_HTTP_SERVER(ghsrv_observed_open)

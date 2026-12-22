@@ -10558,6 +10558,32 @@ plant obs-event-from-a-request src/observe/observe.c testSentinels \
     '  if (f->listener == NULL) {
     memcpy(out->listener, leaked, sizeof leaked);
   } else {'
+plant observe-config-ignored src/server/server.c testReports \
+  'Reports.WhatTheConfigurationAsksFor @ report-config' \
+  '  ghsrv_observer_init(&s->observer, &config->observe, &s->counts);' \
+  '  ghsrv_observer_init(&s->observer, NULL, &s->counts);'
+
+plant observe-config-without-events src/server/server.c testReports \
+  'Reports.WhatTheConfigurationAsksFor @ report-config-event' \
+  '  ghsrv_observer_init(&s->observer, &config->observe, &s->counts);' \
+  '  GHSRV_ObserveConfig asked = config->observe;
+  asked.on_event = NULL;
+  ghsrv_observer_init(&s->observer, &asked, &s->counts);'
+
+plant observe-config-without-connections src/server/server.c testReports \
+  'Reports.WhatTheConfigurationAsksFor @ report-config-connection' \
+  '  ghsrv_observer_init(&s->observer, &config->observe, &s->counts);' \
+  '  GHSRV_ObserveConfig asked = config->observe;
+  asked.on_connection = NULL;
+  ghsrv_observer_init(&s->observer, &asked, &s->counts);'
+
+plant observe-config-without-the-path src/server/server.c testReports \
+  'Reports.WhatTheConfigurationAsksFor @ report-config-path' \
+  '  ghsrv_observer_init(&s->observer, &config->observe, &s->counts);' \
+  '  GHSRV_ObserveConfig asked = config->observe;
+  asked.include_path = false;
+  ghsrv_observer_init(&s->observer, &asked, &s->counts);'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued

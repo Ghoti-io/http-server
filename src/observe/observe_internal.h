@@ -166,10 +166,6 @@ typedef struct GHSRV_ObservedConn {
 void ghsrv_observer_init(GHSRV_Observer * observer,
     const GHSRV_ObserveConfig * config, GHSRV_ServerCounts * counts);
 
-/** @brief Set what a server reports, before its first listener is made. */
-void ghsrv_server_observe(
-    GHSRV_Server * server, const GHSRV_ObserveConfig * config);
-
 /** @brief The observer of a server, for the tests. */
 GHSRV_Observer * ghsrv_server_observer(GHSRV_Server * server);
 
