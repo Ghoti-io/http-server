@@ -16,6 +16,7 @@ and h2load).
 
     interop.py check  --tree DIR --prefix DIR [--app-dir DIR] [--only CASE]... [--repeat N]
     interop.py plants --tree DIR --prefix DIR [--app-dir DIR] [--only PLANT]...
+    interop.py peers  --tree DIR --prefix DIR [--app-dir DIR]
     interop.py all    --tree DIR --prefix DIR [--app-dir DIR]
                       each with [--jobs N] [--containers N]
 
@@ -25,8 +26,11 @@ into --app-dir, by default build/linux/release/apps), runs every case once
 `plants` builds one copy of the tree and for each plant a copy of that copy
 with one defect planted by an exact textual edit, and requires that the case
 written for that defect fail, and that it pass on the first copy; an anchor
-that does not match exactly once is an error of its own, never a pass. `all`
-is both, each case run once. `--only` runs the cases or plants it
+that does not match exactly once is an error of its own, never a pass. `peers`
+builds one copy with a plant for every peer in it (containers/PEERS) and
+requires each peer's case to fail as that plant makes it, all in one run; and
+a second copy with one plant left out, where that peer alone has to pass.
+`all` is the three, each case run once. `--only` runs the cases or plants it
 names and no others, for working on one; the make targets run them all.
 
 Each case and each plant is a process of its own (this file with the mode
@@ -71,6 +75,7 @@ import h2_cases  # noqa: E402
 import handshake_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
 import lifetime  # noqa: E402
+import peers  # noqa: E402
 import runner  # noqa: E402
 import slowhttp  # noqa: E402
 import revocation_cases  # noqa: E402
@@ -1388,6 +1393,36 @@ def try_plant(name, scratch, prefix, app_dir):
     return True
 
 
+def build_peers(control, scratch, prefix, without):
+    """As build_plant, with the plant of every peer of containers/PEERS but
+    @p without."""
+    copy = os.path.join(scratch, "tree")
+    subprocess.run(["cp", "-a", control, copy], check=True)
+    for path, old, new in peers.edits(
+            [r for r in peers.read() if r[0] != without]):
+        edit(copy, path, old, new)
+    build_example(copy, prefix)
+
+
+def try_peer(name, scratch, prefix, app_dir, without):
+    """Whether the peer @p name notices its plant among all the others, or,
+    being @p without, has nothing to say."""
+    _peer, case, plant = next(r for r in peers.read() if r[0] == name)
+    passed, said = run_case(os.path.join(scratch, "tree"), prefix, app_dir,
+                            case)
+    if name == without:
+        print("interop-peers: %s, whose plant was left out, %s"
+              % (name, "is content" if passed else "FAILED"))
+        return passed
+    if passed or as_expected(plant, said):
+        print("interop-peers: %s: %s %s, not as %s makes it (%r)"
+              % (name, case, "PASSED" if passed else "failed", plant,
+                 EXPECT[plant]))
+        return False
+    print("interop-peers: %s: caught by %s" % (name, case))
+    return True
+
+
 # Controls of what is checked before the start, which plant nothing in the tree: {name: fn()}, each
 # returning what is wrong with it. They stand among the plants.
 PIN_CONTROLS = {
@@ -1410,6 +1445,12 @@ def run_one(a, tree, prefix):
         ok = not wrong
         if ok:
             print("interop-plants: %s: caught" % a.control_of_pins)
+    elif a.scratch and not a.plant:
+        ok = True
+        if a.control:
+            build_peers(a.control, a.scratch, prefix, a.without)
+        else:
+            ok = try_peer(a.peer, a.scratch, prefix, a.app_dir, a.without)
     else:
         ok = True
         if a.control:
@@ -1427,7 +1468,7 @@ def plant_names():
 
 
 def chosen_plants(a):
-    return [] if a.mode in ("check",) else \
+    return [] if a.mode in ("check", "peers") else \
         [p for p in PLANTS if a.mode == "all" or not a.only or p[0] in a.only]
 
 
@@ -1447,7 +1488,7 @@ def schedule(a, tree, prefix, scratch):
             name, me + args, limit, how.pop("cost", cost),
             quiet=not build and case.startswith(QUIET), **how))
 
-    cases = [] if a.mode in ("plants",) else \
+    cases = [] if a.mode in ("plants", "peers") else \
         [n for n, _ in CASES if a.mode == "all" or not a.only or n in a.only]
     plants = chosen_plants(a)
     # A plant caught by a case that fails without it would have been caught
@@ -1471,6 +1512,18 @@ def schedule(a, tree, prefix, scratch):
         else:
             add(name, args + built, case, needs=[case], cleanup=gone,
                 cost=60 + times(case)[1])
+    rows = peers.read() if a.mode in ("peers", "all") else []
+    for without in (None, rows[0][0]) if rows else ():
+        word = "peers-but-%s" % without if without else "peers"
+        mine = os.path.join(scratch, word)
+        os.mkdir(mine)
+        args = ["--tree", tree, "--scratch", mine] + \
+            (["--without", without] if without else [])
+        add(word + ":build", args + ["--control", tree], "", build=True,
+            cost=2000)
+        for peer_name, case, _plant in rows:
+            add("%s:%s" % (word, peer_name), args + ["--peer", peer_name],
+                case, needs=[word + ":build"])
     for name in PIN_CONTROLS if a.mode in ("plants", "all") else ():
         if a.mode == "all" or not a.only or name in a.only:
             add(name, ["--control-of-pins", name, "--tree", tree], name,
@@ -1523,7 +1576,7 @@ def run_all(a, tree, prefix):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=["check", "plants", "all",
+    ap.add_argument("mode", choices=["check", "plants", "peers", "all",
                                      "one"])
     ap.add_argument("--tree", required=True)
     ap.add_argument("--prefix", required=True)
@@ -1547,14 +1600,14 @@ def main():
                          % runner.CONTAINERS_PER_JOB)
     # The scheduler's, for `one`.
     for hidden in ("--case", "--plant", "--scratch", "--control",
-                   "--control-of-pins"):
+                   "--control-of-pins", "--peer", "--without"):
         ap.add_argument(hidden, help=argparse.SUPPRESS)
     ap.add_argument("--build-only", action="store_true",
                     help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.repeat < 1 or (a.repeat > 1 and a.mode != "check"):
         ap.error("--repeat is at least 1, and for check")
-    if a.only and a.mode == "all":
+    if a.only and a.mode in ("peers", "all"):
         ap.error("%s runs everything" % a.mode)
     if a.jobs < 0 or a.containers < 0:
         ap.error("--jobs and --containers are at least 1")

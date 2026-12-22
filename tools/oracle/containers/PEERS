@@ -1,0 +1,31 @@
+# What each peer of IMAGES is for, and a defect it is known to catch.
+#
+# One line for each peer, tab-separated: <name> <case> <plant> <what it can see>
+# <what it cannot>. The plant is one of interop.py's, and the case the one that
+# catches it. `make interop-peers` puts all of the plants into one copy at once
+# and runs every line's case against it: each peer has to say what its own plant
+# makes it say, so none of them is blind on the day of the run. A second copy
+# has all but one, and there exactly that peer has to be content.
+#
+# A package that is a part of another peer has `-` for its case and plant.
+# `make check-interop-peers` holds this file to IMAGES and to the plants.
+
+curl	curl-expect-100	interop-curl-100-dropped	Framing it did not expect, a missing 100 Continue, a connection not kept or not closed, a wrong status or field; over TLS what was negotiated	It is one connection and mostly one request at a time, and it reads past what it does not know: not two exchanges crossed, nor a field that is merely odd
+slowhttptest	slow-body	interop-body-floor-removed	Whether and when a connection that feeds or reads too slowly is ended, second by second, over many at once	What the server said on the way: it counts connections, so a 408 and a bare close are the same to it
+testssl.sh	testssl	interop-testssl-hsts-missing	The versions, suites, groups, extensions and certificate a listener offers, and the known attacks it can probe for	Anything behind the handshake but the first answer's fields; and nothing it calls LOW or MEDIUM is judged here
+haproxy	haproxy-forwarded-gateway	interop-haproxy-forged-believed	What a proxy in front really sends: the PROXY header, Forwarded and X-Forwarded-*, a request made anew	A header no honest proxy sends: malformed ones are the library's own tests'
+nghttp2-client	fit-h2load-page	interop-fit-log-line-lost	Streams by the hundred on few connections, windows of any size, trailers; that every request was completed	h2load counts and does not read what came: a body that is another's is h2verify's to find
+openssl	s_client-pha	interop-pha-pipelined-old-identity	TLS message by message: alerts, renegotiation, post-handshake authentication, early data and a saved session	HTTP: it carries octets, and the case reads them
+gnutls-cli	gnutls-unknown-sni	interop-gnutls-any-name	The same handshakes from a second implementation, and the alert each refusal carries	The time between its messages, and HTTP, as with openssl
+openssl-ocsp	openssl-ocsp-responder	interop-fetch-answer-dropped-ocsp	Whether a request made here is one a responder can answer, and an answer it signed is one that is taken	How it was asked, which it does not say: a relay in front of it records that; and any malformed answer, which it does not make
+h2verify	h2verify-tls	interop-h2verify-crossed-streams	That each of many concurrent streams got its own octets, whole	A header block or a frame its library quietly accepts
+h2	h2-goaway	interop-h2-goaway-announced-once	Each frame and its order: a GOAWAY and the number in it, a reset and its code, a window held shut	Load: it is one script on one connection
+h2spec	h2spec-cleartext	interop-h2spec-trailers-end-the-connection	What RFC 9113 and RFC 7541 require of a server that is sent an invalid frame, field or state, case by case	What it takes for an answer is broad: for most errors any GOAWAY, reset or close passes, whichever code it carries
+chromium	h2-chromium	interop-chromium-own-name-served	What a page gets, connections shared between names, and the second try after a 421	Which octets were on the wire; and a server's fault it retries past in silence
+firefox-esr	h2-firefox	interop-firefox-own-name-served	The same as chromium does, from a second engine	What chromium cannot: the octets, and what it retries past
+chromium-common	-	-	Nothing by itself: a part of chromium, pinned so that the two agree	-
+libnss3-tools	-	-	Nothing by itself: it puts the test root in the browsers' trust stores	-
+autobahn	autobahn-ws-default-9	interop-ws-message-cap-off	What RFC 6455 and RFC 7692 require of a server, 517 cases, each with the close it ends in	A tunnel of HTTP/2, the handshake's refusals, and the origin; and only its own sizes of message
+websockets	ws-websockets-ws	interop-ws-websockets-origin-open	The handshake and the frames, strictly read, over HTTP/1.1 and over a stream of HTTP/2	Load, and what the server does with a message that never ends
+gorilla	ws-gorilla-ws	interop-ws-gorilla-origin-open	The handshake and an echo from a third implementation, with compression	A frame it does not mind; it is not a conformance suite
+wstunnel	ws-go-tunnels-tls	interop-ws-tunnel-cross	Many tunnels on one connection, each with its own octets	The WebSocket frames inside a tunnel, which it does not read
