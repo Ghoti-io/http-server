@@ -5,11 +5,8 @@
 # connection open for as long as the server allows; testssl.sh, which probes
 # what a TLS server offers; haproxy, a proxy in front of one; and nghttp2's
 # nghttp and h2load, HTTP/2 clients that show the frames and drive many
-# streams at once. All are run
-# against
-# this library's echo example (examples/echo_server.c) by
-# tools/oracle/interop.py, slowhttp.py and tls_cases.py, and are oracles by
-# their behavior only.
+# streams at once. All are run against this library's examples by
+# tools/oracle/interop.py, and are oracles by their behavior only.
 #
 # Everything the build reads is pinned. An image built here cannot be pinned
 # by digest - two builds of one Containerfile are not two copies of one
@@ -38,3 +35,8 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
       testssl.sh=3.2.1+dfsg-1 \
       nghttp2-client=1.64.0-1.1+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
+
+# What this image was built from, for the run-time check to compare with the
+# tree's: versions alone do not tell an image of an older context, under the
+# same tag, from this one.
+COPY . /usr/local/share/oracle-inputs/

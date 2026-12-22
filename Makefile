@@ -233,7 +233,8 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-specs needs the pinned texts, which tools/specs/fetch.sh fetches once,
 # and fails without them.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-counters check-edges examples check-sanitizer-build \
-	check-specs fuzz-replay check-defects-selftest check-defects check-lifetime-anchors
+	check-specs fuzz-replay check-defects-selftest check-defects check-lifetime-anchors \
+	check-interop-runner check-interop-pins check-interop-differences
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -352,7 +353,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(EXAMPLE_HEADERS) $(APP_DIR
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-counters check-aliasing check-edges check-specs check-defects check-defects-selftest check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-counters check-aliasing check-edges check-specs check-defects check-defects-selftest check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime interop-all check-interop-runner check-interop-pins check-interop-differences
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -452,11 +453,15 @@ check-defects: ## Fail unless the tests catch each planted defect
 # check-interop fails, never skips, when a peer is not the pinned version;
 # interop-plants requires that each planted defect fail the case written for it;
 # the plants that edit the HTTP library need HTTP_TREE=<its source tree>.
+# interop-all is both, and runs no case twice. INTEROP_JOBS=N is how many run at
+# once; by default the machine's CPUs and memory say. check-interop-runner is
+# the scheduler's own controls, which need no container engine.
 PYTHON ?= python3
 INTEROP_PEERS := $(shell awk -F'\t' '!/^\#/ && NF >= 2 {print $$2; exit}' tools/oracle/containers/IMAGES)
 INTEROP_H2 := $(shell awk -F'\t' '$$1 == "h2" {print $$2; exit}' tools/oracle/containers/IMAGES)
 INTEROP_BROWSERS := $(shell awk -F'\t' '$$1 == "chromium" {print $$2; exit}' tools/oracle/containers/IMAGES)
-INTEROP_ARGS = --tree $(CURDIR) --app-dir $(APP_DIR) $(if $(PREFIX),--prefix $(PREFIX),--prefix /usr/local)
+INTEROP_ARGS = --tree $(CURDIR) --app-dir $(APP_DIR) $(if $(PREFIX),--prefix $(PREFIX),--prefix /usr/local) \
+	$(if $(INTEROP_JOBS),--jobs $(INTEROP_JOBS))
 
 interop-build: ## Build the pinned interoperability peers' images
 	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_PEERS) tools/oracle/containers/peers
@@ -475,6 +480,18 @@ check-container-lifetime: ## Kill a harness holding a container, require it to g
 
 interop-plants: ## Fail unless each planted defect fails its interoperability case
 	$(PYTHON) tools/oracle/interop.py plants $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE))
+
+interop-all: ## check-interop and interop-plants in one run
+	$(PYTHON) tools/oracle/interop.py all $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE))
+
+check-interop-runner: ## Fail if a lost, stuck, skipped or repeated interoperability case could pass
+	@$(PYTHON) -B tools/oracle/runner.py --selftest --plants
+
+check-interop-pins: ## Fail if the peers' manifest and the images' sources disagree
+	@$(PYTHON) -B tools/oracle/pin_sources.py --plants
+
+check-interop-differences: ## Fail if a row of a peer's known differences could match nothing
+	@$(PYTHON) -B tools/oracle/differences.py --plants
 
 # Every fuzz harness, built with the ordinary compiler and flags and no
 # libFuzzer, fed each file of its own corpus once. A harness aborts when an
@@ -596,7 +613,7 @@ else
 	@printf 'check-symbols: skipped (Linux only)\n'
 endif
 
-test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(TEST_GATES) ## Build and run the tests
+test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(TEST_GATES) ## Build and run the tests and gates
 	@for test_exe in $(TEST_EXECUTABLES); do \
 		test_name=$$(basename $$test_exe $(EXE_EXTENSION)); \
 		printf '\n### Running %s ###\n\n' "$$test_name"; \

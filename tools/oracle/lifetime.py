@@ -22,6 +22,14 @@ gets two things:
   removal by name on exit, on an exception, on SIGTERM and on SIGINT, of the
   names this process registered and no others.
 
+A third thing keeps the engine from being asked for more than it can do at
+once. A scheduler that bounds the containers of a whole run gives each harness
+a directory of slots ($RUNNER_SLOTS), one file for each container it said it
+would have at the same time. A command line then takes a slot and becomes the
+engine's client, which holds the slot's lock until it ends; with none free
+it starts nothing and exits TOO_MANY, so a harness that said too few is
+told of, and none ever waits for another.
+
 command() builds an engine command line with both. The bounds are far past any
 legitimate run: they are for a harness that is gone, never a test's timeout.
 
@@ -29,6 +37,7 @@ legitimate run: they are for a harness that is gone, never a test's timeout.
                                               starts a container another way
     lifetime.py --control IMAGE [--engine E]  kill a harness holding a container
                                               and require the container to go
+    lifetime.py --within DIR COMMAND...       run COMMAND in a slot of DIR
     lifetime.py --plants IMAGE [--engine E]   remove each safeguard in a scratch
                                               copy and require the control to fail
 
@@ -38,6 +47,7 @@ there is one, else docker.
 
 import argparse
 import atexit
+import fcntl
 import os
 import re
 import shutil
@@ -58,7 +68,28 @@ SELF = "tools/oracle/lifetime.py"
 CONTROL_BOUND = 20
 CONTROL_GRACE = 40
 
+# What a command line exits with when its harness has no slot left for it. The
+# engines' clients use 125 to 127.
+TOO_MANY = 120
+
 _names = {}   # name: engine
+
+
+def within(slots, argv):
+    """Become @p argv in a free slot of the directory @p slots."""
+    for name in sorted(os.listdir(slots)):
+        fd = os.open(os.path.join(slots, name), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        os.write(fd, b"used")
+        os.set_inheritable(fd, True)
+        os.execvp(argv[0], argv)
+    sys.stderr.write("lifetime: more containers at once than the %d this "
+                     "case said\n" % len(os.listdir(slots)))
+    return TOO_MANY
 
 
 def register(name, engine):
@@ -81,7 +112,10 @@ def command(engine, image, inner, seconds, opts=(), name=None):
     """The command line that runs @p inner in a container of @p image for at
     most @p seconds, under a registered name (@p name, or a new one)."""
     name = register(name, engine) if name else new_name(engine)
-    return ([engine, "run", "--rm", "--init", "--name", name] + list(opts) + [image]
+    slots = os.environ.get("RUNNER_SLOTS")
+    slot = [sys.executable, "-B", os.path.abspath(__file__), "--within",
+            slots] if slots else []
+    return (slot + [engine, "run", "--rm", "--init", "--name", name] + list(opts) + [image]
             + bound(seconds) + list(inner))
 
 
@@ -253,6 +287,11 @@ def anchor_problems(root):
                 if (not code.startswith("#") and STARTS.search(code)
                         and "lifetime: bounded" not in code and "timeout --signal=KILL" not in code):
                     problems.append("%s:%d starts a container without lifetime.command()" % (rel, n))
+            with open(path) as harness:
+                said = harness.read()
+            if said.count("lifetime." "command(") > said.count("never_" "started("):
+                problems.append("%s starts a container and does not ask whether it did "
+                                "(never_started())" % rel)
     return problems
 
 
@@ -287,6 +326,8 @@ def plant_run(name, engine, image):
 
 
 def main(argv):
+    if argv[:1] == ["--within"]:
+        return within(argv[1], argv[2:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--anchors", action="store_true")
     ap.add_argument("--control", metavar="IMAGE")

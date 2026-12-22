@@ -72,3 +72,8 @@ COPY websockets-version /usr/local/bin/websockets-version
 RUN chmod +x /usr/local/bin/h2spec-version /usr/local/bin/h2-version \
     /usr/local/bin/websockets-version
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
+
+# What this image was built from, for the run-time check to compare with the
+# tree's: versions alone do not tell an image of an older context, under the
+# same tag, from this one.
+COPY . /usr/local/share/oracle-inputs/

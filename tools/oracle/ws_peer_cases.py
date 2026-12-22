@@ -21,6 +21,7 @@ import signal
 import threading
 import time
 
+import differences
 from browser_cases import with_browser
 from common import Failure, free_port
 from tls_cases import (CLIENT, LOCAL, Haproxy, peer, pem_bundle, s_client,
@@ -142,20 +143,6 @@ def gorilla(tls):
 
 # ---- Chromium and Firefox ESR -----------------------------------------------------------
 
-BROWSER_CARRIERS = os.path.join(HERE, "ws-browser-carriers.tsv")
-
-
-def recorded_carrier(name):
-    """What the pinned browser was observed to use, from the file that records it."""
-    with open(BROWSER_CARRIERS) as f:
-        for line in f:
-            if line.strip() and not line.startswith("#"):
-                browser, carrier, _why = line.rstrip("\n").split("\t", 2)
-                if browser == name:
-                    return carrier
-    raise Failure("%s has no line in %s" % (name, BROWSER_CARRIERS))
-
-
 def browser_ws(name, package):
     def case(tree, prefix, app_dir):
         port = free_port()
@@ -164,12 +151,11 @@ def browser_ws(name, package):
 
         def run(server, work, drive):
             ready = os.path.join(work, "ready")
-            stopped = []
+            stopped, ended = [], threading.Event()
 
             def stop_when_ready():
-                end = time.monotonic() + 280
-                while time.monotonic() < end and not os.path.exists(ready):
-                    time.sleep(0.05)
+                while not os.path.exists(ready) and not ended.wait(0.05):
+                    pass
                 if os.path.exists(ready):
                     stopped.append(server.stop(signal.SIGTERM))
 
@@ -178,10 +164,11 @@ def browser_ws(name, package):
             try:
                 rc, out, err = drive("ws")
             finally:
+                ended.set()
                 watcher.join()
             if rc != 0 or "every check holds" not in out:
                 raise Failure("%s: %s" % (name, (out + err)[-1500:]))
-            want = recorded_carrier(name)
+            want = differences.carriers()[name]
             if "carrier=%s" % want not in out:
                 raise Failure("%s was recorded as carrying WebSocket over %s: %s"
                               % (name, want, out[-600:]))

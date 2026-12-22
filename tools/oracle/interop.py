@@ -16,15 +16,26 @@ and h2load).
 
     interop.py check  --tree DIR --prefix DIR [--app-dir DIR] [--only CASE]... [--repeat N]
     interop.py plants --tree DIR --prefix DIR [--app-dir DIR] [--only PLANT]...
+    interop.py all    --tree DIR --prefix DIR [--app-dir DIR]
+                      each with [--jobs N] [--containers N]
 
 `check` builds the tree's examples in the build image (`make examples`,
 into --app-dir, by default build/linux/release/apps), runs every case once
-(--repeat N times) against it, and fails if any run of any case does. `plants` copies the tree once per plant,
-plants one defect by an exact textual edit, builds the example in the copy,
-and requires that the case written for that defect fail; an anchor that does
-not match exactly once is an error of its own, never a pass. `--only` runs
-the cases or plants it names and no others, for working on one; the make
-targets run them all.
+(--repeat N times) against it, and fails if any run of any case does.
+`plants` builds one copy of the tree and for each plant a copy of that copy
+with one defect planted by an exact textual edit, and requires that the case
+written for that defect fail, and that it pass on the first copy; an anchor
+that does not match exactly once is an error of its own, never a pass. `all`
+is both, each case run once. `--only` runs the cases or plants it
+names and no others, for working on one; the make targets run them all.
+
+Each case and each plant is a process of its own (this file with the mode
+`one`, which says how it went to the scheduler, runner.py). They run --jobs at
+a time, by default as many as the machine's CPUs and memory are good for, with
+--containers containers at most among them (two for each job);
+those that judge seconds run after the rest, a few together. One that does not
+end in its limit is stopped and has failed. The verdicts are counted against
+the names that were to run, so one that is missing fails the run by its name.
 
 Runs on a host with a container engine (podman or docker; $GHSRV_CONTAINER
 names one), never inside the build image. The examples run in the build
@@ -33,14 +44,12 @@ libraries under --prefix, and each peer in the image containers/IMAGES names
 for it; all of them share the host's network, so the peers reach the example
 on 127.0.0.1.
 
-Before anything runs, each peer's image is asked for its version, and any
-that is not the version containers/IMAGES names fails the run: a drift is
-never skipped.
+Before anything runs, each peer's image is asked for its version, and each
+image built here for the files it was built from: any that is not what
+containers/ has fails the run. A drift is never skipped.
 """
 
 import argparse
-import io
-import contextlib
 import hashlib
 import os
 import re
@@ -48,7 +57,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import types
 import tempfile
 import time
 
@@ -62,14 +70,15 @@ import fit_cases  # noqa: E402
 import h2_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
 import lifetime  # noqa: E402
+import runner  # noqa: E402
 import slowhttp  # noqa: E402
 import revocation_cases  # noqa: E402
 import tls_cases  # noqa: E402
 import ws_autobahn  # noqa: E402
 import ws_peer_cases  # noqa: E402
 from ws_plants import WS_PLANTS  # noqa: E402
-from common import (ENGINE, EchoServer, Failure, check_pins,  # noqa: E402
-                    engine_args, peers_image)
+from common import (ENGINE, EchoServer, Failure, NotStarted,  # noqa: E402
+                    check_pins, engine_args, never_started, peers_image)
 
 # The revocation, post-handshake and early data cases run as TLS cases.
 tls_cases.CASES.extend(revocation_cases.CASES)
@@ -93,6 +102,7 @@ def curl(work, *args):
         ["--network", "host"] + engine_args() +
         ["-v", "%s:/work:z" % work, "-w", "/work"])
     r = subprocess.run(cmd, capture_output=True)
+    never_started("curl", r.returncode, r.stderr)
     if r.returncode != 0:
         raise Failure("curl %s exited %d: %s" % (" ".join(args), r.returncode,
                                                  r.stderr.decode(errors="replace")))
@@ -311,6 +321,7 @@ def stop_case(sig, busy):
                                   % (label, took))
                 if busy:
                     _out, err = dl.communicate(timeout=60)
+                    never_started("curl", dl.returncode, err)
                     if dl.returncode != 0:
                         raise Failure("%s: curl exited %d: %s" % (
                             label, dl.returncode, err.decode(errors="replace")))
@@ -350,106 +361,100 @@ CURL_CASES = [
 ]
 
 
-# The cases a whole `check` runs, as a number that is written down: a case
-# that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 125
-PASSED = []
+# The cases a whole `check` runs and the plants `plants` does, as numbers that
+# are written down: one that stops being listed, or is added and never counted,
+# fails the gate.
+EXPECTED_CASES = 155
+EXPECTED_PLANTS = 119
 
 
-def passed(name):
-    PASSED.append(name)
-    print("interop: %s: ok" % name)
-
-
-def case_names():
-    return ([n for n, _ in CURL_CASES] + [n for n, _ in STOP_CASES] +
-            [n for n, _ in slowhttp.CASES] + [n for n, _ in tls_cases.CASES] +
-            [n for n, _ in H2_CASES] + [n for n, _ in WS_CASES])
-
-
-def run_h2(tree, prefix, app_dir, only=None):
-    return run_tls(tree, prefix, app_dir, only, H2_CASES)
-
-
-def run_ws(tree, prefix, app_dir, only=None):
-    return run_tls(tree, prefix, app_dir, only, WS_CASES + WS_PLANT_CASES)
-
-
-def run_tls(tree, prefix, app_dir, only=None, cases=tls_cases.CASES):
-    failed = []
-    for name, fn in cases:
-        if only is not None and name != only:
-            continue
+def curl_case(fn):
+    def run(tree, prefix, app_dir):
+        work = tempfile.mkdtemp(prefix="ghsrv-interop-")
         try:
-            fn(tree, prefix, app_dir)
-            passed(name)
-        except Failure as why:
-            print("interop: %s: FAILED: %s" % (name, why))
-            failed.append(name)
-    return failed
+            with EchoServer(tree, prefix, app_dir) as server:
+                fn(server, work)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    return run
 
 
-def run_ws_checked(tree, prefix, app_dir, only):
-    """`check`'s WebSocket cases: the whole modes only, never a plant's subset."""
-    return run_tls(tree, prefix, app_dir, only, WS_CASES)
-
-
-def run_stop(tree, prefix, app_dir, only=None):
-    failed = []
-    for name, fn in STOP_CASES:
-        if only is not None and name != only:
-            continue
-        try:
-            fn(tree, prefix, app_dir)
-            passed(name)
-        except Failure as why:
-            print("interop: %s: FAILED: %s" % (name, why))
-            failed.append(name)
-    return failed
-
-
-def run_curl(tree, prefix, app_dir, only=None):
-    failed = []
-    work = tempfile.mkdtemp(prefix="ghsrv-interop-")
-    try:
-        with EchoServer(tree, prefix, app_dir) as server:
-            for name, fn in CURL_CASES:
-                if only is not None and name != only:
-                    continue
-                try:
-                    fn(server, work)
-                    passed(name)
-                except Failure as why:
-                    print("interop: %s: FAILED: %s" % (name, why))
-                    failed.append(name)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    return failed
-
-
-# ---- The cases and the plants -------------------------------------------------------
-
-def run_slow(tree, prefix, app_dir, only=None):
-    failed = []
-    for name, case in slowhttp.CASES:
-        if only is not None and name != only:
-            continue
+def slow_case(case):
+    def run(tree, prefix, app_dir):
         work = tempfile.mkdtemp(prefix="ghsrv-slow-")
         try:
             with EchoServer(tree, prefix, app_dir, case.server_args) as srv:
                 case.run(ENGINE, peers_image(), srv.url(), work)
-            PASSED.append(name)
-            print("interop: %s: ok (first close on second %d, last on %d; "
-                  "timeout %d s, bound %d s)" % (
-                      name, case.first_close, case.last_close,
-                      case.timeout_s, case.bound_s))
-        except (Failure, slowhttp.Failure) as why:
-            print("interop: %s: FAILED: %s" % (name, why))
-            failed.append(name)
+        except slowhttp.Failure as why:
+            raise Failure(str(why))
         finally:
             shutil.rmtree(work, ignore_errors=True)
-    return failed
+        return "first close on second %d, last on %d; timeout %d s, bound " \
+               "%d s" % (case.first_close, case.last_close, case.timeout_s,
+                         case.bound_s)
+    return run
 
+
+# Each case: (name, fn(tree, prefix, app_dir)), which raises Failure or
+# returns what there is to say about a pass (nothing, for most).
+CASES = ([(n, curl_case(fn)) for n, fn in CURL_CASES] + STOP_CASES +
+         [(n, slow_case(c)) for n, c in slowhttp.CASES] + tls_cases.CASES +
+         h2_cases.CASES + h2spec_cases.CASES + browser_cases.CASES +
+         fit_cases.CASES + ws_autobahn.CASES + ws_peer_cases.CASES)
+# Narrower runs of a case, for a plant to be seen at; `check` runs none.
+PLANT_CASES = ws_autobahn.PLANT_CASES
+
+
+# ---- What a task is given -------------------------------------------------------------
+
+# Cases that judge how many seconds something took run in the quiet phase.
+QUIET = ("slow-", "fit-slow-", "stop-", "s_client-pha-clock")
+
+# (the beginning of the name, its limit in seconds, about how long it takes);
+# the first that fits. A limit is far past what the case takes on a loaded
+# machine: it is there for a case that hangs. The seconds were measured, eight
+# at a time on 32 threads; the longest start first, so that the run is not left
+# waiting for one of them alone.
+TIMES = [("autobahn-%s-%s" % (mode, part), 7500,
+          cost * (2 if mode.startswith("h2") else 1))
+         for part, cost in (("12.2", 420), ("12.5", 420), ("12.3", 260),
+                            ("13", 210)) for mode in ws_autobahn.MODES] + [
+    ("autobahn-", 7500, 60),
+    ("ws-chromium", 900, 30),
+    ("testssl", 1800, 40),
+    ("h2spec-", 900, 18),
+    ("ws-firefox", 900, 17),
+    ("fit-h2load-page", 900, 13),
+    ("fit-signals", 900, 13),
+    ("", 900, 5),
+]
+BUILD_LIMIT = 1800
+
+# How many containers a case has at the same time (runner.py keeps the sum of
+# those that run in its bound, and lifetime.py each case to its own): the
+# server and its peer, where nothing else is said.
+CONTAINERS = [
+    ("autobahn-h2", 3),         # the bridge to HTTP/2
+    ("haproxy-", 3),
+    ("fit-haproxy", 3),
+    ("ws-haproxy-", 3),
+    ("openssl-ocsp-shared", 4),  # the responder, and two clients at once
+    ("openssl-ocsp-", 3),       # the responder
+    ("replay-", 3),
+    ("", 2),
+]
+
+
+def times(case):
+    return next((limit, cost) for start, limit, cost in TIMES
+                if case.startswith(start))
+
+
+def containers(case):
+    return next(n for start, n in CONTAINERS if case.startswith(start))
+
+
+# ---- The plants ------------------------------------------------------------------------
 
 def edit(copy, path, old, new):
     target = os.path.join(copy, path)
@@ -458,14 +463,6 @@ def edit(copy, path, old, new):
         raise Failure("THE PATCH DID NOT APPLY (anchor matched %d times), "
                       "nothing was tested" % text.count(old))
     open(target, "w").write(text.replace(old, new))
-
-
-H2_CASES = h2_cases.CASES + h2spec_cases.CASES + browser_cases.CASES + \
-    fit_cases.CASES
-
-# WebSocket: what `check` runs, and the narrower runs a plant is seen at.
-WS_CASES = ws_autobahn.CASES + ws_peer_cases.CASES
-WS_PLANT_CASES = ws_autobahn.PLANT_CASES
 
 
 # One stream's octets answered on another: each run of content is replaced by
@@ -520,9 +517,68 @@ def _forwarding_early(name):
             + indent + "        tree, early_work, early_srv.port,\n"
             + indent + "        lambda: counts(tree, early_srv.port))\n")
 
+ANSWER_DROPPED = [(
+    "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
+    "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]
+HARD_IGNORED = [(
+    "        t->revocation_hard ? GTLS_REVOCATION_HARD : GTLS_REVOCATION_SOFT;",
+    "        GTLS_REVOCATION_SOFT;")]
+NO_TLS12 = [("  o->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;",
+             "  o->config.versions = GTLS_VERSION_TLS13;")]
+ANY_NAME = [("  o->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;",
+             "  o->settings.strict_server_name = GNIO_SNI_STRICT_OFF;")]
+
+
+def worker(line):
+    """A plant in the scheduler's own worker, at the start of the mode `one`:
+    @p line runs in place of the task."""
+    return [('    """The mode `one`: a task of the scheduler\'s."""' "\n",
+             '    """The mode `one`: a task of the scheduler\'s."""\n    '
+             + line + "\n")]
+
+
 # Each plant: (name, file, case it must fail, [(old, new), ...]). Each takes
-# the mechanism away whole: a timer is both armed (the deadline) and run.
+# the mechanism away whole: a timer is both armed (the deadline) and run. One
+# in this file or in runner.py is seen by a whole `check` of its case.
 PLANTS = [
+    # The scheduler: a worker that dies, a case that never ends, a name that
+    # is not put in the queue, one that is put there twice.
+    ("interop-worker-lost", "tools/oracle/interop.py", "curl-get",
+     worker("os.kill(os.getpid(), signal.SIGKILL)")),
+    ("interop-worker-quiet", "tools/oracle/interop.py", "curl-get",
+     worker("sys.exit(0)")),
+    ("interop-case-stuck", "tools/oracle/interop.py", "curl-get",
+     worker("time.sleep(3600)") + [('    ("", 900, 5),\n', '    ("", 5, 5),\n')]),
+    ("interop-name-skipped", "tools/oracle/interop.py", "curl-get",
+     [("        tasks.append(runner." "Task(\n",
+       "        0 and tasks.append(runner.Task(\n")]),
+    ("interop-name-twice", "tools/oracle/interop.py", "curl-get",
+     [("    return names, " "tasks\n", "    return names, tasks * 2\n")]),
+    # The lists of known differences: a row that is no longer so, a row for a
+    # case or finding there is not, and a difference no row names.
+    ("interop-h2spec-list-wrong", "tools/oracle/h2spec-known-differences.tsv",
+     "h2spec-cleartext",
+     [("tls,cleartext\thttp2/5.3.1\tSends HEADERS frame that depends on itself",
+       "tls,cleartext\thttp2/5.3.1\tSends HEADERS frame that depends on none"),
+      ("cleartext\thttp2/3.5\tSends invalid connection preface",
+       "cleartext\thttp2/3.5\tSends client connection preface")]),
+    ("interop-testssl-list-wrong", "tools/oracle/testssl-known-differences.tsv",
+     "testssl",
+     [("own,native,nist\tcert_extlifeSpan", "own,native,nist\tcert_nothing"),
+      ("own,native,nist\tcert_revocation",
+       "own,native,nist\tcert_chain_of_trust")]),
+    ("interop-autobahn-list-wrong",
+     "tools/oracle/autobahn-known-differences.tsv", "autobahn-ws-default-9",
+     [("\nws-default\t9.1.4\t", "\nws-default\t9.1.3\t"),
+      ("\nws-default\t9.1.5\t", "\nws-default\t9.1.55\t")]),
+    ("interop-carriers-list-wrong", "tools/oracle/ws-browser-carriers.tsv",
+     "ws-chromium", [("chromium\th2\t", "chromium\th1\t")]),
+    # A container the engine cannot start, and a case that has more of them
+    # than it said.
+    ("interop-container-unstarted", "tools/oracle/common.py", "curl-get",
+     [('opts = ["--network", ' 'network]', 'opts = ["--network", "nowhere-" + network]')]),
+    ("interop-containers-uncounted", "tools/oracle/interop.py", "curl-get",
+     [('    ("", 2),' '\n', '    ("", 1),\n')]),
     # Revocation fetching.
     ("interop-fetch-addr-open", "src/fetch/fetch.c", "crl-address-policy",
      [("    if (family != 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {",
@@ -542,15 +598,12 @@ PLANTS = [
        "  if (u->len > 4) {\n    memcpy(f->url, \"http\", 4);\n  }")]),
     ("interop-fetch-answer-dropped-ocsp", "src/fetch/fetch.c",
      "openssl-ocsp-responder",
-     [("    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
-       "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]),
+     ANSWER_DROPPED),
     ("interop-fetch-answer-dropped-crl", "src/fetch/fetch.c", "crl-server",
-     [("    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
-       "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]),
+     ANSWER_DROPPED),
     ("interop-fetch-answer-dropped-gnutls", "src/fetch/fetch.c",
      "gnutls-client-cert-revocation",
-     [("    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
-       "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]),
+     ANSWER_DROPPED),
     ("interop-fetch-url-clock-off", "src/fetch/fetch.c", "crl-pathologies",
      [("  w->uclock = now + c->cfg.timeouts.revocation_url_ms;",
        "  w->uclock = now + 3600000;"),
@@ -559,8 +612,7 @@ PLANTS = [
     # A server that did not offer to wait for a hard answer.
     ("interop-revocation-hard-ignored", "examples/echo_server.c",
      "revocation-non-http-urls",
-     [("        t->revocation_hard ? GTLS_REVOCATION_HARD : GTLS_REVOCATION_SOFT;",
-       "        GTLS_REVOCATION_SOFT;")]),
+     HARD_IGNORED),
     # Post-handshake authentication.
     ("interop-pha-record-stale-gnutls", "src/session/pha.c", "gnutls-pha",
      [("    GHSRV_TlsRecord * fresh = ghsrv_tls_record_retain(record);\n    GHSRV_TlsRecord * old = gcu_atomic_ptr_exchange(&r->tls, fresh);\n    ghsrv_tls_record_release(old);",
@@ -613,8 +665,7 @@ PLANTS = [
        "        : gnio_conn_close_staged(c, d->timeouts.linger_ms,\n"
        "              d->limits.linger_max_discard_bytes));")]),
     ("interop-gnutls-any-name", "examples/options.h", "gnutls-unknown-sni",
-     [("  o->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;",
-       "  o->settings.strict_server_name = GNIO_SNI_STRICT_OFF;")]),
+     ANY_NAME),
     ("interop-testssl-hsts-missing", "src/engine/policy.c", "testssl",
      [("  if (!sts_allowed(https, status) || engine->hsts == NULL) {",
        "  if (!sts_allowed(https, status) || engine != NULL) {")]),
@@ -626,8 +677,7 @@ PLANTS = [
        "&node, text, out);")]),
     # TLS 1.2 not offered: testssl.sh must say so.
     ("interop-testssl-no-tls12", "examples/options.h", "testssl",
-     [("  o->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;",
-       "  o->config.versions = GTLS_VERSION_TLS13;")]),
+     NO_TLS12),
     # What a proxy forwarded not held to the certificate, behind haproxy.
     ("interop-haproxy-authority-unchecked", "src/driver/driver.c",
      "haproxy-reencrypt",
@@ -924,6 +974,31 @@ PLANTS = [
 # What each plant's case says when it fails for the planted defect: without it,
 # a port in use or a peer's timeout would pass for a catch.
 EXPECT = {
+    'interop-container-unstarted':
+        'curl-get: NO CONTAINER: the container of echo_server never started',
+    'interop-containers-uncounted': (
+        'curl-get: no container', 'more containers at once than the 1 this'),
+    'interop-h2spec-list-wrong': (
+        'failed and not listed: http2/5.3.1\tSends HEADERS frame that depends'
+        ' on itself',
+        'listed and did not run: http2/5.3.1\tSends HEADERS frame that depends'
+        ' on none',
+        'listed and now passes: http2/3.5\tSends client connection preface'),
+    'interop-testssl-list-wrong': (
+        'not listed: cert_extlifeSpan',
+        'listed and not a finding of this run: cert_nothing',
+        'listed and now OK: cert_chain_of_trust'),
+    'interop-autobahn-list-wrong': (
+        '9.1.4: FAILED/FAILED and not listed',
+        '9.1.55: a line for a case the suite does not have',
+        '9.1.3: passes and is listed'),
+    'interop-carriers-list-wrong':
+        'was recorded as carrying WebSocket over h1',
+    'interop-worker-lost': 'curl-get: lost: it ended with status -9',
+    'interop-worker-quiet': 'curl-get: lost: it ended with status 0',
+    'interop-case-stuck': 'curl-get: stuck: it did not end in 5 s',
+    'interop-name-skipped': 'curl-get: 0 verdicts, not 1',
+    'interop-name-twice': 'curl-get: 2 verdicts, not 1',
     'interop-fetch-addr-open': 'a fetch to loopback was allowed',
     'interop-fetch-nonhttp-dialed': 'mixed: /',
     'interop-fetch-answer-dropped-ocsp': 'OCSP good:',
@@ -1043,6 +1118,55 @@ def copy_sources(tree, copy):
         shutil.copy2(os.path.join(tree, rel), dest)
 
 
+def repository(tree, what):
+    """Refuses a tree git does not know: what a copy is made of is what git
+    lists, so without it there is nothing to plant a defect in."""
+    r = subprocess.run(["git", "-C", tree, "rev-parse", "--git-dir"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Failure("%s, %s, is not a git repository, and what is copied is "
+                      "what git lists there: %s" % (
+                          what, tree, " ".join(r.stderr.split())))
+
+
+def preflight(tree, http_tree, plants):
+    """What the @p plants need and is not there, before any of them runs."""
+    if plants:
+        repository(tree, "--tree")
+    if any(p[1].startswith("http:") for p in plants):
+        if http_tree is None:
+            raise Failure("%s edit the HTTP library, and --http-tree does not "
+                          "name it" % ", ".join(
+                              p[0] for p in plants if p[1].startswith("http:")))
+        repository(http_tree, "--http-tree")
+
+
+def repository_unseen():
+    """What is wrong with preflight(): a list, empty when a tree that is no
+    repository, and one that is not named, are refused before the start."""
+    wrong = []
+    mine = [("a", "src/a.c"), ("b", "http:src/b.c")]
+    with tempfile.TemporaryDirectory(prefix="ghsrv-none-") as none, \
+            tempfile.TemporaryDirectory(prefix="ghsrv-git-") as good:
+        subprocess.run(["git", "init", "-q", good], check=True)
+        for what, tree, http_tree, want in (
+                ("no --http-tree", good, None, "does not name it"),
+                ("an --http-tree that is no repository", good, none,
+                 "--http-tree, "),
+                ("a --tree that is no repository", none, good, "--tree, ")):
+            try:
+                preflight(tree, http_tree, mine)
+                wrong.append("%s was let through" % what)
+            except Failure as why:
+                if want not in str(why):
+                    wrong.append("%s: %s" % (what, why))
+        try:
+            preflight(good, good, mine)
+        except Failure as why:
+            wrong.append("two repositories were refused: %s" % why)
+    return wrong
+
+
 def pkg_path(prefix):
     return ":".join("%s/share/pkgconfig" % d
                     for d in common.EXTRA_PREFIXES + [common.pfx(prefix)])
@@ -1060,8 +1184,9 @@ def build_example(tree, prefix):
         common.prefix_mount(prefix) + mounts +
         ["-w", tree, "-e", "PKG_CONFIG_PATH=" + pkg_path(prefix)])
     r = subprocess.run(cmd, capture_output=True, text=True)
+    never_started("the build", r.returncode, r.stderr)
     if r.returncode != 0:
-        raise Failure("the planted copy did not build:\n" + r.stdout[-3000:]
+        raise Failure("%s did not build:\n" % tree + r.stdout[-3000:]
                       + r.stderr[-3000:])
 
 
@@ -1085,161 +1210,254 @@ def build_http_copy(http_tree, scratch, prefix, path, edits):
         ["-w", copy,
          "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig" % common.pfx(prefix)])
     r = subprocess.run(cmd, capture_output=True, text=True)
+    never_started("the HTTP library's build", r.returncode, r.stderr)
     if r.returncode != 0:
         raise Failure("the planted HTTP library did not build:\n"
                       + r.stdout[-3000:] + r.stderr[-3000:])
     return inst
 
 
-def run_copied_case(tree, prefix, app_dir, case):
-    """As run_case, for a plant in the harness itself: the copy's harness is
-    run, since this process's is the one with nothing planted."""
-    r = subprocess.run(
-        [sys.executable, os.path.join(tree, "tools", "oracle", "interop.py"),
-         "check", "--tree", tree, "--prefix", prefix, "--app-dir", app_dir,
-         "--only", case], capture_output=True, text=True)
-    said = r.stdout + r.stderr
-    print(said, end="", flush=True)
-    return r.returncode != 0, said
+# ---- One case, one plant (the mode `one`) ----------------------------------------------
+
+def verdict(word):
+    """Tells the scheduler (runner.py) how this process's task went: @p word,
+    or whether it went well."""
+    path = os.environ.get("RUNNER_VERDICT")
+    if path:
+        if not isinstance(word, str):
+            word = runner.OK if word else runner.FAILED
+        with open(path, "w") as f:
+            f.write(word)
+
+
+def as_expected(name, said):
+    """What the plant @p name has to make its case say and @p said does not
+    have: an empty list when it has it all."""
+    want = EXPECT.get(name, ("(nothing is expected of it)",))
+    return [w for w in ((want,) if isinstance(want, str) else want)
+            if w not in said]
 
 
 def run_case(tree, prefix, app_dir, case):
-    """Runs @p case against the built copy at @p tree: whether it failed, and
-    what it said."""
-    runner = {n: run_curl for n, _ in CURL_CASES}
-    runner.update({n: run_stop for n, _ in STOP_CASES})
-    runner.update({n: run_slow for n, _ in slowhttp.CASES})
-    runner.update({n: run_tls for n, _ in tls_cases.CASES})
-    runner.update({n: run_h2 for n, _ in H2_CASES})
-    runner.update({n: run_ws for n, _ in WS_CASES + WS_PLANT_CASES})
-    if case not in runner:
+    """Runs @p case against the examples built at @p tree: whether it passed,
+    and what it said, which it prints."""
+    fn = dict(CASES + PLANT_CASES).get(case)
+    if fn is None:
         raise Failure("no case named %s, nothing was tested" % case)
-    said = io.StringIO()
-    with contextlib.redirect_stdout(said):
-        failed = runner[case](tree, prefix, app_dir, only=case)
-    print(said.getvalue(), end="", flush=True)
-    return case in failed, said.getvalue()
-
-
-def controls(tree, prefix, app_dir, cases):
-    """The cases among @p cases that do not pass with nothing planted: a plant
-    caught by one of them would have been caught by anything."""
-    scratch = tempfile.mkdtemp(prefix="ghsrv-control-")
-    copy = os.path.join(scratch, "tree")
-    broken = set()
     try:
-        common.EXTRA_PREFIXES[:] = []
-        copy_sources(tree, copy)
-        build_example(copy, prefix)
-        for case in sorted(cases):
-            failed, _ = run_case(copy, prefix, app_dir, case)
-            if failed:
-                print("interop-plants: control: %s FAILS unpatched" % case)
-                broken.add(case)
+        note = fn(tree, prefix, app_dir)
+        ok, said = True, "interop: %s: ok%s" % (
+            case, " (%s)" % note if note else "")
+    except NotStarted as why:
+        # Nothing was learned of the case, or of a plant in it.
+        print("interop: %s: NO CONTAINER: %s" % (case, why), flush=True)
+        raise
+    except Failure as why:
+        ok, said = False, "interop: %s: FAILED: %s" % (case, why)
+    print(said, flush=True)
+    return ok, said
+
+
+def run_copied_case(tree, prefix, app_dir, case, path):
+    """As run_case, for a plant in the harness itself: the copy's harness is
+    run, since this process's is the one with nothing planted. The case alone,
+    or, when what is planted is in the scheduler, a whole `check` of it."""
+    mode = ["check", "--only", case] if path in SCHEDULER else \
+        ["one", "--case", case]
+    env = {k: v for k, v in os.environ.items() if k != "RUNNER_VERDICT"}
+    r = subprocess.run(
+        [sys.executable, "-B",
+         os.path.join(tree, "tools", "oracle", "interop.py")] + mode +
+        ["--tree", tree, "--prefix", prefix, "--app-dir", app_dir],
+        capture_output=True, text=True, env=env)
+    said = r.stdout + r.stderr
+    print(said, end="", flush=True)
+    return r.returncode == 0, said
+
+
+SCHEDULER = ("tools/oracle/interop.py", "tools/oracle/runner.py")
+
+
+def build_plant(name, control, scratch, prefix, http_tree):
+    """The built copy @p control with the plant @p name in it, built again, as
+    @p scratch/tree. Only what the edit touches is compiled: a build that did
+    not see the edit has no defect in it, and its case then passes, which is
+    reported."""
+    _name, path, _case, edits = next(p for p in PLANTS if p[0] == name)
+    copy = os.path.join(scratch, "tree")
+    subprocess.run(["cp", "-a", control, copy], check=True)
+    if path.startswith("http:"):
+        common.EXTRA_PREFIXES[:] = [build_http_copy(
+            http_tree, scratch, prefix, path[5:], edits)]
+    else:
+        for old, new in edits:
+            edit(copy, path, old, new)
+    build_example(copy, prefix)
+
+
+def try_plant(name, scratch, prefix, app_dir):
+    """Whether the case written for the plant @p name fails, and as it should,
+    against the copy build_plant made."""
+    _name, path, case, _edits = next(p for p in PLANTS if p[0] == name)
+    copy = os.path.join(scratch, "tree")
+    inst = os.path.join(scratch, "http-prefix")
+    common.EXTRA_PREFIXES[:] = [inst] if os.path.isdir(inst) else []
+    if path.startswith("tools/oracle/"):
+        passed, said = run_copied_case(copy, prefix, app_dir, case, path)
+    else:
+        passed, said = run_case(copy, prefix, app_dir, case)
+    if passed:
+        print("interop-plants: %s: %s PASSED with the defect planted"
+              % (name, case))
+        return False
+    missing = as_expected(name, said)
+    if missing and "NO CONTAINER: " in said:
+        raise NotStarted("%s: %s" % (name, said[said.index("NO CONTAINER"):]))
+    if missing:
+        print("interop-plants: %s: %s failed, and not with %r"
+              % (name, case, missing))
+        return False
+    print("interop-plants: %s: caught by %s" % (name, case))
+    return True
+
+
+# Controls of what is checked before the start, which plant nothing in the tree: {name: fn()}, each
+# returning what is wrong with it. They stand among the plants.
+PIN_CONTROLS = {
+    "interop-pin-drift": common.drift_unseen,
+    "interop-option-drift": common.option_drift_unseen,
+    "interop-input-drift": common.input_drift_unseen,
+    "interop-pin-skipped": common.skipped_pin_unseen,
+    "interop-no-repository": repository_unseen,
+}
+
+
+def run_one(a, tree, prefix):
+    """The mode `one`: a task of the scheduler's."""
+    if a.case:
+        ok, _ = run_case(tree, prefix, a.app_dir, a.case)
+    elif a.control_of_pins:
+        wrong = PIN_CONTROLS[a.control_of_pins]()
+        for why in wrong:
+            print("interop-plants: %s: %s" % (a.control_of_pins, why))
+        ok = not wrong
+        if ok:
+            print("interop-plants: %s: caught" % a.control_of_pins)
+    else:
+        ok = True
+        if a.control:
+            build_plant(a.plant, a.control, a.scratch, prefix, a.http_tree)
+        if not a.build_only:
+            ok = try_plant(a.plant, a.scratch, prefix, a.app_dir)
+    verdict(ok)
+    return 0 if ok else 1
+
+
+# ---- The schedule ----------------------------------------------------------------------
+
+def plant_names():
+    return [p[0] for p in PLANTS] + list(PIN_CONTROLS)
+
+
+def chosen_plants(a):
+    return [] if a.mode in ("check",) else \
+        [p for p in PLANTS if a.mode == "all" or not a.only or p[0] in a.only]
+
+
+def schedule(a, tree, prefix, scratch):
+    """The names that are to be run, as often as each is, and the tasks."""
+    me = [sys.executable, "-B", os.path.abspath(__file__), "one",
+          "--prefix", prefix, "--app-dir", a.app_dir]
+    if a.http_tree:
+        me += ["--http-tree", a.http_tree]
+    names, tasks = [], []
+
+    def add(name, args, case, build=False, **how):
+        limit, cost = times(case) if not build else (BUILD_LIMIT, 60)
+        how.setdefault("containers", 1 if build else containers(case))
+        names.append(name)
+        tasks.append(runner.Task(
+            name, me + args, limit, how.pop("cost", cost),
+            quiet=not build and case.startswith(QUIET), **how))
+
+    cases = [] if a.mode in ("plants",) else \
+        [n for n, _ in CASES if a.mode == "all" or not a.only or n in a.only]
+    plants = chosen_plants(a)
+    # A plant caught by a case that fails without it would have been caught
+    # by anything.
+    needed = [c for c in dict.fromkeys(p[2] for p in plants) if c not in cases]
+    for case in cases + needed:
+        for _ in range(a.repeat):
+            # What plants wait for goes first.
+            add(case, ["--case", case, "--tree", tree], case,
+                cost=times(case)[1] + (0 if a.mode == "check" else 1000))
+    for name, _path, case, _edits in plants:
+        mine = os.path.join(scratch, name)
+        os.mkdir(mine)
+        args = ["--plant", name, "--tree", tree, "--scratch", mine]
+        gone = lambda mine=mine: shutil.rmtree(mine, ignore_errors=True)
+        built = ["--control", tree]
+        if case.startswith(QUIET):
+            add(name + ":build", args + built + ["--build-only"], case,
+                build=True)
+            add(name, args, case, needs=[case, name + ":build"], cleanup=gone)
+        else:
+            add(name, args + built, case, needs=[case], cleanup=gone,
+                cost=60 + times(case)[1])
+    for name in PIN_CONTROLS if a.mode in ("plants", "all") else ():
+        if a.mode == "all" or not a.only or name in a.only:
+            add(name, ["--control-of-pins", name, "--tree", tree], name,
+                containers=1)
+    return names, tasks
+
+
+def run_all(a, tree, prefix):
+    began = time.monotonic()
+    scratch = tempfile.mkdtemp(prefix="ghsrv-control-")
+    try:
+        if a.mode != "check":
+            copy = os.path.join(scratch, "tree")
+            copy_sources(tree, copy)
+            tree = copy
+        build_example(tree, prefix)
+        names, tasks = schedule(a, tree, prefix, scratch)
+        jobs = a.jobs or runner.default_jobs()
+        bound = a.containers or runner.default_containers(jobs)
+        print("interop: %d tasks, %d at a time, with %d containers at most"
+              % (len(tasks), jobs, bound), flush=True)
+        problems = runner.tally(names, runner.Run(
+            tasks, jobs, prefix="interop", containers=bound).go())
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    return broken
-
-
-def run_plants(tree, prefix, app_dir, only=None, http_tree=None):
-    bad = []
-    selected = [p for p in PLANTS if only is None or p[0] in only]
-    broken = controls(tree, prefix, app_dir, {p[2] for p in selected})
-    for name in common.drift_is_caught():
-        print("interop-plants: interop-pin-drift-%s: a drifted pin PASSED" % name)
-        bad.append("interop-pin-drift-" + name)
-    for name in common.option_drift_is_caught():
-        print("interop-plants: interop-option-drift-%s: a peer without the "
-              "option its cases use PASSED" % name)
-        bad.append("interop-option-drift-" + name)
-    # interop-pin-skipped: the pin check with one peer left out of its loop
-    # passes that peer's drifted pin, and the real check refuses it: so a pin
-    # that is never asked would be seen.
-    if only is None or "interop-pin-skipped" in only:
-        # The plant is in the check's own source: a copy of common.py whose
-        # check_pins skips the peer, not a wrapper written here.
-        anchor = ("for name, (image, version) in "
-                  "sorted((pinned or pins()).items()):\n")
-        with open(common.__file__) as f:
-            source = f.read()
-        if source.count(anchor) != 1:
-            print("interop-plants: interop-pin-skipped: the anchor in "
-                  "check_pins is gone")
-            bad.append("interop-pin-skipped-anchor")
-            source = None
-        for name, (image, version) in sorted(common.pins().items()):
-            if source is None:
-                break
-            planted = types.ModuleType("common_planted")
-            planted.__file__ = common.__file__
-            exec(compile(source.replace(
-                anchor, anchor + "        if name == %r:\n            "
-                "continue\n" % name, 1), common.__file__, "exec"),
-                planted.__dict__)
-            drifted = {name: (image, version + "-drifted")}
-            # The planted check passes the drifted pin, which is the defect;
-            # the real one refuses it, and the drift check is what must say so.
-            try:
-                planted.check_pins(drifted)
-            except Exception:    # its own Failure class: any refusal
-                print("interop-plants: interop-pin-skipped: the planted check "
-                      "still asked for %s" % name)
-                bad.append("interop-pin-skipped-plant-" + name)
-                continue
-            try:
-                common.check_pins(drifted)
-                print("interop-plants: interop-pin-skipped: the real check "
-                      "passed a drifted %s" % name)
-                bad.append("interop-pin-skipped-" + name)
-            except common.Failure:
-                pass
-        print("interop-plants: interop-pin-skipped: a pin left out of the "
-              "check is passed drifted by the planted copy and refused by "
-              "the real one, for every peer")
-    for name, path, case, edits in PLANTS:
-        if only is not None and name not in only:
-            continue
-        scratch = tempfile.mkdtemp(prefix="ghsrv-plant-")
-        copy = os.path.join(scratch, "tree")
-        common.EXTRA_PREFIXES[:] = []
-        try:
-            copy_sources(tree, copy)
-            if path.startswith("http:"):
-                common.EXTRA_PREFIXES[:] = [build_http_copy(
-                    http_tree, scratch, prefix, path[5:], edits)]
-            else:
-                for old, new in edits:
-                    edit(copy, path, old, new)
-            build_example(copy, prefix)
-            run = run_copied_case if path.startswith("tools/oracle/") \
-                else run_case
-            failed, said = run(copy, prefix, app_dir, case)
-            want = EXPECT.get(name)
-            if case in broken:
-                print("interop-plants: %s: %s fails without it" % (name, case))
-                bad.append(name)
-            elif not failed:
-                print("interop-plants: %s: %s PASSED with the defect planted"
-                      % (name, case))
-                bad.append(name)
-            elif want is None or want not in said:
-                print("interop-plants: %s: %s failed, and not with %r"
-                      % (name, case, want))
-                bad.append(name)
-            else:
-                print("interop-plants: %s: caught by %s" % (name, case))
-        except Failure as why:
-            print("interop-plants: %s: %s" % (name, why))
-            bad.append(name)
-        finally:
-            common.EXTRA_PREFIXES[:] = []
-            shutil.rmtree(scratch, ignore_errors=True)
-    return bad
+    if not a.only:
+        for what, have, want in (
+                ("cases", len(CASES), EXPECTED_CASES),
+                ("plants", len(plant_names()), EXPECTED_PLANTS)):
+            if have != want:
+                problems.append("%d %s are listed and %d are expected"
+                                % (have, what, want))
+    listed = [n for n, _ in CASES] + plant_names()
+    for name in sorted({n for n in listed if listed.count(n) > 1}):
+        problems.append("%s: listed more than once" % name)
+    for name in {p[0] for p in PLANTS} ^ set(EXPECT):
+        problems.append("%s: a plant with no text to be caught by, or a text "
+                        "with no plant" % name)
+    seconds = time.monotonic() - began
+    if problems:
+        print("interop: FAILED in %d s:" % seconds)
+        for why in problems:
+            print("interop:   " + why)
+        return 1
+    print("interop: every one of %d names passed, once each%s, in %d s"
+          % (len(set(names)),
+             "" if a.repeat == 1 else " time of %d" % a.repeat, seconds))
+    return 0
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["check", "plants"])
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("mode", choices=["check", "plants", "all",
+                                     "one"])
     ap.add_argument("--tree", required=True)
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--app-dir", default="build/linux/release/apps")
@@ -1252,77 +1470,48 @@ def main():
     ap.add_argument("--repeat", type=int, default=1,
                     help="run the cases this many times (check), to see "
                          "whether a timing case flakes; each failure counts")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="how many run at once; by default a quarter of the "
+                         "CPUs, one for each %d GiB available, at most %d"
+                         % (runner.GIB_PER_JOB, runner.MOST_JOBS))
+    ap.add_argument("--containers", type=int, default=0,
+                    help="how many containers there are at once at most, over "
+                         "all that runs; by default %d for each job"
+                         % runner.CONTAINERS_PER_JOB)
+    # The scheduler's, for `one`.
+    for hidden in ("--case", "--plant", "--scratch", "--control",
+                   "--control-of-pins"):
+        ap.add_argument(hidden, help=argparse.SUPPRESS)
+    ap.add_argument("--build-only", action="store_true",
+                    help=argparse.SUPPRESS)
     a = ap.parse_args()
-    if a.repeat < 1:
-        ap.error("--repeat must be at least 1")
+    if a.repeat < 1 or (a.repeat > 1 and a.mode != "check"):
+        ap.error("--repeat is at least 1, and for check")
+    if a.only and a.mode == "all":
+        ap.error("%s runs everything" % a.mode)
+    if a.jobs < 0 or a.containers < 0:
+        ap.error("--jobs and --containers are at least 1")
     tree = os.path.abspath(a.tree)
     prefix = os.path.abspath(a.prefix)
     a.http_tree = os.path.abspath(a.http_tree) if a.http_tree else None
     try:
-        print("interop: " + check_pins())
-        known = ([n for n, _, _, _ in PLANTS] + ["interop-pin-skipped"]
-                 if a.mode == "plants"
-                 else case_names())
+        if a.mode == "one":
+            return run_one(a, tree, prefix)
+        preflight(tree, a.http_tree, chosen_plants(a))
+        print("interop: " + check_pins(), flush=True)
+        known = plant_names() if a.mode == "plants" else [n for n, _ in CASES]
         for name in a.only or []:
             if name not in known:
                 raise Failure("no %s named %s" % (
                     "plant" if a.mode == "plants" else "case", name))
-        if a.mode == "check":
-            build_example(tree, prefix)
-            failed = []
-            curl_only = [n for n in a.only or [] if n.startswith("curl-")]
-            stop_only = [n for n in a.only or [] if n.startswith("stop-")]
-            tls_names = [n for n, _ in tls_cases.CASES]
-            tls_only = [n for n in a.only or [] if n in tls_names]
-            curl_only = [n for n in curl_only if n not in tls_names]
-            h2_names = [n for n, _ in H2_CASES]
-            h2_only = [n for n in a.only or [] if n in h2_names]
-            curl_only = [n for n in curl_only if n not in h2_names]
-            ws_names = [n for n, _ in WS_CASES]
-            ws_only = [n for n in a.only or [] if n in ws_names]
-            slow_only = [n for n in a.only or []
-                         if not n.startswith(("curl-", "stop-"))
-                         and n not in tls_names + h2_names + ws_names]
-            for _ in range(a.repeat):
-                if a.only is None or curl_only:
-                    for n in curl_only or [None]:
-                        failed += run_curl(tree, prefix, a.app_dir, only=n)
-                if a.only is None or stop_only:
-                    for n in stop_only or [None]:
-                        failed += run_stop(tree, prefix, a.app_dir, only=n)
-                if a.only is None or slow_only:
-                    for n in slow_only or [None]:
-                        failed += run_slow(tree, prefix, a.app_dir, only=n)
-                if a.only is None or tls_only:
-                    for n in tls_only or [None]:
-                        failed += run_tls(tree, prefix, a.app_dir, only=n)
-                if a.only is None or h2_only:
-                    for n in h2_only or [None]:
-                        failed += run_h2(tree, prefix, a.app_dir, only=n)
-                if a.only is None or ws_only:
-                    for n in ws_only or [None]:
-                        failed += run_ws_checked(tree, prefix, a.app_dir, n)
-            if failed:
-                print("interop: FAILED: " + ", ".join(failed))
-                return 1
-            if a.only is None and a.repeat == 1 and \
-                    (len(PASSED) != EXPECTED_CASES
-                     or len(case_names()) != EXPECTED_CASES):
-                print("interop: %d cases passed, %d are listed, and %d are "
-                      "expected: the list and the count must agree"
-                      % (len(PASSED), len(case_names()), EXPECTED_CASES))
-                return 1
-            print("interop: every case passed")
-            return 0
-        bad = run_plants(tree, prefix, a.app_dir, only=a.only,
-                         http_tree=a.http_tree)
-        if bad:
-            print("interop-plants: FAILED: " + ", ".join(bad))
-            return 1
-        print("interop-plants: every planted defect fails its case")
-        return 0
+        return run_all(a, tree, prefix)
+    except NotStarted as why:
+        print("interop: " + str(why))
+        verdict(runner.NO_CONTAINER)
+        return 1
     except Failure as why:
         print("interop: " + str(why))
+        verdict(False)
         return 1
 
 

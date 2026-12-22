@@ -13,12 +13,16 @@
 """What the interoperability harnesses share: the container engine, the pins
 of containers/IMAGES, and the echo example run for a case."""
 
+import functools
+import hashlib
 import os
+import random
 import re
 import shutil
 import socket
 import subprocess
 import time
+import types
 
 import lifetime
 
@@ -40,6 +44,10 @@ class Failure(Exception):
     pass
 
 
+class NotStarted(Failure):
+    """The engine made no container, so nothing was asked of the server."""
+
+
 def engine_args(user=True):
     """The flags the two engines differ in. With @p user, what the container
     writes is this user's; without, the image's own user runs."""
@@ -51,13 +59,30 @@ def engine_args(user=True):
     return out
 
 
+# Below the ports Linux gives an outgoing connection (32768 and up unless it
+# is told otherwise): nothing takes one of these unasked.
+PORTS = range(20000, 32000)
+_reserved = []
+
+
 def free_port():
-    """A port nothing is listening on now."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
+    """A port of 127.0.0.1 nothing is listening on, and which no other process
+    that asks here is given while this one lives: many cases run at once, and
+    between this answer and the listener that uses it another would be told
+    the same. The reservation is an abstract socket of the port's name, which
+    the kernel forgets with the process."""
+    for port in random.sample(PORTS, 200):
+        held = socket.socket(socket.AF_UNIX)
+        try:
+            held.bind("\0ghsrv-oracle-port-%d" % port)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", port))
+        except OSError:
+            held.close()
+            continue
+        _reserved.append(held)
+        return port
+    raise Failure("no free port among 200 of %d-%d" % (PORTS[0], PORTS[-1]))
 
 
 # ---- The pins ----------------------------------------------------------------
@@ -116,77 +141,169 @@ OPTIONS = {
 }
 
 
-def check_options(pinned, options=None):
-    """Fail unless each peer of @p pinned ({name: (image, version)}) that has
-    an entry in @p options (OPTIONS) lists the option its cases use."""
+@functools.lru_cache(maxsize=None)
+def asked(image, command):
+    """What @p command, a tuple, says in @p image: (status, stdout, stderr).
+    Asked once: a check of a pin that is made to drift needs no new answer."""
+    r = subprocess.run(
+        lifetime.command(ENGINE, image, list(command), PROBE_LIFETIME),
+        capture_output=True, text=True)
+    return r.returncode, r.stdout, r.stderr
+
+
+def option_problems(pinned, options=None):
+    """{peer: why} for each peer of @p pinned ({name: (image, version)}) that
+    has an entry in @p options (OPTIONS) and does not list the option its
+    cases use."""
+    wrong = {}
     for name, (image, _version) in sorted(pinned.items()):
         if name not in (options or OPTIONS):
             continue
         command, option = (options or OPTIONS)[name]
-        r = subprocess.run(
-            lifetime.command(ENGINE, image, command, PROBE_LIFETIME),
-            capture_output=True, text=True)
-        if option not in r.stdout + r.stderr:
-            raise Failure("%s: `%s` does not list %s in %s"
-                          % (name, " ".join(command), option, image))
+        _status, out, err = asked(image, tuple(command))
+        if option not in out + err:
+            wrong[name] = "`%s` does not list %s in %s" % (
+                " ".join(command), option, image)
+    return wrong
 
 
-def option_drift_is_caught():
-    """The peers whose option check does not fail when the option it asks for
-    is one the peer has never had."""
-    missed = []
-    for name, (command, _option) in sorted(OPTIONS.items()):
-        try:
-            check_options({name: pins()[name]},
-                          {name: (command, "--no-such-option-in-any-peer")})
-        except Failure as why:
-            if str(why).startswith(name + ":"):
-                continue
-        missed.append(name)
-    return missed
+def pin_problems(pinned):
+    """{peer: why} for each peer of @p pinned that is not the version named
+    there. Every peer is asked, whatever the ones before it said."""
+    wrong = {}
+    for name, (image, version) in sorted(pinned.items()):
+        command, form = ASKED.get(name, (
+            ["dpkg-query", "-W", "-f", "${Version}\n", name], "%s\n"))
+        status, out, err = asked(image, tuple(command))
+        if status != 0 or not out.startswith(form % version):
+            wrong[name] = "IMAGES says %s and %s has %r (%s)" % (
+                version, image, out.split("\n")[0].strip(), err.strip())
+    return wrong
 
 
-def check_pins(pinned=None):
-    """Fail unless every peer is the version IMAGES pins (or @p pinned), and
-    has the options the early data cases use."""
-    found = []
-    for name, (image, version) in sorted((pinned or pins()).items()):
-        if name in ASKED:
-            command, form = ASKED[name]
-            r = subprocess.run(
-                lifetime.command(ENGINE, image, command, PROBE_LIFETIME),
-                capture_output=True, text=True)
-            right = r.returncode == 0 and r.stdout.startswith(form % version)
-            got = r.stdout.split("\n")[0].strip()
-        else:
-            r = subprocess.run(
-                lifetime.command(ENGINE, image,
-                                 ["dpkg-query", "-W", "-f", "${Version}", name],
-                                 PROBE_LIFETIME),
-                capture_output=True, text=True)
-            got = r.stdout.strip()
-            right = r.returncode == 0 and got == version
-        if not right:
-            raise Failure("%s: IMAGES says %s and %s has %r (%s)"
-                          % (name, version, image, got, r.stderr.strip()))
-        found.append("%s %s" % (name, version))
-    check_options(pinned or pins())
-    return "peers: " + ", ".join(found)
+# The directory each image built here is built from, and where the image has
+# the copy its Containerfile makes of it.
+CONTEXTS = {"curl": "peers", "h2": "h2peers", "chromium": "browsers"}
+INPUTS = "/usr/local/share/oracle-inputs"
 
 
-def drift_is_caught(check=None):
-    """The peers whose drift check does not fail when the pin names another
-    version than the image holds. @p check is the check asked (check_pins)."""
-    check = check or check_pins
-    missed = []
-    for name, (image, version) in sorted(pins().items()):
-        try:
-            check({name: (image, version + "-drifted")})
-        except Failure as why:
-            if str(why).startswith(name + ":"):
-                continue
-        missed.append(name)
-    return missed
+def tree_inputs(context, root=None):
+    """{path: SHA-256} of the build context @p context (a directory of
+    containers/)."""
+    root = os.path.join(root or os.path.join(HERE, "containers"), context)
+    out = {}
+    for top, _dirs, files in os.walk(root):
+        for f in files:
+            path = os.path.join(top, f)
+            with open(path, "rb") as data:
+                out[os.path.relpath(path, root)] = hashlib.sha256(
+                    data.read()).hexdigest()
+    return out
+
+
+def input_problems(pinned, trees=None):
+    """{context: why} for each image built here from other files than the
+    tree has now (or @p trees, {context: tree_inputs()})."""
+    wrong = {}
+    for peer, context in sorted(CONTEXTS.items()):
+        image = pinned[peer][0]
+        want = (trees or {}).get(context) or tree_inputs(context)
+        status, out, err = asked(image, (
+            "sh", "-c", "cd %s && find . -type f -exec sha256sum {} +"
+            % INPUTS))
+        have = {path[2:]: digest for digest, path in (
+            line.split("  ", 1) for line in out.splitlines())}
+        if status != 0 or not have:
+            wrong[context] = "%s does not say what it was built from (%s)" % (
+                image, err.strip())
+        elif have != want:
+            wrong[context] = "%s was built from other files than the tree " \
+                "has: %s" % (image, ", ".join(sorted(
+                    f for f in set(have) | set(want)
+                    if have.get(f) != want.get(f))))
+    return wrong
+
+
+def check_pins():
+    """Fail, naming every peer that is not the version IMAGES pins or lacks an
+    option its cases use, and every image that was built from other files."""
+    pinned = pins()
+    wrong = ["%s: %s" % why for problems in (
+        pin_problems(pinned), option_problems(pinned),
+        input_problems(pinned))
+        for why in problems.items()]
+    if wrong:
+        raise Failure("\n".join(wrong))
+    return "peers: " + ", ".join(
+        "%s %s" % (name, version)
+        for name, (_image, version) in sorted(pinned.items()))
+
+
+# ---- The controls of the pins ---------------------------------------------------
+# Each returns what is wrong, a line for each thing; nothing when it holds.
+
+def drifted():
+    """IMAGES with every version another than its image holds."""
+    return {name: (image, version + "-drifted")
+            for name, (image, version) in pins().items()}
+
+
+def drift_unseen():
+    """Every pin moved at once: the check must name every peer."""
+    named = pin_problems(drifted())
+    return ["a drifted pin of %s PASSED" % name
+            for name in sorted(set(pins()) - set(named))]
+
+
+def input_drift_unseen():
+    """Every file of every context changed at once, and one more file: the
+    check must name each."""
+    trees = {c: {f: "0" * 64 for f in tree_inputs(c)}
+             for c in CONTEXTS.values()}
+    named = input_problems(pins(), trees)
+    wrong = ["%s with %s changed PASSED" % (c, f) for c, files in
+             sorted(trees.items()) for f in sorted(files)
+             if f not in named.get(c, "")]
+    more = {c: dict(tree_inputs(c), unlisted="0" * 64) for c in trees}
+    named = input_problems(pins(), more)
+    return wrong + ["%s with a file more PASSED" % c for c in sorted(more)
+                    if not named.get(c, "").endswith(": unlisted")]
+
+
+def option_drift_unseen():
+    """Every peer whose options are asked, asked for one none has had."""
+    named = option_problems(pins(), {
+        name: (command, "--no-such-option-in-any-peer")
+        for name, (command, _option) in OPTIONS.items()})
+    return ["%s without the option its cases use PASSED" % name
+            for name in sorted(set(OPTIONS) - set(named))]
+
+
+def skipped_pin_unseen():
+    """A check that leaves one peer out passes that peer's drifted pin, and no
+    other's: so drift_unseen would say of it what it is there to say. The
+    plant is in this file's own text, for each peer in turn."""
+    anchor = ("    for name, (image, version) in "
+              "sorted(pinned.items()):\n        command, form")
+    with open(__file__) as f:
+        source = f.read()
+    if source.count(anchor) != 1:
+        return ["the anchor in pin_problems is gone"]
+    wrong = []
+    head, tail = anchor.split("\n")
+    for name in sorted(pins()):
+        planted = types.ModuleType("common_planted")
+        planted.__file__ = __file__
+        exec(compile(source.replace(anchor, "%s\n        if name == %r:\n"
+                                    "            continue\n%s"
+                                    % (head, name, tail)), __file__, "exec"),
+             planted.__dict__)
+        planted.asked = asked
+        said = planted.drift_unseen()
+        if said != ["a drifted pin of %s PASSED" % name]:
+            wrong.append("with %s left out of the check its control says %r"
+                         % (name, said))
+    return wrong
 
 
 # ---- The server ----------------------------------------------------------------
@@ -208,6 +325,21 @@ def prefix_mount(prefix):
 # Prefixes put ahead of the main one when a plant has rebuilt a library: the
 # example finds that copy first, and it is mounted and on the library path.
 EXTRA_PREFIXES = []
+
+
+# An engine that could not start a container exits with this and says why.
+ENGINE_FAILED = 125
+
+
+def never_started(what, status, said):
+    """Raises NotStarted if @p status, of an engine's command line that was to
+    run @p what, says that no container came of it. That is neither the
+    server's failure nor the peer's, and is not to be taken for one."""
+    if status in (ENGINE_FAILED, lifetime.TOO_MANY):
+        if isinstance(said, bytes):
+            said = said.decode(errors="replace")
+        raise NotStarted("the container of %s never started: %s"
+                         % (what, " ".join((said or "").split())[-900:]))
 
 
 class EchoServer:
@@ -239,9 +371,16 @@ class EchoServer:
         line = self.proc.stdout.readline()
         m = re.match(r"listening on 127\.0\.0\.1:(\d+)", line)
         if not m:
+            if not line:
+                # Its output has ended, and so it has, or is about to.
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
             self.proc.kill()
-            raise Failure("%s did not start: %r %s"
-                          % (self.what, line, self.proc.stderr.read()))
+            why = self.proc.stderr.read()
+            never_started(self.what, self.proc.wait(), why)
+            raise Failure("%s did not start: %r %s" % (self.what, line, why))
         self.port = int(m.group(1))
         return self
 

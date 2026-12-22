@@ -3,6 +3,9 @@
 # RFC 6455 or RFC 7692, or the server's own decision, that makes it right.
 # A listed case that passes fails the run, and so does a failing case that is
 # not listed; #count pins how many of the 517 cases are OK in each mode.
+# 2.11 (ten Pings an octet at a time) is OK or, where its octets are read
+# together, FAILED as 2.10 is; either way the Pongs have to be ones section
+# 5.5.3 allows (ws_autobahn.py), and it is counted with the OK cases.
 # Classes: policy (a bound the server enforces by choice), informational (the
 # suite reports and cannot fail), carrier (about the TCP connection, which
 # HTTP/2 does not give a tunnel), lawful.

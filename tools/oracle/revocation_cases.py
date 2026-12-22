@@ -28,7 +28,8 @@ import tempfile
 import time
 
 import lifetime
-from common import ENGINE, Failure, EchoServer, engine_args, free_port, images
+from common import (ENGINE, EchoServer, Failure, engine_args, free_port,
+                    images, never_started)
 from fetch_server import FetchServer
 from tls_cases import (LOCAL, get, peer, s_client, said, tls_args, workdir,
                        gnutls)
@@ -97,8 +98,9 @@ class Responder:
         # and must still be running.
         time.sleep(4)
         if self.proc.poll() is not None:
-            raise Failure("the OCSP responder did not start: %s"
-                          % self.proc.communicate()[1][-800:])
+            why = self.proc.communicate()[1]
+            never_started("the OCSP responder", self.proc.returncode, why)
+            raise Failure("the OCSP responder did not start: %s" % why[-800:])
         return self
 
     def __exit__(self, *exc):

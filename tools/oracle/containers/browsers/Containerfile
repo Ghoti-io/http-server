@@ -31,3 +31,8 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
       ca-certificates=20250419 \
     && rm -rf /var/lib/apt/lists/*
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
+
+# What this image was built from, for the run-time check to compare with the
+# tree's: versions alone do not tell an image of an older context, under the
+# same tag, from this one.
+COPY . /usr/local/share/oracle-inputs/

@@ -4,6 +4,6 @@
 # The number of cases h2spec runs in each mode, which a run must equal.
 #count tls 147
 #count cleartext 147
-cleartext	http2/3.5	Sends invalid connection preface	A listener in the clear takes HTTP/1.1 too: what does not begin with the preface is an HTTP/1.1 request (RFC 9113 section 3.3), and is answered as one.
-tls,cleartext	http2/5.3.1	Sends HEADERS frame that depends on itself	RFC 9113 section 5.3.2 removes RFC 7540 priority signaling and the rules about it; the field is ignored.
-tls,cleartext	http2/5.3.1	Sends PRIORITY frame that depend on itself	RFC 9113 section 5.3.2 removes RFC 7540 priority signaling and the rules about it; the frame is ignored.
+cleartext	http2/3.5	Sends invalid connection preface	A listener in the clear takes HTTP/1.1 too and tells HTTP/2 by its preface (RFC 9113 section 3.3): what does not begin with it is an HTTP/1.1 request, and is answered as one.
+tls,cleartext	http2/5.3.1	Sends HEADERS frame that depends on itself	RFC 9113 section 5.3.2 deprecates RFC 7540's priority signaling, and no rule of RFC 9113 forbids a stream to depend on itself; the field is ignored.
+tls,cleartext	http2/5.3.1	Sends PRIORITY frame that depend on itself	RFC 9113 section 5.3.2 deprecates RFC 7540's priority signaling, and no rule of RFC 9113 forbids a stream to depend on itself; the frame is ignored.

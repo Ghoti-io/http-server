@@ -27,8 +27,10 @@ import subprocess
 import tempfile
 import time
 
+import differences
 import lifetime
-from common import ENGINE, Failure, EchoServer, engine_args, free_port, images
+from common import (ENGINE, EchoServer, Failure, engine_args, free_port,
+                    images, never_started)
 
 LOCAL = "127.0.0.1"
 # The address a client behind haproxy connects from, so that it can be told
@@ -63,6 +65,7 @@ def peer(name, work, command, stdin=None, timeout=120, extra=(),
                            timeout=timeout)
     except subprocess.TimeoutExpired:
         raise Failure("%s did not finish in %d s" % (command[0], timeout))
+    never_started(command[0], r.returncode, r.stderr)
     return (r.returncode, r.stdout.decode(errors="replace"),
             r.stderr.decode(errors="replace"))
 
@@ -188,12 +191,13 @@ def curl_tls_421(tree, prefix, app_dir):
 
 # ---- openssl s_client ---------------------------------------------------------------
 
-def s_client(work, port, args, request=b"", hold=0):
-    """openssl s_client to the example; returns everything it said. With
-    @p hold, its input stays open that many seconds after @p request."""
+def s_client(work, port, args, request=b"", hold=0, name="toy.test"):
+    """openssl s_client to the example, asking for @p name (None: for none);
+    returns everything it said. With @p hold, its input stays open that many
+    seconds after @p request."""
     command = ["openssl", "s_client", "-connect", "%s:%d" % (LOCAL, port),
-               "-CAfile", "root.pem", "-servername", "toy.test",
-               "-verify_return_error"] + args
+               "-CAfile", "root.pem", "-verify_return_error"] + \
+        (["-servername", name] if name else ["-noservername"]) + args
     with open(os.path.join(work, "request"), "wb") as f:
         f.write(request)
     script = "(cat request; sleep %d) | %s 2>&1; true" % (
@@ -343,23 +347,6 @@ def gnutls_unknown_sni(tree, prefix, app_dir):
 
 # ---- testssl.sh -------------------------------------------------------------------
 
-# Findings at HIGH or CRITICAL that are expected, each with its reason.
-TESTSSL_ALLOWED = {
-    # The test certificates are valid for thirty years, so that the fixtures
-    # never expire under a test.
-    "cert_extlifeSpan": "a long-lived test certificate",
-    # A certificate of the test hierarchy has no revocation information: there
-    # is no CA service behind it to answer.
-    "cert_revocation": "a private root with no CRL or OCSP service",
-}
-# testssl.sh's own TLS 1.2 ClientHello offers no extended master secret,
-# which the server requires (RFC 7627 section 5.2) and refuses, so the
-# signature algorithms it reads there are none.
-TESTSSL_ALLOWED_OWN_HELLOS = {
-    "FS_TLS12_sig_algs": "its probe offers no extended master secret",
-}
-
-
 def testssl_report(work, port, name, extra):
     rc, out, err = peer(
         "testssl.sh", work,
@@ -374,23 +361,41 @@ def testssl_report(work, port, name, extra):
         return json.load(f)
 
 
-def testssl_judge(found, allowed, wanted):
-    """Fails unless each finding of @p wanted starts as it says, and no
-    finding outside @p allowed is HIGH or CRITICAL."""
+def testssl_judge(found, mode, wanted):
+    """Fails unless each finding of @p wanted starts as it says, and what is
+    HIGH or CRITICAL is what testssl-known-differences.tsv lists for @p mode:
+    no more, and no less."""
     by_id = {}
     for f in found:
         by_id.setdefault(f["id"].split(" <")[0], f)
+    wrong = []
     for name, start in wanted:
         if name not in by_id:
-            raise Failure("testssl.sh reported no %s" % name)
-        if not by_id[name]["finding"].startswith(start):
-            raise Failure("testssl.sh: %s %s, not %r"
-                          % (name, by_id[name]["finding"], start))
-    bad = ["%s: %s %s" % (f["id"], f["severity"], f["finding"])
-           for f in found if f["severity"] in ("HIGH", "CRITICAL")
-           and f["id"].split(" <")[0] not in allowed]
-    if bad:
-        raise Failure("testssl.sh: " + "; ".join(bad))
+            wrong.append("no %s is reported" % name)
+        elif not by_id[name]["finding"].startswith(start):
+            wrong.append("%s %s, not %r" % (name, by_id[name]["finding"],
+                                            start))
+    listed = differences.testssl().get(mode, {})
+    seen = set()
+    for f in found:
+        if f["severity"] not in ("HIGH", "CRITICAL"):
+            continue
+        name = f["id"].split(" <")[0]
+        row = listed.get(name)
+        if row is None:
+            wrong.append("not listed: %s\t%s\t%s"
+                         % (name, f["severity"], f["finding"]))
+        elif f["severity"] != row[1] or \
+                not differences.begins(f["finding"], row[2]):
+            wrong.append("listed as %s %r: %s\t%s\t%s" % (
+                row[1], row[2], name, f["severity"], f["finding"]))
+        seen.add(name)
+    wrong += ["listed and %s: %s" % (
+        "now %s" % by_id[name]["severity"] if name in by_id
+        else "not a finding of this run", name)
+        for name in sorted(set(listed) - seen)]
+    if wrong:
+        raise Failure("testssl.sh, %s: %s" % (mode, "; ".join(wrong)))
     return by_id
 
 
@@ -402,7 +407,7 @@ def testssl(tree, prefix, app_dir):
     def run(server, work):
         by_id = testssl_judge(
             testssl_report(work, server.port, "own.json", []),
-            dict(TESTSSL_ALLOWED, **TESTSSL_ALLOWED_OWN_HELLOS),
+            "own",
             [("SSLv2", "not offered"), ("SSLv3", "not offered"),
              ("TLS1", "not offered"), ("TLS1_1", "not offered"),
              ("TLS1_3", "offered")])
@@ -417,7 +422,7 @@ def testssl(tree, prefix, app_dir):
         testssl_judge(
             testssl_report(work, server.port, "native.json",
                            ["--ssl-native"]),
-            TESTSSL_ALLOWED,
+            "native",
             [("TLS1", "not offered"), ("TLS1_1", "not offered"),
              ("TLS1_2", "offered"), ("TLS1_3", "offered")])
     # testssl.sh names no port in Host, which means 443.
@@ -456,9 +461,9 @@ class Haproxy:
         for port in self.ports:
             while True:
                 if self.proc.poll() is not None:
-                    raise Failure("haproxy did not start: %s" %
-                                  self.proc.stdout.read().decode(
-                                      errors="replace")[-1500:])
+                    why = self.proc.stdout.read().decode(errors="replace")
+                    never_started("haproxy", self.proc.returncode, why)
+                    raise Failure("haproxy did not start: %s" % why[-1500:])
                 try:
                     socket.create_connection((LOCAL, port), 1).close()
                     break

@@ -51,6 +51,7 @@ import re
 import subprocess
 
 import lifetime
+from common import never_started
 
 SLACK = int(os.environ.get("GHSRV_INTEROP_SLACK_S", "3"))
 CLIENT_BUFFER_S = 10
@@ -86,6 +87,7 @@ class Case:
             ["--network", "host", "-v", "%s:/work:z" % work, "-w", "/work"])
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=self.limit_s + 120)
+        never_started("slowhttptest", r.returncode, r.stderr)
         out = ANSI.sub("", r.stdout + r.stderr)
         ended = re.search(r"Test ended on (\d+)\w* second", out)
         status = re.search(r"Exit status: (.*)", out)

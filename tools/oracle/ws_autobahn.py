@@ -46,7 +46,7 @@ import time
 import lifetime
 from common import (AUTOBAHN_PROBE as PROBE, ENGINE, PROBE_LIFETIME,
                     SERVER_LIFETIME, EchoServer, Failure, engine_args, images,
-                    pins)
+                    never_started, pins)
 from tls_cases import tls_args
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -66,6 +66,23 @@ MODES = {
     "h2ws-default": ([], False, "h2"),
     "h2wss-default": (None, True, "h2"),
 }
+
+# A mode runs in parts, side by side, by the suite's groups: whole, one takes
+# longer than everything else that is run, and nearly all of that is group 12:
+# 90 cases of a thousand compressed messages each. Group 13 is most of the rest,
+# and the other 301 cases take seconds. The last part is what the others leave,
+# so that no case is in none.
+PARTS = dict([("12.%d" % n, "12.%d." % n) for n in range(1, 6)] +
+             [("13", "13."), ("rest", None)])
+
+
+def part_of(part, suite_ids):
+    """The cases of @p suite_ids that @p part runs."""
+    mine = PARTS[part]
+    others = tuple(p for p in PARTS.values() if p)
+    return [c for c in suite_ids if (
+        c.startswith(mine) if mine else not c.startswith(others))]
+
 
 LIST_SCRIPT = (
     "import json, sys\n"
@@ -91,6 +108,7 @@ def ask_suite():
     r = subprocess.run(
         lifetime.command(ENGINE, image(), ["python", "-c", PROBE],
                          PROBE_LIFETIME), capture_output=True, text=True)
+    never_started("Autobahn", r.returncode, r.stderr)
     said = r.stdout.strip().splitlines()[-1:] or [""]
     version = pins()["autobahn"][1]
     if r.returncode != 0 or said[0] != version:
@@ -104,6 +122,7 @@ def list_cases(patterns, exclude=()):
     r = subprocess.run(
         lifetime.command(ENGINE, image(), ["python", "-c", LIST_SCRIPT, spec],
                          PROBE_LIFETIME), capture_output=True, text=True)
+    never_started("Autobahn", r.returncode, r.stderr)
     if r.returncode != 0:
         raise Failure("autobahn: could not ask the suite for its cases: "
                       + r.stderr.strip()[-300:])
@@ -158,6 +177,28 @@ def load_known(path=KNOWN):
     return rows, counts
 
 
+# Ten Pings at once, and the same octet by octet. A server that reads several
+# Pings before it has answered may answer the last alone (RFC 6455 section
+# 5.5.3), which the suite calls FAILED: 2.10 always goes so here and is listed;
+# 2.11 does when the machine is slow enough for its octets to be read together.
+PINGS = ("2.10", "2.11")
+PINGS_SENT = 10
+
+
+def pongs_lawful(received):
+    """Whether the frames @p received answer PINGS_SENT Pings as section 5.5.3
+    has it: Pongs alone, each of a Ping that was sent, in their order, none
+    twice, and the last Ping's among them."""
+    sent = ["payload-%d" % n for n in range(PINGS_SENT)]
+    try:
+        at = [sent.index(payload) for kind, payload in
+              (r[:2] for r in received) if kind == "pong"]
+    except ValueError:
+        return False
+    return len(at) == len(received) and at == sorted(set(at)) and \
+        at[-1:] == [PINGS_SENT - 1]
+
+
 def compare(mode, known, counts, suite_ids, selected, results, full):
     """The problems, as strings; empty is green."""
     problems = []
@@ -172,11 +213,24 @@ def compare(mode, known, counts, suite_ids, selected, results, full):
     mine = {c for (m, c) in known if m == mode}
     for c in sorted(mine - set(suite_ids), key=case_key):
         problems.append("%s %s: a line for a case the suite does not have" % (mode, c))
+    # Every case not listed has to be OK, so what is pinned for the whole mode
+    # is held by each part of it.
+    if mode not in counts:
+        problems.append("%s: no #count line" % mode)
+    elif counts[mode] + len(mine) != SUITE_CASES:
+        problems.append("%s: #count says %d cases are OK and %d are listed, of "
+                        "%d" % (mode, counts[mode], len(mine), SUITE_CASES))
     ok = 0
     for c in sorted(set(selected) & set(results), key=case_key):
         got = results[c]
         row = known.get((mode, c))
         plain = got["behavior"] == "OK" and got["behaviorClose"] == "OK"
+        if c in PINGS and not plain and not pongs_lawful(got.get("received", [])):
+            problems.append("%s %s: the Pongs were %r" % (
+                mode, c, got.get("received")))
+            continue
+        if c == PINGS[1] and got["behaviorClose"] == "OK":
+            plain = True
         if plain:
             ok += 1
         if row is None:
@@ -199,10 +253,8 @@ def compare(mode, known, counts, suite_ids, selected, results, full):
         if diffs:
             problems.append("%s %s: %s" % (mode, c, "; ".join(diffs)))
     if full:
-        if mode not in counts:
-            problems.append("%s: no #count line" % mode)
-        elif ok != counts[mode]:
-            problems.append("%s: %d cases are OK, #count says %d" % (mode, ok, counts[mode]))
+        if ok != counts.get(mode):
+            problems.append("%s: %d cases are OK, #count says %d" % (mode, ok, counts.get(mode, 0)))
     return problems
 
 
@@ -232,6 +284,19 @@ def selftest():
     for what, results, k, cnt in cases:
         if not compare("ws-default", k, cnt, ids, ids, results, True):
             raise Failure("autobahn self-test: the comparator did not see " + what)
+    pongs = [["pong", "payload-%d" % n] for n in range(PINGS_SENT)]
+    for got, want in ((pongs, True), (pongs[-1:], True),
+                      (pongs[2:4] + pongs[-1:], True), ([], False),
+                      (pongs[:-1], False), (pongs[:1] + pongs, False),
+                      (pongs[-1:] + pongs[:1], False),
+                      (pongs + [["message", "x", False]], False),
+                      (pongs[:3] + [["pong", "payload-77"]], False)):
+        if pongs_lawful(got) is not want:
+            raise Failure("autobahn self-test: Pongs %r" % (got,))
+    some = ["1.1.1", "9.2.1", "12.1.1", "12.5.18", "12.10.1", "13.7.1", "1.2.13"]
+    parts = [c for p in PARTS for c in part_of(p, some)]
+    if sorted(parts) != sorted(some):
+        raise Failure("autobahn self-test: the parts are not the whole: %r" % parts)
     if not compare("ws-default", known, counts, ids[:-1], ids[:-1], clean, True):
         raise Failure("autobahn self-test: a suite of the wrong size passed")
 
@@ -266,8 +331,15 @@ class Bridge:
         line = self.proc.stdout.readline()
         m = re.match(r"listening (\d+)", line)
         if not m:
+            if not line:
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
             self.proc.kill()
-            raise Failure("the bridge did not start: %r %s" % (line, self.proc.stderr.read()))
+            why = self.proc.stderr.read()
+            never_started("the bridge", self.proc.wait(), why)
+            raise Failure("the bridge did not start: %r %s" % (line, why))
         self.port = int(m.group(1))
         return self
 
@@ -318,6 +390,8 @@ def run_wstest(work, url, patterns, extra, timeout):
         except subprocess.TimeoutExpired:
             raise Failure("wstest did not finish in %d s (%s)" % (timeout, log))
     if done.returncode != 0:
+        with open(log) as f:
+            never_started("wstest", done.returncode, f.read()[-900:])
         raise Failure("wstest exited %d (%s)" % (done.returncode, log))
     index = os.path.join(out, "index.json")
     if not os.path.exists(index):
@@ -334,8 +408,10 @@ def propose_line(mode, case, entry):
                       str(entry.get("remoteCloseCode")), "?", ""])
 
 
-def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200):
-    """One mode, against the example, with the cases @p patterns. With
+def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200,
+             part=None):
+    """One mode, against the example, with the cases @p patterns, or with
+    those of @p part. With
     $GHSRV_AUTOBAHN_PROPOSE naming a directory, the run writes what it saw
     there and judges nothing."""
     flags, tls, carrier = MODES[mode]
@@ -347,6 +423,8 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200):
     selftest()
     ask_suite()
     suite_ids = list_cases(["*"])
+    if part:
+        patterns = part_of(part, suite_ids)
     selected = list_cases(list(patterns))
     full = list(patterns) == ["*"]
     work = tempfile.mkdtemp(prefix="ghsrv-autobahn-")
@@ -367,6 +445,10 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200):
             if rc != 0:
                 raise Failure("the echo example exited %d" % rc)
             ended_1009 = server.proc.stderr.read().split("\n").count("ws-close 1009")
+        for case in set(PINGS) & set(results):
+            with open(os.path.join(work, "reports",
+                                   results[case]["reportfile"])) as f:
+                results[case]["received"] = json.load(f)["received"]
         propose = os.environ.get("GHSRV_AUTOBAHN_PROPOSE")
         if propose:
             os.makedirs(propose, exist_ok=True)
@@ -410,21 +492,22 @@ def run_mode(tree, prefix, app_dir, mode, patterns=("*",), timeout=7200):
         if problems:
             raise Failure("autobahn %s: %d problem(s):\n  %s" % (
                 mode, len(problems), "\n  ".join(problems[:40])))
-        print("autobahn %s: %d cases as listed" % (mode, len(selected)))
+        took = sum(e.get("duration") or 0 for e in results.values()) / 1000
+        print("autobahn %s: %d cases as listed, %d s of the suite's own time"
+              % (mode, len(selected), took))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def mode_case(mode, patterns=("*",)):
+def mode_case(mode, patterns=("*",), part=None):
     def case(tree, prefix, app_dir):
-        run_mode(tree, prefix, app_dir, mode, patterns)
+        run_mode(tree, prefix, app_dir, mode, patterns, part=part)
     return case
 
 
 # What check runs: every mode, whole.
-CASES = [("autobahn-" + m, mode_case(m)) for m in
-         ("ws-default", "ws-raised", "wss-default", "h2ws-default",
-          "h2wss-default")]
+CASES = [("autobahn-%s-%s" % (m, p), mode_case(m, part=p))
+         for m in MODES for p in PARTS]
 
 # What a plant runs: the cases written to see it, in one mode.
 PLANT_CASES = [

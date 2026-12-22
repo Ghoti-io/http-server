@@ -21,37 +21,12 @@ names that now passes."""
 import os
 import xml.etree.ElementTree as ET
 
+import differences
 from common import Failure
 from tls_cases import peer, tls_args, with_server
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = "toy.test"
 NAMED = ("--add-host", "%s:127.0.0.1" % NAME)
-
-
-def known(mode):
-    """{(section, case): why} of h2spec-known-differences.tsv for @p mode."""
-    out = {}
-    with open(os.path.join(HERE, "h2spec-known-differences.tsv")) as f:
-        for line in f:
-            if not line.strip() or line.startswith("#"):
-                continue
-            modes, section, case, why = line.rstrip("\n").split("\t")
-            if mode in modes.split(","):
-                out[(section, case)] = why
-    return out
-
-
-def expected_count(mode):
-    """How many cases h2spec runs in @p mode: the `#count <mode> <n>` line of
-    the known-differences file, so a section that stops running shows."""
-    with open(os.path.join(HERE, "h2spec-known-differences.tsv")) as f:
-        for line in f:
-            words = line.split()
-            if len(words) == 3 and words[0] == "#count" and words[1] == mode:
-                return int(words[2])
-    raise Failure("h2spec-known-differences.tsv has no #count line for %s"
-                  % mode)
 
 
 def results(path):
@@ -78,12 +53,12 @@ def results(path):
 
 
 def judge(mode, got, skipped, said):
-    want = expected_count(mode)
+    rows, counts = differences.h2spec()
+    listed, want = rows[mode], counts[mode]
     if len(got) + skipped != want:
         raise Failure("h2spec %s: %d cases ran and %d were skipped, and %d "
                       "are expected: %s"
                       % (mode, len(got), skipped, want, said[-1500:]))
-    listed = known(mode)
     wrong = ["failed and not listed: %s\t%s\t(%s)" % (key + (why,))
              for key, why in sorted(got.items())
              if why is not None and key not in listed]

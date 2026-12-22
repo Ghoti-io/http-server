@@ -1,0 +1,9 @@
+# What testssl.sh calls HIGH or CRITICAL of the example and is not mended.
+# Tab-separated: the runs (own: with testssl.sh's ClientHellos; native: with
+# OpenSSL's; nist: OpenSSL's, against the NIST preset), the finding, its
+# severity, what its text begins with ((empty) for no text at all), and why
+# it stands. A finding with no row fails the case, and so does a row whose
+# finding is not there.
+own,native,nist	cert_extlifeSpan	HIGH	10957 days	The test certificate is valid for thirty years, so that no fixture expires under a test.
+own,native,nist	cert_revocation	HIGH	Neither CRL nor OCSP URI provided	The test root is no service: its certificates name no CRL and no OCSP responder.
+own	FS_TLS12_sig_algs	CRITICAL	(empty)	testssl.sh's TLS 1.2 ClientHello offers no extended master secret, and a server that wants it aborts that handshake (RFC 7627 section 5.2), so no algorithm is seen.
