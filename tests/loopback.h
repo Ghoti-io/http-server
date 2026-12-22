@@ -103,7 +103,7 @@ constexpr int kSendFlags = 0;
 
 // What a test that measures the clock multiplies its times by: 1, or
 // GHSRV_TEST_SLOW where the tests run many times slower than the clock, as
-// they do on an emulated processor.
+// they do on an emulated processor and under Valgrind.
 inline int Slower() {
   const char * by = std::getenv("GHSRV_TEST_SLOW");
   const int n = by != nullptr ? std::atoi(by) : 1;

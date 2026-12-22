@@ -277,6 +277,19 @@ TEST(Budget, SessionsAndRequestsAreChargedToTheServerBudget) {
   EXPECT_EQ(srv.Stats().requests, 0u);
 }
 
+// What is in use once it has stopped changing. A connection leaves the counts
+// a moment before the loop's thread gives its last blocks back.
+size_t SettledUse(GNIO_Budget * b) {
+  size_t last = gnio_budget_in_use(b);
+  for (int same = 0, i = 0; same < 25 * loopback::Slower() && i < 5000; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const size_t now = gnio_budget_in_use(b);
+    same = now == last ? same + 1 : 0;
+    last = now;
+  }
+  return last;
+}
+
 // One connection and the request it carries, run to its end: in use, read
 // with the request held and again once all of it is gone.
 struct ConnectionCost {
@@ -312,7 +325,7 @@ ConnectionCost RunOneConnection(loopback::Server & srv, GNIO_Budget * b) {
   }
   EXPECT_EQ(srv.Stats().connections, 0u);
   EXPECT_EQ(srv.Stats().requests, 0u);
-  cost.after = gnio_budget_in_use(b);
+  cost.after = SettledUse(b);
   return cost;
 }
 
@@ -389,7 +402,7 @@ TEST(Budget, AConnectionsDriverSessionAndHeadAreChargedThenGivenBack) {
     ASSERT_EQ(srv.Stats().connections, 0u);
     ASSERT_EQ(srv.Stats().requests, 0u);
   }
-  const size_t baseline = gnio_budget_in_use(b);
+  const size_t baseline = SettledUse(b);
   ConnectionCost second = RunOneConnection(srv, b);
   EXPECT_GE(second.held, baseline + second.least);
   EXPECT_EQ(second.after, baseline)

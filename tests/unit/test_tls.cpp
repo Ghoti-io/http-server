@@ -504,26 +504,34 @@ TEST(TlsReload, ARotationAfterAReload) {
       {
         static counting_allocator::Counting counting;
         static ServerTls next;
-        TlsServer s;
-        s.srv.config.allocator = &counting.allocator;
-        s.Start();
-        GTLS_TicketKey key{};
-        std::memset(key.name, 1, sizeof key.name);
-        std::memset(key.key, 2, sizeof key.key);
-        const int64_t now = static_cast<int64_t>(std::time(nullptr));
-        key.not_before = now - 10;
-        key.not_after = now + 3600;
-        bool ok = ghsrv_server_reload_tls(
-                      s.srv.server, s.srv.listener, &next.settings)
-                == GHSRV_OK &&
-            ghsrv_server_rotate_ticket_key(
-                s.srv.server, s.srv.listener, &key, now) == GHSRV_OK;
+        bool ok = false;
+        // The server is gone before the exit: Valgrind counts what an exit
+        // leaves behind, and would fail this process for it.
         {
-          tls_loopback::Client c;
-          ok = ok && c.Connect(s.srv.port) && c.Send(s.Get()) &&
-              c.ReadResponses(1);
+          TlsServer s;
+          s.srv.config.allocator = &counting.allocator;
+          s.Start();
+          GTLS_TicketKey key{};
+          std::memset(key.name, 1, sizeof key.name);
+          std::memset(key.key, 2, sizeof key.key);
+          const int64_t now = static_cast<int64_t>(std::time(nullptr));
+          key.not_before = now - 10;
+          key.not_after = now + 3600;
+          ok = ghsrv_server_reload_tls(
+                   s.srv.server, s.srv.listener, &next.settings)
+                  == GHSRV_OK &&
+              ghsrv_server_rotate_ticket_key(
+                  s.srv.server, s.srv.listener, &key, now) == GHSRV_OK;
+          {
+            tls_loopback::Client c;
+            ok = ok && c.Connect(s.srv.port) && c.Send(s.Get()) &&
+                c.ReadResponses(1);
+          }
+          if (!ok) {
+            _exit(1); // what is wrong may keep the server from stopping
+          }
         }
-        _exit(ok ? 0 : 1);
+        _exit(0);
       },
       ::testing::ExitedWithCode(0), "")
       << "[check: rotation-after-reload]";
@@ -2450,6 +2458,7 @@ TEST(TlsH2, ARequestCarriesTheClientsCertificate) {
   EXPECT_EQ(H2Status(t, 1), "200");
   EXPECT_EQ(auth.load(), static_cast<int>(GTLS_CLIENT_AUTH_AUTHENTICATED))
       << "[check: h2-client-cert]";
+  (void)gnio_tls_ref_release(trust);
 }
 
 // The client resets a stream whose handler is answering from another thread:
