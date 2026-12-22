@@ -39,7 +39,7 @@ A codec takes the bare protocol name, its runtimes take `<protocol>-server` and
 
 This library is layer 4, a runtime: the `http` codec joined to `net`. It
 carries its own revocation fetcher (one plain-HTTP GET or POST, no proxy, no
-pool, no TLS) until `http-client` exists; it then takes the fetcher from there.
+pool, no TLS), because `http-client` does not have one to take it from.
 
 The layering fixes what may depend on what. A codec never depends on `net` or
 on a runtime, so it stays testable without a network. `net` never depends on a
@@ -101,7 +101,7 @@ unless that is refused. Without the texts it fails and names the script;
 | RFC 9113 | HTTP/2, including the cleartext start by prior knowledge, the TLS requirements and the abuse limits |
 | RFC 7540 | the earlier HTTP/2 text, whose section numbers HTTP/2 conformance suites still use |
 | RFC 7541 | HPACK, whose table and header-list sizes the server advertises |
-| RFC 9218 | extensible priorities: the `priority` field and `PRIORITY_UPDATE` are planned as the scheduler's per-stream weight; a `PRIORITY_UPDATE` is checked (section 7.1) and nothing reads either yet |
+| RFC 9218 | extensible priorities: the `priority` field reaches the application and a `PRIORITY_UPDATE` is checked (section 7.1); neither orders anything |
 | RFC 6455 | WebSocket, including the `Origin` check and the close order |
 | RFC 8441 | WebSocket over HTTP/2 (extended CONNECT) |
 | RFC 6066 | `server_name`, by which the identity served is chosen, and the stapled certificate status a status store gives |
