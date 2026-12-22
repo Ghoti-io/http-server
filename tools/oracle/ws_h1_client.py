@@ -49,7 +49,10 @@ def main(argv):
 
     def open_(path, **more):
         # The name is the example's address, wherever it resolves.
-        args = dict(kw, max_size=None, open_timeout=15, close_timeout=10, **more)
+        # No close_timeout: with one, a client over TLS now and then stops
+        # reading in the millisecond after it sent its Close, before the
+        # answer is there. A server that never answers is the caller's limit's.
+        args = dict(kw, max_size=None, open_timeout=15, close_timeout=None, **more)
         return connect(base + path, **args)
 
     for compression in ("deflate", None):
