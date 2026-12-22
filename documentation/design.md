@@ -2209,6 +2209,30 @@ finishing is what frees memory. While pressed:
   HTTP/1.1: no head past the current exchange is read, which pipelining's
   rule already holds, and nothing else stops.
 
+**The default budget is reached before the default cap on connections.** `net`
+admits 10,000 connections and gives them 512 MiB, pressed at 448 MiB. A
+connection whose every buffer is full holds 112 KiB before TLS and its requests:
+16 KiB each for the holding read and for the read and the write its socket has
+posted (`hold_bytes`), and 64 KiB of queued output (`max_output_bytes`). That is
+4,096 connections in 448 MiB, so new ones are refused from about there, or
+sooner over TLS or with request content waiting. Connections that are idle or
+keep up hold much less, which is why the cap is higher; when the budget refuses,
+`refused_pressure` counts it and the connections open are served on. This is the
+safe order for a default, since a server that is out of budget sheds load and one
+that is out of the machine's memory is killed. A deployment that must hold
+10,000 connections at their fullest sets both for itself:
+
+- `net.budget_bytes`: connections × (3 × `hold_bytes` + `max_output_bytes` + what
+  TLS and the requests hold) ÷ 0.875. For 10,000 at the defaults that is 1.25 GiB
+  before TLS and requests; `gnio_budget_peak` of `gnio_server_budget` shows what
+  a real load took;
+- the machine's memory: the budget, and the kernel's socket buffers beside it,
+  which no allocator sees. For a client that does not read they are about 190 KiB
+  with `net.max_unsent_bytes` at its 128 KiB, so 1.8 GiB if all 10,000 do not;
+  64 KiB there halves it. On Windows the setting does nothing;
+- or `net.max_connections` lowered to what the budget holds, where a refusal by
+  count is preferred to one by memory.
+
 At the limit itself an allocation fails, and the rules for running out of
 memory apply: 503 and close before a response head, the response cut off
 after it. A call the application makes that is refused for want of memory
@@ -3359,19 +3383,22 @@ the kernel's socket buffers and less the process before its first connection,
 must be at most the budget and a slack. The slack is 5 KiB for each connection
 held (the kernel's own objects for it), 5 percent of the budget (the C
 library's headers, rounding and holes) and 2 MiB (page tables, and what each
-processor is charged ahead of need). A run in which the budget's own peak stays
+processor is charged ahead of need). The socket buffers are judged by
+themselves: at rest they must be at most twice what the connections that do not
+read may have unsent (`net`'s `max_unsent_bytes` and one segment past it) and
+what an upload nobody reads may have received (128 KiB, where Linux starts a
+receive buffer). Twice, because the kernel charges a segment's pages and its
+header and not only its octets. A run in which the budget's own peak stays
 under its pressure share, or that refuses nobody, is an error and no pass. The
-gate shows each time that a light crowd is that error, and that a copy whose
-TLS contexts are allocated outside the budget is caught.
+gate shows each time that a light crowd is that error, that a copy whose
+TLS contexts are allocated outside the budget is caught, and that so is a server
+told not to bound what is unsent.
 
 The C library is told to fill every block it gives, since memory that is asked
 for and never written is not charged and would leave room for memory nobody
 counts. What the gate cannot see: anything uncounted that is smaller than the
 room left under the slack; a path the crowd does not take (WebSocket, early
-data, revocation, client certificates); and the kernel's socket buffers, which
-it prints and does not judge. Those are outside the budget, the kernel's own
-limits size them, and with clients that do not read they can be several times
-the budget.
+data, revocation, client certificates).
 
 **The benchmark.** `make bench` writes a baseline: requests per second and
 processor time per request at full load, median and 99th percentile latency at

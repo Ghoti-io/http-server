@@ -15,7 +15,7 @@ kernel's account of it and not by the budget's own.
 
     budget.py [check]  --prefix DIR [--program FILE]
     budget.py measure  --prefix DIR [--program FILE] [--budget-mib N]
-                       [--unfilled] [KIND=COUNT...]
+                       [--unfilled] [--set NAME=N...] [KIND=COUNT...]
 
 The server (bench_server) runs alone in a container, so its cgroup's
 memory.peak is the most the kernel ever charged to it. A crowd in another
@@ -24,7 +24,7 @@ ones over HTTP/1.1, in the clear and over TLS 1.3, and over HTTP/2, uploads the
 application does not consume, and clients that ask for a gigabyte and do not
 read it.
 
-`check` runs three:
+`check` runs four:
 
   the program        what the kernel charged, less the kernel's socket buffers
                      and less the process before its first connection, must be
@@ -35,17 +35,21 @@ read it.
   a light crowd      a tenth of a TLS crowd, which must be that error
   a planted defect   a copy whose TLS contexts are made with an allocator that
                      does not count, which must be over
+  no bound on what   the program with `net.max_unsent_bytes` past what the
+  is unsent          option takes, whose socket buffers must be over what the
+                     first run's are held to
 
 The budget counts what is asked for, and memory that is asked for and never
 written is not charged. The C library is therefore told to fill each block
 as it gives it (glibc.malloc.perturb), or memory nobody counts would hide behind
 counted memory nobody touched. `measure --unfilled` shows how much that is.
 
-Socket buffers are printed and not judged. They are the kernel's, sized by
-its own limits (tcp_wmem, tcp_rmem, tcp_mem), and no allocator of this process
-sees them.
+Socket buffers are the kernel's, and no allocator of this process sees them, so
+the budget cannot count them. They are judged by themselves (sockets()): net
+bounds what the kernel holds unsent for a connection, and what it holds received
+is its own limit's (tcp_rmem).
 
-Exits 0 when all three went as they must, 1 when one did not, and 2 when
+Exits 0 when all four went as they must, 1 when one did not, and 2 when
 nothing could be measured. It needs cgroup version 2 and Linux 5.19.
 """
 
@@ -82,6 +86,24 @@ HEAP_SHARE = 0.05
 FIXED = 2 << 20
 
 
+# The kernel's socket buffers, by what a connection of a kind can have in them.
+# The kernel charges a segment's pages and its header, which was at most 1.5
+# times the octets in it; twice is allowed.
+SEGMENT = 64 << 10       # the most one segment holds, and passes the bound by
+MAX_UNSENT = 128 << 10   # net's default
+# Not read by a server that waits: what a connection's receive buffer starts
+# with (tcp_rmem), which one nobody reads does not grow past.
+RECEIVED = 128 << 10
+
+
+def sockets(crowd):
+    """The most the kernel's buffers for @p crowd may hold."""
+    unread = crowd["reader"]["held"] if "reader" in crowd else 0
+    uploads = crowd["upload"]["held"] if "upload" in crowd else 0
+    return (2 * (unread * (MAX_UNSENT + SEGMENT) + uploads * RECEIVED)
+            + FIXED)
+
+
 def slack(budget, connections):
     return int(connections * KERNEL_EACH + budget * HEAP_SHARE + FIXED)
 
@@ -99,10 +121,11 @@ class NothingMeasured(Failure):
     """The load never pressed the budget."""
 
 
-def run(program, prefix, budget, load, environ=FILLED):
-    """The server with @p budget bytes under the crowd @p load: what each
-    account said."""
-    with boxed.Server(program, prefix, {"net.budget_bytes": budget},
+def run(program, prefix, budget, load, environ=FILLED, settings=None):
+    """The server with @p budget bytes, and @p settings, under the crowd
+    @p load: what each account said."""
+    with boxed.Server(program, prefix,
+                      dict(settings or {}, **{"net.budget_bytes": budget}),
                       THREADS, environ=environ) as server:
         time.sleep(1)
         out = {"before": boxed.account(server.cgroup)}
@@ -161,6 +184,13 @@ def judge(r):
     return ours, budget["limit"] + room
 
 
+def judge_sockets(r):
+    """(what the kernel's buffers held, the most they may)."""
+    sock, most = r["settled"]["sock"], sockets(r["crowd"])
+    print("  socket buffers %s, at most %s" % (mib(sock), mib(most)))
+    return sock, most
+
+
 def check(a):
     print("the program", flush=True)
     r = run(a.program, a.prefix, BUDGET, LOAD)
@@ -171,6 +201,9 @@ def check(a):
         raise Failure("no connection of these was held: %s" % " ".join(empty))
     good = ours <= most
     print("  %s" % ("within" if good else "OVER THE BUDGET"))
+    sock, most = judge_sockets(r)
+    bounded = sock <= most
+    print("  %s" % ("within" if bounded else "SOCKET BUFFERS OVER THEIR BOUND"))
 
     print("a light crowd", flush=True)
     try:
@@ -191,7 +224,15 @@ def check(a):
     caught = ours > most
     print("  %s" % ("caught" if caught else "NOT CAUGHT"))
 
-    ok = good and light and caught
+    print("no bound on what is unsent", flush=True)
+    r = run(a.program, a.prefix, BUDGET, LOAD,
+            settings={"net.max_unsent_bytes": 1 << 31})
+    show(r)
+    sock, most = judge_sockets(r)
+    unbound = sock > most
+    print("  %s" % ("caught" if unbound else "NOT CAUGHT"))
+
+    ok = good and bounded and light and caught and unbound
     print("check-budget: %s" % (
         "the budget bounds the process, and the gate can tell" if ok
         else "FAILED"))
@@ -208,13 +249,16 @@ def main():
     ap.add_argument("--program", default=boxed.PROGRAM)
     ap.add_argument("--budget-mib", type=int, default=BUDGET >> 20)
     ap.add_argument("--unfilled", action="store_true")
+    ap.add_argument("--set", action="append", default=[], metavar="NAME=N")
     a = ap.parse_args()
     if a.mode == "check":
         return check(a)
     r = run(a.program, a.prefix, a.budget_mib << 20,
             {k: int(n) for k, n in (x.split("=") for x in a.kinds)} or LOAD,
-            () if a.unfilled else FILLED)
+            () if a.unfilled else FILLED,
+            {k: int(n) for k, n in (x.split("=") for x in a.set)})
     show(r)
+    judge_sockets(r)
     print("  counts", json.dumps({k: v for k, v in r["stats"].items() if v}))
     judge(r)
     return 0
