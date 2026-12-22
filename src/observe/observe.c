@@ -58,7 +58,8 @@ void ghsrv_observer_init(GHSRV_Observer * observer,
 int ghsrv_observer_wants(const GHSRV_Observer * observer) {
   return observer != NULL &&
       (observer->config.on_request != NULL ||
-          observer->config.on_connection != NULL);
+          observer->config.on_connection != NULL ||
+          observer->config.on_event != NULL);
 }
 
 static uint64_t next(uint64_t * last) {
@@ -113,6 +114,13 @@ static void put_address(
   out->port = from->port;
   memcpy(out->bytes, from->bytes, sizeof out->bytes);
   out->scope_id = from->scope_id;
+}
+
+// A listener's name, cut to what a report has room for; @p out is zeroed.
+static void put_listener(char * out, const char * name) {
+  const size_t n = strlen(name);
+  memcpy(out, name,
+      n > GHSRV_REPORT_LISTENER_MAX ? GHSRV_REPORT_LISTENER_MAX : n);
 }
 
 // The target up to its query, when it is a path.
@@ -256,6 +264,86 @@ void ghsrv_report_connection(
   memcpy(out->listener, conn->listener, strlen(conn->listener));
 }
 
+void ghsrv_report_event(const GHSRV_EventFacts * f, GHSRV_Event * out) {
+  memset(out, 0, sizeof *out);
+  out->size = sizeof *out;
+  out->kind = f->kind;
+  out->os_error = f->os_error;
+  out->delay_ms = f->delay_ms;
+  out->drain_ms = f->drain_ms;
+  out->connections = f->connections;
+  out->requests = f->requests;
+  out->count = f->count;
+  out->reload = f->reload;
+  out->result = f->result;
+  out->place = f->place;
+  out->applied = f->kind == GHSRV_EVENT_RELOADED && f->result == GHSRV_OK;
+  if (f->listener != NULL) {
+    put_listener(out->listener, f->listener);
+  }
+}
+
+// ---- Events ----------------------------------------------------------------------
+
+typedef struct EventCall {
+  const GHSRV_Observer * observer;
+  GHSRV_Event event;
+} EventCall;
+
+static void call_event(void * arg) {
+  const EventCall * call = (const EventCall *)arg;
+  call->observer->config.on_event(
+      call->observer->config.user_data, &call->event);
+}
+
+// Whether a test has asked for one more refusal.
+static int refuse_one(GCU_Atomic_Size * left) {
+  size_t n = gcu_atomic_size_load(left);
+  while (n > 0) {
+    if (gcu_atomic_size_compare_exchange(left, &n, n - 1)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static GCU_Atomic_Size stacks_to_refuse;
+
+void ghsrv_observed_test_refuse_stacks(size_t n) {
+  gcu_atomic_size_store(&stacks_to_refuse, n);
+}
+
+void ghsrv_observer_event(
+    GHSRV_Observer * observer, const GHSRV_EventFacts * facts) {
+  if (observer == NULL || observer->config.on_event == NULL) {
+    return;
+  }
+  EventCall call;
+  memset(&call, 0, sizeof call);
+  call.observer = observer;
+  ghsrv_report_event(facts, &call.event);
+  GCU_Fiber * stack = NULL;
+  if (gcu_fiber_current() != NULL &&
+      (refuse_one(&stacks_to_refuse) ||
+          gcu_fiber_create(&stack, call_event, &call, GHSRV_EVENT_STACK_BYTES,
+              NULL) != GCU_FIBER_OK)) {
+    ghsrv_counts_add(observer->counts != NULL
+            ? &observer->counts->reports_dropped
+            : NULL,
+        1);
+    return;
+  }
+  if (observer->counts != NULL) {
+    ghsrv_counts_add(&observer->counts->hook_calls[GHSRV_HOOK_EVENT], 1);
+  }
+  if (stack == NULL) {
+    call_event(&call);
+    return;
+  }
+  (void)gcu_fiber_switch_to(stack);
+  (void)gcu_fiber_destroy(stack);
+}
+
 // ---- A connection's queue --------------------------------------------------------
 
 GHSRV_Result ghsrv_observed_open(GHSRV_Observer * observer,
@@ -276,9 +364,7 @@ GHSRV_Result ghsrv_observed_open(GHSRV_Observer * observer,
   c->open = 1;
   c->last = &c->first;
   if (listener != NULL) {
-    size_t n = strlen(listener);
-    memcpy(c->listener, listener,
-        n > GHSRV_REPORT_LISTENER_MAX ? GHSRV_REPORT_LISTENER_MAX : n);
+    put_listener(c->listener, listener);
   }
   *out_conn = c;
   return GHSRV_OK;
@@ -391,14 +477,45 @@ static void maybe_free(GHSRV_ObservedConn * c) {
   }
 }
 
+void ghsrv_observed_errors(GHSRV_ObservedConn * c,
+    GHSRV_InternalErrorPlace place, uint64_t count) {
+  if (c != NULL && c->to->config.on_event != NULL) {
+    c->errors[place] += count;
+  }
+}
+
+// The next place with errors to tell of; 0 for none.
+static int next_error(const GHSRV_ObservedConn * c) {
+  for (int i = 1; i < GHSRV_PLACE_COUNT; i++) {
+    if (c->errors[i] != 0) {
+      return i;
+    }
+  }
+  return 0;
+}
+
 static void drain(GHSRV_ObservedConn * c) {
   // A hook may make request calls, and what those end is given by the loop
   // here, after it, rather than inside it.
   c->delivering = 1;
-  GHSRV_ReportNode * node;
-  while ((node = pop(c)) != NULL) {
-    give(c, node);
-    done_with(c, node);
+  for (;;) {
+    const int place = next_error(c);
+    GHSRV_ReportNode * node = place == 0 ? pop(c) : NULL;
+    if (place != 0) {
+      GHSRV_EventFacts f;
+      memset(&f, 0, sizeof f);
+      f.kind = GHSRV_EVENT_INTERNAL_ERROR;
+      f.place = (GHSRV_InternalErrorPlace)place;
+      f.count = c->errors[place];
+      f.listener = c->listener;
+      c->errors[place] = 0;
+      ghsrv_observer_event(c->to, &f);
+    } else if (node != NULL) {
+      give(c, node);
+      done_with(c, node);
+    } else {
+      break;
+    }
   }
   c->delivering = 0;
 }
@@ -410,13 +527,8 @@ void ghsrv_observed_test_refuse_posts(size_t n) {
 }
 
 static GCU_Loop_Result post(GCU_Loop * loop, GCU_Loop_Op * op) {
-  size_t n = gcu_atomic_size_load(&posts_to_refuse);
-  while (n > 0) {
-    if (gcu_atomic_size_compare_exchange(&posts_to_refuse, &n, n - 1)) {
-      return GCU_LOOP_ERR_OOM;
-    }
-  }
-  return gcu_loop_post(loop, op);
+  return refuse_one(&posts_to_refuse) ? GCU_LOOP_ERR_OOM
+                                      : gcu_loop_post(loop, op);
 }
 
 // Whether the loop ran it or is being destroyed, this is not a stack of the
@@ -431,7 +543,7 @@ static void on_posted(GCU_Loop_Op * op, void * user_data) {
 
 // Gives what is queued now, or has the loop give it.
 static void deliver(GHSRV_ObservedConn * c) {
-  if (c->first == NULL || c->delivering) {
+  if ((c->first == NULL && next_error(c) == 0) || c->delivering) {
     return;
   }
   if (gcu_fiber_current() == NULL) {
@@ -451,6 +563,10 @@ static void deliver(GHSRV_ObservedConn * c) {
   while ((node = pop(c)) != NULL) {
     dropped(c);
     done_with(c, node);
+  }
+  for (int place; (place = next_error(c)) != 0;) {
+    dropped(c);
+    c->errors[place] = 0;
   }
 }
 

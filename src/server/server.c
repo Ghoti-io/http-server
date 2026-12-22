@@ -148,13 +148,81 @@ static int pressed(void * user) {
   return gnio_budget_pressed(gnio_server_budget(s->net)) ? 1 : 0;
 }
 
-// Counts what a change asked of the running server came to.
-static GHSRV_Result reloaded(
-    GHSRV_Server * s, GHSRV_ReloadKind kind, GHSRV_Result result) {
+// This library's own error, met outside any connection.
+static void internal_error(GHSRV_Server * s, GHSRV_InternalErrorPlace place) {
+  (void)gcu_atomic_size_fetch_add(&s->internal_errors, 1);
+  GHSRV_EventFacts f;
+  memset(&f, 0, sizeof f);
+  f.kind = GHSRV_EVENT_INTERNAL_ERROR;
+  f.place = place;
+  f.count = 1;
+  ghsrv_observer_event(&s->observer, &f);
+}
+
+// What `net` says of its listeners, passed on.
+static void on_net_event(void * ctx, const GNIO_ServerEvent * event) {
+  GHSRV_EventFacts f;
+  memset(&f, 0, sizeof f);
+  f.kind = event->kind == GNIO_SERVER_EVENT_LISTENER_FAILED
+      ? GHSRV_EVENT_LISTENER_FAILED
+      : GHSRV_EVENT_ACCEPT_BACKOFF;
+  f.listener = event->listener;
+  f.os_error = event->os_error;
+  f.delay_ms = event->delay_ms;
+  ghsrv_observer_event(&((GHSRV_Server *)ctx)->observer, &f);
+}
+
+// A stop has finished: every connection has ended, and what its deadline
+// ended of them is known.
+static void on_net_stopped(void * ctx) {
+  GHSRV_Observer * o = &((GHSRV_Server *)ctx)->observer;
+  GHSRV_EventFacts f;
+  memset(&f, 0, sizeof f);
+  f.kind = GHSRV_EVENT_DRAIN_DEADLINE;
+  f.connections = gcu_atomic_load_relaxed_u64(&o->cut_connections);
+  f.requests = gcu_atomic_load_relaxed_u64(&o->cut_requests);
+  if (f.connections > 0) {
+    ghsrv_observer_event(o, &f);
+  }
+}
+
+// Counts what a change asked of the running server came to, and tells the
+// application. Called with no lock held.
+static GHSRV_Result reloaded(GHSRV_Server * s, GHSRV_ReloadKind kind,
+    const char * listener, GHSRV_Result result) {
   ghsrv_counts_add(result == GHSRV_OK ? &s->counts.reloads[kind]
                                       : &s->counts.reloads_refused[kind],
       1);
+  GHSRV_EventFacts f;
+  memset(&f, 0, sizeof f);
+  f.kind = GHSRV_EVENT_RELOADED;
+  f.reload = kind;
+  f.result = result;
+  f.listener = listener;
+  ghsrv_observer_event(&s->observer, &f);
   return result;
+}
+
+// A reload or a rotation is about to use the server, which it holds until
+// call_done(). One that comes while a destroy goes ahead is refused and
+// counted, and tells the application nothing: there is no server to ask of.
+static int call_begun(GHSRV_Server * server, GHSRV_ReloadKind kind) {
+  (void)GCU_MUTEX_LOCK(server->lock);
+  const int ok = !server->destroying;
+  if (ok) {
+    server->calls++;
+  } else {
+    ghsrv_counts_add(&server->counts.reloads_refused[kind], 1);
+  }
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return ok;
+}
+
+// The call has finished with the server.
+static void call_done(GHSRV_Server * server) {
+  (void)GCU_MUTEX_LOCK(server->lock);
+  server->calls--;
+  (void)GCU_MUTEX_UNLOCK(server->lock);
 }
 
 // ---- Settings ----------------------------------------------------------------------
@@ -234,9 +302,6 @@ GHSRV_Result ghsrv_server_settings(GHSRV_Server * server,
 static GHSRV_Result reload_locked(GHSRV_Server * server,
     const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
     const GNIO_Limits * net_limits, const GNIO_Timeouts * net_timeouts) {
-  if (server->destroying) {
-    return GHSRV_ERR_REFUSED;
-  }
   // The replay store is sized when it is made and never again: dropping
   // entries would let a replay through.
   if (limits != NULL && server->early_store != NULL &&
@@ -280,14 +345,18 @@ GHSRV_Result ghsrv_server_reload_settings(GHSRV_Server * server,
   if (server == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  if ((limits != NULL && ghsrv_limits_validate(limits) != GHSRV_OK) ||
-      (timeouts != NULL && ghsrv_timeouts_validate(timeouts) != GHSRV_OK)) {
-    return reloaded(server, GHSRV_RELOAD_SETTINGS, GHSRV_ERR_INVALID);
+  if (!call_begun(server, GHSRV_RELOAD_SETTINGS)) {
+    return GHSRV_ERR_REFUSED;
   }
-  (void)GCU_MUTEX_LOCK(server->lock);
-  GHSRV_Result result = reloaded(server, GHSRV_RELOAD_SETTINGS,
-      reload_locked(server, limits, timeouts, net_limits, net_timeouts));
-  (void)GCU_MUTEX_UNLOCK(server->lock);
+  GHSRV_Result result = GHSRV_ERR_INVALID;
+  if ((limits == NULL || ghsrv_limits_validate(limits) == GHSRV_OK) &&
+      (timeouts == NULL || ghsrv_timeouts_validate(timeouts) == GHSRV_OK)) {
+    (void)GCU_MUTEX_LOCK(server->lock);
+    result = reload_locked(server, limits, timeouts, net_limits, net_timeouts);
+    (void)GCU_MUTEX_UNLOCK(server->lock);
+  }
+  (void)reloaded(server, GHSRV_RELOAD_SETTINGS, NULL, result);
+  call_done(server);
   return result;
 }
 
@@ -301,7 +370,7 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   GHSRV_Server * s = (GHSRV_Server *)listener->server;
   GCU_Loop * loop = gnio_loop_cutil(info->loop);
   if (loop == NULL) {
-    (void)gcu_atomic_size_fetch_add(&s->internal_errors, 1);
+    internal_error(s, GHSRV_PLACE_ACCEPT);
     return GNIO_ERR_INTERNAL;
   }
   // The settings that were in force when the connection was accepted, with
@@ -347,7 +416,7 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   if (r != GHSRV_OK) {
     (void)gcu_atomic_size_fetch_sub(&s->connections, 1);
     if (r != GHSRV_ERR_OOM) {
-      (void)gcu_atomic_size_fetch_add(&s->internal_errors, 1);
+      internal_error(s, GHSRV_PLACE_ACCEPT);
     }
     return r == GHSRV_ERR_OOM ? GNIO_ERR_OOM : GNIO_ERR_INTERNAL;
   }
@@ -437,6 +506,9 @@ GHSRV_Result ghsrv_server_create(
   nc.limits = config->net_limits;
   nc.timeouts = config->net_timeouts;
   nc.allocator = base;
+  nc.on_event = on_net_event;
+  nc.on_stopped = on_net_stopped;
+  nc.ctx = s;
   GNIO_Result r = gnio_server_create(&nc, &s->net);
   if (r != GNIO_OK) {
     (void)GCU_MUTEX_DESTROY(s->lock);
@@ -674,9 +746,7 @@ static GHSRV_Result listen_on(GHSRV_Server * server, const ListenOn * on,
   server->calls++;
   (void)GCU_MUTEX_UNLOCK(server->lock);
   result = listen_made(server, on, config, out_listener);
-  (void)GCU_MUTEX_LOCK(server->lock);
-  server->calls--;
-  (void)GCU_MUTEX_UNLOCK(server->lock);
+  call_done(server);
   return result;
 }
 GHSRV_Result ghsrv_server_listen(GHSRV_Server * server,
@@ -700,8 +770,9 @@ GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
 }
 
 // Takes this server's record of a TLS listener for a reload or a rotation:
-// until it is given back, what it holds is not released and no destroy goes
-// ahead.
+// until it is given back, what it holds is not released. The caller holds the
+// server (call_begun()), until after it has given the record back, so that no
+// destroy frees under a release.
 static GHSRV_Result claim(GHSRV_Server * server,
     const GNIO_Listener * listener, GHSRV_ListenerRecord ** out) {
   (void)GCU_MUTEX_LOCK(server->lock);
@@ -715,7 +786,6 @@ static GHSRV_Result claim(GHSRV_Server * server,
       : GHSRV_OK;
   if (result == GHSRV_OK) {
     r->users++;
-    server->calls++;
     *out = r;
   }
   (void)GCU_MUTEX_UNLOCK(server->lock);
@@ -729,10 +799,6 @@ static void give_back(GHSRV_Server * server, GHSRV_ListenerRecord * r) {
   if (last) {
     ghsrv_listener_release(r); // the listener closed while it was in use
   }
-  // Counted until the release is done, so that no destroy frees under it.
-  (void)GCU_MUTEX_LOCK(server->lock);
-  server->calls--;
-  (void)GCU_MUTEX_UNLOCK(server->lock);
 }
 
 GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
@@ -740,18 +806,23 @@ GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
   if (server == NULL) {
     return GHSRV_ERR_INVALID;
   }
+  if (!call_begun(server, GHSRV_RELOAD_TLS)) {
+    return GHSRV_ERR_REFUSED;
+  }
   GHSRV_ListenerRecord * r = NULL;
   GHSRV_Result result = listener == NULL || settings == NULL
       ? GHSRV_ERR_INVALID
       : claim(server, listener, &r);
-  if (result != GHSRV_OK) {
-    return reloaded(server, GHSRV_RELOAD_TLS, result);
+  if (result == GHSRV_OK) {
+    result = ghsrv_listener_reload(
+        r, settings, ghsrv_revocation_fetcher(server->revocation));
   }
-  // Counted while the record is held, which holds the server.
-  result = reloaded(server, GHSRV_RELOAD_TLS,
-      ghsrv_listener_reload(
-          r, settings, ghsrv_revocation_fetcher(server->revocation)));
-  give_back(server, r);
+  // Told while the record is held, for its name.
+  (void)reloaded(server, GHSRV_RELOAD_TLS, r != NULL ? r->name : NULL, result);
+  if (r != NULL) {
+    give_back(server, r);
+  }
+  call_done(server);
   return result;
 }
 
@@ -760,16 +831,22 @@ GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
   if (server == NULL) {
     return GHSRV_ERR_INVALID;
   }
+  if (!call_begun(server, GHSRV_RELOAD_TICKET_KEY)) {
+    return GHSRV_ERR_REFUSED;
+  }
   GHSRV_ListenerRecord * r = NULL;
   GHSRV_Result result = listener == NULL || key == NULL
       ? GHSRV_ERR_INVALID
       : claim(server, listener, &r);
-  if (result != GHSRV_OK) {
-    return reloaded(server, GHSRV_RELOAD_TICKET_KEY, result);
+  if (result == GHSRV_OK) {
+    result = ghsrv_listener_rotate(r, key, now_unix);
   }
-  result = reloaded(server, GHSRV_RELOAD_TICKET_KEY,
-      ghsrv_listener_rotate(r, key, now_unix));
-  give_back(server, r);
+  (void)reloaded(
+      server, GHSRV_RELOAD_TICKET_KEY, r != NULL ? r->name : NULL, result);
+  if (r != NULL) {
+    give_back(server, r);
+  }
+  call_done(server);
   return result;
 }
 
@@ -789,6 +866,7 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   if (first) {
     server->stopping = 1;
     server->drain_deadline = now + (drain_ms < room ? drain_ms : room);
+    server->calls++;
   }
   // Read with the stop, so that a reload after it moves nothing of it.
   const uint64_t linger = server->timeouts.linger_ms;
@@ -797,6 +875,14 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
     // `net` ignores a second stop too; the first one's deadline stands.
     return GHSRV_OK;
   }
+  // Told while the server is sure to be here: once `net` is asked to stop,
+  // another thread may see it stopped, and destroy it.
+  GHSRV_EventFacts f;
+  memset(&f, 0, sizeof f);
+  f.kind = GHSRV_EVENT_STOP_BEGUN;
+  f.drain_ms = drain_ms;
+  ghsrv_observer_event(&server->observer, &f);
+  call_done(server);
   // The sessions cancel at the drain deadline and close; `net` ends what is
   // still open (a lingering close, say) only after the linger has run. Kept
   // within the same bound, so that `net` adding it to its clock cannot
@@ -883,7 +969,7 @@ GHSRV_Result ghsrv_server_destroy(
     // counted none: a defect here. `net` has already freed part of itself,
     // so the server must not be destroyed again; it is left, leaked, and
     // the defect reported.
-    (void)gcu_atomic_size_fetch_add(&server->internal_errors, 1);
+    internal_error(server, GHSRV_PLACE_DESTROY);
     return GHSRV_ERR_INTERNAL;
   }
   GHSRV_ListenerRecord * l = server->listeners;

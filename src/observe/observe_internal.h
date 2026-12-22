@@ -69,7 +69,25 @@ typedef struct GHSRV_Observer {
   /** Connections that have ended with reports still to give; each needs the
    *  server until it has. */
   GCU_Atomic_Size posted;
+  /** What a stop's deadline ended, for its event; atomic. */
+  uint64_t cut_connections;
+  uint64_t cut_requests;
 } GHSRV_Observer;
+
+/** @brief What an event is made of; borrowed for the call. */
+typedef struct GHSRV_EventFacts {
+  GHSRV_EventKind kind;
+  const char * listener; ///< NULL for none.
+  int os_error;
+  uint64_t delay_ms;
+  uint64_t drain_ms;
+  uint64_t connections;
+  uint64_t requests;
+  uint64_t count;
+  GHSRV_ReloadKind reload;
+  GHSRV_Result result;
+  GHSRV_InternalErrorPlace place;
+} GHSRV_EventFacts;
 
 /** @brief What a request's report is made of; borrowed for the call. */
 typedef struct GHSRV_RequestFacts {
@@ -130,6 +148,8 @@ typedef struct GHSRV_ObservedConn {
   /** The connection's TLS, the driver's to hold; NULL in the clear. */
   const struct GHSRV_TlsRecord * tls;
   uint64_t requests;      ///< Numbered so far.
+  /** Broken invariants not yet told of, by where they were found. */
+  uint64_t errors[GHSRV_PLACE_COUNT];
   int has_ended;          ///< `facts` say how; without them it has no report.
   GHSRV_ConnectionFacts facts;
   GHSRV_ReportNode ending; ///< Its own place in the queue: the last.
@@ -193,6 +213,27 @@ GHSRV_RequestReport * ghsrv_observed_refused(
  * does nothing.
  */
 void ghsrv_observed_deliver(GHSRV_ObservedConn * conn);
+
+/** @brief Invariants found broken on a connection: an event is due. */
+void ghsrv_observed_errors(
+    GHSRV_ObservedConn * conn, GHSRV_InternalErrorPlace place, uint64_t count);
+
+/**
+ * @brief Tell the application of an event, now: on this stack, or, when a
+ *        fiber's, on one made for it. One with no memory for the stack is
+ *        counted as dropped. NULL does nothing.
+ *
+ * Called with no lock held, and with nothing half done that a stop, a reload
+ * or another call into the server could change.
+ */
+void ghsrv_observer_event(
+    GHSRV_Observer * observer, const GHSRV_EventFacts * facts);
+
+/** @brief Fill an event: the only place that does. */
+void ghsrv_report_event(const GHSRV_EventFacts * facts, GHSRV_Event * out);
+
+/** @brief For the tests: refuse the next @p n stacks of events. */
+void ghsrv_observed_test_refuse_stacks(size_t n);
 
 /** @brief Fill a connection's report: the only place that does. */
 void ghsrv_report_connection(

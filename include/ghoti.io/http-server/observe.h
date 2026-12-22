@@ -262,14 +262,49 @@ typedef enum GHSRV_ReloadKind {
 /** @brief Room for an array indexed by ::GHSRV_ReloadKind. */
 #define GHSRV_RELOAD_COUNT (GHSRV_RELOAD_TICKET_KEY + 1)
 
+/** @brief What an event is of (GHSRV_Event). */
+typedef enum GHSRV_EventKind {
+  /** A listener closed itself: its socket could accept no more, for
+   *  `os_error`. Nothing listens there until the application listens again. */
+  GHSRV_EVENT_LISTENER_FAILED = 1,
+  /** An accept failed for want of a resource, `os_error`; the listener waits
+   *  `delay_ms` before the next. */
+  GHSRV_EVENT_ACCEPT_BACKOFF,
+  /** ::ghsrv_server_stop was called, for the first time; `drain_ms`. */
+  GHSRV_EVENT_STOP_BEGUN,
+  /** A stop has finished, and its time had run out: `connections` were ended
+   *  by it, and `requests` on them canceled. A stop whose connections all
+   *  ended in time has no such event. */
+  GHSRV_EVENT_DRAIN_DEADLINE,
+  /** The running server was asked to change `reload`; `applied` says whether
+   *  it did, and `result` why not. */
+  GHSRV_EVENT_RELOADED,
+  /** This library found `count` of its own invariants broken, in `place`:
+   *  a defect to report, with the connection or call that met it ended. */
+  GHSRV_EVENT_INTERNAL_ERROR
+} GHSRV_EventKind;
+
+/** @brief Where in this library an invariant was found broken. */
+typedef enum GHSRV_InternalErrorPlace {
+  GHSRV_PLACE_HTTP1 = 1,  ///< An HTTP/1.1 connection's engine or session.
+  GHSRV_PLACE_HTTP2,      ///< An HTTP/2 connection's.
+  GHSRV_PLACE_CONNECTION, ///< Between a connection and its protocol.
+  GHSRV_PLACE_ACCEPT,     ///< As a connection was accepted.
+  GHSRV_PLACE_DESTROY     ///< ::ghsrv_server_destroy; the server is lost.
+} GHSRV_InternalErrorPlace;
+
+/** @brief Room for an array indexed by ::GHSRV_InternalErrorPlace. */
+#define GHSRV_PLACE_COUNT (GHSRV_PLACE_DESTROY + 1)
+
 /** @brief Which of the application's hooks was called (report.h). */
 typedef enum GHSRV_HookKind {
   GHSRV_HOOK_REQUEST = 1, ///< GHSRV_ObserveConfig::on_request.
-  GHSRV_HOOK_CONNECTION   ///< GHSRV_ObserveConfig::on_connection.
+  GHSRV_HOOK_CONNECTION,  ///< GHSRV_ObserveConfig::on_connection.
+  GHSRV_HOOK_EVENT        ///< GHSRV_ObserveConfig::on_event.
 } GHSRV_HookKind;
 
 /** @brief Room for an array indexed by ::GHSRV_HookKind. */
-#define GHSRV_HOOK_COUNT (GHSRV_HOOK_CONNECTION + 1)
+#define GHSRV_HOOK_COUNT (GHSRV_HOOK_EVENT + 1)
 
 /** @brief How the question of one certificate's revocation ended, where the
  *         server had to fetch the answer. */

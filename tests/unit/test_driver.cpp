@@ -656,6 +656,11 @@ TEST(H1Socket, AnInternalErrorIsCounted) {
   rig.Run();
   EXPECT_EQ(gcu_atomic_size_load(&rig.internal), 1u)
       << "[check: internal-error-counted]";
+  const std::vector<GHSRV_Event> told = rig.reports.Events();
+  ASSERT_EQ(told.size(), 1u) << "[check: event-internal-driver]";
+  EXPECT_EQ(told[0].kind, GHSRV_EVENT_INTERNAL_ERROR);
+  EXPECT_EQ(told[0].place, GHSRV_PLACE_CONNECTION);
+  EXPECT_EQ(told[0].count, 1u);
   rig.Send(Get());
   rig.Run();
   EXPECT_EQ(rig.got.size(), 1u);

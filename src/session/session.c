@@ -261,6 +261,9 @@ static void finish(GHSRV_Session * s, GHSRV_Request * r) {
   r->ended = 1;
   count_end(s, r);
   if (s->config.observed != NULL) {
+    if (r->end.cancel == GHSRV_CANCEL_DRAIN_DEADLINE) {
+      ghsrv_counts_add(&s->config.observed->to->cut_requests, 1);
+    }
     r->ended_ms = s->config.now_ms(s->config.clock_user);
     if (!r->head_sent) {
       // A status all the same is the library's own, sent as it ended.
@@ -1094,6 +1097,9 @@ static void fold(GHSRV_Session * s) {
   if (s->config.counts != NULL) {
     GHSRV_SessionStats now_counted;
     ghsrv_session_stats(s, &now_counted);
+    ghsrv_observed_errors(s->config.observed,
+        s->engine->ops->major == 2 ? GHSRV_PLACE_HTTP2 : GHSRV_PLACE_HTTP1,
+        now_counted.engine.internal_errors - s->folded.engine.internal_errors);
     ghsrv_counts_fold(s->config.counts, s->config.internal_errors,
         &now_counted, &s->folded);
   }

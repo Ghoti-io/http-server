@@ -97,6 +97,7 @@ static void internal_error(GHSRV_Driver * d) {
   if (d->config.hooks.internal_errors != NULL) {
     (void)gcu_atomic_size_fetch_add(d->config.hooks.internal_errors, 1);
   }
+  ghsrv_observed_errors(d->observed, GHSRV_PLACE_CONNECTION, 1);
 }
 
 // What the connection was first given to, counted when that is decided.
@@ -233,6 +234,9 @@ static void note_http_end(GHSRV_Driver * d) {
     f->upgraded = ghsrv_session_is_upgraded(d->session);
   }
   cause_by_transport(d, f);
+  if (f->end.cause == GHSRV_CONNECTION_STOPPED_AT_DEADLINE) {
+    ghsrv_counts_add(&d->observed->to->cut_connections, 1);
+  }
 }
 
 static void enter(GHSRV_Driver * d) {

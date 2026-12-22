@@ -2733,16 +2733,13 @@ plant proxy-transport-ignored src/driver/driver.c testProxy \
 # A destroy going ahead while a reload releases the listener it used.
 plant destroy-during-reload src/server/server.c testTls \
   'TlsDestroy.NotWhileAReloadReleasesAClosedListener @ destroy-waits-for-a-release' \
-    '    r->users++;
-    server->calls++;' \
-    '    r->users++;' \
-    '  (void)GCU_MUTEX_LOCK(server->lock);
-  server->calls--;
-  (void)GCU_MUTEX_UNLOCK(server->lock);
-}' \
-    '  (void)GCU_MUTEX_LOCK(server->lock);
-  (void)GCU_MUTEX_UNLOCK(server->lock);
-}'
+    '  (void)reloaded(server, GHSRV_RELOAD_TLS, r != NULL ? r->name : NULL, result);
+  if (r != NULL) {' \
+    '  (void)reloaded(server, GHSRV_RELOAD_TLS, r != NULL ? r->name : NULL, result);
+  if (r != NULL) {
+    call_done(server);
+    give_back(server, r);
+    return result;'
 
 # A destroy going ahead while a listen runs.
 plant destroy-during-listen src/server/server.c testTls \
@@ -2750,11 +2747,9 @@ plant destroy-during-listen src/server/server.c testTls \
     '  server->calls++;
   (void)GCU_MUTEX_UNLOCK(server->lock);
   result = listen_made(server, on, config, out_listener);
-  (void)GCU_MUTEX_LOCK(server->lock);
-  server->calls--;' \
+  call_done(server);' \
     '  (void)GCU_MUTEX_UNLOCK(server->lock);
-  result = listen_made(server, on, config, out_listener);
-  (void)GCU_MUTEX_LOCK(server->lock);'
+  result = listen_made(server, on, config, out_listener);'
 
 # A closed listener never released.
 plant closed-tls-kept src/server/server.c testTls \
@@ -6870,9 +6865,8 @@ plant fetch-totals-kept src/server/revocation.c testRevocation_server \
 
 plant fetch-reload-keeps-fetcher src/server/server.c testRevocation_server \
   'RevocationServer.AReloadedListenerStillFetches @ fetch-reload-keeps-fetcher' \
-    '      ghsrv_listener_reload(
-          r, settings, ghsrv_revocation_fetcher(server->revocation)));' \
-    '      ghsrv_listener_reload(r, settings, NULL));'
+    '        r, settings, ghsrv_revocation_fetcher(server->revocation));' \
+    '        r, settings, NULL);'
 
 # The two the wiring tests name: a URL that is not fetched is
 # skipped, and a certificate with none that is fetched follows the policy.
@@ -8807,11 +8801,7 @@ plant reload-replaced-block-leaked src/server/server.c testServer \
 
 plant reload-during-destroy-taken src/server/server.c testRevocation_server \
   'RevocationServer.AReloadDuringTheDestroyIsRefused @ reload-destroying' \
-    '  if (server->destroying) {
-    return GHSRV_ERR_REFUSED;
-  }
-  // The replay' \
-    '  // The replay'
+    '  const int ok = !server->destroying;' '  const int ok = 1;'
 
 plant reload-limits-not-told-to-fetcher src/server/server.c testRevocation_server \
   'RevocationServer.AReloadedByteCapAppliesToTheNextHandshake @ reload-revocation-bytes' \
@@ -9830,19 +9820,25 @@ plant count-reload-refused-as-applied src/server/server.c testCounters \
     '  ghsrv_counts_add(&s->counts.reloads[kind],'
 plant count-reload-invalid src/server/server.c testCounters \
   'Counters.Reloads' \
-    '    return reloaded(server, GHSRV_RELOAD_SETTINGS, GHSRV_ERR_INVALID);' \
-    '    return GHSRV_ERR_INVALID;'
+    '  (void)reloaded(server, GHSRV_RELOAD_SETTINGS, NULL, result);' \
+    '  if (result == GHSRV_OK) {
+    (void)reloaded(server, GHSRV_RELOAD_SETTINGS, NULL, result);
+  }'
 plant count-reload-unclaimed src/server/server.c testCounters \
   'Counters.Reloads' \
-    '    return reloaded(server, GHSRV_RELOAD_TLS, result);' '    return result;'
+    '  (void)reloaded(server, GHSRV_RELOAD_TLS, r != NULL ? r->name : NULL, result);' \
+    '  if (r != NULL) {
+    (void)reloaded(server, GHSRV_RELOAD_TLS, r->name, result);
+  }'
 plant count-rotation-unclaimed src/server/server.c testCounters \
   'Counters.Reloads' \
-    '    return reloaded(server, GHSRV_RELOAD_TICKET_KEY, result);' \
-    '    return result;'
+    '      server, GHSRV_RELOAD_TICKET_KEY, r != NULL ? r->name : NULL, result);' \
+    '      server, GHSRV_RELOAD_TICKET_KEY, r != NULL ? r->name : NULL,
+      r != NULL ? result : GHSRV_OK);'
 plant count-rotation-as-tls src/server/server.c testCounters \
   'Counters.Reloads' \
-    '  result = reloaded(server, GHSRV_RELOAD_TICKET_KEY,' \
-    '  result = reloaded(server, GHSRV_RELOAD_TLS,'
+    '      server, GHSRV_RELOAD_TICKET_KEY, r != NULL ? r->name : NULL, result);' \
+    '      server, GHSRV_RELOAD_TLS, r != NULL ? r->name : NULL, result);'
 
 # The revocation questions: each one asked, and its one end.
 plant fetch-asked-lost src/fetch/fetch.c testFetch_core \
@@ -9961,7 +9957,8 @@ plant report-posted-once src/observe/observe.c testReports \
     '  drain(c);'
 plant report-reentrant src/observe/observe.c testReports \
   'Reports.AHookIsNotEnteredFromAHook @ report-reentered' \
-    '  if (c->first == NULL || c->delivering) {' '  if (c->first == NULL) {'
+    '  if ((c->first == NULL && next_error(c) == 0) || c->delivering) {' \
+    '  if (c->first == NULL && next_error(c) == 0) {'
 plant report-server-not-held src/observe/observe.c testReports \
   'Reports.AnEndedConnectionsReportsHoldTheServer @ report-holds-server' \
     '    (void)gcu_atomic_size_fetch_add(&c->to->posted, 1);' ''
@@ -10286,6 +10283,160 @@ plant connection-peer-is-local src/driver/driver.c testReports \
   'Reports.WhatTheConnectionSays @ report-connection-peer' \
     '    f->peer = d->info.peer;' '    f->peer = d->info.local;'
 
+
+# ---- Events ----------------------------------------------------------------------
+
+plant event-listener-swallowed src/server/server.c testEvents \
+  'Events.AListenerThatFailed @ event-listener-failed' \
+    '  ghsrv_observer_event(&((GHSRV_Server *)ctx)->observer, &f);' \
+    '  if (f.kind != GHSRV_EVENT_LISTENER_FAILED) {
+    ghsrv_observer_event(&((GHSRV_Server *)ctx)->observer, &f);
+  }'
+plant event-backoff-swallowed src/server/server.c testEvents \
+  'Events.AnAcceptThatWaits @ event-backoff' \
+    '  ghsrv_observer_event(&((GHSRV_Server *)ctx)->observer, &f);' \
+    '  if (f.kind == GHSRV_EVENT_LISTENER_FAILED) {
+    ghsrv_observer_event(&((GHSRV_Server *)ctx)->observer, &f);
+  }'
+plant event-kinds-swapped src/server/server.c testEvents \
+  'Events.AListenerThatFailed @ event-listener-says' \
+    '  f.kind = event->kind == GNIO_SERVER_EVENT_LISTENER_FAILED' \
+    '  f.kind = event->kind != GNIO_SERVER_EVENT_LISTENER_FAILED'
+plant event-listener-unnamed src/server/server.c testEvents \
+  'Events.AListenerThatFailed @ event-listener-says' \
+    '  f.listener = event->listener;' ''
+plant event-os-error-lost src/server/server.c testEvents \
+  'Events.AnAcceptThatWaits @ event-backoff-says' \
+    '  f.os_error = event->os_error;' ''
+plant event-delay-lost src/server/server.c testEvents \
+  'Events.AnAcceptThatWaits @ event-backoff-says' \
+    '  f.delay_ms = event->delay_ms;' ''
+plant event-net-unasked src/server/server.c testEvents \
+  'Events.AListenerThatFailed @ event-listener-failed' \
+    '  nc.on_event = on_net_event;' ''
+plant event-stop-twice src/server/server.c testEvents \
+  'Events.AStopThatEndsInTime @ event-stop-once' \
+    '    // `net` ignores a second stop too; the first one'"'"'s deadline stands.' \
+    '    GHSRV_EventFacts f;
+    memset(&f, 0, sizeof f);
+    f.kind = GHSRV_EVENT_STOP_BEGUN;
+    ghsrv_observer_event(&server->observer, &f);'
+plant event-stop-unheld src/server/server.c testEvents \
+  'Events.AStopHoldsTheServerItTellsOf @ event-holds-server' \
+    '    server->calls++;
+  }
+  // Read with the stop' \
+    '  }
+  // Read with the stop' \
+    '  call_done(server);
+  // The sessions cancel at' '  // The sessions cancel at'
+# Told as each of a stopped server's connections ends, not once at the end.
+plant event-deadline-twice src/server/server.c testEvents \
+  'Events.AStopWhoseTimeRunsOut @ event-deadline-once' \
+    '    ghsrv_observer_event(o, &f);
+  }
+}' \
+    '    ghsrv_observer_event(o, &f);
+    ghsrv_observer_event(o, &f);
+  }
+}'
+plant event-deadline-swallowed src/server/server.c testEvents \
+  'Events.AStopWhoseTimeRunsOut @ event-deadline' \
+    '  nc.on_stopped = on_net_stopped;' ''
+plant event-deadline-always src/server/server.c testEvents \
+  'Events.AStopThatEndsInTime @ event-stop-once' \
+    '  if (f.connections > 0) {' '  {'
+plant event-cut-requests-lost src/session/session.c testEvents \
+  'Events.AStopWhoseTimeRunsOut @ event-deadline-says' \
+    '    if (r->end.cancel == GHSRV_CANCEL_DRAIN_DEADLINE) {' '    if (0) {'
+plant event-cut-connections-all src/driver/driver.c testEvents \
+  'Events.AStopWhoseTimeRunsOut @ event-deadline-says' \
+    '  if (f->end.cause == GHSRV_CONNECTION_STOPPED_AT_DEADLINE) {' \
+    '  if (f->end.cause != GHSRV_CONNECTION_NONE) {'
+plant event-reload-refusals-untold src/server/server.c testEvents \
+  'Events.EachReload @ event-reload' \
+    '  f.kind = GHSRV_EVENT_RELOADED;
+  f.reload = kind;' \
+    '  if (result != GHSRV_OK) {
+    return result;
+  }
+  f.kind = GHSRV_EVENT_RELOADED;
+  f.reload = kind;'
+plant event-reload-kind-lost src/server/server.c testEvents \
+  'Events.EachReload @ event-reload-says' \
+    '  f.reload = kind;' ''
+plant event-reload-result-lost src/server/server.c testEvents \
+  'Events.EachReload @ event-reload-says' \
+    '  f.result = result;' ''
+plant event-reload-unnamed src/server/server.c testEvents \
+  'Events.EachReload @ event-reload-says' \
+    '  f.listener = listener;' '  (void)listener;'
+plant event-record-unnamed src/server/listener.c testEvents \
+  'Events.EachReload @ event-reload-says' \
+    '      config->net.name != NULL ? config->net.name : "");' '      "");'
+plant event-on-the-fiber src/observe/observe.c testEvents \
+  'Events.OffAFibersStack @ event-off-fiber' \
+    '  if (gcu_fiber_current() != NULL &&
+      (refuse_one(' \
+    '  if (0 &&
+      (refuse_one('
+plant event-always-a-fiber src/observe/observe.c testEvents \
+  'Events.OffAFibersStack @ event-plain-stack' \
+    '  if (gcu_fiber_current() != NULL &&
+      (refuse_one(' \
+    '  if (1 &&
+      (refuse_one('
+plant event-drop-uncounted src/observe/observe.c testEvents \
+  'Events.WithNoStackIsCountedDropped @ event-dropped' \
+    '            ? &observer->counts->reports_dropped' '            ? NULL'
+plant event-uncounted src/observe/observe.c testEvents \
+  'Events @ report-event-counted' \
+    '    ghsrv_counts_add(&observer->counts->hook_calls[GHSRV_HOOK_EVENT], 1);' ''
+plant event-unzeroed src/observe/observe.c testEvents \
+  'Events.EveryFieldIsItsOwnFact @ report-event-zeroed' \
+    '  memset(out, 0, sizeof *out);
+  out->size = sizeof *out;
+  out->kind = f->kind;' \
+    '  out->size = sizeof *out;
+  out->kind = f->kind;'
+plant event-errors-untold src/session/session.c testEvents \
+  'Events.AnInternalErrorOnAConnection @ event-internal' \
+    '        now_counted.engine.internal_errors - s->folded.engine.internal_errors);' \
+    '        0);'
+plant event-errors-summed src/session/session.c testEvents \
+  'Events.AnInternalErrorOnAConnection @ event-internal-says' \
+    '        now_counted.engine.internal_errors - s->folded.engine.internal_errors);' \
+    '        now_counted.engine.internal_errors == s->folded.engine.internal_errors
+            ? 0
+            : now_counted.engine.internal_errors);'
+plant event-errors-one-place src/session/session.c testEvents \
+  'Events.AnInternalErrorOnAConnection @ event-internal-says' \
+    '        s->engine->ops->major == 2 ? GHSRV_PLACE_HTTP2 : GHSRV_PLACE_HTTP1,' \
+    '        GHSRV_PLACE_HTTP1,'
+plant event-errors-unnamed src/observe/observe.c testEvents \
+  'Events.AnInternalErrorOnAConnection @ event-internal-says' \
+    '      f.listener = c->listener;' ''
+plant event-errors-not-dropped src/observe/observe.c testEvents \
+  'Events.ErrorsThatCannotBeToldAreCountedDropped @ event-errors-dropped' \
+    '  for (int place; (place = next_error(c)) != 0;) {
+    dropped(c);' \
+    '  for (int place; (place = next_error(c)) != 0;) {'
+plant event-accept-error-untold src/server/server.c testEvents \
+  'Events.AnInternalErrorOnAnAccept @ event-internal-accept' \
+    '      internal_error(s, GHSRV_PLACE_ACCEPT);
+    }' \
+    '    }'
+plant event-destroy-error-untold src/server/server.c testEvents \
+  'Events.AnInternalErrorOnTheDestroy @ event-internal-destroy' \
+    '    internal_error(server, GHSRV_PLACE_DESTROY);' ''
+plant event-driver-error-untold src/driver/driver.c testDriver \
+  'H1Socket.AnInternalErrorIsCounted @ event-internal-driver' \
+    '  ghsrv_observed_errors(d->observed, GHSRV_PLACE_CONNECTION, 1);' ''
+plant event-only-hook-unasked src/observe/observe.c testEvents \
+  'Events.TheOnlyHook @ event-only-hook' \
+    '          observer->config.on_connection != NULL ||
+          observer->config.on_event != NULL);' \
+    '          observer->config.on_connection != NULL);'
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued
@@ -10307,6 +10458,7 @@ untagged=''
 for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
     tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp \
     tests/unit/test_count*.cpp tests/unit/test_report*.cpp tests/counts.h \
+    tests/unit/test_event*.cpp \
     tests/reports.h; do
   [ -f "$f" ] || continue
   for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do

@@ -45,6 +45,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace reports {
@@ -62,6 +63,9 @@ struct Collector {
   // Runs in the hook, after the report is kept.
   std::function<void(const GHSRV_RequestReport &)> then;
   std::function<void(const GHSRV_ConnectionReport &)> then_connection;
+  std::vector<GHSRV_Event> events;
+  std::vector<std::thread::id> event_threads;
+  std::function<void(const GHSRV_Event &)> then_event;
 
   GHSRV_ObserveConfig Config(bool path = false) {
     GHSRV_ObserveConfig c;
@@ -71,6 +75,9 @@ struct Collector {
     };
     c.on_connection = [](void * u, const GHSRV_ConnectionReport * r) {
       static_cast<Collector *>(u)->AddConnection(*r);
+    };
+    c.on_event = [](void * u, const GHSRV_Event * e) {
+      static_cast<Collector *>(u)->AddEvent(*e);
     };
     c.user_data = this;
     c.include_path = path;
@@ -120,6 +127,31 @@ struct Collector {
       then_connection(r);
     }
   }
+
+  void AddEvent(const GHSRV_Event & e) {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      EXPECT_EQ(e.size, sizeof e);
+      EXPECT_GE(e.kind, GHSRV_EVENT_LISTENER_FAILED);
+      EXPECT_LE(e.kind, GHSRV_EVENT_INTERNAL_ERROR);
+      events.push_back(e);
+      event_threads.push_back(std::this_thread::get_id());
+    }
+    if (then_event) {
+      then_event(e);
+    }
+  }
+  std::vector<GHSRV_Event> Events(int kind = 0) {
+    std::lock_guard<std::mutex> g(lock);
+    std::vector<GHSRV_Event> out;
+    for (const GHSRV_Event & e : events) {
+      if (kind == 0 || e.kind == kind) {
+        out.push_back(e);
+      }
+    }
+    return out;
+  }
+
   uint64_t requests_reported = 0; // of connections that have ended
   uint64_t requests_begun = 0;
 
@@ -173,6 +205,13 @@ struct Collector {
             << " [check: report-connection-protocol]";
       }
     }
+    EXPECT_EQ(events.size(), c.hook_calls[GHSRV_HOOK_EVENT])
+        << "[check: report-event-counted]";
+    int at_deadline = 0;
+    for (const GHSRV_Event & e : events) {
+      at_deadline += e.kind == GHSRV_EVENT_DRAIN_DEADLINE;
+    }
+    EXPECT_LE(at_deadline, 1) << "[check: event-deadline-once]";
     EXPECT_EQ(on_fiber, 0) << "a hook ran on a fiber's stack";
   }
 };

@@ -37,6 +37,7 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include <ghoti.io/http-server/allocator.h>
+#include <ghoti.io/http-server/report.h>
 #include <ghoti.io/http-server/server.h>
 
 #include <ghoti.io/cutil/mutex.h>
@@ -73,6 +74,7 @@ typedef struct GHSRV_ListenerRecord {
   char hsts[GHSRV_HSTS_MAX];          ///< The field value; "" for none.
   GCU_MUTEX_T lock;                   ///< Over a reload and a rotation.
   int tls;                            ///< Set at creation, never changed.
+  char name[GHSRV_REPORT_LISTENER_MAX + 1]; ///< Cut to what a report holds.
   /** `net` has said the listener is finished with, and the reloads and
    *  rotations running on the record; the server's lock guards both. What a
    *  closed record holds is released once nothing uses it, by whoever saw

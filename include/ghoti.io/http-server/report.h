@@ -40,6 +40,12 @@
  * call made on one is reported from the loop, a moment later. Until every
  * report that waits so has been given, the server is not destroyed.
  *
+ * An event's hook runs at once, on whichever thread met it: a loop's, or the
+ * caller's for a stop or a reload. So two may run at the same time. Where the
+ * caller is a fiber the hook has a stack of the library's own, made for the
+ * call, of ::GHSRV_EVENT_STACK_BYTES; it must return without giving control
+ * away.
+ *
  * **What a hook may do.** Anything but block, which stalls every connection
  * of its loop, or destroy the server. It may make request calls, read the
  * server's counts and stop the server.
@@ -213,12 +219,39 @@ typedef struct GHSRV_ConnectionReport {
 typedef void (*GHSRV_ConnectionReportFn)(
     void * user_data, const GHSRV_ConnectionReport * report);
 
+/** @brief The stack an event's hook has when a fiber's call raised it. */
+#define GHSRV_EVENT_STACK_BYTES (256 * 1024)
+
+/** @brief Something that happened to the server, and no one connection or
+ *         request. Each ::GHSRV_EventKind says which fields it sets; the rest
+ *         are 0. */
+typedef struct GHSRV_Event {
+  size_t size; ///< sizeof(GHSRV_Event), as the library has it.
+  GHSRV_EventKind kind;
+  int os_error;         ///< The system's error number; 0 for memory.
+  uint64_t delay_ms;    ///< An accept's pause.
+  uint64_t drain_ms;    ///< The time a stop was given.
+  uint64_t connections; ///< Ended by the drain deadline.
+  uint64_t requests;    ///< Canceled by it.
+  uint64_t count;       ///< Of the errors.
+  GHSRV_ReloadKind reload;
+  GHSRV_Result result; ///< Of the reload.
+  GHSRV_InternalErrorPlace place;
+  bool applied; ///< `result` is ::GHSRV_OK.
+  /** The listener it is about, NUL-terminated; "" for none. */
+  char listener[GHSRV_REPORT_LISTENER_MAX + 1];
+} GHSRV_Event;
+
+/** @brief Given each event, valid during the call. */
+typedef void (*GHSRV_EventFn)(void * user_data, const GHSRV_Event * event);
+
 /** @brief What the application asks to be told. All zero: nothing. */
 typedef struct GHSRV_ObserveConfig {
   GHSRV_RequestReportFn on_request; ///< Each request's end; may be NULL.
   /** Each connection's end; may be NULL. */
   GHSRV_ConnectionReportFn on_connection;
-  void * user_data;                 ///< Given to both.
+  GHSRV_EventFn on_event;           ///< Each event; may be NULL.
+  void * user_data;                 ///< Given to all three.
   /** Give each request's path, less its query, in its report. */
   bool include_path;
 } GHSRV_ObserveConfig;
