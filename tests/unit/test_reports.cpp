@@ -149,7 +149,9 @@ void OnFiber(std::function<void()> fn) {
 
 // ---- What fills a report -------------------------------------------------------
 
-TEST(Reports, EveryFieldIsItsOwnFact) {
+// In the clear: what TLS adds is read over connections that have it, by
+// WhatTheConnectionSays and Pha.TheReportsSayWhoAnswered.
+TEST(Reports, EveryFieldInTheClearIsItsOwnFact) {
   Conn c(true);
   const std::string label = "orders", method = "PUT", target = "/a/b?q=1#f";
   const GHSRV_RequestHead head = Head(method, target);
@@ -306,6 +308,7 @@ TEST(Reports, MethodsAndVersionsAreOfAFixedSet) {
       {"DELETE", GHSRV_METHOD_DELETE}, {"CONNECT", GHSRV_METHOD_CONNECT},
       {"OPTIONS", GHSRV_METHOD_OPTIONS}, {"TRACE", GHSRV_METHOD_TRACE},
       {"PATCH", GHSRV_METHOD_PATCH}, {"get", GHSRV_METHOD_OTHER},
+      {"gET", GHSRV_METHOD_OTHER}, {"PATCh", GHSRV_METHOD_OTHER},
       {"GETS", GHSRV_METHOD_OTHER}, {"GE", GHSRV_METHOD_OTHER},
       {"PROPFIND", GHSRV_METHOD_OTHER}, {"", GHSRV_METHOD_UNKNOWN}};
   for (const auto & [name, kind] : methods) {
@@ -1276,6 +1279,30 @@ TEST(Reports, HowEachConnectionEnded) {
   }
 }
 
+// A head too slow is answered 408, and that answer is not read: the timer
+// named is the one that ended the connection, not the first that ran.
+TEST(Reports, TheTimerIsTheOneThatEndedIt) {
+  script_rig::Rig r(20);
+  r.timeouts.write_rate_window_ms = 120000;
+  r.Start();
+  r.Send("GET / HTTP/1.1\r\n");
+  r.Run();
+  r.Advance(r.timeouts.h1_head_ms);
+  r.Run();
+  ASSERT_FALSE(r.Ended());
+  r.Advance(r.timeouts.write_rate_grace_ms + r.timeouts.write_stall_ms);
+  r.Run();
+  ASSERT_TRUE(r.Ended());
+  ASSERT_EQ(r.reports.ConnectionCount(), 1u);
+  const GHSRV_ConnectionReport p = r.reports.Connections()[0];
+  EXPECT_EQ(p.reason, GNIO_END_WRITE_STALL);
+  EXPECT_TRUE(p.timed_out);
+  EXPECT_EQ(p.timer, GNIO_TIMEOUT_WRITE_STALL);
+  EXPECT_EQ(p.cause, GHSRV_CONNECTION_TIMEOUT);
+  EXPECT_EQ(p.timeout, GHSRV_TIMEOUT_H1_HEAD);
+  EXPECT_EQ(p.status, 408);
+}
+
 // A stop that finds a connection which has said nothing.
 TEST(Reports, AStopBeforeAnythingWasSaid) {
   // Without HTTP/1.1 no session stands by for the first octets, and the driver
@@ -1588,6 +1615,84 @@ TEST(Reports, AFailedHandshakeAndAnotherProtocol) {
     EXPECT_EQ(p.tls_version, 0x0304);
   }
   gtls_session_free(session);
+}
+
+// The bounded read after an application's own protocol closed is a rule of
+// that protocol's: it is not one of HTTP's timeouts.
+TEST(Reports, AnotherProtocolsLingerIsNotHttps) {
+  tls_loopback::ServerTls tls;
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  const GHSRV_ProtocolHook hook = {"mine",
+      [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler * h, void **) {
+        h->on_data = [](GNIO_Conn * c, void *, const uint8_t *, size_t) {
+          (void)gnio_conn_close_staged(c, 50, 65536);
+        };
+        return GNIO_OK;
+      },
+      nullptr};
+  config.hooks = &hook;
+  config.hook_count = 1;
+  loopback::Server s;
+  s.Start(&config);
+  tls_loopback::Client c;
+  tls_loopback::Offer offer;
+  offer.alpn = {"mine"};
+  ASSERT_TRUE(c.Connect(s.port, offer));
+  ASSERT_TRUE(c.Send("x"));
+  ASSERT_TRUE(
+      wssock::WaitFor([&] { return s.reports.ConnectionCount() == 1; }));
+  const GHSRV_ConnectionReport p = s.reports.Connections()[0];
+  EXPECT_EQ(p.protocol, GHSRV_SERVED_HOOK);
+  EXPECT_EQ(p.reason, GNIO_END_LINGER_TIMEOUT);
+  GHSRV_ServerStats st;
+  ASSERT_EQ(ghsrv_server_stats(s.server, &st), GHSRV_OK);
+  EXPECT_EQ(st.counts.timeouts[GHSRV_TIMEOUT_LINGER], 0u)
+      << "[check: hook-linger-counted]";
+  EXPECT_EQ(p.timeout, 0);
+}
+
+// A protocol of the application's that goes on after one of its timers and
+// ends at another: the timer named is the one it ended at.
+TEST(Reports, AnotherProtocolsLastTimerIsTheOneNamed) {
+  tls_loopback::ServerTls tls;
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  const GHSRV_ProtocolHook hook = {"mine",
+      [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler * h, void **) {
+        h->on_data = [](GNIO_Conn * c, void *, const uint8_t *, size_t) {
+          GNIO_Progress rule{};
+          rule.stall_ms = 20;
+          EXPECT_EQ(gnio_conn_set_read_progress(c, &rule), GNIO_OK);
+        };
+        h->on_timeout = [](GNIO_Conn * c, void *, GNIO_Timeout which) {
+          if (which == GNIO_TIMEOUT_READ_STALL) {
+            (void)gnio_conn_set_read_progress(c, nullptr);
+            (void)gnio_conn_set_deadline(c, gnio_conn_now_ms(c) + 20);
+          } else {
+            (void)gnio_conn_close(c, GNIO_END_DEADLINE);
+          }
+        };
+        return GNIO_OK;
+      },
+      nullptr};
+  config.hooks = &hook;
+  config.hook_count = 1;
+  loopback::Server s;
+  s.Start(&config);
+  tls_loopback::Client c;
+  tls_loopback::Offer offer;
+  offer.alpn = {"mine"};
+  ASSERT_TRUE(c.Connect(s.port, offer));
+  ASSERT_TRUE(c.Send("x"));
+  ASSERT_TRUE(
+      wssock::WaitFor([&] { return s.reports.ConnectionCount() == 1; }));
+  const GHSRV_ConnectionReport p = s.reports.Connections()[0];
+  EXPECT_EQ(p.reason, GNIO_END_DEADLINE);
+  EXPECT_TRUE(p.timed_out);
+  EXPECT_EQ(p.timer, GNIO_TIMEOUT_DEADLINE) << "[check: report-last-timer]";
 }
 
 // The application closes a connection of its own protocol from its own code,

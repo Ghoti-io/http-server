@@ -11,11 +11,14 @@
 
 #include "tls_loopback.h"
 #include "counting_allocator.h"
+#include "ws_sock.h"
 
 #include "../../src/driver/driver_internal.h"
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -182,6 +185,64 @@ TEST(Pha, ARequestPipelinedBehindIsJudgedUnderTheNewIdentity) {
   EXPECT_EQ(behind.auth, GTLS_CLIENT_AUTH_AUTHENTICATED)
       << "[check: pha-pipelined-old-identity]";
   EXPECT_EQ(behind.post_handshake, 1);
+}
+
+// What the reports say of a connection that was resumed and whose client then
+// answered: each request's client is the one it ended under, one the library
+// refused among them, and the connection is still one that was resumed.
+TEST(Pha, TheReportsSayWhoAnswered) {
+  PhaServer s;
+  GTLS_TicketKey key;
+  std::memset(&key, 7, sizeof key);
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  key.not_before = now - 10;
+  key.not_after = now + 3600;
+  s.tls.config.ticket_keys = &key;
+  s.tls.config.ticket_key_count = 1;
+  s.srv.Start(&s.config);
+  GTLS_Session * session = nullptr;
+  {
+    tls_loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.srv.port, WithCertificate()));
+    ASSERT_TRUE(c.Until([&] {
+      return gtls_conn_session(c.conn, 0, &session) == GTLS_OK;
+    }));
+  }
+  {
+    tls_loopback::Client c;
+    Offer o = WithCertificate();
+    o.session = session;
+    ASSERT_TRUE(c.Connect(s.srv.port, o));
+    ASSERT_TRUE(c.Send(s.Get("/pha")));
+    ASSERT_TRUE(c.ReadResponses(1));
+    // Without a Host field: refused, and never handed over.
+    ASSERT_TRUE(c.Send("GET /refused HTTP/1.1\r\n\r\n"));
+    ASSERT_TRUE(c.ReadResponses(2));
+  }
+  gtls_session_free(session);
+  ASSERT_TRUE(wssock::WaitFor(
+      [&] { return s.srv.reports.ConnectionCount() == 2; }));
+  const std::vector<GHSRV_RequestReport> all = s.srv.reports.Reports();
+  ASSERT_EQ(all.size(), 2u);
+  EXPECT_EQ(all[0].outcome, GHSRV_REQUEST_COMPLETE);
+  EXPECT_EQ(all[0].client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED)
+      << "[check: report-client-auth]";
+  EXPECT_TRUE(all[0].resumed);
+  EXPECT_EQ(all[1].outcome, GHSRV_REQUEST_ENGINE_ANSWERED);
+  EXPECT_EQ(all[1].status, 400);
+  EXPECT_EQ(all[1].client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED)
+      << "[check: report-refused-client-auth]";
+  int resumed = 0;
+  for (const GHSRV_ConnectionReport & p : s.srv.reports.Connections()) {
+    if (p.requests != 2) {
+      EXPECT_FALSE(p.resumed);
+      continue;
+    }
+    resumed++;
+    EXPECT_TRUE(p.resumed) << "[check: report-resumed-then-asked]";
+    EXPECT_EQ(p.client_auth, GTLS_CLIENT_AUTH_AUTHENTICATED);
+  }
+  EXPECT_EQ(resumed, 1);
 }
 
 TEST(Pha, ARequiredAnswerWithNoCertificateRefusesTheConnection) {

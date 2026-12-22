@@ -9888,7 +9888,7 @@ plant report-field-value src/observe/observe.c testReports \
   label[r->head.fields[0].value_len] = 0;
   f.label = label;'
 plant report-query src/observe/observe.c testReports \
-  'Reports.EveryFieldIsItsOwnFact @ report-query' \
+  'Reports.EveryFieldInTheClearIsItsOwnFact @ report-query' \
     "  while (n < head->target_len && head->target[n] != '?' &&
       head->target[n] != '#') {" \
     '  while (n < head->target_len) {'
@@ -9933,7 +9933,7 @@ plant report-listener-cut src/observe/observe.c testReports \
     'n > GHSRV_REPORT_LISTENER_MAX ? GHSRV_REPORT_LISTENER_MAX : n);' \
     'n > GHSRV_REPORT_LISTENER_MAX ? GHSRV_REPORT_LISTENER_MAX - 1 : n);'
 plant report-port-made-up src/observe/observe.c testReports \
-  'Reports.EveryFieldIsItsOwnFact @ report-no-port' \
+  'Reports.EveryFieldInTheClearIsItsOwnFact @ report-no-port' \
     '    if (!f->client_has_port) {' '    if (0) {'
 
 # Given on the stack of a fiber.
@@ -11718,12 +11718,65 @@ plant h2-other-goaway-lost src/engine/h2.c testCounts_engine \
 plant h2-goaways-sent-cut src/engine/h2.c testCounts_engine \
   'CountsEngine.Http2CountsEachCodeItSends @ h2-code-sent' \
     'sizeof c.goaways_sent);' '3 * sizeof c.goaways_sent[0]);'
+plant report-method-any-case src/observe/observe.c testReports \
+  'Reports.MethodsAndVersionsAreOfAFixedSet @ report-method' \
+    '        memcmp(known[i].name, head->method, head->method_len) == 0) {' \
+    '        (known[i].name[0] | 32) == (head->method[0] | 32) &&
+        memcmp(known[i].name + 1, head->method + 1, head->method_len - 1) == 0) {'
+plant report-client-auth-lost src/observe/observe.c testPha \
+  'Pha.TheReportsSayWhoAnswered @ report-client-auth' \
+    '    out->client_auth = tls->client_auth;
+' \
+    ''
 plant report-waiting-memory-lost src/observe/observe.c testEarly_session \
   'EarlySession.AWaitingRequestThatRanOutOfMemorySaysSo @ report-waiting-memory' \
     '      f.refusal = GHSRV_REFUSE_OUT_OF_MEMORY;
 ' \
     '      f.refusal = 0;
 '
+plant hook-linger-as-https src/driver/driver.c testReports \
+  'Reports.AnotherProtocolsLingerIsNotHttps @ hook-linger-counted' \
+    '    return d->is_hook ? 0 : GHSRV_TIMEOUT_LINGER;' \
+    '    return GHSRV_TIMEOUT_LINGER;'
+plant transport-memory-unsaid src/driver/driver.c testDriver \
+  'H1Socket.EveryAllocationRefusedInTurnLeaksNothing @ report-transport-memory' \
+    '    cause = GHSRV_CONNECTION_OUT_OF_MEMORY;
+    break;
+  case GNIO_END_STOPPED' \
+    '    break;
+  case GNIO_END_STOPPED'
+plant resumed-from-the-last-record src/driver/driver.c testPha \
+  'Pha.TheReportsSayWhoAnswered @ report-resumed-then-asked' \
+    '    if (d->tls == NULL) {
+      // The first' \
+    '    {
+      // The first'
+plant report-first-timer src/driver/driver.c testReports \
+  'Reports.AnotherProtocolsLastTimerIsTheOneNamed @ report-last-timer' \
+    '  d->timer = which;
+  if (d->is_hook' \
+    '  if (d->timer == 0) {
+    d->timer = which;
+  }
+  if (d->is_hook'
+plant report-refused-old-client src/driver/driver.c testPha \
+  'Pha.TheReportsSayWhoAnswered @ report-refused-client-auth' \
+    '    d->observed->tls = record;
+' \
+    '    if (d->observed->tls == NULL) {
+      d->observed->tls = record;
+    }
+'
+plant watch-removed-counted src/request/request.c testWatch \
+  'Watch.AWatchRemovedBeforeItRunsIsNotCalled @ watch-counted' \
+    '  if (!removed) {
+    if (counted) {
+      ghsrv_counts_add(&r->counts->cancel_watches_fired, 1);
+    }' \
+    '  if (counted) {
+    ghsrv_counts_add(&r->counts->cancel_watches_fired, 1);
+  }
+  if (!removed) {'
 plant h2-internal-refusal-uncounted src/engine/h2.c testCounts_engine \
   'CountsEngine.Http2SaysWhenItFailedItself @ h2-internal-refusal' \
     '    refuse(h, id, GHSRV_REFUSE_INTERNAL, ended, https);' \

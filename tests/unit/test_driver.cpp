@@ -1056,6 +1056,7 @@ TEST(H1Socket, EveryAllocationRefusedInTurnLeaksNothing) {
     int busy = 0;
     int answered = 0;
     int refused_calls = 0;
+    int ended_for_memory = 0;
     long n = 0;
     for (; n < 2000 && !complete; n++) {
       counting_allocator::Counting counting;
@@ -1093,6 +1094,16 @@ TEST(H1Socket, EveryAllocationRefusedInTurnLeaksNothing) {
             answered++;
           }
           EXPECT_TRUE(rig.Ended()) << "refusing allocation " << n;
+          // Ended by the driver for want of memory, whatever the protocol
+          // knew of it, is reported as that.
+          for (const GHSRV_ConnectionReport & p : rig.reports.Connections()) {
+            if (p.reason == GNIO_END_OOM) {
+              ended_for_memory++;
+              EXPECT_EQ(p.cause, GHSRV_CONNECTION_OUT_OF_MEMORY)
+                  << "refusing allocation " << n
+                  << " [check: report-transport-memory]";
+            }
+          }
         }
         complete = counting.fail_at.load() >= 0;
         counting.fail_at = -1;
@@ -1102,6 +1113,7 @@ TEST(H1Socket, EveryAllocationRefusedInTurnLeaksNothing) {
     }
     EXPECT_TRUE(complete) << "stopped at " << n;
     EXPECT_GE(busy + refused_calls, 1);
+    EXPECT_GE(ended_for_memory, 1);
     EXPECT_GE(answered, 1) << "no run answered every request";
     fprintf(stderr, "sweep %s: %ld allocations refused in turn, %d answered "
                     "whole, %d with a 503, %d handler calls refused\n",

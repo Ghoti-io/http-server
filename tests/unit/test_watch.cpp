@@ -199,6 +199,9 @@ TEST_F(Watch, AWatchRemovedBeforeItRunsIsNotCalled) {
   EXPECT_EQ(armed.calls.load(), 0) << "[check: watch-unwatched-armed]";
   EXPECT_EQ(posted.calls.load(), 0) << "[check: watch-unwatched-posted]";
   EXPECT_EQ(kept.calls.load(), 1);
+  GHSRV_ServerStats st;
+  ASSERT_EQ(ghsrv_server_stats(srv.server, &st), GHSRV_OK);
+  EXPECT_EQ(st.counts.cancel_watches_fired, 1u) << "[check: watch-counted]";
   ghsrv_request_release(r);
 }
 
