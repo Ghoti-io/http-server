@@ -12,8 +12,10 @@
 # Debian's packages by full apt version against a dated snapshot, the same
 # base and snapshot in all three - and the run-time check is the real
 # guarantee: before every run the harness asks each image for each peer's
-# version, and for the files it was built from (every image built here carries
-# them), and fails, never skips, naming everything that is not as it is here.
+# version, the package's and what the program says itself, and for the files it
+# was built from (every image built here carries them), and holds it to what
+# containers/HELD says of it, and fails, never skips, naming everything that is
+# not as it is here.
 # `make check-interop-pins` holds this file and the Containerfiles together
 # without a container.
 #

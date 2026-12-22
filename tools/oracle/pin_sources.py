@@ -18,7 +18,8 @@ One manifest (containers/IMAGES) and three images built here: every version the
 manifest names must be one its image's own files install, the three must start
 from one base and one archive snapshot, and each must carry its context, which
 is what the run-time check (common.check_pins) compares. An image whose name
-is one of those built here and which no context builds is a mistake too.
+is one of those built here and which no context builds is a mistake too, and so
+is one that containers/HELD does not hold, or holds to another base.
 
 --plants spoils a copy of the files in each of those ways and requires the
 check to say so.
@@ -88,6 +89,31 @@ def problems(root):
                 for v, c in seen.items())))
     if not any("@sha256:" in v for said in bases for v in said):
         wrong.append("the base is not pinned by digest")
+    # Every image is held by its publisher's digest or by what it is made of.
+    held = {}
+    with open(os.path.join(root, "HELD")) as f:
+        for n, line in enumerate(f, 1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = line.rstrip("\n").split("\t")
+            if len(cols) != 5 or not cols[2].isdigit() or \
+                    not re.fullmatch(r"\S+@sha256:[0-9a-f]{64}", cols[1]) or \
+                    not re.fullmatch(r"[0-9a-f]{64}", cols[3]) or \
+                    not re.fullmatch(r"-|[0-9a-f]{64}", cols[4]):
+                return wrong + ["HELD:%d is not a line of it" % n]
+            held[cols[0]] = cols[1].partition("@")[2]
+            if cols[4] == "-" and cols[0] not in built and cols[0] != "build":
+                wrong.append("HELD: %s is held by no list of packages"
+                             % cols[0])
+    images = {i for i, _v in pinned.values()
+              if i in built or not (OURS in i or "@sha256:" in i)}
+    wrong += ["HELD has no %s" % i for i in sorted((images | {"build"})
+                                                    - set(held))]
+    wrong += ["HELD: %s is no image of IMAGES" % i
+              for i in sorted(set(held) - images - {"build"})]
+    base = {v.partition("@")[2] for said in bases for v in said}
+    wrong += ["HELD: %s has another base than its Containerfile" % i
+              for i in sorted(built) if i in held and held[i] not in base]
     for name, (image, version) in sorted(pinned.items()):
         if image not in built:
             if OURS in image:
@@ -145,6 +171,12 @@ PLANTS = [
     ("a tag", "IMAGES", "nghttp2-client\tlocalhost/ghoti-http-server-oracle-"
      "peers:deb13-", "nghttp2-client\tlocalhost/ghoti-http-server-oracle-"
      "peers:deb13-9", "nghttp2-client: no context builds"),
+    ("an image not held", "HELD", "\nlocalhost/ghoti-tls-oracle-gnutls:",
+     "\n# localhost/ghoti-tls-oracle-gnutls:", "HELD has no localhost/ghoti-tls"),
+    ("the base an image is held to", "HELD",
+     "h2:deb13-6\tdocker.io/library/debian@sha256:7792",
+     "h2:deb13-6\tdocker.io/library/debian@sha256:8792",
+     "h2:deb13-6 has another base"),
     ("a peer twice", "IMAGES", "\nhaproxy\t", "\ncurl\t", "curl again"),
 ]
 

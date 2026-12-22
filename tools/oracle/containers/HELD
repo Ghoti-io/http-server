@@ -1,0 +1,22 @@
+# What the images are made of, beyond the versions IMAGES names.
+#
+# One line per image, tab-separated: <image> <its base> <how many layers the
+# base has> <SHA-256 of their digests, a line each> <SHA-256 of the package
+# list>. A tag says nothing of what is under it, and an image built on a
+# machine has no digest that another machine's would have; its base's layers
+# do, and so does the list of its packages where the build pins every one
+# (dpkg-query's, `Package=Version`, sorted). `-` is a list that is not held:
+# the images built here carry the files they were built from, which are
+# compared instead, and the build image takes what its pinned packages depend on
+# from an archive that moves; its compiler is in the base.
+#
+# Besides these, every file of every package has to be as its package has it,
+# in each image. The image named `build` is the one GHSRV_BUILD_IMAGE names,
+# the suite's build image where that is not set.
+
+build	docker.io/library/gcc:16.2.0@sha256:3f73339bf0d3d64081cac3f6d9fdafc6dd4cef2b9c49e0a09f91e97cb0eb139a	8	89596776761961ad82aa6537654a4825acd09a88fdfe19d64fc66978c8061747	-
+localhost/ghoti-certificate-oracle-openssl:3.5.7	docker.io/library/debian@sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c	1	2135612591c9aae9b5a171b8cfc42fffe80cb50e66dd808f11c4914efa7e9291	c6a1bf2e24e4f6e7856dbccdab6ec16700efa1a536bdc26220ea554fecff3ca6
+localhost/ghoti-tls-oracle-gnutls:3.8.9	docker.io/library/debian@sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c	1	2135612591c9aae9b5a171b8cfc42fffe80cb50e66dd808f11c4914efa7e9291	266d110fecdf8eedecc489368ffb28d9ff030be09621099a125a3989658a814a
+localhost/ghoti-http-server-oracle-peers:deb13-4	docker.io/library/debian@sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c	1	2135612591c9aae9b5a171b8cfc42fffe80cb50e66dd808f11c4914efa7e9291	-
+localhost/ghoti-http-server-oracle-h2:deb13-6	docker.io/library/debian@sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c	1	2135612591c9aae9b5a171b8cfc42fffe80cb50e66dd808f11c4914efa7e9291	-
+localhost/ghoti-http-server-oracle-browsers:deb13-2	docker.io/library/debian@sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c	1	2135612591c9aae9b5a171b8cfc42fffe80cb50e66dd808f11c4914efa7e9291	-

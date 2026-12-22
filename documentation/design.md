@@ -2268,8 +2268,12 @@ the TLS and certificate libraries test against; and the browsers need another
 version of one Python package than the HTTP/2 peers do. The guarantee one image
 would give is kept another way. The images built here share a base digest and an
 archive snapshot, and each carries the files it was built from. Before each
-run the harness asks each image for its peer's version, and compares those files
-with the tree's, and any drift fails the run, never skips it, with every
+run the harness asks each image for its peer's version, of the package and of
+the program itself, and compares those files with the tree's. It holds each
+image, the build image and the TLS clients' too, to
+`tools/oracle/containers/HELD`: the layers of the base it stands on and, where
+the build pins every package, the list of them; and every file of every package
+has to be the package's. Any drift fails the run, never skips it, with every
 one named at once. `make test` holds the manifest and the images' sources
 together without an engine (`check-interop-pins`).
 

@@ -13,6 +13,7 @@
 """What the interoperability harnesses share: the container engine, the pins
 of containers/IMAGES, and the echo example run for a case."""
 
+import concurrent.futures
 import functools
 import hashlib
 import os
@@ -33,8 +34,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 ENGINE = os.environ.get("GHSRV_CONTAINER") or (
     shutil.which("podman") and "podman") or "docker"
-BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE",
-                             "localhost/ghoti-build:gcc16")
+# The name the suite's install.sh gives it, with either engine.
+BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE", "ghoti-build:gcc16")
 
 # The most a container lives, enforced inside it (lifetime.py): far past any
 # use of it, so it ends only a container nothing else will. A version probe,
@@ -134,6 +135,26 @@ ASKED = {
 }
 
 
+# How a peer that is a Debian package says its version itself, which is asked as
+# well as the package's: the command, and what stands before the version.
+# chromium-common and libnss3-tools have no program that says one.
+SPEAKS = {
+    "curl": (("curl", "--version"), "curl "),
+    "slowhttptest": (("slowhttptest", "-h"), "version "),
+    "testssl.sh": (("testssl", "--version"), "testssl version "),
+    "haproxy": (("haproxy", "-v"), "HAProxy version "),
+    "nghttp2-client": (("sh", "-c", "nghttp --version && h2load --version"),
+                       "nghttp2/"),
+    "chromium": (("chromium", "--version"), "Chromium "),
+    "firefox-esr": (("firefox-esr", "--version"), "Mozilla Firefox "),
+}
+
+
+def upstream(version):
+    """The version a Debian package's program says, of the package's."""
+    return re.match(r"(?:\d+:)?([\d.]+)", version).group(1)
+
+
 # What a case needs of a peer beyond its version: the command that lists its
 # options, and the option the cases use. A peer that no longer has it fails the
 # run, as a version that differs does; none is skipped.
@@ -181,6 +202,16 @@ def pin_problems(pinned):
         if status != 0 or not out.startswith(form % version):
             wrong[name] = "IMAGES says %s and %s has %r (%s)" % (
                 version, image, out.split("\n")[0].strip(), err.strip())
+            continue
+        # The package may be the one, and the program another.
+        if name in SPEAKS:
+            command, before = SPEAKS[name]
+            status, out, err = asked(image, command)
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", out + err)
+            if not re.search(re.escape(before + upstream(version)) +
+                             r"(?![\d.])", plain):
+                wrong[name] = "IMAGES says %s and the program in %s says %r" \
+                    % (version, image, plain.strip()[:200])
     return wrong
 
 
@@ -227,12 +258,79 @@ def input_problems(pinned, trees=None):
     return wrong
 
 
+def held():
+    """containers/HELD as {image: (layers of its base, their SHA-256, the
+    package list's or "-")}."""
+    out = {}
+    with open(os.path.join(HERE, "containers", "HELD")) as f:
+        for line in f:
+            if not line.strip() or line.startswith("#"):
+                continue
+            image, _base, layers, base, packages = line.rstrip("\n").split("\t")
+            out[BUILD_IMAGE if image == "build" else image] = (
+                int(layers), base, packages)
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def layers_of(image):
+    """The digests of the layers of @p image, the lowest first."""
+    r = subprocess.run([ENGINE, "image", "inspect", "-f",
+                        "{{range .RootFS.Layers}}{{println .}}{{end}}", image],
+                       capture_output=True, text=True)
+    return tuple(r.stdout.split()), r.stderr.strip()
+
+
+PACKAGES = ("sh", "-c", "dpkg-query -W -f '${Package}=${Version}\\n' | "
+            "LC_ALL=C sort | sha256sum")
+# What a slim image leaves out is said to be missing, below /usr/share; a file
+# that is another than its package's is never left out.
+CHANGED = ("sh", "-c", "dpkg -V | grep -Ev '^missing +(c )?/(usr/share|var)/'"
+           " || true")
+
+
+def held_problems(want=None):
+    """{image: why} for each image of @p want (held()) that is not made of
+    what is written there, or has a file its package does not have so."""
+    want = want or held()
+    names = sorted(want)
+    # No more at once than this process may have, where that is said.
+    slots = os.environ.get("RUNNER_SLOTS")
+    at_once = max(1, len(os.listdir(slots))) if slots else 4
+    with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
+        # They are asked together, and answer from the cache below.
+        list(pool.map(lambda i: [asked(i, CHANGED), asked(i, PACKAGES)], names))
+    wrong = {}
+    for image in names:
+        count, base, packages = want[image]
+        layers, err = layers_of(image)
+        have = hashlib.sha256("".join(
+            l + "\n" for l in layers[:count]).encode()).hexdigest()
+        if not layers:
+            wrong[image] = "the engine has no such image (%s)" % err
+            continue
+        if len(layers) < count or have != base:
+            wrong[image] = "it is not built on the base HELD names"
+            continue
+        status, out, err = asked(image, PACKAGES)
+        if packages != "-" and (status != 0 or
+                                out.split()[:1] != [packages]):
+            wrong[image] = "its packages are not the list HELD has: %s %s" % (
+                out.strip(), err.strip())
+            continue
+        status, out, err = asked(image, CHANGED)
+        if status != 0 or out.strip():
+            wrong[image] = "files are not as their packages have them: %s %s" \
+                % (" ".join(out.split())[:400], err.strip())
+    return wrong
+
+
 def check_pins():
     """Fail, naming every peer that is not the version IMAGES pins or lacks an
     option its cases use, and every image that was built from other files."""
     pinned = pins()
     wrong = ["%s: %s" % why for problems in (
-        pin_problems(pinned), option_problems(pinned),
+        held_problems(), pin_problems(pinned), option_problems(pinned),
         input_problems(pinned))
         for why in problems.items()]
     if wrong:
@@ -256,6 +354,26 @@ def drift_unseen():
     named = pin_problems(drifted())
     return ["a drifted pin of %s PASSED" % name
             for name in sorted(set(pins()) - set(named))]
+
+
+def held_drift_unseen():
+    """Another base, another list of packages, and a program that is not its
+    package's: each image has to be named for each."""
+    now, wrong = held(), []
+    for what, change in (
+            ("base", lambda n, b, p: (n, "0" * 64, p)),
+            ("package list", lambda n, b, p: (n, b, "0" * 64))):
+        named = held_problems({i: change(*h) for i, h in now.items()})
+        wrong += ["%s with another %s PASSED" % (i, what)
+                  for i in sorted(set(now) - set(named))]
+    # In a container of its own: the image is as it was.
+    image = peers_image()
+    status, out, err = asked(image, (
+        "sh", "-c", "rm /usr/bin/curl && printf '#!/bin/sh\\n' >/usr/bin/curl "
+        "&& chmod 755 /usr/bin/curl && " + CHANGED[2]))
+    if status != 0 or " /usr/bin/curl" not in out:
+        wrong.append("curl replaced in its image PASSED: %r %s" % (out, err))
+    return wrong
 
 
 def input_drift_unseen():

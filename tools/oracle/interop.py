@@ -44,14 +44,16 @@ the names that were to run, so one that is missing fails the run by its name.
 
 Runs on a host with a container engine (podman or docker; $GHSRV_CONTAINER
 names one), never inside the build image. The examples run in the build
-image ($GHSRV_BUILD_IMAGE, default localhost/ghoti-build:gcc16), against the
+image ($GHSRV_BUILD_IMAGE, default ghoti-build:gcc16), against the
 libraries under --prefix, and each peer in the image containers/IMAGES names
 for it; all of them share the host's network, so the peers reach the example
 on 127.0.0.1.
 
-Before anything runs, each peer's image is asked for its version, and each
-image built here for the files it was built from: any that is not what
-containers/ has fails the run. A drift is never skipped.
+Before anything runs, each peer is asked for its version, the package and the
+program both; each image, the build image too, for the base it stands on, its
+packages, and any file that is not as its package has it; and each image built
+here for the files it was built from: any that is not what containers/ has
+fails the run. A drift is never skipped.
 """
 
 import argparse
@@ -85,7 +87,7 @@ import tls_cases  # noqa: E402
 import ws_autobahn  # noqa: E402
 import ws_peer_cases  # noqa: E402
 from ws_plants import WS_PLANTS  # noqa: E402
-from common import (ENGINE, EchoServer, Failure, NotStarted,  # noqa: E402
+from common import (BUILD_IMAGE, ENGINE, EchoServer, Failure, NotStarted,  # noqa: E402
                     check_pins, engine_args, never_started, peers_image)
 
 # The revocation, post-handshake and early data cases run as TLS cases.
@@ -93,8 +95,6 @@ tls_cases.CASES.extend(handshake_cases.CASES)
 tls_cases.CASES.extend(revocation_cases.CASES)
 tls_cases.CASES.extend(early_cases.CASES)
 
-BUILD_IMAGE = os.environ.get("GHSRV_BUILD_IMAGE",
-                             "localhost/ghoti-build:gcc16")
 
 # The most a client's and a build's container lives (lifetime.py).
 CLIENT_LIFETIME = 600
@@ -378,7 +378,7 @@ CURL_CASES = [
 # are written down: one that stops being listed, or is added and never counted,
 # fails the gate.
 EXPECTED_CASES = 171
-EXPECTED_PLANTS = 137
+EXPECTED_PLANTS = 138
 
 
 def curl_case(fn):
@@ -1478,6 +1478,7 @@ PIN_CONTROLS = {
     "interop-pin-drift": common.drift_unseen,
     "interop-option-drift": common.option_drift_unseen,
     "interop-input-drift": common.input_drift_unseen,
+    "interop-image-drift": common.held_drift_unseen,
     "interop-pin-skipped": common.skipped_pin_unseen,
     "interop-no-repository": repository_unseen,
 }
