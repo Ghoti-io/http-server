@@ -2258,9 +2258,14 @@ in one built from `tools/oracle/containers/browsers/Containerfile` (`make
 interop-build` builds all three); the two
 command-line TLS clients run in the images the certificate and tls libraries
 build for their own oracles (`make oracle-build` in the former, `make
-oracle-build-gnutls` in the latter). The example runs in the build image, all
-of them on the host's network. The target needs a container engine, so
-it is not part of `make test`.
+oracle-build-gnutls` in the latter). The example is built and run in the suite's
+build image (`ghoti-build:gcc16`, which its `install.sh` makes;
+`GHSRV_BUILD_IMAGE` names another), against the libraries under `PREFIX`, all
+of them on the host's network. `make interop-plants` and `make interop-all`
+need the HTTP library's source tree too, as `HTTP_TREE`. README has the whole
+sequence, from a clone. The target needs a container engine, so it is not part
+of `make test`. The examples are of the kind of build make is asked for
+(`BUILD`), and are always built before they are run, where they are run.
 
 `tools/oracle/containers/IMAGES` pins every peer. They are several images and
 not one: Autobahn is its publisher's, by digest; the TLS clients' are the ones

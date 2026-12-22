@@ -453,7 +453,8 @@ check-defects: ## Fail unless the tests catch each planted defect
 # check-interop fails, never skips, when a peer is not the pinned version;
 # interop-plants requires that each planted defect fail the case written for it;
 # the plants that edit the HTTP library need HTTP_TREE=<its source tree>.
-# interop-all is both, and runs no case twice. INTEROP_JOBS=N is how many run at
+# README has the whole sequence, from a clone. interop-all is both, with
+# interop-peers, and runs no case twice. INTEROP_JOBS=N is how many run at
 # once; by default the machine's CPUs and memory say. check-interop-runner is
 # the scheduler's own controls, which need no container engine.
 PYTHON ?= python3
@@ -483,13 +484,13 @@ check-container-lifetime: ## Kill a harness holding a container, require it to g
 	$(PYTHON) tools/oracle/lifetime.py --control $(INTEROP_PEERS)
 	$(PYTHON) tools/oracle/lifetime.py --plants $(INTEROP_PEERS)
 
-interop-plants: ## Fail unless each planted defect fails its interoperability case
+interop-plants: ## Fail unless each planted defect fails its interoperability case (HTTP_TREE=<the HTTP library's tree>)
 	$(PYTHON) tools/oracle/interop.py plants $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE))
 
 interop-peers: ## Fail unless every peer notices its own defect in one copy that has them all
 	$(PYTHON) tools/oracle/interop.py peers $(INTEROP_ARGS)
 
-interop-all: ## check-interop, interop-plants and interop-peers in one run
+interop-all: ## check-interop, interop-plants and interop-peers in one run (HTTP_TREE=<the HTTP library's tree>)
 	$(PYTHON) tools/oracle/interop.py all $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE))
 
 check-interop-runner: ## Fail if a lost, stuck, skipped or repeated interoperability case could pass

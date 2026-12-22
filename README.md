@@ -338,11 +338,41 @@ version `tools/oracle/containers/IMAGES` pins, and fails if one is another:
 `make interop-plants` requires that each planted defect fail the case written
 for it, and `make interop-peers` that every peer notice a defect of its own in
 one copy that has them all. `make interop-all` is the three in one run. They run
-several cases at once (`INTEROP_JOBS=N` says how many). All need a container
-engine (podman, or docker through `GHSRV_CONTAINER`), the peers' images
-(`make interop-build`) and the two TLS client images that the certificate and
-tls libraries build (`make oracle-build` in the first, `make
-oracle-build-gnutls` in the second); none is part of `make test`.
+several cases at once (`INTEROP_JOBS=N` says how many); none is part of
+`make test`.
+
+They run on a Linux host with make, pkg-config, Python 3, git and a container
+engine, not in a container: podman is used where there is one and docker otherwise, and
+`GHSRV_CONTAINER` names another. The examples are built and run in the suite's
+build image, which `install.sh` makes under the name `ghoti-build:gcc16`
+(`GHSRV_BUILD_IMAGE` names it if yours has another), and each peer in an image
+of its own. From nothing:
+
+```bash
+mkdir ghoti.io && cd ghoti.io
+git clone https://github.com/Ghoti-io/suite.git
+suite/clone.sh                  # every library, into libs/
+suite/install.sh                # the build image, and every library into .local/
+
+engine=podman                   # or docker
+export PREFIX="$PWD/.local"
+export PKG_CONFIG_PATH="$PREFIX/share/pkgconfig"
+make -C libs/certificate oracle-build PREFIX="$PREFIX" ORACLE_ENGINE=$engine
+make -C libs/tls oracle-build-gnutls PREFIX="$PREFIX" ORACLE_ENGINE=$engine
+
+cd libs/http-server
+make interop-build PREFIX="$PREFIX"     # the peers' three images
+make check-interop PREFIX="$PREFIX"
+make interop-plants PREFIX="$PREFIX" HTTP_TREE="$PWD/../http"
+make interop-all PREFIX="$PREFIX" HTTP_TREE="$PWD/../http"
+```
+
+`HTTP_TREE` is a clone of the HTTP library, which some of the planted defects
+are put into (in a copy, as all of them are); `interop-plants` and `interop-all`
+stop at once without it. Both trees have to be git repositories: what is copied
+is what git lists. `BUILD=debug` runs the examples as a debug build, and then
+`PREFIX` has to hold the libraries' debug builds (`suite/install.sh
+BUILD=debug`).
 
 `tools/specs/fetch.sh --check DIR` checks a copy of the specifications without
 changing anything.
