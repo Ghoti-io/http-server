@@ -33,6 +33,10 @@
 #include "../tls_loopback.h"
 #include "../ws_sock.h"
 
+#include "../../src/request/request_internal.h"
+#include "../../src/session/session_internal.h"
+#include "../../src/session/session_private.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -64,6 +68,12 @@ struct Scan {
   std::string arrived; // what the handler was given
   bool set_label = true;
   std::vector<std::string> requests, connections, events; // raw
+  // Places whose tokens the application is not given, once something else has
+  // shown that the server took them; and the ones no peer fills.
+  std::set<std::string> taken;
+  std::set<std::string> ours = {"the operator's name of the listener",
+      "the application's label", "a response field's name",
+      "a response field's value", "a response's content"};
 
   explicit Scan(bool path = false) {
     srv.include_path = path;
@@ -200,7 +210,11 @@ struct Scan {
 
   // Searches everything given. A request's three fields that are someone's
   // word are taken out first, and may hold that word alone.
+  // That what was sent got as far as the application, or was otherwise seen to
+  // be taken, comes first, or the search proves nothing.
   void Search(size_t want_requests, size_t want_connections) {
+    EXPECT_TRUE(WaitFor([&] { return NotArrived().empty(); }));
+    EXPECT_EQ(NotArrived(), std::set<std::string>{}) << "did not arrive";
     ASSERT_TRUE(WaitFor([&] {
       std::lock_guard<std::mutex> g(lock);
       return requests.size() >= want_requests &&
@@ -241,7 +255,14 @@ struct Scan {
       EXPECT_EQ(s.In(raw), operators) << "[check: sentinel-connection]";
     }
     for (const std::string & raw : events) {
-      EXPECT_EQ(s.In(raw), none) << "[check: sentinel-event]";
+      const auto * e = reinterpret_cast<const GHSRV_Event *>(raw.data());
+      GHSRV_Event rest;
+      std::memcpy(&rest, raw.data(), sizeof rest);
+      std::memset(rest.listener, 0, sizeof rest.listener);
+      EXPECT_EQ(s.In(Bytes(rest)), none);
+      EXPECT_EQ(s.In(Bytes(e->listener)),
+          e->listener[0] != '\0' ? operators : none)
+          << "[check: sentinel-event]";
     }
     for (const auto & name : named) {
       EXPECT_EQ(s.In(name.first), none);
@@ -250,25 +271,30 @@ struct Scan {
   template <class T> static std::string Bytes(const T & v) {
     return std::string(reinterpret_cast<const char *>(&v), sizeof v);
   }
-  // That what was sent got as far as the application, or the search proves
-  // nothing. The peer may have its answer before the application has the last
-  // of what was sent.
-  void ExpectArrived(const std::vector<std::string> & places) {
-    std::set<std::string> in;
-    (void)WaitFor([&] {
-      in = s.In(Seen());
-      return std::all_of(places.begin(), places.end(),
-          [&](const std::string & p) { return in.count(p) == 1; });
-    });
-    for (const std::string & p : places) {
-      EXPECT_EQ(in.count(p), 1u) << p << " did not arrive";
+  // The places a peer filled whose tokens nothing has shown to have arrived.
+  std::set<std::string> NotArrived() {
+    std::set<std::string> left;
+    const std::set<std::string> in = s.In(Seen());
+    for (const auto & made : s.tokens) {
+      const std::string & place = made.first;
+      if (in.count(place) == 0 && taken.count(place) == 0 &&
+          ours.count(place) == 0) {
+        left.insert(place);
+      }
     }
+    return left;
+  }
+  // The server read past @p place: what followed it in the stream arrived.
+  void ReadPast(const std::string & place, const std::string & next) {
+    EXPECT_TRUE(WaitFor([&] { return s.In(Seen()).count(next) == 1; }));
+    taken.insert(place);
+  }
+  // The server sent @p place back in @p got.
+  void SentBack(const std::string & place, const std::string & got) {
+    EXPECT_EQ(s.In(got).count(place), 1u) << place << " did not come back";
+    taken.insert(place);
   }
 };
-
-const std::vector<std::string> kInAnyRequest = {"path", "the query's name",
-    "the query's value", "a field's name", "a field's value", "cookie",
-    "authorization", "origin", "referer", "user-agent", "via", "content"};
 
 std::string Chunked(Scan & t, const std::string & method,
     const std::string & target, const std::string & host,
@@ -279,6 +305,21 @@ std::string Chunked(Scan & t, const std::string & method,
       t.s("a trailer's name") + "\r\n\r\n18;" + t.s("a chunk's extension") +
       "\r\n" + body + "\r\n0\r\nx-" + t.s("a trailer's name") + ": " +
       t.s("a trailer's value") + "\r\n\r\n";
+}
+
+// The same over HTTP/2, on @p stream.
+std::string H2Request(Scan & t, uint32_t stream, const std::string & method,
+    const std::string & scheme, const std::string & host,
+    const std::string & what, const Fields & more = {}) {
+  h2rig::Fields f = {{":method", method}, {":scheme", scheme},
+      {":authority", host}, {":path", t.Target(what)}};
+  const Fields sent = t.Sent();
+  f.insert(f.end(), sent.begin(), sent.end());
+  f.insert(f.end(), more.begin(), more.end());
+  return h2rig::Headers(stream, f, false) +
+      h2rig::Data(stream, t.s("content"), false) +
+      h2rig::Headers(stream,
+          {{"x-" + t.s("a trailer's name"), t.s("a trailer's value")}});
 }
 
 // A PROXY header of version 2 with a TLV of @p kind.
@@ -308,53 +349,87 @@ TEST(Sentinels, TheSearchFindsAPart) {
       (std::set<std::string>{"one", "two"}));
 }
 
+// What was put somewhere and shown nowhere to have arrived is said to be so.
+TEST(Sentinels, AnUnseenPlaceIsNamed) {
+  Scan t;
+  (void)t.s("one place");
+  (void)t.s("another");
+  (void)t.s("the application's label");
+  EXPECT_EQ(t.NotArrived(), (std::set<std::string>{"one place", "another"}));
+  t.Arrived(t.s("another").data(), 24);
+  EXPECT_EQ(t.NotArrived(), std::set<std::string>{"one place"});
+  t.ReadPast("one place", "another");
+  EXPECT_EQ(t.NotArrived(), std::set<std::string>{});
+}
+
 TEST(Sentinels, InTheClearBehindAProxy) {
-  for (bool path : {false, true}) {
-    for (bool x_forwarded : {false, true}) {
-      SCOPED_TRACE(testing::Message() << path << x_forwarded);
-      Scan t(path);
-      t.config.net.proxy_protocol = true;
-      t.config.net.proxy_sources = &t.loopback_net;
-      t.config.net.proxy_source_count = 1;
-      t.config.trust.proxies = &t.loopback_net;
-      t.config.trust.proxy_count = 1;
-      t.config.trust.syntax = x_forwarded ? GHSRV_FORWARDED_X_FORWARDED
-                                          : GHSRV_FORWARDED_FORWARDED;
-      t.config.trust.x_fields =
-          x_forwarded ? GHSRV_X_FORWARDED_FOR | GHSRV_X_FORWARDED_HOST : 0;
-      t.srv.Start(&t.config);
-      const std::string more = x_forwarded
-          ? "X-Forwarded-For: 192.0.2.9\r\nX-Forwarded-Host: " +
-              t.s("forwarded host") + "\r\n"
-          : "Forwarded: for=_" + t.s("forwarded for") + ";by=_" +
-              t.s("forwarded by") + ";host=" + t.s("forwarded host") +
-              ";proto=http;ext=" + t.s("forwarded extension") + "\r\n";
-      loopback::Client c;
-      ASSERT_TRUE(c.Connect(t.srv.port));
-      // The authority TLV; and each form of a request.
-      ASSERT_TRUE(c.Send(ProxyV2(2, t.s("a PROXY header's authority")) +
-          Chunked(t, "POST", t.Target("origin"), t.s("Host"), more) +
+  for (int way = 0; way < 8; way++) {
+    const bool path = (way & 1) != 0, x_forwarded = (way & 2) != 0,
+               h2 = (way & 4) != 0;
+    SCOPED_TRACE(testing::Message() << path << x_forwarded << h2);
+    Scan t(path);
+    t.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+    t.config.net.proxy_protocol = true;
+    t.config.net.proxy_sources = &t.loopback_net;
+    t.config.net.proxy_source_count = 1;
+    t.config.trust.proxies = &t.loopback_net;
+    t.config.trust.proxy_count = 1;
+    t.config.trust.syntax = x_forwarded ? GHSRV_FORWARDED_X_FORWARDED
+                                        : GHSRV_FORWARDED_FORWARDED;
+    t.config.trust.x_fields =
+        x_forwarded ? GHSRV_X_FORWARDED_FOR | GHSRV_X_FORWARDED_HOST : 0;
+    t.srv.Start(&t.config);
+    const Fields more = x_forwarded
+        ? Fields{{"x-forwarded-for",
+                     t.s("an unlisted client's word") + ", 192.0.2.9"},
+              {"x-forwarded-host", t.s("forwarded host")}}
+        : Fields{{"forwarded", "for=_" + t.s("forwarded for") + ";by=_" +
+                      t.s("forwarded by") + ";host=" + t.s("forwarded host") +
+                      ";proto=http;ext=" + t.s("forwarded extension")}};
+    const std::string header =
+        ProxyV2(2, t.s("a PROXY header's authority")); // the authority TLV
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(t.srv.port));
+    if (h2) {
+      std::string out = header + h2rig::Preface() + h2rig::SettingsAck();
+      uint32_t id = 1;
+      for (const std::string & method :
+          {std::string("POST"), std::string("PUT"), t.s("the method")}) {
+        // The last forwarded for nobody, so that its host is the one it names.
+        out += H2Request(t, id, method, "http", t.s("Host"), "origin",
+            id == 5 ? Fields() : more);
+        id += 2;
+      }
+      // One refused, which the application never sees.
+      out += h2rig::Headers(id,
+          {{":method", "GET"}, {":scheme", "http"},
+              {":path", t.Target("bad")}, {"x-bad", t.s("cookie")}});
+      out += h2rig::Ping(t.s("a ping").substr(0, 8));
+      ASSERT_TRUE(c.Send(out));
+      ASSERT_TRUE(WaitFor([&] { return t.srv.reports.Count() == 4; }));
+      ASSERT_TRUE(c.ReadUntil([&](const std::string & g) {
+        return t.s.In(g).count("a ping") == 1;
+      }));
+      t.SentBack("a ping", c.got);
+      c.Close();
+    } else {
+      ASSERT_TRUE(c.Send(header +
+          Chunked(t, "POST", t.Target("origin"), t.s("Host"), t.Lines(more)) +
           Chunked(t, "PUT",
               "http://" + t.s("an absolute target's host") + t.Target("abs"),
-              t.s("an absolute target's host"), more) +
-          Chunked(t, t.s("the method"), t.Target("m"), t.s("Host"), more)));
+              t.s("an absolute target's host"), t.Lines(more)) +
+          // Forwarded for nobody, so that its Host is the one it names.
+          Chunked(t, t.s("the method"), t.Target("m"), t.s("Host"))));
       ASSERT_TRUE(c.ReadUntil(
           [](const std::string & g) { return loopback::HasResponses(g, 3); }));
       // One refused, which the application never sees.
       ASSERT_TRUE(c.Send("GET " + t.Target("bad") + " HTTP/1.1\r\n" +
           t.Lines(t.Sent()) + "\r\n"));
       ASSERT_TRUE(c.ReadToEnd());
-      std::vector<std::string> places = kInAnyRequest;
-      for (const char * p : {"the method", "a trailer's name",
-               "a trailer's value", "forwarded host"}) {
-        places.push_back(p);
-      }
-      if (!x_forwarded) {
-        places.push_back("forwarded for");
-      }
-      t.ExpectArrived(places);
-      t.Search(4, 1);
+      t.ReadPast("a chunk's extension", "a trailer's value");
     }
+    t.ReadPast("a PROXY header's authority", "the method");
+    t.Search(4, 1);
   }
 }
 
@@ -389,28 +464,29 @@ TEST(Sentinels, OverTls) {
           std::string out = h2rig::Preface();
           uint32_t id = 1;
           for (const std::string & host : {covered, other}) {
-            h2rig::Fields f = {{":method", t.s("the method")},
-                {":scheme", "https"}, {":authority", host},
-                {":path", t.Target("h2")}};
-            for (const auto & sent : t.Sent()) {
-              f.push_back(sent);
-            }
-            out += h2rig::Headers(id, f, false) +
-                h2rig::Data(id, t.s("content"), false) +
-                h2rig::Headers(id,
-                    {{"x-" + t.s("a trailer's name"),
-                        t.s("a trailer's value")}});
+            out += H2Request(t, id, t.s("the method"), "https", host, "h2");
             id += 2;
           }
           out += h2rig::Ping(t.s("a ping").substr(0, 8));
           ASSERT_TRUE(c.Send(out));
-          ASSERT_TRUE(c.Until([&] { return t.srv.reports.Count() == 2; }));
+          ASSERT_TRUE(c.Until([&] {
+            return t.srv.reports.Count() == 2 &&
+                t.s.In(c.got).count("a ping") == 1;
+          }));
+          t.SentBack("a ping", c.got);
         } else {
           ASSERT_TRUE(c.Send(
               Chunked(t, t.s("the method"), t.Target("tls"), covered)));
           ASSERT_TRUE(c.ReadResponses(1));
           ASSERT_TRUE(c.Send(Chunked(t, "POST", t.Target("tls"), other)));
           ASSERT_TRUE(c.Until([&] { return t.srv.reports.Count() == 2; }));
+          t.ReadPast("a chunk's extension", "a trailer's value");
+        }
+        // The other's answer is this library's own: it is for no such host.
+        for (const GHSRV_RequestReport & q : t.srv.reports.Reports()) {
+          if (q.status == 421) {
+            t.taken.insert("a name not covered");
+          }
         }
       }
       {
@@ -419,26 +495,29 @@ TEST(Sentinels, OverTls) {
         wrong.name = t.s("SNI of no identity") + ".test";
         tls_loopback::Client c;
         EXPECT_FALSE(c.Connect(t.srv.port, wrong));
+        ASSERT_TRUE(
+            WaitFor([&] { return t.srv.reports.ConnectionCount() == 2; }));
+        for (const GHSRV_ConnectionReport & q : t.srv.reports.Connections()) {
+          if (q.tls_alert == 112) { // unrecognized_name
+            t.taken.insert("SNI of no identity");
+          }
+        }
       }
-      std::vector<std::string> places = kInAnyRequest;
-      for (const char * p : {"the method", "SNI", "Host", "a trailer's name",
-               "a trailer's value", "the certificate's subject",
-               "the certificate's issuer"}) {
-        places.push_back(p);
-      }
-      t.ExpectArrived(places);
       t.Search(2, 2);
       EXPECT_EQ(gnio_tls_ref_release(trust), GNIO_OK);
     }
   }
 }
 
-// A WebSocket's handshake, its messages, and the words of its close.
-TEST(Sentinels, OverAWebSocket) {
+namespace {
+
+void AWebSocket(bool h2) {
   Scan t;
+  t.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
   t.srv.websocket.upgrade = [](GHSRV_Request * r, void * u) {
     Scan * self = static_cast<Scan *>(u);
     const GHSRV_RequestHead * h = ghsrv_request_head(r);
+    self->Arrived(h->authority, h->authority_len);
     self->Arrived(h->target, h->target_len);
     self->ArrivedFields(h->fields, h->field_count);
     EXPECT_EQ(ghsrv_request_set_label(
@@ -479,8 +558,6 @@ TEST(Sentinels, OverAWebSocket) {
   };
   t.srv.websocket.user = &t;
   t.srv.Start(&t.config);
-  loopback::Client c;
-  ASSERT_TRUE(c.Connect(t.srv.port));
   Fields f = t.Sent();
   f.push_back({"sec-websocket-protocol", t.s("a subprotocol")});
   // The Origin is checked against the Host: the same, so that it is taken.
@@ -488,20 +565,43 @@ TEST(Sentinels, OverAWebSocket) {
   for (auto & x : f) {
     if (x.first == "origin") {
       x.second = "http://" + host;
+      t.s.tokens.erase("origin"); // so that it is a place no longer
     }
   }
-  ASSERT_TRUE(
-      c.Send(wssock::Handshake(t.Lines(f), host, t.Target("ws"))));
-  ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
-  ASSERT_NE(c.got.find(" 101 "), std::string::npos) << c.got;
-  ASSERT_TRUE(c.Send(wsrig::frame(1, t.s("a message")) +
+  const std::string messages = wsrig::frame(1, t.s("a message")) +
       wsrig::frame(9, t.s("a WebSocket ping")) +
-      wsrig::frame(
-          8, std::string("\x03\xE8", 2) + t.s("a close's reason"))));
-  ASSERT_TRUE(c.ReadToEnd());
-  t.ExpectArrived({"path", "the query's value", "cookie", "a subprotocol",
-      "a message", "a close's reason"});
+      wsrig::frame(8, std::string("\x03\xE8", 2) + t.s("a close's reason"));
+  if (h2) {
+    wssock::H2Plain c;
+    c.authority_override = host;
+    ASSERT_TRUE(c.Start(t.srv.port));
+    ASSERT_EQ(c.OpenTunnel(1, t.Target("ws"), f), "200");
+    ASSERT_TRUE(c.SendWs(1, messages));
+    ASSERT_TRUE(c.WaitFrames(1, 2)); // the Pong, and the Close
+    t.SentBack("a WebSocket ping", c.Bytes(1));
+    c.link.Close();
+  } else {
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(t.srv.port));
+    ASSERT_TRUE(
+        c.Send(wssock::Handshake(t.Lines(f), host, t.Target("ws"))));
+    ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+    ASSERT_NE(c.got.find(" 101 "), std::string::npos) << c.got;
+    ASSERT_TRUE(c.Send(messages));
+    ASSERT_TRUE(c.ReadToEnd());
+    t.SentBack("a WebSocket ping", c.got);
+  }
   t.Search(1, 1);
+}
+
+} // namespace
+
+// A WebSocket's handshake, its messages, and the words of its close.
+TEST(Sentinels, OverAWebSocket) {
+  for (bool h2 : {false, true}) {
+    SCOPED_TRACE(h2);
+    AWebSocket(h2);
+  }
 }
 
 namespace {
@@ -661,7 +761,7 @@ TEST(Sentinels, InEarlyData) {
   t.config.authority_ports = ports;
   t.config.authority_port_count = 1;
   t.config.early_data.enabled = true;
-  t.config.protocols = GHSRV_PROTOCOL_HTTP1;
+  t.config.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
   t.srv.config.early_classify = [](void *, const GHSRV_RequestHead * h) {
     return std::string(h->method, h->method_len) == "GET"
         ? GHSRV_EARLY_SAFE
@@ -670,52 +770,135 @@ TEST(Sentinels, InEarlyData) {
   t.srv.Start(&t.config);
   // Past the time a new store takes nothing.
   std::this_thread::sleep_for(std::chrono::milliseconds(5100));
-  GTLS_Session * session = nullptr;
-  {
-    tls_loopback::Client c;
-    tls_loopback::Offer offer;
-    offer.alpn = {"http/1.1"};
-    ASSERT_TRUE(c.Connect(t.srv.port, offer));
-    ASSERT_TRUE(c.Send("GET / HTTP/1.1\r\nHost: toy.test\r\n\r\n"));
-    ASSERT_TRUE(c.ReadResponses(1));
-    ASSERT_TRUE(c.Until(
-        [&] { return gtls_conn_session(c.conn, 0, &session) == GTLS_OK; }));
-  }
-  for (const char * method : {"GET", "POST"}) {
-    // A ticket is spent by one of them, and each answer brings another.
-    GTLS_ContextConfig config;
-    gtls_context_config_default(&config);
-    config.role = GTLS_ROLE_CLIENT;
-    config.trust = tls_files::pki().trust;
-    config.max_early_data = 16384;
-    const char * alpn[1] = {"http/1.1"};
-    config.alpn = alpn;
-    config.alpn_count = 1;
-    tls_loopback::Client c;
-    ASSERT_EQ(gtls_context_new(nullptr, &config, &c.context), GTLS_OK);
-    ASSERT_EQ(gtls_conn_new(c.context, "toy.test", 8, &c.conn), GTLS_OK);
-    ASSERT_EQ(gtls_conn_set_session(c.conn, session,
-                  static_cast<int64_t>(std::time(nullptr))),
-        GTLS_OK);
-    ASSERT_EQ(gtls_conn_start(c.conn), GTLS_OK);
-    const std::string early = std::string(method) + " " + t.Target("early") +
-        " HTTP/1.1\r\nHost: toy.test\r\nx-early: " +
-        t.s(std::string("early octets of ") + method) + "\r\n\r\n";
-    size_t n = 0;
-    ASSERT_EQ(
-        gtls_conn_write_early(c.conn, early.data(), early.size(), &n), GTLS_OK);
-    ASSERT_EQ(n, early.size());
-    ASSERT_TRUE(c.sock.Connect(t.srv.port));
-    ASSERT_TRUE(c.ReadResponses(1));
+  for (const char * proto : {"http/1.1", "h2"}) {
+    const bool h2 = std::string(proto) == "h2";
+    SCOPED_TRACE(proto);
+    GTLS_Session * session = nullptr;
+    const size_t before = t.srv.reports.Count();
+    const auto Answered = [&](tls_loopback::Client & c, size_t n) {
+      return c.Until([&] {
+        return t.srv.reports.Count() >= before + n &&
+            (h2 || loopback::HasResponses(c.got, 1)) &&
+            gtls_conn_session(c.conn, 0, &session) == GTLS_OK;
+      });
+    };
+    {
+      tls_loopback::Client c;
+      tls_loopback::Offer offer;
+      offer.alpn = {proto};
+      ASSERT_TRUE(c.Connect(t.srv.port, offer));
+      ASSERT_TRUE(c.Send(h2 ? h2rig::Preface() +
+                  h2rig::Headers(1,
+                      {{":method", "GET"}, {":scheme", "https"},
+                          {":authority", "toy.test"}, {":path", "/"}})
+                            : "GET / HTTP/1.1\r\nHost: toy.test\r\n\r\n"));
+      ASSERT_TRUE(Answered(c, 1));
+    }
+    size_t asked = 1;
+    for (const char * method : {"GET", "POST"}) {
+      // A ticket is spent by one of them, and each answer brings another.
+      GTLS_ContextConfig config;
+      gtls_context_config_default(&config);
+      config.role = GTLS_ROLE_CLIENT;
+      config.trust = tls_files::pki().trust;
+      config.max_early_data = 16384;
+      const char * alpn[1] = {proto};
+      config.alpn = alpn;
+      config.alpn_count = 1;
+      tls_loopback::Client c;
+      ASSERT_EQ(gtls_context_new(nullptr, &config, &c.context), GTLS_OK);
+      ASSERT_EQ(gtls_conn_new(c.context, "toy.test", 8, &c.conn), GTLS_OK);
+      ASSERT_EQ(gtls_conn_set_session(c.conn, session,
+                    static_cast<int64_t>(std::time(nullptr))),
+          GTLS_OK);
+      ASSERT_EQ(gtls_conn_start(c.conn), GTLS_OK);
+      const std::string mark =
+          t.s(std::string("early octets of ") + method + " by " + proto);
+      const std::string early = h2
+          ? h2rig::Preface() +
+              h2rig::Headers(1,
+                  {{":method", method}, {":scheme", "https"},
+                      {":authority", "toy.test"}, {":path", t.Target("early")},
+                      {"x-early", mark}})
+          : std::string(method) + " " + t.Target("early") +
+              " HTTP/1.1\r\nHost: toy.test\r\nx-early: " + mark + "\r\n\r\n";
+      size_t n = 0;
+      ASSERT_EQ(gtls_conn_write_early(
+                    c.conn, early.data(), early.size(), &n),
+          GTLS_OK);
+      ASSERT_EQ(n, early.size());
+      gtls_session_free(session);
+      session = nullptr;
+      ASSERT_TRUE(c.sock.Connect(t.srv.port));
+      ASSERT_TRUE(Answered(c, ++asked));
+    }
     gtls_session_free(session);
-    session = nullptr;
-    ASSERT_TRUE(c.Until(
-        [&] { return gtls_conn_session(c.conn, 0, &session) == GTLS_OK; }));
   }
-  gtls_session_free(session);
-  EXPECT_EQ(t.srv.Stats().early.accepted, 2u);
-  t.ExpectArrived({"early octets of GET", "early octets of POST"});
-  t.Search(3, 3);
+  EXPECT_EQ(t.srv.Stats().early.accepted, 4u);
+  t.Search(6, 6);
+}
+
+// Each kind of event but an accept's, with a peer's request about: what they
+// say of a listener is the operator's name of it.
+TEST(Sentinels, InTheEvents) {
+  Scan t;
+  tls_loopback::ServerTls tls, next;
+  t.config.tls = &tls.settings;
+  t.srv.on_request = [&](GHSRV_Request * r) {
+    r->session->engine->internal_errors++;
+    t.Take(r);
+  };
+  t.srv.Start(&t.config);
+  tls_loopback::Client c;
+  ASSERT_TRUE(c.Connect(t.srv.port));
+  ASSERT_TRUE(c.Send(Chunked(t, t.s("the method"), t.Target("events"),
+      "toy.test:" + std::to_string(t.srv.port))));
+  ASSERT_TRUE(c.ReadResponses(1));
+  t.ReadPast("a chunk's extension", "a trailer's value");
+  ASSERT_EQ(ghsrv_server_reload_settings(t.srv.server, &t.srv.config.limits,
+                nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  ASSERT_EQ(ghsrv_server_reload_tls(
+                t.srv.server, t.srv.listener, &next.settings),
+      GHSRV_OK);
+  ASSERT_NE(ghsrv_server_reload_tls(t.srv.server, t.srv.listener, nullptr),
+      GHSRV_OK);
+  size_t want = 4;
+#ifndef _WIN32
+  // A listener whose socket stops listening under it.
+  GCU_Socket_Address any;
+  ASSERT_EQ(gcu_socket_address_loopback(&any, GCU_SOCKET_IPV4, 0),
+      GCU_SOCKET_OK);
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(listen(fd, 4), 0);
+  const int given = dup(fd);
+  ASSERT_GE(given, 0);
+  GHSRV_ListenerConfig lost;
+  ghsrv_listener_config_default(&lost);
+  lost.net.name = t.listener.c_str();
+  ASSERT_EQ(ghsrv_server_adopt_listener(t.srv.server,
+                static_cast<GCU_Socket_Native>(given), GCU_SOCKET_IPV4, &lost,
+                nullptr),
+      GHSRV_OK);
+  ASSERT_EQ(shutdown(fd, SHUT_RDWR), 0);
+  want = 5;
+#endif
+  EXPECT_TRUE(WaitFor([&] { return t.srv.reports.Events().size() == want; }));
+#ifndef _WIN32
+  close(fd);
+#endif
+  std::set<int> kinds;
+  for (const GHSRV_Event & e : t.srv.reports.Events()) {
+    kinds.insert(static_cast<int>(e.kind));
+  }
+  std::set<int> all = {GHSRV_EVENT_INTERNAL_ERROR, GHSRV_EVENT_RELOADED};
+  if (want == 5) {
+    all.insert(GHSRV_EVENT_LISTENER_FAILED);
+  }
+  EXPECT_EQ(kinds, all);
+  c.sock.Close();
+  t.Search(1, 1);
 }
 
 // Ten thousand requests no two of which name a thing alike: no name is added,

@@ -11793,6 +11793,22 @@ plant fit-cookie-any-prefix examples/fit.h testFit \
   'Fit.ASession @ fit-session' \
     '          memcmp(p, FIT_COOKIE, name_len) == 0) {' \
     '          memcmp(p + 2, &FIT_COOKIE[2], name_len - 2) == 0) {'
+# What a request left behind, in the events that name a listener.
+plant obs-event-by-a-listener src/observe/observe.c testSentinels \
+  'Sentinels.InTheEvents @ sentinel-event' \
+    '  out->method = method_kind(f->head);' \
+    '  out->method = method_kind(f->head);
+  if (f->head != NULL && f->head->target_len > 60) {
+    memcpy(leaked, f->head->target, 60);
+  }' \
+    '// The target up to its query, when it is a path.' \
+    'static char leaked[GHSRV_REPORT_LISTENER_MAX + 1];
+' \
+    '  if (f->listener != NULL) {' \
+    '  if (f->listener != NULL && f->kind == GHSRV_EVENT_RELOADED &&
+      leaked[0] != 0) {
+    memcpy(out->listener, leaked, sizeof leaked);
+  } else if (f->listener != NULL) {'
 plant reload-reaches-a-request src/server/server.c testServer \
   'Reload.ARequestUnderWayKeepsItsSettings @ reload-under-way' \
     '  *out_conn_ctx = d;
