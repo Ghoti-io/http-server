@@ -30,7 +30,48 @@
 
 #include <gtest/gtest.h>
 
+#include <ghoti.io/cutil/fiber.h>
+
+#include <atomic>
+
+namespace fitrig {
+
+/** The fibers the example made that it has not destroyed, and how many of the
+ *  next it asks for it is refused. */
+inline std::atomic<long> fibers_live{0};
+inline std::atomic<int> fibers_refused{0};
+
+inline GCU_Fiber_Result FiberCreate(GCU_Fiber ** out, GCU_Fiber_Entry fn,
+    void * user_data, size_t stack, const GCU_Allocator * allocator) {
+  if (fibers_refused.load() > 0) {
+    fibers_refused--;
+    return GCU_FIBER_ERR_OOM;
+  }
+  const GCU_Fiber_Result r =
+      gcu_fiber_create(out, fn, user_data, stack, allocator);
+  fibers_live += r == GCU_FIBER_OK;
+  return r;
+}
+
+inline GCU_Fiber_Result FiberDestroy(GCU_Fiber * fiber) {
+  const GCU_Fiber_Result r = gcu_fiber_destroy(fiber);
+  fibers_live -= r == GCU_FIBER_OK;
+  return r;
+}
+
+} // namespace fitrig
+
+// cutil's own names are macros, which are had again after the example.
+#pragma push_macro("gcu_fiber_create")
+#pragma push_macro("gcu_fiber_destroy")
+#undef gcu_fiber_create
+#undef gcu_fiber_destroy
+#define gcu_fiber_create fitrig::FiberCreate
+#define gcu_fiber_destroy fitrig::FiberDestroy
 #include "../examples/fit.h"
+#pragma pop_macro("gcu_fiber_create")
+#pragma pop_macro("gcu_fiber_destroy")
+
 #include "loopback.h"
 #include "ws_sock.h"
 

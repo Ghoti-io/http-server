@@ -11777,6 +11777,20 @@ plant watch-removed-counted src/request/request.c testWatch \
     ghsrv_counts_add(&r->counts->cancel_watches_fired, 1);
   }
   if (!removed) {'
+plant fit-fiber-kept examples/fit.h testFit \
+  'Fit.AFiberIsGivenBack @ fit-fiber-destroyed' \
+    '    (void)gcu_fiber_destroy(call->fiber);
+' \
+    ''
+plant fit-refused-place-kept examples/fit.h testFit \
+  'Fit.AFiberIsGivenBack @ fit-refused-place' \
+    '  fit_leave(app, client);
+  return 0;' \
+    '  return 0;'
+plant fit-cookie-any-prefix examples/fit.h testFit \
+  'Fit.ASession @ fit-session' \
+    '          memcmp(p, FIT_COOKIE, name_len) == 0) {' \
+    '          memcmp(p + 2, &FIT_COOKIE[2], name_len - 2) == 0) {'
 plant h2-internal-refusal-uncounted src/engine/h2.c testCounts_engine \
   'CountsEngine.Http2SaysWhenItFailedItself @ h2-internal-refusal' \
     '    refuse(h, id, GHSRV_REFUSE_INTERNAL, ended, https);' \

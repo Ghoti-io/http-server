@@ -349,6 +349,8 @@ TEST(Fit, ASession) {
       {"none", "", "one.test", "no session\n"},
       {"a longer name", "Cookie: x" + mine + "\r\n", "one.test",
           "no session\n"},
+      {"another prefix",
+          "Cookie: xx" + mine.substr(2) + "\r\n", "one.test", "no session\n"},
       {"at another tenant", "Cookie: " + mine + "\r\n", "two.test",
           "no session\n"},
       {"two of them", "Cookie: " + mine + "; " + other + "\r\n", "one.test",
@@ -719,6 +721,25 @@ TEST(Fit, AStormOfResetsOverFibers) {
   EXPECT_EQ(gcu_atomic_size_load(&s.app.refused), 0u);
   EXPECT_EQ(s.srv->Stats().counts.requests_ended[GHSRV_REQUEST_CANCELED],
       static_cast<uint64_t>(kStreams));
+}
+
+// A fiber lasts as long as its request, and one that cannot be made is a
+// request refused, whose place is another's.
+TEST(Fit, AFiberIsGivenBack) {
+  Site s;
+  s.Start();
+  const uint16_t port = s.srv->port;
+  for (int i = 0; i < 50; i++) {
+    ASSERT_EQ(Status(Ask(port, Request("GET /t/page", "one.test"))), 200);
+  }
+  EXPECT_TRUE(WaitFor([] { return fitrig::fibers_live.load() == 0; }, 2000))
+      << fitrig::fibers_live.load() << " [check: fit-fiber-destroyed]";
+  fitrig::fibers_refused = 1;
+  EXPECT_EQ(Status(Ask(port, Request("GET /t/page", "one.test"))), 503);
+  EXPECT_EQ(fitrig::fibers_refused.load(), 0);
+  EXPECT_TRUE(WaitFor([&] { return s.Fibers() == 0; }, 2000))
+      << "[check: fit-refused-place]";
+  EXPECT_EQ(Status(Ask(port, Request("GET /t/page", "one.test"))), 200);
 }
 
 TEST(Fit, WhatCannotBeStarted) {
