@@ -43,8 +43,11 @@
 #include <atomic>
 #include <ctime>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1158,6 +1161,120 @@ TEST(Reports, AStopBeforeAnythingWasSaid) {
     EXPECT_EQ(p.cause, GHSRV_CONNECTION_DRAIN)
         << "[check: report-stop-unsaid]";
   }
+}
+
+// A server of two loops whose hook can be held: a connection on the loop that
+// is held, another on it, and one on the other loop.
+struct HeldHook {
+  std::mutex lock;
+  std::map<std::string, std::thread::id> ran; // by target, where it was served
+  std::atomic<bool> armed{false};
+  std::atomic<bool> held{false};
+  std::atomic<bool> released{false};
+  std::atomic<bool> early{false}; // the held loop served another
+  loopback::Server s;
+  loopback::Client slow;
+  std::vector<std::unique_ptr<loopback::Client>> others;
+  loopback::Client * same = nullptr;
+  loopback::Client * apart = nullptr;
+
+  static std::string Get(const std::string & target) {
+    return "GET " + target + " HTTP/1.1\r\nHost: a\r\n\r\n";
+  }
+  std::thread::id Where(loopback::Client & c, const std::string & target) {
+    EXPECT_TRUE(c.Connect(s.port));
+    EXPECT_TRUE(c.Send(Get(target)));
+    EXPECT_TRUE(c.ReadUntil(
+        [](const std::string & g) { return loopback::HasResponses(g, 1); }));
+    std::lock_guard<std::mutex> g(lock);
+    return ran[target];
+  }
+
+  // Makes the connections, and has the hook of the next request held.
+  void Hold() {
+    s.threads = 2;
+    s.on_request = [this](GHSRV_Request * r) {
+      const GHSRV_RequestHead * h = ghsrv_request_head(r);
+      const std::string target(h->target, h->target_len);
+      {
+        std::lock_guard<std::mutex> g(lock);
+        ran[target] = std::this_thread::get_id();
+      }
+      if (target == "/behind" && !released) {
+        early = true;
+      }
+      EXPECT_EQ(Respond(r, 204, 1), GHSRV_OK);
+      ghsrv_request_release(r);
+    };
+    s.reports.then = [this](const GHSRV_RequestReport &) {
+      if (armed.exchange(false)) {
+        held = true;
+        EXPECT_TRUE(wssock::WaitFor([&] { return released.load(); }));
+      }
+    };
+    s.Start();
+    const std::thread::id first = Where(slow, "/slow");
+    for (int i = 0; i < 64 && (same == nullptr || apart == nullptr); i++) {
+      others.push_back(std::make_unique<loopback::Client>());
+      const bool there = Where(*others.back(), "/where") == first;
+      (there ? same : apart) = others.back().get();
+    }
+    ASSERT_NE(same, nullptr);
+    ASSERT_NE(apart, nullptr);
+    // Every report so far is in, so the next is of the next request.
+    ASSERT_TRUE(wssock::WaitFor(
+        [&] { return s.reports.Count() == 1 + others.size(); }));
+    armed = true;
+    ASSERT_TRUE(slow.Send(Get("/slow")));
+    ASSERT_TRUE(wssock::WaitFor([&] { return held.load(); }));
+  }
+};
+
+// A hook runs on its connection's loop, so one that takes long holds up that
+// loop's other connections, and those of no other loop.
+TEST(Reports, ASlowHookStallsItsOwnLoopAlone) {
+  HeldHook h;
+  h.Hold();
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_TRUE(h.same->Send(HeldHook::Get("/behind")));
+  // The other loop serves, and calls the hook, as ever.
+  ASSERT_TRUE(h.apart->Send(HeldHook::Get("/apart") + HeldHook::Get("/apart") +
+      HeldHook::Get("/apart")));
+  const auto four = [](const std::string & g) {
+    return loopback::HasResponses(g, 4);
+  };
+  EXPECT_TRUE(h.apart->ReadUntil(four, 5000)) << "[check: report-slow-hook]";
+  EXPECT_TRUE(wssock::WaitFor(
+      [&] { return h.s.reports.Count() == 1 + h.others.size() + 4; }, 4000));
+  h.released = true;
+  const auto two = [](const std::string & g) {
+    return loopback::HasResponses(g, 2);
+  };
+  EXPECT_TRUE(h.same->ReadUntil(two));
+  EXPECT_TRUE(h.slow.ReadUntil(two));
+  EXPECT_FALSE(h.early);
+}
+
+// A stop while a hook is running on a loop: it waits for the hook, and the
+// other loop's connections are ended meanwhile.
+TEST(Reports, AStopWhileAHookRuns) {
+  HeldHook h;
+  h.Hold();
+  ASSERT_FALSE(HasFatalFailure());
+  std::atomic<bool> joined{false};
+  std::thread stop([&] {
+    EXPECT_EQ(ghsrv_server_stop(h.s.server, 10000), GHSRV_OK);
+    EXPECT_EQ(ghsrv_server_join(h.s.server), GHSRV_OK);
+    joined = true;
+  });
+  EXPECT_TRUE(wssock::WaitFor(
+      [&] { return h.s.reports.ConnectionCount() > 0; }, 5000));
+  EXPECT_FALSE(joined.load());
+  h.released = true;
+  stop.join();
+  h.s.stopped = true;
+  EXPECT_EQ(h.s.Stats().connections, 0u);
+  EXPECT_EQ(h.s.reports.ConnectionCount(), 1 + h.others.size());
 }
 
 // The octets each way and the age, all of them and as they were at its end.

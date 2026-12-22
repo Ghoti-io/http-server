@@ -10232,6 +10232,17 @@ plant connection-upgrade-forgotten src/session/session.c testReports \
   'Reports.HowEachConnectionEnded @ report-upgraded' \
     '  return s->engine->ops->major == 1 && s->stats.ws_opened > 0;' \
     '  return s->ws_upgraded;'
+# One hook at a time over the whole server.
+plant report-hooks-in-turn src/observe/observe.c testReports \
+  'Reports.ASlowHookStallsItsOwnLoopAlone @ report-slow-hook' \
+    '    report_made(c, node->request, &report);
+    config->on_request(config->user_data, &report);' \
+    '    static int busy;
+    report_made(c, node->request, &report);
+    while (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+    }
+    config->on_request(config->user_data, &report);
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);'
 plant connection-stop-unsaid src/driver/driver.c testReports \
   'Reports.AStopBeforeAnythingWasSaid @ report-stop-unsaid' \
     '      end->cause = GHSRV_CONNECTION_DRAIN; // Closed before it had said a thing.' ''

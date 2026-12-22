@@ -27,6 +27,7 @@
 
 #include "../fit_rig.h"
 #include "../h2_rig.h"
+#include "../tls_loopback.h"
 
 #include <algorithm>
 #include <cstring>
@@ -161,6 +162,81 @@ TEST(Fit, WhoAsksThroughAProxy) {
         listed ? 403 : 200)
         << "[check: fit-stats-unknown]";
   }
+}
+
+// HTTP/2 over TLS behind a PROXY header, with a fiber parked on a stream while
+// a reload takes the site's certificate away: what is under way is answered,
+// and the connection keeps the certificate it began with.
+TEST(Fit, AReloadUnderAParkedFiber) {
+  static const FitTenant toy[] = {{"toy.test", "toy"}};
+  tls_loopback::ServerTls tls;
+  tls_loopback::ServerTls other;
+  other.Only(2);
+  Site s;
+  s.config.tenants = toy;
+  s.config.tenant_count = 1;
+  GHSRV_ListenerConfig listener;
+  ghsrv_listener_config_default(&listener);
+  GNIO_AddressPrefix source{};
+  ASSERT_EQ(gcu_socket_address_parse(&source.address, "127.0.0.0", 0),
+      GCU_SOCKET_OK);
+  source.bits = 8;
+  listener.tls = &tls.settings;
+  listener.net.proxy_protocol = true;
+  listener.net.proxy_sources = &source;
+  listener.net.proxy_source_count = 1;
+  s.Start(&listener);
+  const std::string proxied =
+      "PROXY TCP4 198.51.100.7 198.51.100.9 5555 443\r\n";
+  tls_loopback::Offer offer;
+  offer.alpn = {"h2"};
+  tls_loopback::Client c;
+  c.preamble = proxied;
+  ASSERT_TRUE(c.Connect(s.srv->port, offer));
+  ASSERT_EQ(c.Alpn(), "h2");
+  h2rig::Reader wire;
+  size_t taken = 0;
+  const auto content = [&](uint32_t stream) {
+    std::string all;
+    for (const h2rig::Frame & f : wire.Of(GHTTP_H2_DATA, stream)) {
+      all += f.payload;
+    }
+    return all;
+  };
+  const auto ended = [&](uint32_t stream) {
+    return c.Until([&] {
+      wire.Add(c.got.substr(taken));
+      taken = c.got.size();
+      for (const h2rig::Frame & f : wire.frames) {
+        if (f.stream == stream && (f.flags & GHTTP_H2_FLAG_END_STREAM) != 0) {
+          return true;
+        }
+      }
+      return false;
+    });
+  };
+  const auto get = [](uint32_t stream, const std::string & path) {
+    return h2rig::Headers(stream,
+        {{":method", "GET"}, {":scheme", "https"}, {":authority", "toy.test"},
+            {":path", path}});
+  };
+  ASSERT_TRUE(c.Send(h2rig::Preface() + h2rig::SettingsAck() +
+      get(1, "/t/slow?ms=1500")));
+  ASSERT_TRUE(WaitFor([&] { return s.Fibers() == 1; }));
+  ASSERT_EQ(ghsrv_server_reload_tls(
+                s.srv->server, s.srv->listener, &other.settings),
+      GHSRV_OK);
+  ASSERT_TRUE(c.Send(get(3, "/t/whoami")));
+  ASSERT_TRUE(ended(3));
+  EXPECT_EQ(content(3),
+      "tenant=toy scheme=https client=198.51.100.7:0 source=direct\n");
+  EXPECT_EQ(s.Fibers(), 1u) << "the parked one was not under way throughout";
+  ASSERT_TRUE(ended(1));
+  EXPECT_EQ(wire.Sections(1).at(0).at(0).second, "200");
+  tls_loopback::Client later;
+  later.preamble = proxied;
+  EXPECT_FALSE(later.Connect(s.srv->port, offer))
+      << "a certificate for the site is still given";
 }
 
 TEST(Fit, WhichAddressesAreThisMachine) {

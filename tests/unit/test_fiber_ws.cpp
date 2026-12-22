@@ -681,6 +681,44 @@ TEST(FiberWs, AHandoverLeftAtItsDeadlineIsReleasedOnce) {
   EXPECT_EQ(released.load(), 1) << "[check: fiber-ws-handover-left]";
 }
 
+// A handshake accepted once a stop has begun: refused, and the client told.
+TEST(FiberWs, AnAcceptAfterAStopBeganIsRefused) {
+  WsServer w;
+  std::atomic<bool> parked{false};
+  std::atomic<bool> go{false};
+  std::atomic<int> result{-1};
+  std::atomic<unsigned> status{0};
+  w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+    GHSRV_FiberWake why;
+    parked = true;
+    while (!go) {
+      EXPECT_EQ(ghsrv_fiber_sleep(&env, r, ghsrv_fiber_deadline_in(5), &why),
+          GHSRV_OK);
+    }
+    unsigned sent = 0;
+    result = ghsrv_fiber_ws_accept(
+        &env, r, nullptr, ghsrv_fiber_deadline_in(10000), &sent, &why);
+    status = sent;
+  };
+  w.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(w.s.srv.port));
+  ASSERT_TRUE(c.Send(wssock::Handshake()));
+  ASSERT_TRUE(wssock::WaitFor([&] { return parked.load(); }));
+  ASSERT_EQ(ghsrv_server_stop(w.s.srv.server, 10000), GHSRV_OK);
+  // Told on the connection's loop, which a call from it is behind.
+  w.s.OnLoop([] {});
+  go = true;
+  EXPECT_TRUE(c.ReadUntil(wssock::HeadIn));
+  EXPECT_NE(c.got.find(" 503 "), std::string::npos)
+      << c.got;
+  EXPECT_TRUE(w.s.Idle());
+  EXPECT_EQ(result.load(), GHSRV_ERR_REFUSED);
+  EXPECT_EQ(status.load(), 503u);
+  c.Close();
+  w.s.Destroy();
+}
+
 // A refused handshake is the call's outcome, with the status sent; the call
 // for a client certificate is answered through the same wait.
 TEST(FiberWs, ARefusalAndAnUnsupportedRequestAreTheCallsOutcomes) {

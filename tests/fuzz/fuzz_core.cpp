@@ -22,7 +22,9 @@
  * the protocol, the time and both settings are valid (NULL settings meaning
  * the defaults), reporting the role and protocol it was given, and otherwise
  * nothing is written; a created engine refuses a time earlier than its
- * creation and keeps it otherwise. The version is read back on every input.
+ * creation and keeps it otherwise; and a running server given both by a
+ * reload takes them, or refuses them and keeps what it had, by the same rules.
+ * The version is read back on every input.
  * The first function that reads a peer's bytes brings a harness for its
  * format and a corpus of its own.
  *
@@ -149,6 +151,50 @@ bool TimeoutsAreValid(const GHSRV_Timeouts & t) {
       uint64_t{t.write_min_bytes_per_second} * t.write_rate_window_ms >= 1000;
 }
 
+// A server takes the settings exactly when each is valid and a fetch fits
+// inside the handshake, and then has them; refused, it has what it had.
+void Reload(const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts) {
+  GHSRV_ServerConfig config;
+  ghsrv_server_config_default(&config);
+  config.handler = [](GHSRV_Request *, void *) {};
+  GHSRV_Server * server = nullptr;
+  if (ghsrv_server_create(&config, &server) != GHSRV_OK) {
+    std::abort();
+  }
+  GHSRV_Limits had_limits;
+  GHSRV_Timeouts had_timeouts;
+  GNIO_Timeouts net;
+  if (ghsrv_server_settings(server, &had_limits, &had_timeouts, nullptr,
+          &net) != GHSRV_OK) {
+    std::abort();
+  }
+  const bool usable = (limits == nullptr || LimitsAreValid(*limits)) &&
+      (timeouts == nullptr ||
+          (TimeoutsAreValid(*timeouts) &&
+              timeouts->revocation_fetch_ms <= net.handshake_ms));
+  const GHSRV_Result result =
+      ghsrv_server_reload_settings(server, limits, timeouts, nullptr, nullptr);
+  if (result != (usable ? GHSRV_OK : GHSRV_ERR_INVALID)) {
+    std::abort();
+  }
+  const GHSRV_Limits * want_limits =
+      usable && limits != nullptr ? limits : &had_limits;
+  const GHSRV_Timeouts * want_timeouts =
+      usable && timeouts != nullptr ? timeouts : &had_timeouts;
+  GHSRV_Limits now_limits;
+  GHSRV_Timeouts now_timeouts;
+  if (ghsrv_server_settings(server, &now_limits, &now_timeouts, nullptr,
+          nullptr) != GHSRV_OK ||
+      std::memcmp(&now_limits, want_limits, sizeof now_limits) != 0 ||
+      std::memcmp(&now_timeouts, want_timeouts, sizeof now_timeouts) != 0) {
+    std::abort();
+  }
+  size_t held = 0;
+  if (ghsrv_server_destroy(server, &held) != GHSRV_OK) {
+    std::abort();
+  }
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
@@ -249,6 +295,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   }
   const bool null_limits = (flags & 0x1u) != 0;
   const bool null_timeouts = (flags & 0x2u) != 0;
+  Reload(null_limits ? nullptr : &limits, null_timeouts ? nullptr : &timeouts);
 
   const int role = static_cast<int>((options >> 4) & 0x3u);
   const int kind = static_cast<int>((options >> 6) & 0x3u);
