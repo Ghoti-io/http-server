@@ -885,7 +885,8 @@ TEST(Counters, WhatHappenedOnTheConnectionsIsWhatIsCounted) {
           {"refusals.malformed", 1}, {"responses.3xx", 2},
           {"responses.4xx", 3}, {"responses.5xx", 1},
           {"h2_goaways_received.enhance_your_calm", 1},
-          {"h2_goaways_sent.no_error", 1}, {"hook_calls.request", 6}}))
+          {"h2_goaways_sent.no_error", 1}, {"hook_calls.request", 6},
+          {"hook_calls.connection", 3}}))
       << "[check: count-whole-account]";
 }
 

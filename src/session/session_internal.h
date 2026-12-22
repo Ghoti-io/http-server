@@ -304,6 +304,9 @@ void ghsrv_session_stats(
 void ghsrv_session_end(
     const GHSRV_Session * session, GHSRV_EngineEnd * out_end);
 
+/** @brief Whether an HTTP/1.1 connection has become a WebSocket's. */
+int ghsrv_session_is_upgraded(const GHSRV_Session * session);
+
 /** @brief The peer has closed its sending side. */
 GHSRV_Result ghsrv_session_input_end(GHSRV_Session * session);
 

@@ -56,7 +56,9 @@ void ghsrv_observer_init(GHSRV_Observer * observer,
 }
 
 int ghsrv_observer_wants(const GHSRV_Observer * observer) {
-  return observer != NULL && observer->config.on_request != NULL;
+  return observer != NULL &&
+      (observer->config.on_request != NULL ||
+          observer->config.on_connection != NULL);
 }
 
 static uint64_t next(uint64_t * last) {
@@ -216,6 +218,44 @@ static void report_made(const GHSRV_ObservedConn * conn, GHSRV_Request * r,
   ghsrv_report_request(conn, &f, out);
 }
 
+void ghsrv_report_connection(
+    const GHSRV_ObservedConn * conn, GHSRV_ConnectionReport * out) {
+  const GHSRV_ConnectionFacts * f = &conn->facts;
+  memset(out, 0, sizeof *out);
+  out->size = sizeof *out;
+  out->connection_id = conn->id;
+  out->requests = conn->requests;
+  out->bytes_in = f->bytes_in;
+  out->bytes_out = f->bytes_out;
+  out->duration_ms = f->duration_ms;
+  out->protocol = f->protocol;
+  out->reason = f->reason;
+  out->timed_out = f->timed_out != 0;
+  if (f->timed_out) {
+    out->timer = f->timer;
+  }
+  out->cause = f->end.cause;
+  out->timeout = f->end.timeout;
+  out->limit = f->end.limit;
+  out->refusal = f->end.refusal;
+  out->h2_code = f->end.h2_code;
+  out->status = f->end.status;
+  out->upgraded = f->upgraded != 0;
+  out->tls = f->tls != 0;
+  out->resumed = conn->resumed != 0;
+  out->tls_failure = f->tls_failure;
+  out->tls_alert = f->tls_alert;
+  out->client_auth = f->client_auth;
+  out->tls_version = f->tls_version;
+  out->tls_suite = f->tls_suite;
+  if (f->has_addresses) {
+    out->has_addresses = true;
+    put_address(&out->peer, &f->peer);
+    put_address(&out->local, &f->local);
+  }
+  memcpy(out->listener, conn->listener, strlen(conn->listener));
+}
+
 // ---- A connection's queue --------------------------------------------------------
 
 GHSRV_Result ghsrv_observed_open(GHSRV_Observer * observer,
@@ -245,8 +285,11 @@ GHSRV_Result ghsrv_observed_open(GHSRV_Observer * observer,
 }
 
 uint64_t ghsrv_observed_request_id(GHSRV_ObservedConn * c) {
-  return c == NULL || c->to->config.on_request == NULL ? 0
-                                                       : next(&c->to->requests);
+  if (c == NULL) {
+    return 0;
+  }
+  c->requests++;
+  return next(&c->to->requests);
 }
 
 static void append(GHSRV_ObservedConn * c, GHSRV_ReportNode * node) {
@@ -274,10 +317,13 @@ void ghsrv_observed_ended(GHSRV_ObservedConn * c, GHSRV_Request * request) {
 
 GHSRV_RequestReport * ghsrv_observed_refused(
     GHSRV_ObservedConn * c, GHSRV_RequestFacts * facts) {
-  if (c == NULL || c->to->config.on_request == NULL) {
+  if (c == NULL) {
     return NULL;
   }
-  facts->id = next(&c->to->requests);
+  facts->id = ghsrv_observed_request_id(c);
+  if (c->to->config.on_request == NULL) {
+    return NULL;
+  }
   FilledReport * filled = gcu_allocator_calloc(c->allocator, 1, sizeof *filled);
   if (filled == NULL) {
     dropped(c);
@@ -303,7 +349,7 @@ static GHSRV_ReportNode * pop(GHSRV_ObservedConn * c) {
 static void done_with(GHSRV_ObservedConn * c, GHSRV_ReportNode * node) {
   if (node->request != NULL) {
     ghsrv_request_release(node->request);
-  } else {
+  } else if (node != &c->ending) {
     gcu_allocator_free(c->allocator, node);
   }
 }
@@ -311,9 +357,16 @@ static void done_with(GHSRV_ObservedConn * c, GHSRV_ReportNode * node) {
 static void give(GHSRV_ObservedConn * c, const GHSRV_ReportNode * node) {
   const GHSRV_ObserveConfig * config = &c->to->config;
   if (c->to->counts != NULL) {
-    ghsrv_counts_add(&c->to->counts->hook_calls[GHSRV_HOOK_REQUEST], 1);
+    ghsrv_counts_add(&c->to->counts->hook_calls[node == &c->ending
+                             ? GHSRV_HOOK_CONNECTION
+                             : GHSRV_HOOK_REQUEST],
+        1);
   }
-  if (node->request != NULL) {
+  if (node == &c->ending) {
+    GHSRV_ConnectionReport report;
+    ghsrv_report_connection(c, &report);
+    config->on_connection(config->user_data, &report);
+  } else if (node->request != NULL) {
     GHSRV_RequestReport report;
     report_made(c, node->request, &report);
     config->on_request(config->user_data, &report);
@@ -412,6 +465,9 @@ void ghsrv_observed_deliver(GHSRV_ObservedConn * c) {
 void ghsrv_observed_close(GHSRV_ObservedConn * c) {
   if (c == NULL) {
     return;
+  }
+  if (c->has_ended && c->to->config.on_connection != NULL) {
+    append(c, &c->ending);
   }
   deliver(c);
   c->open = 0;

@@ -54,6 +54,8 @@
 #include <ghoti.io/http-server/request.h>
 
 #include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/net/conn.h>
+#include <ghoti.io/tls/conn.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -156,10 +158,67 @@ typedef struct GHSRV_RequestReport {
 typedef void (*GHSRV_RequestReportFn)(
     void * user_data, const GHSRV_RequestReport * report);
 
+/**
+ * @brief One connection, when it has ended.
+ *
+ * There is one for each connection a listener's settings took, a TLS
+ * handshake that failed among them; the report of each of its requests came
+ * before. A connection refused at the accept (over a cap, or for want of
+ * memory) was never one, and is only counted (GHSRV_ServerStats::net).
+ */
+typedef struct GHSRV_ConnectionReport {
+  size_t size; ///< sizeof(GHSRV_ConnectionReport), as the library has it.
+  uint64_t connection_id; ///< As in its requests' reports.
+  uint64_t requests;      ///< The requests begun on it: one report each.
+  /** Octets read from it and written to it, TLS's own among them. */
+  uint64_t bytes_in;
+  uint64_t bytes_out;
+  uint64_t duration_ms; ///< From the accept to the end.
+  GHSRV_ServedProtocol protocol; ///< What it was given to.
+  /** How the transport saw it end. */
+  GNIO_EndReason reason;
+  /** The timer of the connection layer's that ended it, when `timed_out`. An
+   *  HTTP timeout runs on the deadline, and `timeout` says which it was. */
+  GNIO_Timeout timer;
+  /** Why, as HTTP sees it, and more of it: see each value. */
+  GHSRV_ConnectionCause cause;
+  GHSRV_TimeoutKind timeout;  ///< With ::GHSRV_CONNECTION_TIMEOUT; else 0.
+  GHSRV_LimitKind limit;      ///< With ::GHSRV_CONNECTION_LIMIT; else 0.
+  GHSRV_RefusalCause refusal; ///< The refusal that ended it; 0 for none.
+  uint32_t h2_code;           ///< As GHSRV_EngineEnd::h2_code.
+  /** Why TLS failed; `GTLS_OK` when it did not, or in the clear. */
+  GTLS_Result tls_failure;
+  unsigned tls_alert; ///< The alert this end sent when it did; 0 for none.
+  GTLS_ClientAuthStatus client_auth; ///< Client authentication's outcome.
+  /** HTTP/1.1: the status written with `Connection: close`; 0 for none. */
+  uint16_t status;
+  /** The TLS version and cipher suite, as on the wire; 0 when none was agreed
+   *  on, and in the clear. */
+  uint16_t tls_version;
+  uint16_t tls_suite;
+  bool timed_out; ///< `timer` ended it.
+  bool tls;       ///< It is TLS, whether or not the handshake completed.
+  bool resumed;   ///< And its handshake resumed a session.
+  bool upgraded;  ///< An HTTP/1.1 connection that became a WebSocket.
+  bool has_addresses; ///< `peer` and `local` are known.
+  /** The client, and what it connected to: a PROXY header's word where the
+   *  listener takes one. */
+  GCU_Socket_Address peer;
+  GCU_Socket_Address local;
+  /** The listener's name, NUL-terminated. */
+  char listener[GHSRV_REPORT_LISTENER_MAX + 1];
+} GHSRV_ConnectionReport;
+
+/** @brief Given each connection's report, valid during the call. */
+typedef void (*GHSRV_ConnectionReportFn)(
+    void * user_data, const GHSRV_ConnectionReport * report);
+
 /** @brief What the application asks to be told. All zero: nothing. */
 typedef struct GHSRV_ObserveConfig {
   GHSRV_RequestReportFn on_request; ///< Each request's end; may be NULL.
-  void * user_data;                 ///< Given to it.
+  /** Each connection's end; may be NULL. */
+  GHSRV_ConnectionReportFn on_connection;
+  void * user_data;                 ///< Given to both.
   /** Give each request's path, less its query, in its report. */
   bool include_path;
 } GHSRV_ObserveConfig;

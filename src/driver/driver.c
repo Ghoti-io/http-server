@@ -125,6 +125,116 @@ static void driver_free(GHSRV_Driver * d) {
   }
 }
 
+// The rule of GHSRV_Timeouts that the connection layer was keeping when it
+// ended the connection: the bounded read after a staged close, or the write
+// rule over the tail of what the session has finished with. An application's
+// own protocol sets rules of its own.
+static GHSRV_TimeoutKind transport_timeout(
+    const GHSRV_Driver * d, GNIO_EndReason reason) {
+  switch (reason) {
+  case GNIO_END_LINGER_TIMEOUT:
+    return d->is_hook ? 0 : GHSRV_TIMEOUT_LINGER;
+  case GNIO_END_WRITE_STALL:
+  case GNIO_END_WRITE_RATE:
+    return d->is_hook ? 0
+        : d->served == GHSRV_SERVED_HTTP2 ? GHSRV_TIMEOUT_H2_CONNECTION_WRITE
+                                          : GHSRV_TIMEOUT_WRITE_PROGRESS;
+  default:
+    return 0;
+  }
+}
+
+// What of a connection that has ended the transport knows, while it can still
+// be asked.
+static void note_transport_end(
+    GHSRV_Driver * d, const GNIO_Conn * conn, GNIO_EndReason reason) {
+  if (d->observed == NULL) {
+    return;
+  }
+  GHSRV_ConnectionFacts * f = &d->observed->facts;
+  d->observed->has_ended = 1;
+  f->reason = reason;
+  f->timed_out = d->timed_out;
+  f->timer = d->timer;
+  f->bytes_in = gnio_conn_bytes_in(conn);
+  f->bytes_out = gnio_conn_bytes_out(conn);
+  f->duration_ms = gnio_conn_age_ms(conn);
+  f->tls = gnio_conn_is_tls(conn);
+  if (f->tls) {
+    f->tls_version = gnio_conn_tls_version(conn);
+    f->tls_suite = gnio_conn_tls_suite(conn);
+    f->tls_failure = gnio_conn_tls_failure(conn);
+    f->tls_alert = gnio_conn_tls_alert(conn);
+    // Left at "not requested" where the handshake did not get so far.
+    (void)gnio_conn_tls_client_auth(conn, &f->client_auth, NULL);
+  }
+  if (d->has_addresses) {
+    f->has_addresses = 1;
+    f->peer = d->info.peer;
+    f->local = d->info.local;
+  }
+}
+
+// What an end the engine had no word of, or an orderly one that something
+// then cut short, comes to by the way the transport ended.
+static void cause_by_transport(GHSRV_Driver * d, GHSRV_ConnectionFacts * f) {
+  GHSRV_EngineEnd * end = &f->end;
+  GHSRV_ConnectionCause cause = GHSRV_CONNECTION_NONE;
+  GHSRV_TimeoutKind timeout = 0;
+  if (end->cause != GHSRV_CONNECTION_NONE &&
+      end->cause != GHSRV_CONNECTION_DRAIN &&
+      end->cause != GHSRV_CONNECTION_PEER_CLOSED &&
+      end->cause != GHSRV_CONNECTION_GOAWAY_RECEIVED) {
+    return;
+  }
+  switch (f->reason) {
+  case GNIO_END_RESET:
+    cause = GHSRV_CONNECTION_PEER_RESET;
+    break;
+  case GNIO_END_OOM:
+    cause = GHSRV_CONNECTION_OUT_OF_MEMORY;
+    break;
+  case GNIO_END_STOPPED:
+    cause = GHSRV_CONNECTION_STOPPED_AT_DEADLINE;
+    break;
+  case GNIO_END_WRITE_STALL:
+  case GNIO_END_WRITE_RATE:
+    timeout = transport_timeout(d, f->reason);
+    if (timeout != 0) {
+      cause = GHSRV_CONNECTION_TIMEOUT;
+    }
+    break;
+  default:
+    break;
+  }
+  if (cause == GHSRV_CONNECTION_NONE) {
+    if (end->cause == GHSRV_CONNECTION_NONE && d->stopping &&
+        f->protocol == GHSRV_SERVED_NONE) {
+      end->cause = GHSRV_CONNECTION_DRAIN; // Closed before it had said a thing.
+    }
+    return;
+  }
+  const uint16_t status = end->status;
+  memset(end, 0, sizeof *end);
+  end->cause = cause;
+  end->timeout = timeout;
+  end->status = status;
+}
+
+// And what HTTP says of it, while the session is there to ask.
+static void note_http_end(GHSRV_Driver * d) {
+  if (d->observed == NULL || !d->observed->has_ended) {
+    return;
+  }
+  GHSRV_ConnectionFacts * f = &d->observed->facts;
+  f->protocol = d->served;
+  if (d->session != NULL) {
+    ghsrv_session_end(d->session, &f->end);
+    f->upgraded = ghsrv_session_is_upgraded(d->session);
+  }
+  cause_by_transport(d, f);
+}
+
 static void enter(GHSRV_Driver * d) {
   d->depth++;
 }
@@ -141,6 +251,7 @@ static void leave(GHSRV_Driver * d) {
     ghsrv_observed_deliver(d->observed);
     return;
   }
+  note_http_end(d);
   GHSRV_Session * s = d->session;
   d->session = NULL;
   ghsrv_session_destroy(s);
@@ -644,6 +755,10 @@ static void start_hook(
   }
   d->is_hook = 1;
   served(d, GHSRV_SERVED_HOOK);
+  GTLS_PeerChain chain;
+  if (d->observed != NULL && gnio_conn_tls_peer_chain(conn, &chain) == GTLS_OK) {
+    d->observed->resumed = chain.resumed;
+  }
   d->hook = h;
   d->hook_ctx = ctx;
   if (h.on_open != NULL) {
@@ -990,6 +1105,7 @@ static GNIO_EndReason timeout_reason(GNIO_Timeout which) {
 static void on_timeout(GNIO_Conn * conn, void * ctx, GNIO_Timeout which) {
   GHSRV_Driver * d = (GHSRV_Driver *)ctx;
   enter(d);
+  d->timer = which;
   if (d->is_hook && d->hook.on_timeout != NULL) {
     d->hook.on_timeout(conn, d->hook_ctx, which);
   } else if (!d->is_hook && which == GNIO_TIMEOUT_DEADLINE &&
@@ -1002,6 +1118,8 @@ static void on_timeout(GNIO_Conn * conn, void * ctx, GNIO_Timeout which) {
     // cut-off response that the peer does not take.
     (void)gone(d, gnio_conn_close(conn, timeout_reason(which)));
   }
+  // Its end is told once this has returned, when no timer is running.
+  d->timed_out = gnio_conn_end_reason(conn) != GNIO_END_OPEN;
   leave(d);
 }
 
@@ -1042,6 +1160,11 @@ static void on_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
   d->ended = 1;
   d->conn = NULL;
   enter(d);
+  note_transport_end(d, conn, reason);
+  const GHSRV_TimeoutKind fired = transport_timeout(d, reason);
+  if (fired != 0 && d->config.hooks.counts != NULL) {
+    ghsrv_counts_add(&d->config.hooks.counts->timeouts[fired], 1);
+  }
   if (d->session != NULL && d->prefaced > 0) {
     // It ended within what might have been the preface, which the HTTP/1.1
     // session standing by was given the first octet of.

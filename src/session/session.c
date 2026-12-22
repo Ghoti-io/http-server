@@ -1576,6 +1576,10 @@ void ghsrv_session_end(const GHSRV_Session * s, GHSRV_EngineEnd * out_end) {
   ghsrv_engine_end(s->engine, out_end);
 }
 
+int ghsrv_session_is_upgraded(const GHSRV_Session * s) {
+  return s->engine->ops->major == 1 && s->stats.ws_opened > 0;
+}
+
 int ghsrv_session_response_cut(const GHSRV_Session * s) {
   return s != NULL && s->engine->response_cut;
 }

@@ -96,6 +96,29 @@ typedef struct GHSRV_RequestFacts {
   const char * label; ///< NULL for none.
 } GHSRV_RequestFacts;
 
+/** @brief What a connection's report is made of, beside what its record
+ *         holds. */
+typedef struct GHSRV_ConnectionFacts {
+  uint64_t bytes_in;
+  uint64_t bytes_out;
+  uint64_t duration_ms;
+  GHSRV_ServedProtocol protocol;
+  GNIO_EndReason reason;
+  int timed_out;
+  GNIO_Timeout timer; ///< With `timed_out`.
+  GHSRV_EngineEnd end; ///< What the engine said, or the driver for it.
+  int upgraded;
+  int tls;
+  GTLS_Result tls_failure;
+  unsigned tls_alert;
+  GTLS_ClientAuthStatus client_auth;
+  uint16_t tls_version;
+  uint16_t tls_suite;
+  int has_addresses;
+  GCU_Socket_Address peer;
+  GCU_Socket_Address local;
+} GHSRV_ConnectionFacts;
+
 /** @brief One connection, for as long as anything of it is to be reported. */
 typedef struct GHSRV_ObservedConn {
   GHSRV_Observer * to;
@@ -106,6 +129,10 @@ typedef struct GHSRV_ObservedConn {
   int resumed;            ///< The TLS handshake resumed a session.
   /** The connection's TLS, the driver's to hold; NULL in the clear. */
   const struct GHSRV_TlsRecord * tls;
+  uint64_t requests;      ///< Numbered so far.
+  int has_ended;          ///< `facts` say how; without them it has no report.
+  GHSRV_ConnectionFacts facts;
+  GHSRV_ReportNode ending; ///< Its own place in the queue: the last.
   int open;               ///< The connection still holds this.
   int delivering;         ///< A hook is running.
   int posted;             ///< `op` is on its way.
@@ -139,12 +166,12 @@ GHSRV_Result ghsrv_observed_open(GHSRV_Observer * observer,
     const GHSRV_Allocator * allocator, GCU_Loop * loop, const char * listener,
     GHSRV_ObservedConn ** out_conn);
 
-/** @brief The connection is over: give what is queued, and free the record
- *         when nothing of it is left to give. NULL does nothing. */
+/** @brief The connection is over: give what is queued and, when `facts` were
+ *         set, its own report; and free the record when nothing of it is left
+ *         to give. NULL does nothing. */
 void ghsrv_observed_close(GHSRV_ObservedConn * conn);
 
-/** @brief A number for a request that begins; 0 for a NULL @p conn or when
- *         requests are not reported. */
+/** @brief A number for a request that begins; 0 for a NULL @p conn. */
 uint64_t ghsrv_observed_request_id(GHSRV_ObservedConn * conn);
 
 /** @brief A request has ended: its report is due. Takes a reference to it
@@ -167,7 +194,11 @@ GHSRV_RequestReport * ghsrv_observed_refused(
  */
 void ghsrv_observed_deliver(GHSRV_ObservedConn * conn);
 
-/** @brief Fill a report: the only place that does. */
+/** @brief Fill a connection's report: the only place that does. */
+void ghsrv_report_connection(
+    const GHSRV_ObservedConn * conn, GHSRV_ConnectionReport * out);
+
+/** @brief Fill a request's report: the only place that does. */
 void ghsrv_report_request(const GHSRV_ObservedConn * conn,
     const GHSRV_RequestFacts * facts, GHSRV_RequestReport * out);
 

@@ -170,6 +170,8 @@ typedef struct GHSRV_Driver {
   GHSRV_ForwardedScratch scratch;
   /** A connection a protocol hook has: its handler and context. */
   GHSRV_ServedProtocol served; ///< What it was first given to.
+  int timed_out;       ///< It ended inside `on_timeout`, for `timer`.
+  GNIO_Timeout timer;
   GHSRV_ObservedConn * observed; ///< For its reports; NULL when none is asked for.
   int is_hook;
   GNIO_ConnHandler hook;

@@ -39,6 +39,7 @@
 #include <ghoti.io/cutil/fiber.h>
 #include <ghoti.io/tls/session.h>
 
+#include <algorithm>
 #include <atomic>
 #include <ctime>
 #include <functional>
@@ -788,6 +789,401 @@ TEST(Reports, AHookMayEndTheConnection) {
   EXPECT_EQ(r.reports.Count(), 1u);
 }
 
+// ---- A connection ----------------------------------------------------------------------
+
+TEST(Reports, EveryFieldOfAConnectionIsItsOwnFact) {
+  Conn c;
+  GHSRV_ConnectionFacts & f = c.conn->facts;
+  c.conn->requests = 3;
+  c.conn->resumed = 1;
+  f.bytes_in = 11;
+  f.bytes_out = 12;
+  f.duration_ms = 13;
+  f.protocol = GHSRV_SERVED_HOOK;
+  f.reason = GNIO_END_READ_STALL;
+  f.timed_out = 1;
+  f.timer = GNIO_TIMEOUT_READ_RATE;
+  f.end.cause = GHSRV_CONNECTION_LIMIT;
+  f.end.timeout = GHSRV_TIMEOUT_WS_PING;
+  f.end.limit = GHSRV_LIMIT_METHOD;
+  f.end.refusal = GHSRV_REFUSE_TARGET;
+  f.end.h2_code = 7;
+  f.end.status = 414;
+  f.upgraded = 1;
+  f.tls = 1;
+  f.tls_failure = GTLS_ERR_CLOSED;
+  f.tls_alert = 40;
+  f.client_auth = GTLS_CLIENT_AUTH_REFUSED;
+  f.tls_version = 0x0303;
+  f.tls_suite = 0xC02B;
+  f.has_addresses = 1;
+  ASSERT_EQ(gcu_socket_address_parse(&f.peer, "192.0.2.9", 4711),
+      GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_address_parse(&f.local, "2001:db8::1", 443),
+      GCU_SOCKET_OK);
+  alignas(GHSRV_ConnectionReport) unsigned char a[sizeof(
+      GHSRV_ConnectionReport)],
+      b[sizeof(GHSRV_ConnectionReport)];
+  std::memset(a, 0x00, sizeof a);
+  std::memset(b, 0xFF, sizeof b);
+  ghsrv_report_connection(c.conn, reinterpret_cast<GHSRV_ConnectionReport *>(a));
+  ghsrv_report_connection(c.conn, reinterpret_cast<GHSRV_ConnectionReport *>(b));
+  EXPECT_EQ(std::memcmp(a, b, sizeof a), 0)
+      << "[check: report-connection-zeroed]";
+  GHSRV_ConnectionReport r;
+  std::memcpy(&r, a, sizeof r);
+  EXPECT_EQ(r.size, sizeof r);
+  EXPECT_EQ(r.connection_id, 1u);
+  EXPECT_EQ(r.requests, 3u);
+  EXPECT_EQ(r.bytes_in, 11u);
+  EXPECT_EQ(r.bytes_out, 12u);
+  EXPECT_EQ(r.duration_ms, 13u);
+  EXPECT_EQ(r.protocol, GHSRV_SERVED_HOOK);
+  EXPECT_EQ(r.reason, GNIO_END_READ_STALL);
+  EXPECT_TRUE(r.timed_out);
+  EXPECT_EQ(r.timer, GNIO_TIMEOUT_READ_RATE);
+  EXPECT_EQ(r.cause, GHSRV_CONNECTION_LIMIT);
+  EXPECT_EQ(r.timeout, GHSRV_TIMEOUT_WS_PING);
+  EXPECT_EQ(r.limit, GHSRV_LIMIT_METHOD);
+  EXPECT_EQ(r.refusal, GHSRV_REFUSE_TARGET);
+  EXPECT_EQ(r.h2_code, 7u);
+  EXPECT_EQ(r.status, 414);
+  EXPECT_TRUE(r.upgraded);
+  EXPECT_TRUE(r.tls);
+  EXPECT_TRUE(r.resumed);
+  EXPECT_EQ(r.tls_failure, GTLS_ERR_CLOSED);
+  EXPECT_EQ(r.tls_alert, 40u);
+  EXPECT_EQ(r.client_auth, GTLS_CLIENT_AUTH_REFUSED);
+  EXPECT_EQ(r.tls_version, 0x0303);
+  EXPECT_EQ(r.tls_suite, 0xC02B);
+  EXPECT_TRUE(r.has_addresses);
+  EXPECT_EQ(std::memcmp(r.peer.bytes, f.peer.bytes, 16), 0);
+  EXPECT_EQ(r.peer.port, 4711);
+  EXPECT_EQ(std::memcmp(r.local.bytes, f.local.bytes, 16), 0);
+  EXPECT_EQ(r.local.port, 443);
+  EXPECT_STREQ(r.listener, "front");
+  // What a timer that did not end it was, is not said.
+  f.timed_out = 0;
+  f.has_addresses = 0;
+  ghsrv_report_connection(c.conn, &r);
+  EXPECT_EQ(r.timer, 0) << "[check: report-timer-unasked]";
+  EXPECT_FALSE(r.has_addresses);
+  EXPECT_EQ(r.peer.port, 0);
+}
+
+// It comes last, from a fiber's stack too, and only for one that ended.
+TEST(Reports, AConnectionIsReportedAfterItsRequests) {
+  for (bool fiber : {false, true}) {
+    Conn c;
+    std::vector<int> order;
+    c.seen.then = [&](const Report &) { order.push_back(1); };
+    c.seen.then_connection = [&](const GHSRV_ConnectionReport & r) {
+      order.push_back(2);
+      EXPECT_EQ(r.requests, 2u);
+    };
+    const std::function<void()> end = [&] {
+      ASSERT_NE(c.Refused(400), nullptr);
+      ASSERT_NE(c.Refused(401), nullptr);
+      c.conn->has_ended = 1;
+      c.Close();
+    };
+    if (fiber) {
+      OnFiber(end);
+      EXPECT_TRUE(order.empty());
+      c.Spin();
+    } else {
+      end();
+    }
+    EXPECT_EQ(order, (std::vector<int>{1, 1, 2})) << fiber;
+    EXPECT_EQ(c.counts.hook_calls[GHSRV_HOOK_CONNECTION], 1u);
+  }
+  Conn c;
+  c.Close();
+  EXPECT_EQ(c.seen.ConnectionCount(), 0u)
+      << "[check: report-connection-unended]";
+}
+
+// Each hook without the other: the connection's still knows its requests.
+TEST(Reports, EitherHookAlone) {
+  for (bool requests : {false, true}) {
+    Conn c;
+    c.seen.requests_begun = 0;
+    if (requests) {
+      c.observer.config.on_connection = nullptr;
+    } else {
+      c.observer.config.on_request = nullptr;
+    }
+    EXPECT_TRUE(ghsrv_observer_wants(&c.observer));
+    (void)c.Refused(400);
+    EXPECT_EQ(ghsrv_observed_request_id(c.conn), 2u);
+    c.conn->has_ended = 1;
+    c.Close();
+    EXPECT_EQ(c.seen.Count(), requests ? 1u : 0u);
+    ASSERT_EQ(c.seen.ConnectionCount(), requests ? 0u : 1u);
+    if (!requests) {
+      EXPECT_EQ(c.seen.Connections()[0].requests, 2u)
+          << "[check: report-connection-counts]";
+    }
+    EXPECT_EQ(c.counts.reports_dropped, 0u);
+  }
+}
+
+namespace {
+
+// How a connection over the scripted peer ended, and what is said of it.
+struct EndCase {
+  const char * name;
+  std::function<void(script_rig::Rig &)> drive;
+  GHSRV_ServedProtocol protocol;
+  GNIO_EndReason reason;
+  GHSRV_ConnectionCause cause;
+  GHSRV_TimeoutKind timeout;
+  GHSRV_LimitKind limit;
+  unsigned status;
+  uint32_t h2_code;
+  int timer;             // -1 for none
+  uint64_t requests;
+  bool upgraded = false;
+  size_t window = GNIO_SCRIPT_UNLIMITED;
+  bool rate = false; // the write rule's rate decides, not its stall
+  size_t body = 100; // the response's
+};
+
+constexpr auto kNoTimeout = static_cast<GHSRV_TimeoutKind>(0);
+
+const std::string kUpgrade =
+    "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n"
+    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    "Sec-WebSocket-Version: 13\r\n\r\n";
+
+} // namespace
+
+TEST(Reports, HowEachConnectionEnded) {
+  using script_rig::Get;
+  using script_rig::Rig;
+  const std::string h2 = h2rig::Preface() + h2rig::SettingsAck();
+  const EndCase cases[] = {
+      {"a response that closes it",
+          [](Rig & r) {
+            r.Send(Get("Connection: close\r\n"));
+            r.Run();
+            (void)gnio_script_fin(r.script);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_CLOSED, GHSRV_CONNECTION_NONE,
+          kNoTimeout, GHSRV_LIMIT_NONE, 200, 0, -1, 1},
+      {"the bounded read after it",
+          [](Rig & r) {
+            r.Send(Get("Connection: close\r\n"));
+            r.Run();
+            r.Advance(r.timeouts.linger_ms);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_LINGER_TIMEOUT, GHSRV_CONNECTION_NONE,
+          kNoTimeout, GHSRV_LIMIT_NONE, 200, 0, -1, 1},
+      {"the peer closes an idle one",
+          [](Rig & r) {
+            r.Send(Get());
+            r.Run();
+            (void)gnio_script_fin(r.script);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_CLOSED, GHSRV_CONNECTION_PEER_CLOSED,
+          kNoTimeout, GHSRV_LIMIT_NONE, 0, 0, -1, 1},
+      {"the peer resets an idle one",
+          [](Rig & r) {
+            r.Send(Get() + Get());
+            r.Run();
+            (void)gnio_script_reset(r.script);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_RESET, GHSRV_CONNECTION_PEER_RESET,
+          kNoTimeout, GHSRV_LIMIT_NONE, 0, 0, -1, 2},
+      {"the peer resets one that was closing",
+          [](Rig & r) {
+            r.Send(Get("Connection: close\r\n"));
+            r.Run();
+            (void)gnio_script_reset(r.script);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_RESET, GHSRV_CONNECTION_PEER_RESET,
+          kNoTimeout, GHSRV_LIMIT_NONE, 200, 0, -1, 1},
+      {"idle too long",
+          [](Rig & r) {
+            r.Send(Get());
+            r.Run();
+            r.Advance(r.timeouts.h1_idle_ms);
+            r.Run();
+            (void)gnio_script_fin(r.script);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_CLOSED, GHSRV_CONNECTION_TIMEOUT,
+          GHSRV_TIMEOUT_H1_IDLE, GHSRV_LIMIT_NONE, 0, 0, -1, 1},
+      {"a malformed request, then a reset",
+          [](Rig & r) {
+            r.Send("GET / HTTP/1.1\r\n\r\n");
+            r.Run();
+            (void)gnio_script_reset(r.script);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_RESET, GHSRV_CONNECTION_CODEC_ERROR,
+          kNoTimeout, GHSRV_LIMIT_NONE, 400, 0, -1, 1},
+      {"the tail of the last response is not read",
+          [](Rig & r) {
+            r.Send(Get("Connection: close\r\n"));
+            r.Run();
+            r.Advance(
+                r.timeouts.write_rate_grace_ms + r.timeouts.write_stall_ms);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_WRITE_STALL, GHSRV_CONNECTION_TIMEOUT,
+          GHSRV_TIMEOUT_WRITE_PROGRESS, GHSRV_LIMIT_NONE, 200, 0,
+          GNIO_TIMEOUT_WRITE_STALL, 1, false, 20},
+      {"the tail of the last response is read too slowly",
+          [](Rig & r) {
+            r.Send(Get("Connection: close\r\n"));
+            r.Run();
+            r.Advance(r.timeouts.write_rate_grace_ms +
+                r.timeouts.write_rate_window_ms);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_WRITE_RATE, GHSRV_CONNECTION_TIMEOUT,
+          GHSRV_TIMEOUT_WRITE_PROGRESS, GHSRV_LIMIT_NONE, 200, 0,
+          GNIO_TIMEOUT_WRITE_RATE, 1, false, 20, true},
+      {"a response that is not read, cut off by HTTP's own clock",
+          [](Rig & r) {
+            r.Send(Get());
+            r.Run();
+            r.Advance(
+                r.timeouts.write_rate_grace_ms + r.timeouts.write_stall_ms);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_LOCAL, GHSRV_CONNECTION_TIMEOUT,
+          GHSRV_TIMEOUT_WRITE_PROGRESS, GHSRV_LIMIT_NONE, 0, 0,
+          GNIO_TIMEOUT_DEADLINE, 1, false, 20, false, size_t{1} << 20},
+      {"nothing was ever said, and the peer goes",
+          [](Rig & r) { (void)gnio_script_reset(r.script); },
+          GHSRV_SERVED_NONE, GNIO_END_RESET, GHSRV_CONNECTION_PEER_RESET,
+          kNoTimeout, GHSRV_LIMIT_NONE, 0, 0, -1, 0},
+      {"a GOAWAY with a code",
+          [h2](Rig & r) {
+            r.Send(h2 +
+                h2rig::MakeFrame(GHTTP_H2_GOAWAY, 0, 0,
+                    std::string("\0\0\0\0\0\0\0\x0b", 8)));
+            r.Run();
+            (void)gnio_script_fin(r.script);
+          },
+          GHSRV_SERVED_HTTP2, GNIO_END_CLOSED,
+          GHSRV_CONNECTION_GOAWAY_RECEIVED, kNoTimeout, GHSRV_LIMIT_NONE, 0,
+          GHTTP_H2_ENHANCE_YOUR_CALM, -1, 0},
+      {"a WebSocket, closed in order",
+          [](Rig & r) {
+            r.Send(kUpgrade);
+            r.Run();
+            r.Send(std::string("\x88\x82\0\0\0\0\x03\xe8", 8));
+            r.Run();
+            (void)gnio_script_fin(r.script);
+          },
+          GHSRV_SERVED_HTTP1, GNIO_END_CLOSED, GHSRV_CONNECTION_NONE,
+          kNoTimeout, GHSRV_LIMIT_NONE, 0, 0, -1, 1, true},
+  };
+  for (const EndCase & k : cases) {
+    SCOPED_TRACE(k.name);
+    Rig r(k.window);
+    GHSRV_ListenerRecord listener;
+    std::memset(&listener, 0, sizeof listener);
+    listener.protocols = GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2;
+    r.listener = &listener;
+    r.websocket.user = &r;
+    r.websocket.upgrade = [](GHSRV_Request * q, void * u) {
+      // Held until the rig goes: to let go of an open one is to end it.
+      static_cast<Rig *>(u)->got.push_back(q);
+      EXPECT_EQ(ghsrv_ws_accept(q, nullptr,
+                    [](GHSRV_Request *, GHSRV_Result result, unsigned, void *) {
+                      EXPECT_EQ(result, GHSRV_OK);
+                    },
+                    nullptr, nullptr),
+          GHSRV_OK);
+    };
+    r.on_request = [&r, &k](GHSRV_Request * q) {
+      r.Answer(q, script_rig::Pattern(k.body));
+      ghsrv_request_release(q);
+    };
+    if (!k.rate) {
+      r.timeouts.write_rate_window_ms = 120000;
+    }
+    r.Start();
+    k.drive(r);
+    r.Run();
+    ASSERT_TRUE(r.Ended());
+    ASSERT_EQ(r.reports.ConnectionCount(), 1u);
+    const GHSRV_ConnectionReport p = r.reports.Connections()[0];
+    EXPECT_EQ(p.protocol, k.protocol) << "[check: report-protocol]";
+    EXPECT_EQ(p.reason, k.reason) << "[check: report-reason]";
+    EXPECT_EQ(p.reason, r.end_reason);
+    EXPECT_EQ(p.cause, k.cause) << "[check: report-connection-cause]";
+    EXPECT_EQ(p.timeout, k.timeout) << "[check: report-connection-timeout]";
+    EXPECT_EQ(p.limit, k.limit);
+    EXPECT_EQ(p.status, k.status) << "[check: report-connection-status]";
+    EXPECT_EQ(p.h2_code, k.h2_code);
+    EXPECT_EQ(p.timed_out, k.timer >= 0) << "[check: report-timed-out]";
+    if (k.timer >= 0) {
+      EXPECT_EQ(p.timer, k.timer) << "[check: report-timer]";
+    }
+    EXPECT_EQ(p.requests, k.requests);
+    EXPECT_EQ(p.upgraded, k.upgraded) << "[check: report-upgraded]";
+    EXPECT_FALSE(p.tls);
+    EXPECT_FALSE(p.has_addresses);
+    // The connection layer's timers are counted as this library's rules.
+    EXPECT_EQ(r.counted.timeouts[GHSRV_TIMEOUT_LINGER],
+        k.reason == GNIO_END_LINGER_TIMEOUT ? 1u : 0u)
+        << "[check: count-linger]";
+    EXPECT_EQ(r.counted.timeouts[GHSRV_TIMEOUT_WRITE_PROGRESS],
+        k.timeout == GHSRV_TIMEOUT_WRITE_PROGRESS ? 1u : 0u)
+        << "[check: count-tail]";
+  }
+}
+
+// A stop that finds a connection which has said nothing.
+TEST(Reports, AStopBeforeAnythingWasSaid) {
+  // Without HTTP/1.1 no session stands by for the first octets, and the driver
+  // closes the connection itself.
+  for (const unsigned protocols : {unsigned{GHSRV_PROTOCOL_HTTP2},
+           unsigned{GHSRV_PROTOCOL_HTTP1 | GHSRV_PROTOCOL_HTTP2}}) {
+    SCOPED_TRACE(protocols);
+    script_rig::Rig r;
+    GHSRV_ListenerRecord listener;
+    std::memset(&listener, 0, sizeof listener);
+    listener.protocols = protocols;
+    r.listener = &listener;
+    r.Start();
+    r.drain_at = r.Now() + 60000;
+    r.Call([&] { r.wrapped.on_stop(r.conn, r.d); });
+    r.Run();
+    (void)gnio_script_fin(r.script);
+    r.Run();
+    ASSERT_EQ(r.reports.ConnectionCount(), 1u);
+    const GHSRV_ConnectionReport p = r.reports.Connections()[0];
+    EXPECT_EQ(p.protocol, GHSRV_SERVED_NONE);
+    EXPECT_EQ(p.cause, GHSRV_CONNECTION_DRAIN)
+        << "[check: report-stop-unsaid]";
+  }
+}
+
+// The octets each way and the age, all of them and as they were at its end.
+TEST(Reports, AConnectionsOctetsAndAge) {
+  script_rig::Rig r;
+  r.on_request = [&r](GHSRV_Request * q) {
+    r.Answer(q, "hello");
+    ghsrv_request_release(q);
+  };
+  r.Start();
+  const std::string sent = script_rig::Get() + script_rig::Get("X: y\r\n");
+  r.Send(sent);
+  r.Advance(250);
+  r.Run();
+  const size_t received = r.Received().size();
+  ASSERT_GT(received, 0u);
+  (void)gnio_script_fin(r.script);
+  r.Run();
+  ASSERT_EQ(r.reports.ConnectionCount(), 1u);
+  const GHSRV_ConnectionReport p = r.reports.Connections()[0];
+  EXPECT_EQ(p.bytes_in, sent.size()) << "[check: report-bytes-in]";
+  EXPECT_EQ(p.bytes_out, received) << "[check: report-bytes-out]";
+  EXPECT_EQ(p.duration_ms, 250u) << "[check: report-age]";
+  EXPECT_EQ(p.requests, 2u);
+}
+
 // ---- Over sockets --------------------------------------------------------------------------
 
 // The connection's own facts, over TLS, whole and resumed; and the client's.
@@ -848,6 +1244,94 @@ TEST(Reports, WhatTheConnectionSays) {
     }
   }
   gtls_session_free(session);
+  ASSERT_TRUE(
+      wssock::WaitFor([&] { return s.reports.ConnectionCount() == 2; }));
+  std::vector<GHSRV_ConnectionReport> ends = s.reports.Connections();
+  std::sort(ends.begin(), ends.end(),
+      [](const auto & a, const auto & b) {
+        return a.connection_id < b.connection_id;
+      });
+  for (int i = 0; i < 2; i++) {
+    const GHSRV_ConnectionReport & p = ends[i];
+    EXPECT_EQ(p.connection_id, i + 1u);
+    EXPECT_EQ(p.protocol, GHSRV_SERVED_HTTP1);
+    EXPECT_TRUE(p.tls);
+    EXPECT_EQ(p.resumed, i == 1) << "[check: report-connection-resumed]";
+    EXPECT_EQ(p.tls_version, 0x0304)
+        << "[check: report-connection-tls-version]";
+    EXPECT_EQ(p.tls_suite, suite.load())
+        << "[check: report-connection-tls-suite]";
+    EXPECT_EQ(p.tls_failure, GTLS_OK);
+    EXPECT_EQ(p.client_auth, GTLS_CLIENT_AUTH_NOT_REQUESTED);
+    EXPECT_STREQ(p.listener, "secure");
+    ASSERT_TRUE(p.has_addresses);
+    EXPECT_EQ(p.local.port, s.port) << "[check: report-connection-local]";
+    EXPECT_NE(p.peer.port, s.port);
+  }
+  EXPECT_EQ(ends[1].peer.port, port) << "[check: report-connection-peer]";
+}
+
+// A handshake that fails is a connection that ended, with TLS's word for it;
+// and one of an application's own protocol is reported as that.
+TEST(Reports, AFailedHandshakeAndAnotherProtocol) {
+  tls_loopback::ServerTls tls;
+  GTLS_TicketKey key{};
+  SealTickets(tls, key);
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  const GHSRV_ProtocolHook hook = {"mine",
+      [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler * h, void **) {
+        h->on_data = [](GNIO_Conn * c, void *, const uint8_t *, size_t) {
+          (void)gnio_conn_close(c, GNIO_END_LOCAL);
+        };
+        return GNIO_OK;
+      },
+      nullptr};
+  config.hooks = &hook;
+  config.hook_count = 1;
+  loopback::Server s;
+  s.Start(&config);
+  {
+    loopback::Client c;
+    ASSERT_TRUE(c.Connect(s.port));
+    ASSERT_TRUE(c.Send(script_rig::Get()));
+    (void)c.ReadToEnd();
+  }
+  ASSERT_TRUE(
+      wssock::WaitFor([&] { return s.reports.ConnectionCount() == 1; }));
+  const GHSRV_ConnectionReport failed = s.reports.Connections()[0];
+  EXPECT_EQ(failed.protocol, GHSRV_SERVED_NONE);
+  EXPECT_EQ(failed.reason, GNIO_END_TLS_FAILED);
+  EXPECT_TRUE(failed.tls) << "[check: report-connection-tls]";
+  EXPECT_NE(failed.tls_failure, GTLS_OK) << "[check: report-tls-failure]";
+  EXPECT_NE(failed.tls_alert, 0u) << "[check: report-tls-alert]";
+  EXPECT_EQ(failed.tls_version, 0);
+  EXPECT_EQ(failed.requests, 0u);
+  GTLS_Session * session = nullptr;
+  for (bool resumed : {false, true}) {
+    tls_loopback::Client c;
+    tls_loopback::Offer offer;
+    offer.alpn = {"mine"};
+    offer.session = session;
+    ASSERT_TRUE(c.Connect(s.port, offer));
+    if (!resumed) {
+      ASSERT_TRUE(c.Until([&] {
+        return gtls_conn_session(c.conn, 0, &session) == GTLS_OK;
+      }));
+    }
+    ASSERT_TRUE(c.Send("x"));
+    const size_t n = resumed ? 3 : 2;
+    ASSERT_TRUE(
+        wssock::WaitFor([&] { return s.reports.ConnectionCount() == n; }));
+    const GHSRV_ConnectionReport p = s.reports.Connections()[n - 1];
+    EXPECT_EQ(p.protocol, GHSRV_SERVED_HOOK);
+    EXPECT_EQ(p.reason, GNIO_END_LOCAL);
+    EXPECT_EQ(p.cause, GHSRV_CONNECTION_NONE);
+    EXPECT_EQ(p.resumed, resumed) << "[check: report-hook-resumed]";
+    EXPECT_EQ(p.tls_version, 0x0304);
+  }
+  gtls_session_free(session);
 }
 
 // Calls made from fibers end requests, and the hooks run off them.
@@ -886,7 +1370,9 @@ TEST(Reports, EachIsCountedByName) {
     loopback::Client idle; // a connection, and no request
     ASSERT_TRUE(idle.Connect(s.port));
     ASSERT_TRUE(wssock::WaitFor([&] { return s.Stats().connections == 1; }));
-    COUNTER_CONTROL("hook_calls.request", counts::Read(s.server));
+    const counts::Readings open = counts::Read(s.server);
+    COUNTER_CONTROL("hook_calls.request", open);
+    COUNTER_CONTROL("hook_calls.connection", open);
   }
   {
     loopback::Client c;
@@ -898,6 +1384,7 @@ TEST(Reports, EachIsCountedByName) {
   ASSERT_TRUE(wssock::WaitFor([&] { return s.Stats().connections == 0; }));
   const counts::Readings all = counts::Read(s.server);
   COUNTER_READS("hook_calls.request", all, 3);
+  COUNTER_READS("hook_calls.connection", all, 2);
   COUNTER_CONTROL("reports_dropped", all);
   // The number is the observer's; a post that is refused is what moves it.
   GHSRV_ServerStats st = s.Stats();

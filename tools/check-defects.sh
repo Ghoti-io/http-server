@@ -9994,7 +9994,10 @@ plant report-oom-silent src/observe/observe.c testReports \
     '  if (filled == NULL) {'
 plant report-uncounted src/observe/observe.c testReports \
   'Reports @ report-counted' \
-    '    ghsrv_counts_add(&c->to->counts->hook_calls[GHSRV_HOOK_REQUEST], 1);' ''
+    '  if (c->to->counts != NULL) {
+    ghsrv_counts_add(&c->to->counts->hook_calls[node' \
+    '  if (0) {
+    ghsrv_counts_add(&c->to->counts->hook_calls[node'
 
 # Given twice, never, and only once the application lets go of the request.
 plant report-twice src/session/session.c testReports \
@@ -10015,9 +10018,9 @@ plant report-never src/session/session.c testReports \
     }'
 plant report-number-lost src/observe/observe.c testReports \
   'Reports @ report-for-each' \
-    '  facts->id = next(&c->to->requests);' \
+    '  facts->id = ghsrv_observed_request_id(c);' \
     '  (void)next(&c->to->requests);
-  facts->id = next(&c->to->requests);'
+  facts->id = ghsrv_observed_request_id(c);'
 plant report-at-release src/driver/driver.c testReports \
   'Reports.ARequestsTimesAndContent @ report-at-end' \
     '    ghsrv_observed_deliver(d->observed);' ''
@@ -10132,6 +10135,156 @@ plant report-refusal-lost src/observe/observe.c testCounts_session \
 plant report-status-lost src/observe/observe.c testCounts_session \
   'CountsSession @ report-status' \
     '  f.status = r->status;' ''
+
+# ---- What the application is told of each connection -----------------------------
+
+plant connection-unzeroed src/observe/observe.c testReports \
+  'Reports.EveryFieldOfAConnectionIsItsOwnFact @ report-connection-zeroed' \
+    '  memset(out, 0, sizeof *out);
+  out->size = sizeof *out;
+  out->connection_id' \
+    '  out->size = sizeof *out;
+  out->connection_id'
+plant connection-timer-always src/observe/observe.c testReports \
+  'Reports.EveryFieldOfAConnectionIsItsOwnFact @ report-timer-unasked' \
+    '  if (f->timed_out) {
+    out->timer = f->timer;
+  }' \
+    '  out->timer = f->timer;'
+# Reported ahead of the last of its requests.
+plant connection-first src/observe/observe.c testReports \
+  'Reports @ report-connection-last' \
+    '    append(c, &c->ending);' \
+    '    c->ending.next = c->first;
+    c->last = c->first == NULL ? &c->ending.next : c->last;
+    c->first = &c->ending;'
+plant connection-twice src/driver/driver.c testReports \
+  'Reports @ report-connection-once' \
+    '  ghsrv_observed_close(d->observed);' \
+    '  if (d->observed != NULL && d->observed->has_ended) {
+    GHSRV_ConnectionReport again;
+    ghsrv_report_connection(d->observed, &again);
+    d->observed->to->config.on_connection(
+        d->observed->to->config.user_data, &again);
+  }
+  ghsrv_observed_close(d->observed);'
+plant connection-unended src/observe/observe.c testReports \
+  'Reports.AConnectionIsReportedAfterItsRequests @ report-connection-unended' \
+    '  if (c->has_ended && c->to->config.on_connection != NULL) {' \
+    '  if (c->to->config.on_connection != NULL) {'
+plant connection-counted-as-request src/observe/observe.c testReports \
+  'Reports @ report-connection-counted' \
+    '                             ? GHSRV_HOOK_CONNECTION
+                             : GHSRV_HOOK_REQUEST],' \
+    '                             ? GHSRV_HOOK_REQUEST
+                             : GHSRV_HOOK_REQUEST],'
+plant connection-refusals-uncounted src/observe/observe.c testReports \
+  'Reports @ report-connection-requests' \
+    '  facts->id = ghsrv_observed_request_id(c);' \
+    '  facts->id = next(&c->to->requests);'
+plant connection-requests-unasked src/observe/observe.c testReports \
+  'Reports.EitherHookAlone @ report-connection-counts' \
+    '  facts->id = ghsrv_observed_request_id(c);
+  if (c->to->config.on_request == NULL) {
+    return NULL;
+  }' \
+    '  if (c->to->config.on_request == NULL) {
+    return NULL;
+  }
+  facts->id = ghsrv_observed_request_id(c);'
+plant connection-protocol-lost src/driver/driver.c testReports \
+  'Reports @ report-connection-protocol' \
+    '  f->protocol = d->served;' ''
+plant connection-protocol-swapped src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-protocol' \
+    '  f->protocol = d->served;' \
+    '  f->protocol = d->served != 0 ? GHSRV_SERVED_HTTP1 : 0;'
+plant connection-reason-lost src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-reason' \
+    '  f->reason = reason;' '  f->reason = GNIO_END_CLOSED;
+  (void)reason;'
+plant connection-cause-lost src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-connection-cause' \
+    '    ghsrv_session_end(d->session, &f->end);' ''
+plant connection-reset-orderly src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-connection-cause' \
+    '    cause = GHSRV_CONNECTION_PEER_RESET;' ''
+plant connection-reset-over-cause src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-connection-cause' \
+    '      end->cause != GHSRV_CONNECTION_GOAWAY_RECEIVED) {
+    return;' \
+    '      end->cause != GHSRV_CONNECTION_GOAWAY_RECEIVED && 0) {
+    return;'
+plant connection-tail-kind src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-connection-timeout' \
+    '  end->timeout = timeout;' '  (void)timeout;'
+plant connection-status-lost src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-connection-status' \
+    '  end->status = status;' '  (void)status;'
+plant connection-timer-unsaid src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-timed-out' \
+    '  f->timed_out = d->timed_out;' '  f->timed_out = 0;'
+plant connection-timer-stuck src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-timed-out' \
+    '  d->timed_out = gnio_conn_end_reason(conn) != GNIO_END_OPEN;' \
+    '  d->timed_out = 1;'
+plant connection-timer-wrong src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ report-timer' \
+    '  d->timer = which;' '  d->timer = GNIO_TIMEOUT_DEADLINE;'
+plant connection-upgrade-forgotten src/session/session.c testReports \
+  'Reports.HowEachConnectionEnded @ report-upgraded' \
+    '  return s->engine->ops->major == 1 && s->stats.ws_opened > 0;' \
+    '  return s->ws_upgraded;'
+plant connection-stop-unsaid src/driver/driver.c testReports \
+  'Reports.AStopBeforeAnythingWasSaid @ report-stop-unsaid' \
+    '      end->cause = GHSRV_CONNECTION_DRAIN; // Closed before it had said a thing.' ''
+plant count-linger-lost src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ count-linger' \
+    '    return d->is_hook ? 0 : GHSRV_TIMEOUT_LINGER;' '    return 0;'
+plant count-tail-lost src/driver/driver.c testReports \
+  'Reports.HowEachConnectionEnded @ count-tail' \
+    '  if (fired != 0 && d->config.hooks.counts != NULL) {' \
+    '  if (fired == GHSRV_TIMEOUT_LINGER && d->config.hooks.counts != NULL) {'
+# The octets and the age as they were at the open, and not at the end.
+plant connection-bytes-in-late src/driver/driver.c testReports \
+  'Reports.AConnectionsOctetsAndAge @ report-bytes-in' \
+    '  f->bytes_in = gnio_conn_bytes_in(conn);' \
+    '  f->bytes_in = gnio_conn_bytes_out(conn);'
+plant connection-bytes-out-gone src/driver/driver.c testReports \
+  'Reports.AConnectionsOctetsAndAge @ report-bytes-out' \
+    '  f->bytes_out = gnio_conn_bytes_out(conn);' \
+    '  f->bytes_out = gnio_conn_bytes_out(d->conn);'
+plant connection-age-lost src/driver/driver.c testReports \
+  'Reports.AConnectionsOctetsAndAge @ report-age' \
+    '  f->duration_ms = gnio_conn_age_ms(conn);' \
+    '  f->duration_ms = gnio_conn_age_ms(d->conn);'
+plant connection-resumed src/driver/driver.c testReports \
+  'Reports.WhatTheConnectionSays @ report-connection-resumed' \
+    '          ghsrv_tls_record_info(record)->client_chain.resumed;' '          0;'
+plant connection-hook-resumed src/driver/driver.c testReports \
+  'Reports.AFailedHandshakeAndAnotherProtocol @ report-hook-resumed' \
+    '    d->observed->resumed = chain.resumed;' ''
+plant connection-tls-version src/driver/driver.c testReports \
+  'Reports.WhatTheConnectionSays @ report-connection-tls-version' \
+    '    f->tls_version = gnio_conn_tls_version(conn);' ''
+plant connection-tls-suite src/driver/driver.c testReports \
+  'Reports.WhatTheConnectionSays @ report-connection-tls-suite' \
+    '    f->tls_suite = gnio_conn_tls_suite(conn);' ''
+plant connection-tls-failure src/driver/driver.c testReports \
+  'Reports.AFailedHandshakeAndAnotherProtocol @ report-tls-failure' \
+    '    f->tls_failure = gnio_conn_tls_failure(conn);' ''
+plant connection-tls-alert src/driver/driver.c testReports \
+  'Reports.AFailedHandshakeAndAnotherProtocol @ report-tls-alert' \
+    '    f->tls_alert = gnio_conn_tls_alert(conn);' ''
+plant connection-tls-unsaid src/observe/observe.c testReports \
+  'Reports.AFailedHandshakeAndAnotherProtocol @ report-connection-tls' \
+    '  out->tls = f->tls != 0;' '  out->tls = f->tls_version != 0;'
+plant connection-local-is-peer src/driver/driver.c testReports \
+  'Reports.WhatTheConnectionSays @ report-connection-local' \
+    '    f->local = d->info.local;' '    f->local = d->info.peer;'
+plant connection-peer-is-local src/driver/driver.c testReports \
+  'Reports.WhatTheConnectionSays @ report-connection-peer' \
+    '    f->peer = d->info.peer;' '    f->peer = d->info.local;'
 
 # ---- Run what was queued above ---------------------------------------------------
 

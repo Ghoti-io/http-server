@@ -264,11 +264,12 @@ typedef enum GHSRV_ReloadKind {
 
 /** @brief Which of the application's hooks was called (report.h). */
 typedef enum GHSRV_HookKind {
-  GHSRV_HOOK_REQUEST = 1 ///< GHSRV_ObserveConfig::on_request.
+  GHSRV_HOOK_REQUEST = 1, ///< GHSRV_ObserveConfig::on_request.
+  GHSRV_HOOK_CONNECTION   ///< GHSRV_ObserveConfig::on_connection.
 } GHSRV_HookKind;
 
 /** @brief Room for an array indexed by ::GHSRV_HookKind. */
-#define GHSRV_HOOK_COUNT (GHSRV_HOOK_REQUEST + 1)
+#define GHSRV_HOOK_COUNT (GHSRV_HOOK_CONNECTION + 1)
 
 /** @brief How the question of one certificate's revocation ended, where the
  *         server had to fetch the answer. */

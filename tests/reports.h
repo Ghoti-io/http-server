@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -51,18 +52,25 @@ namespace reports {
 struct Collector {
   std::mutex lock;
   std::vector<GHSRV_RequestReport> all;
-  std::set<uint64_t> ids; // of the reports `all` was cleared of, too
+  std::set<uint64_t> ids;
   uint64_t given = 0;
   uint64_t by_outcome[GHSRV_REQUEST_OUTCOME_COUNT] = {};
   int on_fiber = 0;
+  std::vector<GHSRV_ConnectionReport> connections;
+  std::set<uint64_t> closed;                // their numbers
+  std::map<uint64_t, uint64_t> requests_of; // by the connection's number
   // Runs in the hook, after the report is kept.
   std::function<void(const GHSRV_RequestReport &)> then;
+  std::function<void(const GHSRV_ConnectionReport &)> then_connection;
 
   GHSRV_ObserveConfig Config(bool path = false) {
     GHSRV_ObserveConfig c;
     std::memset(&c, 0, sizeof c);
     c.on_request = [](void * u, const GHSRV_RequestReport * r) {
       static_cast<Collector *>(u)->Add(*r);
+    };
+    c.on_connection = [](void * u, const GHSRV_ConnectionReport * r) {
+      static_cast<Collector *>(u)->AddConnection(*r);
     };
     c.user_data = this;
     c.include_path = path;
@@ -85,11 +93,43 @@ struct Collector {
       }
       EXPECT_LE(r.first_byte_ms, r.duration_ms);
       EXPECT_GT(r.connection_id, 0u);
+      requests_of[r.connection_id]++;
+      EXPECT_EQ(closed.count(r.connection_id), 0u)
+          << "a request reported after its connection "
+          << "[check: report-connection-last]";
       on_fiber += gcu_fiber_current() != nullptr;
     }
     if (then) {
       then(r);
     }
+  }
+
+  void AddConnection(const GHSRV_ConnectionReport & r) {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      EXPECT_EQ(r.size, sizeof r);
+      EXPECT_TRUE(closed.insert(r.connection_id).second)
+          << "a connection reported twice [check: report-connection-once]";
+      connections.push_back(r);
+      const auto it = requests_of.find(r.connection_id);
+      requests_reported += it == requests_of.end() ? 0 : it->second;
+      requests_begun += r.requests;
+      on_fiber += gcu_fiber_current() != nullptr;
+    }
+    if (then_connection) {
+      then_connection(r);
+    }
+  }
+  uint64_t requests_reported = 0; // of connections that have ended
+  uint64_t requests_begun = 0;
+
+  std::vector<GHSRV_ConnectionReport> Connections() {
+    std::lock_guard<std::mutex> g(lock);
+    return connections;
+  }
+  size_t ConnectionCount() {
+    std::lock_guard<std::mutex> g(lock);
+    return connections.size();
   }
 
   std::vector<GHSRV_RequestReport> Reports() {
@@ -117,6 +157,21 @@ struct Collector {
       EXPECT_EQ(*ids.begin(), 1u);
       EXPECT_EQ(*ids.rbegin(), ids.size())
           << "a request begun and not reported [check: report-for-each]";
+    }
+    EXPECT_EQ(connections.size(), c.hook_calls[GHSRV_HOOK_CONNECTION])
+        << "[check: report-connection-counted]";
+    if (!connections.empty() && c.reports_dropped == 0) {
+      EXPECT_EQ(requests_reported, requests_begun)
+          << "[check: report-connection-requests]";
+      uint64_t by_protocol[GHSRV_SERVED_COUNT] = {};
+      for (const GHSRV_ConnectionReport & r : connections) {
+        by_protocol[r.protocol]++;
+      }
+      for (int i = 1; i < GHSRV_SERVED_COUNT; i++) {
+        EXPECT_EQ(by_protocol[i], c.connections_by_protocol[i])
+            << "connections of protocol " << i
+            << " [check: report-connection-protocol]";
+      }
     }
     EXPECT_EQ(on_fiber, 0) << "a hook ran on a fiber's stack";
   }
