@@ -50,6 +50,7 @@
 
 #include "../../src/fetch/fetch.h"
 #include "../../src/fetch/fetch_internal.h"
+#include "sweep.h"
 
 #include <ghoti.io/certificate/ocsp.h>
 #include <ghoti.io/certificate/revocation.h>
@@ -88,8 +89,12 @@ std::string RunEngine(const uint8_t * data, size_t size, size_t piece) {
   l.body_max_bytes = 64;
   l.revocation_max_response_head_bytes = 1024;
   GHSRV_Engine * e = nullptr;
-  if (ghsrv_engine_create(GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1, &l, nullptr,
-          10, nullptr, &e) != GHSRV_OK) {
+  const GHSRV_Result made = ghsrv_engine_create(GHSRV_ROLE_CLIENT,
+      GHSRV_ENGINE_HTTP1, &l, nullptr, 10, nullptr, &e);
+  if (made == GHSRV_ERR_OOM && MemoryRefused()) {
+    return "";
+  }
+  if (made != GHSRV_OK) {
     Broken("a client engine was not made");
   }
   GHSRV_RequestHead h;
@@ -103,7 +108,12 @@ std::string RunEngine(const uint8_t * data, size_t size, size_t piece) {
   h.target = "/";
   h.target_len = 1;
   uint64_t ex = 0;
-  if (ghsrv_engine_request(e, 10, &h, 1, &ex) != GHSRV_OK) {
+  const GHSRV_Result asked = ghsrv_engine_request(e, 10, &h, 1, &ex);
+  if (asked != GHSRV_OK && MemoryRefused()) {
+    ghsrv_engine_destroy(e);
+    return "";
+  }
+  if (asked != GHSRV_OK) {
     Broken("a request was refused");
   }
   std::string summary;
@@ -368,7 +378,12 @@ void RunCore(const uint8_t * data, size_t size) {
   cfg.ports.pressed = CPressed;
   cfg.ports.wall = CWall;
   GHSRV_Fetch * core = nullptr;
-  if (ghsrv_fetch_create(&cfg, &core) != GHSRV_OK) {
+  const GHSRV_Result made = ghsrv_fetch_create(&cfg, &core);
+  if (made == GHSRV_ERR_OOM && MemoryRefused()) {
+    g_net = nullptr;
+    return;
+  }
+  if (made != GHSRV_OK) {
     Broken("a core was not made");
   }
   std::vector<std::unique_ptr<CHost>> hosts;
@@ -524,7 +539,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     // was cut off, and, when it was not, every event and byte.
     const bool a = whole.find("C;") != std::string::npos;
     const bool b = cut.find("C;") != std::string::npos;
-    if (a != b || (!a && whole != cut)) {
+    if (!MemoryRefused() && (a != b || (!a && whole != cut))) {
       Broken("a response read differently when cut");
     }
     return 0;
@@ -595,6 +610,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   const GHSRV_Result b = ghsrv_fetch_request_build(block.get(), size,
       ocsp ? GHSRV_FETCH_OCSP : GHSRV_FETCH_CRL, ocsp ? req.get() : nullptr,
       request_len, alloc, &q, &storage);
+  if (b == GHSRV_ERR_OOM && MemoryRefused()) {
+    if (storage != nullptr) {
+      Broken("storage kept by a failed build");
+    }
+    return 0;
+  }
   if ((b == GHSRV_OK) != (r == GHSRV_OK)) {
     Broken("a request built from a URL the reader refuses, or not from one it reads");
   }

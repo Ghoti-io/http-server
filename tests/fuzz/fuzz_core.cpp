@@ -35,6 +35,8 @@
 
 #include <ghoti.io/http-server/http-server.h>
 
+#include "sweep.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -158,7 +160,11 @@ void Reload(const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts) {
   ghsrv_server_config_default(&config);
   config.handler = [](GHSRV_Request *, void *) {};
   GHSRV_Server * server = nullptr;
-  if (ghsrv_server_create(&config, &server) != GHSRV_OK) {
+  const GHSRV_Result made = ghsrv_server_create(&config, &server);
+  if (made == GHSRV_ERR_OOM && MemoryRefused() && server == nullptr) {
+    return;
+  }
+  if (made != GHSRV_OK) {
     std::abort();
   }
   GHSRV_Limits had_limits;
@@ -168,13 +174,15 @@ void Reload(const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts) {
           &net) != GHSRV_OK) {
     std::abort();
   }
-  const bool usable = (limits == nullptr || LimitsAreValid(*limits)) &&
+  bool usable = (limits == nullptr || LimitsAreValid(*limits)) &&
       (timeouts == nullptr ||
           (TimeoutsAreValid(*timeouts) &&
               timeouts->revocation_fetch_ms <= net.handshake_ms));
   const GHSRV_Result result =
       ghsrv_server_reload_settings(server, limits, timeouts, nullptr, nullptr);
-  if (result != (usable ? GHSRV_OK : GHSRV_ERR_INVALID)) {
+  if (usable && result == GHSRV_ERR_OOM && MemoryRefused()) {
+    usable = false;  // Refused for want of memory: it has what it had.
+  } else if (result != (usable ? GHSRV_OK : GHSRV_ERR_INVALID)) {
     std::abort();
   }
   const GHSRV_Limits * want_limits =
@@ -310,6 +318,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   const GHSRV_Result made = ghsrv_engine_create(static_cast<GHSRV_Role>(role),
       static_cast<GHSRV_EngineKind>(kind), null_limits ? nullptr : &limits,
       null_timeouts ? nullptr : &timeouts, now, nullptr, &engine);
+  if (creatable && made == GHSRV_ERR_OOM && MemoryRefused()) {
+    if (engine != sentinel) {
+      std::abort();
+    }
+    return 0;
+  }
   if (!creatable) {
     if (made != GHSRV_ERR_INVALID || engine != sentinel) {
       std::abort();

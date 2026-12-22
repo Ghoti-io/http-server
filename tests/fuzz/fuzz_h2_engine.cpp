@@ -97,6 +97,7 @@
 
 #include "../../src/engine/engine_internal.h"
 #include "../counting_allocator.h"
+#include "sweep.h"
 #include "counts.h"
 
 #include <algorithm>
@@ -797,8 +798,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
         std::max<size_t>(65535,
             std::min<size_t>(
                 limits.h2_max_connection_buffered_bytes, size_t{1} << 20));
-    if (ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2, &limits,
-            nullptr, kStart, &memory.allocator, &run.e) != GHSRV_OK) {
+    const GHSRV_Result made = ghsrv_engine_create(GHSRV_ROLE_SERVER,
+        GHSRV_ENGINE_HTTP2, &limits, nullptr, kStart, &memory.allocator,
+        &run.e);
+    if (made == GHSRV_ERR_OOM && MemoryRefused() && run.e == nullptr) {
+      if (memory.in_use != 0) {
+        Broken("memory not freed with the engine");
+      }
+      return 0;
+    }
+    if (made != GHSRV_OK) {
       Broken("an engine with valid settings not made");
     }
     run.tally.Watch(run.e);

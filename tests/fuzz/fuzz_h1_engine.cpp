@@ -93,6 +93,7 @@
 #include "../../src/engine/engine_internal.h"
 #include "../../src/message/message_internal.h"
 #include "counts.h"
+#include "sweep.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -176,6 +177,7 @@ struct Run {
   int final_status = 0;
 
   void ExpectNextMethod() {
+    SweepPause own;
     const char * m = heads_seen < methods.size()
         ? methods[heads_seen].c_str()
         : "GET";
@@ -259,8 +261,12 @@ struct Run {
     for (int i = 0; i < 4096; i++) {
       size_t used = 0;
       GHTTP_Event ev = GHTTP_EVENT_NEED_MORE;
-      GHTTP_Result r = ghttp_parser_feed(
-          client, unparsed.data(), unparsed.size(), &used, &ev);
+      GHTTP_Result r;
+      {
+        SweepPause own;
+        r = ghttp_parser_feed(
+            client, unparsed.data(), unparsed.size(), &used, &ev);
+      }
       if (r != GHTTP_OK) {
         Broken("a malformed response on the wire");
       }
@@ -604,13 +610,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   }
   Run run;
   run.unread_bound = limits.h1_max_unread_body_bytes;
-  if (ghttp_parser_create(GHTTP_PARSE_RESPONSE, nullptr, nullptr,
-          &run.client) != GHTTP_OK) {
-    Broken("no client parser");
+  {
+    SweepPause own;
+    if (ghttp_parser_create(GHTTP_PARSE_RESPONSE, nullptr, nullptr,
+            &run.client) != GHTTP_OK) {
+      Broken("no client parser");
+    }
   }
   run.ExpectNextMethod();
-  if (ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, &limits,
-          nullptr, kStart, nullptr, &run.e) != GHSRV_OK) {
+  const GHSRV_Result made = ghsrv_engine_create(GHSRV_ROLE_SERVER,
+      GHSRV_ENGINE_HTTP1, &limits, nullptr, kStart, nullptr, &run.e);
+  if (made == GHSRV_ERR_OOM && MemoryRefused() && run.e == nullptr) {
+    ghttp_parser_destroy(run.client);
+    return 0;
+  }
+  if (made != GHSRV_OK) {
     Broken("an engine with valid settings not made");
   }
   run.tally.Watch(run.e);

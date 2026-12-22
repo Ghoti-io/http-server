@@ -77,6 +77,7 @@
 
 #include "../../src/engine/ws_internal.h"
 #include "../counting_allocator.h"
+#include "sweep.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -219,7 +220,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   params.allocator = &alloc.allocator;
   uint64_t now = 1000;
   GHSRV_Ws * ws = nullptr;
-  REQUIRE(ghsrv_ws_create(&params, now, &ws) == GHSRV_OK, "a valid set was refused");
+  const GHSRV_Result made = ghsrv_ws_create(&params, now, &ws);
+  if (made == GHSRV_ERR_OOM && MemoryRefused()) {
+    REQUIRE(ws == nullptr, "a WebSocket given with a refusal");
+    REQUIRE(alloc.allocations.load() == alloc.frees.load(), "memory was left allocated by a refusal");
+    return 0;
+  }
+  REQUIRE(made == GHSRV_OK, "a valid set was refused");
 
   std::vector<uint8_t> inbuf;
   std::string taken;      // output the transport has taken

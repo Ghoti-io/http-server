@@ -308,9 +308,11 @@ it. Without them the `check-specs` gate fails.
 | `check-counters` | every counter has a test of its exact count, a control and a row in the design |
 | `check-edges` | the library includes and links nothing but its declared dependencies |
 | `examples` | the examples build |
-| `check-sanitizer-build` | the ASan+UBSan test programs build |
+| `check-sanitizer-build` | the ASan+UBSan and ThreadSanitizer test programs build |
 | `check-specs` | the texts in `.specs/`, or in the copy `GHSRV_SPECS_FROM` names, are the pinned ones; `GHSRV_SPECS_SKIP=1` leaves the check out |
 | `fuzz-replay` | each fuzz harness, built with the ordinary compiler, passes its committed corpus |
+| `check-gate-tools` | what the heavier gates below are made of tells a fault from none, and each fault planted for them has its place |
+| `check-fuzz-ub` | undefined behavior ends a fuzzing campaign; skipped, with a message, where there is no clang |
 | `check-defects-selftest` | the next gate fails when a planted defect is not caught |
 | `check-defects` | of a list of defects, planted one to a copy of the tree, a test catches each (`GHOTI_PLANT_WORKERS` sets how many run at once) |
 | `check-lifetime-anchors` | the interoperability harnesses start no container without the safeguards that bound its life, and the defects planted in those still apply |
@@ -319,10 +321,24 @@ it. Without them the `check-specs` gate fails.
 | `check-interop-differences` | no row in the lists of a peer's known differences is one that could match nothing |
 | `check-interop-peers` | every pinned peer has a case and a planted defect of its own |
 
-The last five need no container engine. `make test-asan` and
-`make test-valgrind` run the tests under the sanitizers and Valgrind, and
-`make fuzz` runs the fuzz harnesses (it needs clang). `make help` lists every
-target.
+The last five need no container engine. `make help` lists every target.
+
+These run the same tests under an instrument, or look for what no test asks.
+They take longer, so `make test` leaves them out:
+
+| Target | What it does |
+| --- | --- |
+| `test-asan` | the tests under AddressSanitizer and UndefinedBehaviorSanitizer |
+| `test-valgrind` | the tests under Valgrind |
+| `test-tsan` | the tests under ThreadSanitizer; every Ghoti.io library in the prefix has to be built with it too, and the target names one that is not |
+| `check-alloc-sweep` | each fuzz corpus file once for every allocation made during it, with that one refused, and again with every later one refused too (glibc only) |
+| `fuzz` | each fuzz harness as a campaign of `FUZZ_TIME` seconds (it needs clang) |
+| `coverage` | the lines the tests run, and a list of those they do not |
+| `check-gate-plants` | for each gate above but `coverage`, planted faults it has to report (`GATE` names one gate) |
+
+Each runs every program to its end and names what failed; `TEST_ONLY` (or
+`SWEEP_ONLY`) then runs only that again, and `TEST_FILTER` is a googletest
+filter.
 
 `make check-interop` runs independent peers against the examples, each at the
 version `tools/oracle/containers/IMAGES` pins, and fails if one is another:

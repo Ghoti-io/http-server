@@ -241,8 +241,10 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-specs needs the pinned texts, which tools/specs/fetch.sh fetches once,
 # and fails without them.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-counters check-edges examples check-sanitizer-build \
-	check-specs fuzz-replay check-defects-selftest check-defects check-lifetime-anchors \
+	check-specs fuzz-replay check-fuzz-ub check-gate-tools check-defects-selftest check-defects check-lifetime-anchors \
 	check-interop-runner check-interop-pins check-interop-differences check-interop-peers
+# Gates of that list to leave out of one run (SKIP_GATES=check-defects).
+SKIP_GATES ?=
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -267,6 +269,19 @@ TEST_PAIRS := $(shell find tests -type f -name 'test_*.cpp' 2>/dev/null | sort |
 TEST_SOURCES := $(foreach pair,$(TEST_PAIRS),$(word 1,$(subst |, ,$(pair))))
 TEST_NAMES := $(foreach pair,$(TEST_PAIRS),$(word 2,$(subst |, ,$(pair))))
 TEST_EXECUTABLES := $(addprefix $(APP_DIR)/,$(addsuffix $(EXE_EXTENSION),$(TEST_NAMES)))
+
+# The gates that run the tests under an instrument run each program at once
+# with others and through to the end, with tools/run-tests.py. TEST_ONLY names
+# the programs to run (all when empty), TEST_FILTER is a --gtest_filter for
+# them, TEST_JOBS bounds how many run together (0: one for each processor) and
+# TEST_TIMEOUT is the seconds one program may take.
+TEST_ONLY ?=
+TEST_FILTER ?=
+TEST_JOBS ?= 0
+TEST_TIMEOUT ?= 1800
+$(foreach t,$(TEST_ONLY),$(if $(filter $t,$(TEST_NAMES)),,$(error TEST_ONLY: there is no test program $t)))
+chosen = $(if $(TEST_ONLY),$(filter $(addprefix %/,$(addsuffix $(EXE_EXTENSION),$(TEST_ONLY))),$1),$1)
+RUN_TESTS = $(PYTHON) -B tools/run-tests.py --jobs $(TEST_JOBS) --timeout $(TEST_TIMEOUT) $(if $(TEST_FILTER),--filter '$(TEST_FILTER)')
 
 EXAMPLE_SOURCES := $(shell find examples -type f -name '*.c' 2>/dev/null)
 EXAMPLES := $(patsubst examples/%.c,$(APP_DIR)/examples/%$(EXE_EXTENSION),$(EXAMPLE_SOURCES))
@@ -361,6 +376,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(EXAMPLE_HEADERS) $(APP_DIR
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
+.PHONY: test-tsan check-alloc-sweep check-gate-tools check-gate-plants
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-counters check-aliasing check-edges check-specs check-defects check-defects-selftest check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime interop-all interop-peers check-interop-runner check-interop-pins check-interop-differences check-interop-peers
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
@@ -368,7 +384,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(EXAMPLE_HEADERS) $(APP_DIR
 .PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core fuzz-h1_engine \
 	fuzz-run-h1_engine fuzz-h2_engine fuzz-run-h2_engine fuzz-forwarded \
 	fuzz-run-forwarded fuzz-ws_engine fuzz-run-ws_engine fuzz-fetch fuzz-run-fetch \
-	fuzz-early fuzz-run-early fuzz-replay
+	fuzz-early fuzz-run-early fuzz-replay check-fuzz-ub check-fuzz-ub-run
 
 watch: ## Watch sources and rebuild
 	@while true; do \
@@ -537,6 +553,49 @@ fuzz-replay: $(FUZZ_REPLAYS) ## Feed every corpus file once through its fuzz har
 		LD_LIBRARY_PATH="$(TEST_LD_PATH)" $$r $$inputs || { printf 'fuzz-replay: %s failed\n' "$$name" >&2; exit 1; }; \
 	done
 
+# The allocation sweep: each harness over its corpus once for every allocation
+# the C code makes, with that one refused, and again with every later one
+# refused too. tests/fuzz/sweep_main.cpp says what has to hold. SWEEP_ONLY names
+# the harnesses to sweep (all when empty), SWEEP_JOBS how many files at once,
+# and SWEEP_ARGS passes more, such as --limit. A harness whose code allocates
+# nothing is named in SWEEP_NONE, so that one that stops allocating is noticed.
+FUZZ_SWEEPS := $(patsubst tests/fuzz/fuzz_%.cpp,$(APP_DIR)/fuzz/sweep_%$(EXE_EXTENSION),$(FUZZ_HARNESSES))
+-include $(patsubst %$(EXE_EXTENSION),%.d,$(FUZZ_SWEEPS))
+SWEEP_ONLY ?=
+SWEEP_JOBS ?= $(shell nproc 2>/dev/null || echo 1)
+SWEEP_ARGS ?=
+SWEEP_NONE := forwarded
+SWEEP_CHOSEN = $(if $(SWEEP_ONLY),$(patsubst %,$(APP_DIR)/fuzz/sweep_%$(EXE_EXTENSION),$(SWEEP_ONLY)),$(FUZZ_SWEEPS))
+
+$(APP_DIR)/fuzz/sweep_%$(EXE_EXTENSION): tests/fuzz/fuzz_%.cpp tests/fuzz/sweep_main.cpp \
+		$(APP_DIR)/$(STATIC_TARGET) $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -Itests -rdynamic -MMD -MP -MF $(APP_DIR)/fuzz/sweep_$*.d -o $@ $< tests/fuzz/sweep_main.cpp $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+check-alloc-sweep: $(SWEEP_CHOSEN) ## Refuse every allocation of every corpus conversation, one at a time and from each on (glibc only)
+	@failed=; for s in $(SWEEP_CHOSEN); do \
+		name=$$(basename $$s $(EXE_EXTENSION) | sed 's/^sweep_//'); \
+		inputs=$$(find $(FUZZ_CORPUS)/$$name -type f | sort); \
+		[ -n "$$inputs" ] || { printf 'check-alloc-sweep: no corpus for %s\n' "$$name" >&2; exit 1; }; \
+		printf '%s: ' "$$name"; want=0; \
+		case ' $(SWEEP_NONE) ' in *" $$name "*) want=3;; esac; \
+		LD_LIBRARY_PATH="$(TEST_LD_PATH)" $$s --jobs $(SWEEP_JOBS) $(SWEEP_ARGS) $$inputs; got=$$?; \
+		[ $$got -eq $$want ] || { printf 'check-alloc-sweep: %s: exit %s, not %s\n' "$$name" "$$got" "$$want" >&2; failed="$$failed $$name"; }; \
+	done; \
+	[ -z "$$failed" ] || { printf 'check-alloc-sweep: FAILED, again with SWEEP_ONLY="%s"\n' "$${failed# }" >&2; exit 1; }
+
+# What the heavy gates are made of, shown to tell a fault from none without
+# running them: the runner, the coverage judge, and where each planted fault of
+# tools/gate-plants.tsv goes. check-gate-plants plants them (GATE: one gate).
+check-gate-tools: ## Fail if the heavy gates' own tools judge wrongly, or a planted fault has no place
+	@$(PYTHON) -B tools/run-tests.py --selftest
+	@$(PYTHON) -B tools/coverage.py --selftest
+	@$(PYTHON) -B tools/check-gate-plants.py --anchors
+
+GATE ?= all
+check-gate-plants: ## Plant each fault of tools/gate-plants.tsv and fail unless its gate reports it (GATE, GATE_ARGS)
+	@$(PYTHON) -B tools/check-gate-plants.py $(GATE) --prefix "$(PREFIX)" $(GATE_ARGS)
+
 # The pins checked against a copy of the texts, and then against the same copy
 # with one byte changed, which must fail: a check never seen to fail would
 # pass a corrupted mirror as readily as a good one.
@@ -633,7 +692,7 @@ else
 	@printf 'check-symbols: skipped (Linux only)\n'
 endif
 
-test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(TEST_GATES) ## Build and run the tests and gates (once before it, run tools/specs/fetch.sh)
+test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(filter-out $(SKIP_GATES),$(TEST_GATES)) ## Build and run the tests and gates (once before it, run tools/specs/fetch.sh)
 	@for test_exe in $(TEST_EXECUTABLES); do \
 		test_name=$$(basename $$test_exe $(EXE_EXTENSION)); \
 		printf '\n### Running %s ###\n\n' "$$test_name"; \
@@ -675,49 +734,15 @@ test-quiet: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) ## Run tests, one line per 
 		exit 1; \
 	fi
 
-test-valgrind: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) ## Run the tests under Valgrind
+test-valgrind: $(APP_DIR)/$(TARGET) $(call chosen,$(TEST_EXECUTABLES)) ## Run the tests under Valgrind (TEST_ONLY, TEST_FILTER, TEST_JOBS)
 ifeq ($(OS_NAME), Linux)
-	@for test_exe in $(TEST_EXECUTABLES); do \
-		printf '\n### Valgrind %s ###\n\n' "$$(basename $$test_exe)"; \
-		LD_LIBRARY_PATH="$(TEST_LD_PATH)" valgrind $(VALGRIND_FLAGS) $$test_exe --gtest_brief=1 || exit 1; \
-	done
+	@$(RUN_TESTS) --title 'Valgrind' --logs $(BUILD_DIR)/logs/valgrind --wrapper 'valgrind $(VALGRIND_FLAGS)' \
+		--env LD_LIBRARY_PATH="$(TEST_LD_PATH)" $(call chosen,$(TEST_EXECUTABLES))
 else
 	@printf 'Valgrind is only available on Linux\n' >&2; exit 1
 endif
 
-test-valgrind-quiet: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) ## Valgrind, one line per suite
-ifeq ($(OS_NAME), Linux)
-	@total_tests=0; total_failed=0; total_time=0; failed_suites=""; \
-	printf '\n%-30s %8s %10s %s\n' "Test Suite (Valgrind)" "Tests" "Time" "Status"; \
-	for test_exe in $(TEST_EXECUTABLES); do \
-		test_name=$$(basename $$test_exe $(EXE_EXTENSION)); \
-		output=$$(LD_LIBRARY_PATH="$(TEST_LD_PATH)" valgrind $(VALGRIND_FLAGS) $$test_exe --gtest_brief=1 2>&1); \
-		exit_code=$$?; \
-		num_tests=$$(echo "$$output" | grep -oP '\[\s*=+\s*\]\s*\K\d+(?=\s+tests?)' | head -1); \
-		time_ms=$$(echo "$$output" | grep -oP '\(\K\d+(?=\s*ms\s*total\))' | head -1); \
-		[ -z "$$num_tests" ] && num_tests=0; \
-		[ -z "$$time_ms" ] && time_ms=0; \
-		total_tests=$$((total_tests + num_tests)); \
-		total_time=$$((total_time + time_ms)); \
-		has_leak=$$(echo "$$output" | grep -c "are definitely lost\|are indirectly lost\|are possibly lost" || true); \
-		if [ $$exit_code -eq 0 ] && [ $$has_leak -eq 0 ]; then \
-			printf '%-30s %8d %8dms PASS\n' "$$test_name" "$$num_tests" "$$time_ms"; \
-		else \
-			total_failed=$$((total_failed + 1)); \
-			printf '%-30s %8d %8dms FAIL\n' "$$test_name" "$$num_tests" "$$time_ms"; \
-			failed_suites="$$failed_suites\n=== $$test_name ===\n$$output\n"; \
-		fi; \
-	done; \
-	if [ $$total_failed -eq 0 ]; then \
-		printf '%-30s %8d %6dms PASS\n\n' "TOTAL" "$$total_tests" "$$total_time"; \
-	else \
-		printf '%-30s %8d %6dms FAIL (%d suites)\n' "TOTAL" "$$total_tests" "$$total_time" "$$total_failed"; \
-		printf '%s\n' "$$failed_suites"; \
-		exit 1; \
-	fi
-else
-	@printf 'Valgrind is only available on Linux\n' >&2; exit 1
-endif
+test-valgrind-quiet: test-valgrind ## The same: it already prints one line for each program
 
 ####################################################################
 # ASan + UBSan, in their own tree
@@ -774,26 +799,92 @@ $(foreach pair,$(TEST_PAIRS),\
 ASAN_TEST_EXECUTABLES := $(addprefix $(ASAN_APP_DIR)/,$(addsuffix $(EXE_EXTENSION),$(TEST_NAMES)))
 ASAN_RUNTIME := $(shell $(CC) -print-file-name=libasan.so 2>/dev/null)
 
-test-asan: $(ASAN_TEST_EXECUTABLES) ## Build with ASan+UBSan and run the tests
-	@for test_exe in $(ASAN_TEST_EXECUTABLES); do \
-		printf '\n### ASan+UBSan %s ###\n\n' "$$(basename $$test_exe)"; \
-		LD_PRELOAD="$(ASAN_RUNTIME)$${LD_PRELOAD:+:$$LD_PRELOAD}" \
-		LD_LIBRARY_PATH="$(ASAN_APP_DIR):$(LIB_INSTALL_PATH)/$(SUITE)$(if $(DEP_LIB_DIRS),:$(DEP_LIB_DIRS))" \
-			$$test_exe --gtest_brief=1 || exit 1; \
-	done
-	@printf '\nASan+UBSan suite clean.\n'
+test-asan: $(call chosen,$(ASAN_TEST_EXECUTABLES)) ## Build with ASan+UBSan and run the tests (TEST_ONLY, TEST_FILTER, TEST_JOBS)
+	@$(RUN_TESTS) --title 'ASan+UBSan' --logs $(ASAN_BUILD_DIR)/logs \
+		--env LD_PRELOAD="$(ASAN_RUNTIME)$${LD_PRELOAD:+:$$LD_PRELOAD}" \
+		--env LD_LIBRARY_PATH="$(ASAN_APP_DIR):$(LIB_INSTALL_PATH)/$(SUITE)$(if $(DEP_LIB_DIRS),:$(DEP_LIB_DIRS))" \
+		$(call chosen,$(ASAN_TEST_EXECUTABLES))
 
-# The ASan tree is built with its own flags (-O1 and the instrumentation), and
-# with -Werror a warning that only those flags raise fails test-asan while
-# `make test` passes; that goes unseen until someone runs test-asan, because
-# nothing else builds the tree. So `make test` builds every ASan+UBSan test
-# program, library objects and test objects and the link, without running
-# them: running is test-asan's job. Linux only, where the sanitizer is part of
-# the toolchain.
-check-sanitizer-build: ## Fail if the ASan+UBSan test programs stop building
+####################################################################
+# ThreadSanitizer, in its own tree
+####################################################################
+
+# Every test runs, not a list of the ones that start threads, which someone
+# would have to remember to extend. ThreadSanitizer sees only the code it
+# instrumented, so every Ghoti.io library the tests load has to be built with
+# it too: tools/require-tsan-deps.sh refuses the run, naming the library and
+# the command that builds it, rather than report a clean result it could not
+# see.
+#
+# No LD_PRELOAD of the runtime: -fsanitize=thread puts libtsan first in each
+# program's NEEDED list. LD_PRELOAD is cleared, because one inherited from the
+# session gets ahead of the runtime.
+TSAN_FLAGS := -fsanitize=thread -fno-omit-frame-pointer -g -O1
+TSAN_BUILD_DIR := ./build/$(BUILD)-tsan
+TSAN_OBJ_DIR := $(TSAN_BUILD_DIR)/objects
+TSAN_FLAGS_STAMP := $(TSAN_OBJ_DIR)/.flags
+TSAN_APP_DIR := $(TSAN_BUILD_DIR)/apps
+TSAN_LIBOBJECTS := $(patsubst src/%.c,$(TSAN_OBJ_DIR)/%.o,$(SOURCES))
+TSAN_DEPFILES := $(TSAN_LIBOBJECTS:.o=.d) \
+	$(foreach pair,$(TEST_PAIRS),$(TSAN_OBJ_DIR)/tests/$(basename $(notdir $(word 1,$(subst |, ,$(pair))))).d)
+-include $(TSAN_DEPFILES)
+TSAN_ARCHIVE := $(TSAN_APP_DIR)/$(STATIC_TARGET)
+TSAN_SELF_LIBRARY := -Wl,--whole-archive $(TSAN_ARCHIVE) -Wl,--no-whole-archive $(DEP_LIBS)
+TSAN_CFLAGS := $(CFLAGS) $(TSAN_FLAGS) -DGHSRV_BUILD -fPIC
+TSAN_CXXFLAGS := $(CXXFLAGS) $(TSAN_FLAGS)
+TSAN_LDFLAGS := $(LDFLAGS) $(TSAN_FLAGS)
+
+$(TSAN_OBJ_DIR)/%.o: src/%.c $(TSAN_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(TSAN_CFLAGS) $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+$(TSAN_ARCHIVE): $(TSAN_LIBOBJECTS)
+	@mkdir -p $(@D)
+	@rm -f $@
+	ar rcs $@ $^
+
+$(TSAN_OBJ_DIR)/tests/%.o: tests/%.cpp $(TSAN_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(TSAN_CXXFLAGS) $(INCLUDE) -Itests -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+$(TSAN_OBJ_DIR)/tests/%.o: tests/unit/%.cpp $(TSAN_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(TSAN_CXXFLAGS) $(INCLUDE) -Itests -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+define tsan-test-executable-rule
+TSAN_TEST_OBJ_$1 := $(TSAN_OBJ_DIR)/tests/$(basename $(notdir $1)).o
+
+$(TSAN_APP_DIR)/$2$(EXE_EXTENSION): $$(TSAN_TEST_OBJ_$1) $(TSAN_ARCHIVE)
+	@mkdir -p $$(@D)
+	$(CXX) $(TSAN_CXXFLAGS) -o $$@ $$(TSAN_TEST_OBJ_$1) $(TSAN_LDFLAGS) $(TSAN_SELF_LIBRARY) $(DEP_LIBS) $(TESTFLAGS)
+endef
+
+$(foreach pair,$(TEST_PAIRS),\
+	$(eval $(call tsan-test-executable-rule,$(word 1,$(subst |, ,$(pair))),$(word 2,$(subst |, ,$(pair))))))
+
+TSAN_TEST_EXECUTABLES := $(addprefix $(TSAN_APP_DIR)/,$(addsuffix $(EXE_EXTENSION),$(TEST_NAMES)))
+# halt_on_error: the first report ends the program with exitcode, so a race is
+# a failed program and not a warning in a passing log.
+TSAN_RUN_OPTIONS := halt_on_error=1 exitcode=66 second_deadlock_stack=1
+
+test-tsan: $(call chosen,$(TSAN_TEST_EXECUTABLES)) ## Build with ThreadSanitizer and run the tests (every Ghoti.io dependency in PREFIX built with it too)
+	@sh tools/require-tsan-deps.sh $(firstword $(call chosen,$(TSAN_TEST_EXECUTABLES))) "$(LIB_INSTALL_PATH)/$(SUITE)"
+	@$(RUN_TESTS) --title 'ThreadSanitizer' --logs $(TSAN_BUILD_DIR)/logs \
+		--env LD_PRELOAD= --env TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" \
+		--env LD_LIBRARY_PATH="$(LIB_INSTALL_PATH)/$(SUITE)$(if $(DEP_LIB_DIRS),:$(DEP_LIB_DIRS))" \
+		$(call chosen,$(TSAN_TEST_EXECUTABLES))
+
+# The sanitizer trees are built with their own flags (-O1 and the
+# instrumentation), and with -Werror a warning that only those flags raise
+# fails test-asan or test-tsan while `make test` passes; that goes unseen until
+# someone runs them, because nothing else builds the trees. So `make test`
+# builds every sanitizer test program, library objects and test objects and the
+# link, without running them: running is test-asan's and test-tsan's job. Linux
+# only, where the sanitizers are part of the toolchain.
+check-sanitizer-build: ## Fail if the ASan+UBSan or ThreadSanitizer test programs stop building
 ifeq ($(OS_NAME), Linux)
-check-sanitizer-build: $(ASAN_TEST_EXECUTABLES)
-	@printf 'The ASan+UBSan test programs build.\n'
+check-sanitizer-build: $(ASAN_TEST_EXECUTABLES) $(TSAN_TEST_EXECUTABLES)
+	@printf 'The ASan+UBSan and ThreadSanitizer test programs build.\n'
 else
 	@printf 'check-sanitizer-build: skipped (Linux only)\n'
 endif
@@ -812,7 +903,16 @@ FUZZ_CC_OK := $(shell command -v $(FUZZ_CC) 2>/dev/null)
 # -fstrict-aliasing is named so that the fuzz tree's aliasing assumption is
 # stated rather than inherited from the fuzzing compiler's default. This line
 # carries -w, so the fuzz tree is not a warning gate.
-FUZZ_SAN := -fsanitize=address,$(UBSAN_CHECKS) -fno-omit-frame-pointer -g -O1 -fstrict-aliasing
+#
+# -fno-sanitize-recover is not optional. Without it UBSan prints and the run
+# goes on, libFuzzer sees no crash, and a campaign with undefined behavior in
+# its log exits 0; check-fuzz-ub holds the flags to it. implicit-conversion is
+# clang's and not GCC's, so it is asked for here, where the compiler has it.
+FUZZ_EXTRA := $(shell printf 'int probe(void);\n' | \
+	$(FUZZ_CC) -fsanitize=implicit-conversion -x c -c -o /dev/null - >/dev/null 2>&1 && \
+	printf '%s' '-fsanitize=implicit-conversion -fno-sanitize-recover=implicit-conversion')
+FUZZ_SAN := -fsanitize=address,$(UBSAN_CHECKS) -fno-sanitize-recover=$(UBSAN_CHECKS) $(FUZZ_EXTRA) \
+	-fno-omit-frame-pointer -g -O1 -fstrict-aliasing
 FUZZ_LIB_FLAGS := $(FUZZ_SAN) -fsanitize=fuzzer-no-link
 FUZZ_BIN_FLAGS := $(FUZZ_SAN) -fsanitize=fuzzer
 FUZZ_DIR := $(BUILD_DIR)/fuzz
@@ -824,32 +924,37 @@ FUZZ_CORPUS := tests/fuzz/corpus
 
 # A smoke-test length by default; for a real campaign: make fuzz FUZZ_TIME=3600
 FUZZ_TIME ?= 60
+# More options for libFuzzer; -runs=0 only goes over the corpus.
+FUZZ_ARGS ?=
+
+FUZZ_DEPFILES := $(FUZZ_OBJECTS:.o=.d) \
+	$(patsubst tests/fuzz/%.cpp,$(FUZZ_APP_DIR)/%.d,$(wildcard tests/fuzz/fuzz_*.cpp))
+-include $(FUZZ_DEPFILES)
 
 $(FUZZ_OBJ_DIR)/%.o: src/%.c $(FUZZ_FLAGS_STAMP) | $(LIBVER_GEN)
 	@mkdir -p $(@D)
-	$(FUZZ_CC) $(FUZZ_LIB_FLAGS) -std=c17 -w $(INCLUDE) -c $< -o $@
+	$(FUZZ_CC) $(FUZZ_LIB_FLAGS) -std=c17 -w $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@
 
 # $1 = harness basename (fuzz_core), $2 = target suffix (core)
 define fuzz-rule
 fuzz-$2: ## Build the $2 fuzz harness (requires clang)
 fuzz-$2: $$(FUZZ_APP_DIR)/$1
 
-$$(FUZZ_APP_DIR)/$1: tests/fuzz/$1.cpp $$(wildcard tests/fuzz/*.h) \
-		$$(FUZZ_OBJECTS) $$(FUZZ_FLAGS_STAMP) | $$(LIBVER_GEN)
+$$(FUZZ_APP_DIR)/$1: tests/fuzz/$1.cpp $$(FUZZ_OBJECTS) $$(FUZZ_FLAGS_STAMP) | $$(LIBVER_GEN)
 	@if [ -z "$$(FUZZ_CC_OK)" ]; then \
 		echo "fuzzing requires $$(FUZZ_CXX); install clang or set FUZZ_CC/FUZZ_CXX" >&2; \
 		exit 1; \
 	fi
 	@mkdir -p $$(@D)
-	$$(FUZZ_CXX) $$(FUZZ_BIN_FLAGS) -std=c++20 -w $$(INCLUDE) \
+	$$(FUZZ_CXX) $$(FUZZ_BIN_FLAGS) -std=c++20 -w $$(INCLUDE) -MMD -MP -MT $$@ -MF $$(@D)/$1.d \
 		-o $$@ $$< $$(FUZZ_OBJECTS) $$(DEP_LIBS)
 
 fuzz-run-$2: ## Run the $2 fuzzer for $$(FUZZ_TIME) seconds, seeded from its corpus
 fuzz-run-$2: $$(FUZZ_APP_DIR)/$1
-	@mkdir -p $$(FUZZ_CORPUS)/$2
+	@mkdir -p $$(FUZZ_DIR)/found/$2 $$(FUZZ_DIR)/artifacts
 	@printf '\n### Fuzzing $2 for $$(FUZZ_TIME)s ###\n'
-	@LD_LIBRARY_PATH="$$(TEST_LD_PATH)" $$(FUZZ_APP_DIR)/$1 $$(FUZZ_CORPUS)/$2 \
-		-max_total_time=$$(FUZZ_TIME) -print_final_stats=1
+	@LD_LIBRARY_PATH="$$(TEST_LD_PATH)" $$(FUZZ_APP_DIR)/$1 $$(FUZZ_DIR)/found/$2 $$(FUZZ_CORPUS)/$2 \
+		-max_total_time=$$(FUZZ_TIME) -print_final_stats=1 -artifact_prefix=$$(FUZZ_DIR)/artifacts/$2- $$(FUZZ_ARGS)
 endef
 
 $(eval $(call fuzz-rule,fuzz_core,core))
@@ -861,6 +966,35 @@ $(eval $(call fuzz-rule,fuzz_fetch,fetch))
 $(eval $(call fuzz-rule,fuzz_early,early))
 
 fuzz: fuzz-run-core fuzz-run-h1_engine fuzz-run-h2_engine fuzz-run-forwarded fuzz-run-ws_engine fuzz-run-fetch fuzz-run-early ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+
+# One harness with an overflow in it, built with the flags the fuzzers use, has
+# to exit nonzero, and the same without it to exit 0: a gate that fails for
+# another reason, a link error say, measures nothing. Skipped, and it says so,
+# where there is no clang.
+check-fuzz-ub: ## Fail unless the fuzz flags make undefined behavior a failing run
+	@if command -v $(FUZZ_CC) >/dev/null 2>&1 && command -v $(FUZZ_CXX) >/dev/null 2>&1; then \
+		$(MAKE) --no-print-directory check-fuzz-ub-run; \
+	else \
+		printf 'check-fuzz-ub: SKIPPED: it needs %s and %s, so the fuzz flags are not gated here\n' \
+			'$(FUZZ_CC)' '$(FUZZ_CXX)' >&2; \
+	fi
+
+FUZZ_UB_DIR := $(BUILD_DIR)/fuzzub
+check-fuzz-ub-run:
+	@rm -rf $(FUZZ_UB_DIR) && mkdir -p $(FUZZ_UB_DIR)/seed && printf 'A' > $(FUZZ_UB_DIR)/seed/one
+	@for kind in ub:int clean:unsigned; do \
+		printf '#include <cstddef>\n#include <cstdint>\nextern "C" int LLVMFuzzerTestOneInput(const uint8_t * d, size_t n) {\n  static %s v = 0x7ffffff0;\n  if (n > 0) { v += d[0] | 0x10; }\n  return v == 0 ? 0 : 0;\n}\n' \
+			"$${kind#*:}" > $(FUZZ_UB_DIR)/$${kind%:*}.cpp; \
+		$(FUZZ_CXX) $(FUZZ_BIN_FLAGS) -std=c++20 -w -o $(FUZZ_UB_DIR)/$${kind%:*} $(FUZZ_UB_DIR)/$${kind%:*}.cpp || { \
+			printf 'check-fuzz-ub: a probe did not build, so this measures nothing\n' >&2; exit 1; }; \
+	done
+	@if ! $(FUZZ_UB_DIR)/clean $(FUZZ_UB_DIR)/seed -runs=0 -artifact_prefix=$(FUZZ_UB_DIR)/ >/dev/null 2>&1; then \
+		printf 'check-fuzz-ub: the control failed, so a failure proves nothing\n' >&2; exit 1; \
+	fi
+	@if $(FUZZ_UB_DIR)/ub $(FUZZ_UB_DIR)/seed -runs=0 -artifact_prefix=$(FUZZ_UB_DIR)/ >/dev/null 2>&1; then \
+		printf 'check-fuzz-ub: a planted signed overflow ran to exit 0, so no campaign can fail on undefined behavior\n' >&2; exit 1; \
+	fi
+	@printf 'check-fuzz-ub: planted undefined behavior fails the run, and the control does not\n'
 
 fuzz-clean: ## Remove the fuzz build (keeps the corpus)
 	-@rm -rf $(FUZZ_DIR)
@@ -949,26 +1083,26 @@ docs-pdf: docs ## Generate the PDF manual
 cloc: ## Count the lines of code used in the project
 	cloc src include tests Makefile
 
-coverage: ## Build instrumented, run the tests, and report line coverage
-	@rm -rf $(COV_BUILD_DIR)/objects/*.gcda \
-		$(COV_BUILD_DIR)/objects/*/*.gcda 2> /dev/null || true
-	@status=0; \
-	$(MAKE) --no-print-directory test TEST_GATES= \
+# COVERAGE_MIN is the lowest total that passes. The reasons are held against
+# what did not run when their file is there; COVERAGE_ARGS=--write adds rows.
+COVERAGE_MIN ?= 0
+COVERAGE_ARGS ?=
+coverage: ## Build instrumented, run the tests, and report line coverage and every line not run
+	@mkdir -p $(COV_BUILD_DIR)
+	@find $(COV_BUILD_DIR) -name '*.gcda' -delete 2> /dev/null || true
+	@$(MAKE) --no-print-directory test TEST_GATES= \
 		BUILD_DIR=$(COV_BUILD_DIR) \
 		EXTRA_CFLAGS="--coverage -O0 -fprofile-update=atomic" \
-		EXTRA_LDFLAGS="--coverage" > /dev/null || status=$$?; \
-	if [ $$status -eq 0 ]; then \
-		tools/coverage.sh $(COV_BUILD_DIR)/objects || status=$$?; \
-	else \
-		printf 'coverage: the instrumented test run failed; no report\n' >&2; \
-	fi; \
-	exit $$status
+		EXTRA_LDFLAGS="--coverage" > $(COV_BUILD_DIR).log 2>&1 || { \
+		tail -60 $(COV_BUILD_DIR).log; printf 'coverage: the instrumented test run failed; no report\n' >&2; exit 1; }
+	@$(PYTHON) -B tools/coverage.py $(COV_BUILD_DIR)/objects --min $(COVERAGE_MIN) \
+		--reasons tools/coverage-unexecuted.tsv --report $(COV_BUILD_DIR).unexecuted $(COVERAGE_ARGS)
 
 clean: ## Remove the build directories
 	-@rm -rf ./build
 
 help: ## Display this help
-	@grep -E '^[ a-zA-Z_-]+:.*?## .*$$' Makefile | sort | sed 's/\([^:]*\):.*## \(.*\)/\1:\2/' | awk -F: '{printf "%-22s %s\n", $$1, $$2}'
+	@grep -E '^[ a-zA-Z0-9_-]+:.*?## .*$$' Makefile | sort | sed 's/\([^:]*\):.*## \(.*\)/\1:\2/' | awk -F: '{printf "%-22s %s\n", $$1, $$2}'
 
 ####################################################################
 # Flag stamps. At the end so they are not the default goal, and so the
@@ -985,6 +1119,11 @@ $(FLAGS_STAMP): force-flags
 $(ASAN_FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
 	@printf '%s\n' '$(CC) $(CXX) $(ASAN_CFLAGS) $(ASAN_CXXFLAGS) $(ASAN_LDFLAGS) $(INCLUDE) $(ASAN_SELF_LIBRARY) $(DEP_LIBS) $(TESTFLAGS)' > $@.new
+	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
+
+$(TSAN_FLAGS_STAMP): force-flags
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(CC) $(CXX) $(TSAN_CFLAGS) $(TSAN_CXXFLAGS) $(TSAN_LDFLAGS) $(INCLUDE) $(TSAN_SELF_LIBRARY) $(DEP_LIBS) $(TESTFLAGS)' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
 
 $(FUZZ_FLAGS_STAMP): force-flags

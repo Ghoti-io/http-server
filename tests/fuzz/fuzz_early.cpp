@@ -65,6 +65,7 @@
 #include "../../src/request/request_internal.h"
 #include "../../src/session/session_internal.h"
 #include "../counting_allocator.h"
+#include "sweep.h"
 #include "../h2_rig.h"
 
 #include <cstdio>
@@ -141,6 +142,7 @@ struct Statuses {
   }
 
   void Decode() {
+    SweepPause own;
     if (hpack == nullptr) {
       GHTTP_HpackLimits limits;
       ghttp_hpack_limits_default(&limits);
@@ -346,8 +348,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   gcu_atomic_size_init(&app.deferred, 0);
   gcu_atomic_size_init(&app.run, 0);
   gcu_atomic_size_init(&app.refused, 0);
-  if (gcu_loop_create(&app.loop, nullptr) != GCU_LOOP_OK) {
-    Broken("harness");
+  {
+    SweepPause own;
+    if (gcu_loop_create(&app.loop, nullptr) != GCU_LOOP_OK) {
+      Broken("harness");
+    }
   }
   GHSRV_SessionConfig c{};
   c.kind = app.h2 ? GHSRV_ENGINE_HTTP2 : GHSRV_ENGINE_HTTP1;
@@ -374,7 +379,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   c.early_refused = &app.refused;
   c.now_ms = [](void * u) { return static_cast<App *>(u)->Clock(); };
   c.clock_user = &app;
-  if (ghsrv_session_create(&c, &app.s) != GHSRV_OK) {
+  const GHSRV_Result made = ghsrv_session_create(&c, &app.s);
+  if (made == GHSRV_ERR_OOM && MemoryRefused()) {
+    if (app.memory.in_use.load() != 0) {
+      Broken("early-leak");
+    }
+    gcu_loop_destroy(app.loop);
+    return 0;
+  }
+  if (made != GHSRV_OK) {
     Broken("harness");
   }
   if (app.window) {
@@ -382,9 +395,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   }
 
   GHSRV_EarlyStore * store = nullptr;
-  if (ghsrv_early_store_create(ghsrv_allocator_default(),
-          ghsrv_allocator_default(), capacity, kWindow, kMade, &store) !=
-      GHSRV_OK) {
+  const GHSRV_Result stored = ghsrv_early_store_create(
+      ghsrv_allocator_default(), ghsrv_allocator_default(), capacity, kWindow,
+      kMade, &store);
+  if (stored == GHSRV_ERR_OOM && MemoryRefused()) {
+    app.End();
+    gcu_loop_destroy(app.loop);
+    return 0;
+  }
+  if (stored != GHSRV_OK) {
     Broken("harness");
   }
   int64_t now = kMade + kR;
