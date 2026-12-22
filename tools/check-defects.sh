@@ -2774,20 +2774,54 @@ plant closed-copies-kept src/server/listener.c testTls \
 # A listener released under the reload that is using it.
 plant closed-released-under-reload src/server/server.c testTls \
   'TlsDestroy.ClosedDuringAReloadIsReleasedAfterIt @ closed-waits-for-a-reload' \
-    '  const int unused = record->users == 0;' \
-    '  const int unused = 1;'
+    '  const int last = r->users == 1 && r->closed;' \
+    '  const int last = r->closed;'
 
 # A listener that closed during a reload, left to the server's destroy.
 plant closed-during-reload-kept src/server/server.c testTls \
   'TlsDestroy.ClosedDuringAReloadIsReleasedAfterIt @ reload-releases-the-closed' \
-    '  if (last) {' \
-    '  if (last && !last) {'
+    '  record->users++;
+  (void)GCU_MUTEX_UNLOCK(s->lock);
+  give_back(s, record);' \
+    '  const int unused = record->users == 0;
+  (void)GCU_MUTEX_UNLOCK(s->lock);
+  if (unused) {
+    ghsrv_listener_release(record);
+  }' \
+    '  const int last = r->users == 1 && r->closed;' \
+    '  const int last = 0;'
 
 # A closed listener reloaded all the same.
 plant closed-reloaded src/server/server.c testTls \
   'TlsDestroy.AClosedListenersTlsIsReleased @ closed-reload-refused' \
     '      : server->stopping || server->destroying || r->closed' \
     '      : server->stopping || server->destroying'
+
+# A listener closed by itself that goes on listening.
+plant close-not-asked src/server/server.c testTls \
+  'TlsClose.ItsConnectionsAreServedOnAndItsAddressIsFree @ close-told' \
+    '  const GHSRV_Result result = from_net(gnio_listener_close(listener));' \
+    '  const GHSRV_Result result = GHSRV_OK;'
+
+# The close of one listener not reported.
+plant close-not-told src/server/server.c testTls \
+  'TlsClose.ItsConnectionsAreServedOnAndItsAddressIsFree @ close-told' \
+    '    ghsrv_events_tell(&((GHSRV_Server *)ctx)->events, &f);
+    return;' \
+    '    return;'
+
+# A listener given back still known by its pointer, which another may have.
+plant close-pointer-kept src/server/server.c testTls \
+  'TlsClose.ItsConnectionsAreServedOnAndItsAddressIsFree @ close-once' \
+    '  r->net = NULL;
+  r->given_back = 1;' \
+    '  r->given_back = 1;'
+
+# The record of a listener given back kept until the server is destroyed.
+plant close-record-kept src/server/server.c testTls \
+  'TlsClose.NothingOfAClosedListenerIsKept @ close-frees' \
+    '  const int gone = r->users == 0 && r->closed && r->given_back;' \
+    '  const int gone = 0;'
 
 # The application's own `on_closed` taken and then overwritten.
 plant net-on-closed-taken src/server/listener.c testListener \

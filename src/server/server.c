@@ -174,6 +174,12 @@ static void on_net_event(void * ctx, const GNIO_ServerEvent * event) {
   f.listener = event->listener;
   f.os_error = event->os_error;
   f.delay_ms = event->delay_ms;
+  if (event->kind == GNIO_SERVER_EVENT_LISTENER_CLOSED) {
+    // It may come on the thread that asked for the close, where no hook runs.
+    f.kind = GHSRV_EVENT_LISTENER_CLOSED;
+    ghsrv_events_tell(&((GHSRV_Server *)ctx)->events, &f);
+    return;
+  }
   ghsrv_observer_event(&((GHSRV_Server *)ctx)->observer, &f);
 }
 
@@ -432,6 +438,38 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
 
 // ---- A listener's end ------------------------------------------------------------
 
+// Takes a record out of the server's list. (lock)
+static void unlist(GHSRV_Server * server, const GHSRV_ListenerRecord * r) {
+  GHSRV_ListenerRecord ** at = &server->listeners;
+  while (*at != r) {
+    at = &(*at)->next;
+  }
+  *at = r->next;
+}
+
+// One use of a record is over. The last one after the listener has closed
+// releases what the record holds, still counted as a use so that nobody frees
+// the record under it, and frees the record too when the application has given
+// the listener back.
+static void give_back(GHSRV_Server * server, GHSRV_ListenerRecord * r) {
+  (void)GCU_MUTEX_LOCK(server->lock);
+  const int last = r->users == 1 && r->closed;
+  if (last) { // and no use begins after a close
+    (void)GCU_MUTEX_UNLOCK(server->lock);
+    ghsrv_listener_release(r);
+    (void)GCU_MUTEX_LOCK(server->lock);
+  }
+  r->users--;
+  const int gone = r->users == 0 && r->closed && r->given_back;
+  if (gone) {
+    unlist(server, r);
+  }
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  if (gone) {
+    ghsrv_listener_free(r);
+  }
+}
+
 // `net` is finished with a listener: its socket is closed and its connections
 // have ended. Releases what its record holds, here unless a reload or a
 // rotation is using it, which releases it when done. `net` does not count the
@@ -442,11 +480,9 @@ static void on_closed(void * ctx, GNIO_Listener * listener) {
   GHSRV_Server * s = (GHSRV_Server *)record->server;
   (void)GCU_MUTEX_LOCK(s->lock);
   record->closed = 1;
-  const int unused = record->users == 0;
+  record->users++;
   (void)GCU_MUTEX_UNLOCK(s->lock);
-  if (unused) {
-    ghsrv_listener_release(record);
-  }
+  give_back(s, record);
 }
 
 // ---- The interface ------------------------------------------------------------------
@@ -827,15 +863,6 @@ static GHSRV_Result claim(GHSRV_Server * server,
   return result;
 }
 
-static void give_back(GHSRV_Server * server, GHSRV_ListenerRecord * r) {
-  (void)GCU_MUTEX_LOCK(server->lock);
-  const int last = --r->users == 0 && r->closed;
-  (void)GCU_MUTEX_UNLOCK(server->lock);
-  if (last) {
-    ghsrv_listener_release(r); // the listener closed while it was in use
-  }
-}
-
 GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
     GNIO_Listener * listener, const GNIO_TlsSettings * settings) {
   if (server == NULL) {
@@ -881,6 +908,42 @@ GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
   if (r != NULL) {
     give_back(server, r);
   }
+  call_done(server);
+  return result;
+}
+
+GHSRV_Result ghsrv_server_close_listener(
+    GHSRV_Server * server, GNIO_Listener * listener) {
+  if (server == NULL || listener == NULL) {
+    return GHSRV_ERR_INVALID;
+  }
+  (void)GCU_MUTEX_LOCK(server->lock);
+  if (server->destroying) {
+    (void)GCU_MUTEX_UNLOCK(server->lock);
+    return GHSRV_ERR_REFUSED;
+  }
+  GHSRV_ListenerRecord * r = server->listeners;
+  while (r != NULL && r->net != listener) {
+    r = r->next;
+  }
+  if (r == NULL) {
+    (void)GCU_MUTEX_UNLOCK(server->lock);
+    return GHSRV_ERR_INVALID;
+  }
+  // Known by its pointer no longer: `net` frees the listener, and another may
+  // come to have the same address.
+  r->net = NULL;
+  r->given_back = 1;
+  const int gone = r->closed && r->users == 0;
+  if (gone) {
+    unlist(server, r);
+  }
+  server->calls++; // held until `net` has been asked
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  if (gone) {
+    ghsrv_listener_free(r);
+  }
+  const GHSRV_Result result = from_net(gnio_listener_close(listener));
   call_done(server);
   return result;
 }

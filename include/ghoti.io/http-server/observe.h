@@ -270,6 +270,9 @@ typedef enum GHSRV_EventKind {
   /** An accept failed for want of a resource, `os_error`; the listener waits
    *  `delay_ms` before the next. */
   GHSRV_EVENT_ACCEPT_BACKOFF,
+  /** A listener given back with ::ghsrv_server_close_listener has closed its
+   *  socket: its address can be listened on again. Once for each. */
+  GHSRV_EVENT_LISTENER_CLOSED,
   /** ::ghsrv_server_stop was called, for the first time; `drain_ms`. */
   GHSRV_EVENT_STOP_BEGUN,
   /** A stop has finished, and its time had run out: `connections` were ended

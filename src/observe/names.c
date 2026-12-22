@@ -226,6 +226,8 @@ const char * ghsrv_event_kind_name(GHSRV_EventKind value) {
     return "listener_failed";
   case GHSRV_EVENT_ACCEPT_BACKOFF:
     return "accept_backoff";
+  case GHSRV_EVENT_LISTENER_CLOSED:
+    return "listener_closed";
   case GHSRV_EVENT_STOP_BEGUN:
     return "stop_begun";
   case GHSRV_EVENT_DRAIN_DEADLINE:

@@ -108,8 +108,8 @@ TEST(Names, OfEveryOtherValue) {
           "application"}))
       << "[check: name-connection]";
   EXPECT_EQ(NamesOf(ghsrv_event_kind_name),
-      (Names{"listener_failed", "accept_backoff", "stop_begun",
-          "drain_deadline", "reloaded", "internal_error"}))
+      (Names{"listener_failed", "accept_backoff", "listener_closed",
+          "stop_begun", "drain_deadline", "reloaded", "internal_error"}))
       << "[check: name-event]";
   EXPECT_EQ(NamesOf(ghsrv_internal_error_place_name),
       (Names{"http1", "http2", "connection", "accept"}))

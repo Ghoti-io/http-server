@@ -1851,7 +1851,8 @@ reload changes nothing. `ghsrv_server_rotate_ticket_key` adds a session ticket
 key.
 
 A listener closes when the server stops, when the loop that accepts for it is
-destroyed, and when an accept fails for good. `net` says so once, through the
+destroyed, when an accept fails for good, and when it is closed by itself
+(below). `net` says so once, through the
 listener's `on_closed`, after its socket is closed and the last connection it
 accepted has ended, and the server releases there what the listener holds: the
 TLS endpoint and its settings, and the copies of the hooks, proxies and ports.
@@ -1860,6 +1861,24 @@ or a rotation running at that moment finishes first and releases it on its way
 out; one that begins afterwards is refused. `net` counts the listener until
 `on_closed` has returned, so `ghsrv_server_destroy` is refused while the release
 is still to run.
+
+`ghsrv_server_close_listener` closes one listener while the server runs, from
+any thread: for an address no longer served, or to listen on it again with what
+a reload cannot change (the protocols, the authority ports, the hooks). It is
+`net`'s `gnio_listener_close` with this server's part added. The call asks;
+`GHSRV_EVENT_LISTENER_CLOSED` says the socket is closed and the address free,
+and comes from the event queue, because it can arise inside the call and a hook
+does not run there. Nobody is drained: the listener's connections keep their
+settings and are served to their own end, so an application that wants them gone
+has the timeouts and the stop for that. The call gives the listener back, so
+that a server which opens and closes listeners as it runs does not grow. The
+server forgets the pointer at once, before `net` is asked, because `net` frees
+it and may give the next listener the same address; what was known by it, a
+reload among them, is `GHSRV_ERR_INVALID` from then on. The record itself is
+freed when the connections have ended, the listener has been given back, and no
+reload or rotation is using it, whichever comes last. The last use releases what
+the record holds while it still counts as a use, so nobody can free the record
+under the release.
 
 A connection that has nothing in flight and no deadline when its loop is
 destroyed (one paused with its input buffer full, say) is ended by `net` with

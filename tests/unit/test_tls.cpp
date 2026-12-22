@@ -1717,6 +1717,17 @@ TEST(TlsDestroy, NotWhileAReloadRuns) {
   EXPECT_EQ(reloaded, GHSRV_OK);
 }
 
+// Waits for @p done, which a loop thread of the server's makes true.
+bool Soon(const std::function<bool()> & done) {
+  for (int i = 0; i < 2500 * loopback::Slower(); i++) {
+    if (done()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return false;
+}
+
 #ifdef _WIN32
 TEST(TlsDestroy, AClosedListenersTlsIsReleased) {
   GTEST_SKIP() << "a listening socket's shutdown fails its accepts on Linux; Windows "
@@ -1768,17 +1779,6 @@ struct Breakable {
     return ok;
   }
 };
-
-// Waits for @p done, which a loop thread of the server's makes true.
-bool Soon(const std::function<bool()> & done) {
-  for (int i = 0; i < 2500; i++) {
-    if (done()) {
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  return false;
-}
 
 // What a listener leaves in the budget until the server is destroyed is
 // `net`'s own, a couple of KiB; a TLS endpoint is well over this, so the
@@ -1991,6 +1991,175 @@ TEST(TlsDestroy, NotWhileAReloadReleasesAClosedListener) {
   t.join();
 }
 #endif
+
+// ---- One listener closed while the server runs ------------------------------
+
+// How many listeners the application has been told are closed.
+size_t ToldClosed(loopback::Server & s, const char * name) {
+  size_t n = 0;
+  for (const GHSRV_Event & e : s.reports.Events()) {
+    if (e.kind == GHSRV_EVENT_LISTENER_CLOSED) {
+      EXPECT_STREQ(e.listener, name);
+      n++;
+    }
+  }
+  return n;
+}
+
+TEST(TlsClose, ItsConnectionsAreServedOnAndItsAddressIsFree) {
+  counting_allocator::Counting counting;
+  TlsServer s;
+  s.srv.config.allocator = &counting.allocator;
+  s.config.net.name = "first";
+  std::vector<uint16_t> ports(1237, 443);
+  const size_t list = ports.size() * sizeof ports[0];
+  s.config.authority_ports = ports.data();
+  s.config.authority_port_count = ports.size();
+  s.Start();
+  ASSERT_EQ(counting.LiveOfSize(list), 1u);
+  const std::string get = "GET / HTTP/1.1\r\nHost: toy.test\r\n\r\n";
+  tls_loopback::Client held;
+  ASSERT_TRUE(held.Connect(s.srv.port));
+  ASSERT_TRUE(held.Send(get));
+  ASSERT_TRUE(held.ReadResponses(1));
+
+  ASSERT_EQ(ghsrv_server_close_listener(s.srv.server, s.srv.listener), GHSRV_OK);
+  EXPECT_TRUE(Soon([&] { return ToldClosed(s.srv, "first") == 1; }))
+      << "[check: close-told]";
+  loopback::Client late;
+  EXPECT_FALSE(late.Connect(s.srv.port)) << "[check: close-closes]";
+  // Known no longer.
+  static ServerTls next;
+  EXPECT_EQ(ghsrv_server_close_listener(s.srv.server, s.srv.listener),
+      GHSRV_ERR_INVALID)
+      << "[check: close-once]";
+  EXPECT_EQ(ghsrv_server_reload_tls(
+                s.srv.server, s.srv.listener, &next.settings),
+      GHSRV_ERR_INVALID);
+
+  // The address at once again, with the old connection open.
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &s.tls.settings;
+  config.net.name = "second";
+  GCU_Socket_Address a;
+  ASSERT_EQ(gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, s.srv.port),
+      GCU_SOCKET_OK);
+  GNIO_Listener * second = nullptr;
+  ASSERT_EQ(ghsrv_server_listen(s.srv.server, &a, &config, &second), GHSRV_OK);
+  tls_loopback::Client fresh;
+  ASSERT_TRUE(fresh.Connect(s.srv.port));
+  ASSERT_TRUE(fresh.Send(s.Get()));
+  ASSERT_TRUE(fresh.ReadResponses(1));
+  EXPECT_EQ(Status(fresh.got), "HTTP/1.1 200 OK");
+
+  // The first listener's connection still has its own settings: port 443.
+  ASSERT_TRUE(held.Send(get));
+  ASSERT_TRUE(held.ReadResponses(2)) << "[check: close-keeps-connections]";
+  EXPECT_EQ(Count(held.got, "HTTP/1.1 200 OK"), 2u);
+  EXPECT_EQ(Count(held.got, "Connection: close"), 0u);
+  EXPECT_EQ(counting.LiveOfSize(list), 1u);
+  held.sock.Close();
+  EXPECT_TRUE(Soon([&] { return counting.LiveOfSize(list) == 0; }))
+      << "[check: close-releases]";
+  EXPECT_FALSE(s.srv.stopped);
+}
+
+// A server that opens and closes listeners as it runs holds no more for it.
+TEST(TlsClose, NothingOfAClosedListenerIsKept) {
+  counting_allocator::Counting counting;
+  TlsServer s;
+  s.srv.config.allocator = &counting.allocator;
+  s.srv.observe = false; // reports are kept by the test, not the server
+  s.Start();
+  GCU_Socket_Address any;
+  ASSERT_EQ(
+      gcu_socket_address_loopback(&any, GCU_SOCKET_IPV4, 0), GCU_SOCKET_OK);
+  const auto once = [&] {
+    GNIO_Listener * l = nullptr;
+    ASSERT_EQ(ghsrv_server_listen(s.srv.server, &any, &s.config, &l), GHSRV_OK);
+    ASSERT_EQ(ghsrv_server_close_listener(s.srv.server, l), GHSRV_OK);
+  };
+  once();
+  ASSERT_TRUE(Soon([&] {
+    return gnio_server_outstanding(ghsrv_server_net(s.srv.server)) == 3;
+  })) << "the loop, its thread and the first listener";
+  const size_t before = counting.in_use;
+  for (int i = 0; i < 20; i++) {
+    ASSERT_NO_FATAL_FAILURE(once());
+  }
+  EXPECT_TRUE(Soon([&] { return counting.in_use <= before; }))
+      << "[check: close-frees] " << counting.in_use << " of " << before;
+}
+
+TEST(TlsClose, WhatIsNotAListenerOfTheServer) {
+  TlsServer s;
+  s.Start();
+  loopback::Server other;
+  other.Start();
+  EXPECT_EQ(ghsrv_server_close_listener(s.srv.server, other.listener),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_server_close_listener(s.srv.server, nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_server_close_listener(nullptr, s.srv.listener),
+      GHSRV_ERR_INVALID);
+  tls_loopback::Client c;
+  EXPECT_TRUE(c.Connect(s.srv.port));
+  // Its own, after a stop that closed it.
+  s.srv.StopAndJoin();
+  EXPECT_EQ(ghsrv_server_close_listener(s.srv.server, s.srv.listener), GHSRV_OK);
+}
+
+// Given back after it failed.
+TEST(TlsClose, OneThatHadFailed) {
+#ifdef _WIN32
+  GTEST_SKIP() << "a listening socket's shutdown fails its accepts on Linux; Windows "
+                  "refuses the shutdown (WSAENOTCONN)";
+#else
+  static ServerTls next;
+  TlsServer s;
+  s.Start();
+  Breakable b;
+  ASSERT_TRUE(b.Make());
+  GNIO_Listener * doomed = nullptr;
+  ASSERT_EQ(b.Adopt(s.srv.server, s.config, &doomed), GHSRV_OK);
+  ASSERT_TRUE(b.Break());
+  ASSERT_TRUE(Soon([&] {
+    return ghsrv_server_reload_tls(s.srv.server, doomed, &next.settings) ==
+        GHSRV_ERR_REFUSED;
+  }));
+  EXPECT_EQ(ghsrv_server_close_listener(s.srv.server, doomed), GHSRV_OK);
+  EXPECT_TRUE(Soon([&] { return ToldClosed(s.srv, "") == 1; }));
+  EXPECT_EQ(ghsrv_server_reload_tls(s.srv.server, doomed, &next.settings),
+      GHSRV_ERR_INVALID);
+#endif
+}
+
+// Given back while a reload is using it: the reload finishes, and what is left
+// of the listener goes with it.
+TEST(TlsClose, OneAReloadIsUsing) {
+  static ServerTls next;
+  static Holding * gate = new Holding;
+  TlsServer s;
+  s.srv.config.allocator = &gate->allocator;
+  s.Start();
+  static GHSRV_Result reloaded;
+  reloaded = GHSRV_ERR_INVALID;
+  GHSRV_Server * server = s.srv.server;
+  GNIO_Listener * listener = s.srv.listener;
+  std::thread t([server, listener] {
+    gate->Aim();
+    reloaded = ghsrv_server_reload_tls(server, listener, &next.settings);
+  });
+  ASSERT_TRUE(gate->WaitUntilHeld());
+  EXPECT_EQ(ghsrv_server_close_listener(server, listener), GHSRV_OK);
+  EXPECT_TRUE(Soon([&] {
+    return gnio_server_outstanding(ghsrv_server_net(server)) == 2;
+  })) << "the loop and its thread";
+  gate->Release();
+  t.join();
+  EXPECT_EQ(reloaded, GHSRV_OK);
+}
 
 // The endpoints are the library's: a stopped server with nothing held
 // destroys them with itself, and one holding a request is refused until it

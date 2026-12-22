@@ -425,6 +425,9 @@ static inline void fit_log_event(void * user_data, const GHSRV_Event * event) {
     fit_printf(&line, " os_error=%d delay_ms=%llu", event->os_error,
         (unsigned long long)event->delay_ms);
     break;
+  case GHSRV_EVENT_LISTENER_CLOSED:
+    fit_quoted(&line, "listener", event->listener);
+    break;
   case GHSRV_EVENT_STOP_BEGUN:
     fit_printf(
         &line, " drain_ms=%llu", (unsigned long long)event->drain_ms);

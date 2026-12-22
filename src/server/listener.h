@@ -27,7 +27,8 @@
  * before the call that listens returns. Only the TLS settings change
  * after that, by a reload. When `net` says the listener is finished with
  * (`on_closed`: closed, and its connections ended), what the record holds is
- * released, its endpoint with it; the record itself stays until the server is
+ * released, its endpoint with it; the record itself stays until the listener
+ * has been given back too (::ghsrv_server_close_listener) or the server is
  * destroyed, so that the closed listener is still known by its pointer.
  */
 
@@ -63,7 +64,8 @@ typedef struct GHSRV_ListenerRecord {
   struct GHSRV_ListenerRecord * next;
   void * server;                      ///< The GHSRV_Server.
   const GHSRV_Allocator * allocator;  ///< The server's own.
-  GNIO_Listener * net;                ///< Set once `net` listens.
+  /** Set once `net` listens, and NULL once the listener is given back. */
+  GNIO_Listener * net;
   unsigned protocols;
   GHSRV_ProtocolHook * hooks;         ///< With their names.
   size_t hook_count;
@@ -75,11 +77,13 @@ typedef struct GHSRV_ListenerRecord {
   GCU_MUTEX_T lock;                   ///< Over a reload and a rotation.
   int tls;                            ///< Set at creation, never changed.
   char name[GHSRV_REPORT_LISTENER_MAX + 1]; ///< Cut to what a report holds.
-  /** `net` has said the listener is finished with, and the reloads and
-   *  rotations running on the record; the server's lock guards both. What a
-   *  closed record holds is released once nothing uses it, by whoever saw
-   *  that first, and no use begins after. */
+  /** `net` has said the listener is finished with; the application has given
+   *  it back; and the reloads, rotations and releases running on the record.
+   *  The server's lock guards the three. What a closed record holds is
+   *  released by the last use of it, and no use begins after; the record is
+   *  freed once it is closed, given back and in no use. */
   int closed;
+  int given_back;
   size_t users;
   GHSRV_TlsBlock * block;             ///< The settings current; NULL: clear.
   GNIO_TlsEndpoint * endpoint;        ///< NULL in the clear.

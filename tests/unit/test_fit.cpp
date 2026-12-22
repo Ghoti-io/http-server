@@ -1057,6 +1057,9 @@ TEST(Fit, TheLogOfEvents) {
     e->delay_ms = 100;
   }), "event kind=accept_backoff listener=\"l\\x0A\" os_error=24 delay_ms=100\n");
   EXPECT_EQ(line([](GHSRV_Event * e) {
+    e->kind = GHSRV_EVENT_LISTENER_CLOSED;
+  }), "event kind=listener_closed listener=\"l\\x0A\"\n");
+  EXPECT_EQ(line([](GHSRV_Event * e) {
     e->kind = GHSRV_EVENT_RELOADED;
     e->reload = GHSRV_RELOAD_TLS;
     e->applied = true;

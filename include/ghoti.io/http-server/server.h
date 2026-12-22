@@ -542,7 +542,8 @@ GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
  * any thread.
  *
  * What a listener holds, its TLS memory included, is released as soon as it
- * has closed (a failed accept, say) and its connections have ended. A reload
+ * has closed (::ghsrv_server_close_listener, or a failed accept) and its
+ * connections have ended. A reload
  * or a rotation is refused from then on; one running at that moment finishes,
  * and the release follows it.
  *
@@ -556,7 +557,7 @@ GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
  *         refused, a cleartext listener or one of another server;
  *         ::GHSRV_ERR_UNSUPPORTED as ::ghsrv_server_listen;
  *         ::GHSRV_ERR_REFUSED once the server is stopping, or for a listener
- *         that has closed and whose connections have ended;
+ *         that has failed and whose connections have ended;
  *         ::GHSRV_ERR_LIMIT; ::GHSRV_ERR_OOM.
  */
 GHSRV_API GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
@@ -578,6 +579,41 @@ GHSRV_API GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
  */
 GHSRV_API GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
     GNIO_Listener * listener, const GTLS_TicketKey * key, int64_t now_unix);
+
+/**
+ * @brief Close one listener, while the server and its other listeners go on.
+ *
+ * The call only asks. The listener's loop closes the socket, and an event of
+ * ::GHSRV_EVENT_LISTENER_CLOSED says that it has: from then on the address can
+ * be listened on again. A listener that had closed already (its accepts
+ * failed, or the server stopped) is reported the same way.
+ *
+ * - The connections it accepted are served on as if nothing had happened,
+ *   keep-alive and HTTP/2 included, and so is one accepted at that moment:
+ *   closing a listener drains nobody. A client the system had connected and
+ *   the listener had not accepted is refused by the system, as at a stop.
+ * - What the listener holds, its TLS memory included, is released once those
+ *   connections have ended. A reload or a rotation running on it finishes
+ *   first.
+ * - A ::ghsrv_server_stop that comes meanwhile drains its connections with the
+ *   others.
+ * - For an adopted listener it is the server's handle that is closed. When
+ *   another process holds one to the same socket, the socket goes on listening
+ *   and its clients wait for that process.
+ *
+ * Callable from any thread, from inside a handler too, and once for each
+ * listener. **@p listener is not to be used after a ::GHSRV_OK**, not even with
+ * ::ghsrv_server_reload_tls. Use this and not gnio_listener_close(), which
+ * would leave this server holding a listener that is gone.
+ *
+ * @param server The server.
+ * @param listener A listener of this server.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL or a listener that is not
+ *         one of this server's; ::GHSRV_ERR_REFUSED while the server is being
+ *         destroyed.
+ */
+GHSRV_API GHSRV_Result ghsrv_server_close_listener(
+    GHSRV_Server * server, GNIO_Listener * listener);
 
 /**
  * @brief Stop: close the listeners and drain the connections.
