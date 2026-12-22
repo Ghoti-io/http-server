@@ -97,7 +97,8 @@ log_main(GCU_THREAD_FUNC_ARG_T arg) {
     }
     // All there is, and then one flush for it.
     int ok = 1;
-    uint64_t lines = 0;
+    uint64_t lines = 0; // taken here, each counted as dropped if it is lost
+    uint64_t said = 0;  // missing before them, and counted when they were
     size_t bytes = 0;
     while (log->count > 0) {
       const LogLine line = log->lines[log->first];
@@ -106,7 +107,8 @@ log_main(GCU_THREAD_FUNC_ARG_T arg) {
       (void)GCU_MUTEX_UNLOCK(log->lock);
       ok = log_write(log, &line) && ok;
       free(line.data);
-      lines += line.dropped + 1;
+      lines++;
+      said += line.dropped;
       bytes += line.len;
       (void)GCU_MUTEX_LOCK(log->lock);
       if (bytes > LOG_BYTES_MAX / 4) {
@@ -127,7 +129,7 @@ log_main(GCU_THREAD_FUNC_ARG_T arg) {
     failing = !ok;
     if (!ok) {
       // How much of it arrived is not known: all of it is called missing.
-      log->missing += lines + last.dropped;
+      log->missing += lines + said + last.dropped;
       log->dropped += lines;
     }
   }

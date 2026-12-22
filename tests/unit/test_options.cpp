@@ -389,18 +389,28 @@ TEST(Options, ALogNobodyHasAnyMore) {
   struct sigaction now;
   ASSERT_EQ(sigaction(SIGPIPE, nullptr, &now), 0);
   ASSERT_EQ(now.sa_handler, SIG_IGN) << "[check: log-sigpipe]";
-  Pipe p;
-  close(p.ends[0]);
-  for (int i = 0; i < 3; i++) {
-    p.Put("line\n");
+  // Each line lost before the next is there, which then says that lines are
+  // missing and is lost too; or all of them at once.
+  for (const bool apart : {true, false}) {
+    SCOPED_TRACE(apart);
+    Pipe p;
+    close(p.ends[0]);
+    for (uint64_t i = 1; i <= 3; i++) {
+      p.Put("line\n");
+      const auto until =
+          std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while ((apart || i == 3) && log_dropped(p.log) < i &&
+          std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if (apart) {
+        EXPECT_EQ(log_dropped(p.log), i) << "[check: log-lost-once]";
+      }
+    }
+    EXPECT_EQ(log_dropped(p.log), 3u) << "[check: log-lost]";
+    EXPECT_EQ(log_close(p.log, 20000), 1);
+    std::fclose(p.in);
   }
-  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (log_dropped(p.log) < 3 && std::chrono::steady_clock::now() < until) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  EXPECT_EQ(log_dropped(p.log), 3u) << "[check: log-lost]";
-  EXPECT_EQ(log_close(p.log, 20000), 1);
-  std::fclose(p.in);
   ASSERT_EQ(sigaction(SIGPIPE, &was, nullptr), 0);
 }
 
