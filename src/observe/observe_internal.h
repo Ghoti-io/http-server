@@ -171,6 +171,10 @@ void ghsrv_observer_init(GHSRV_Observer * observer,
 /** @brief The observer of a server, for the tests. */
 GHSRV_Observer * ghsrv_server_observer(GHSRV_Server * server);
 
+/** @brief For the tests: run @p fn at the end of a stop, before its last use
+ *         of the server; NULL for nothing. Set while no stop runs. */
+void ghsrv_server_test_stop_returning(void (*fn)(void * user), void * user);
+
 /** @brief Whether any report of a connection or its requests is wanted. */
 int ghsrv_observer_wants(const GHSRV_Observer * observer);
 

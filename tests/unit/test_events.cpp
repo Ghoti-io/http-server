@@ -489,6 +489,40 @@ TEST(Events, NoneIsToldInsideTheCallThatLedToIt) {
       << "[check: event-order]";
 }
 
+// The loops can have drained, and another thread have joined them and be
+// destroying the server, while the stop has still to return: the destroy waits
+// for it, and does not refuse.
+TEST(Events, ADestroyWaitsForAStopToReturn) {
+  OneLoop o;
+  struct Seam {
+    GHSRV_Server * server;
+    std::thread other;
+    std::atomic<bool> destroyed{false};
+    bool early = false;
+  } seam;
+  seam.server = o.server;
+  ghsrv_server_test_stop_returning([](void * u) {
+    Seam * s = static_cast<Seam *>(u);
+    // Nothing else holds the server, so this destroy goes ahead if it may.
+    s->other = std::thread([s] {
+      EXPECT_EQ(ghsrv_server_destroy(s->server, nullptr), GHSRV_OK);
+      s->destroyed = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    s->early = s->destroyed;
+    EXPECT_FALSE(s->early) << "[check: stop-holds-server]";
+    if (s->early) {
+      std::fflush(stdout);
+      std::_Exit(1); // The stop would go on with a server that is gone.
+    }
+  }, &seam);
+  EXPECT_EQ(ghsrv_server_stop(o.server, 0), GHSRV_OK);
+  ghsrv_server_test_stop_returning(nullptr, nullptr);
+  seam.other.join();
+  EXPECT_TRUE(seam.destroyed.load());
+  o.server = nullptr;
+}
+
 // The hook of a stop may stop the server again, and may ask it anything.
 TEST(Events, AHookMayCallTheServer) {
   loopback::Server s;

@@ -405,6 +405,7 @@
 #define ghsrv_observer_event GHOTIIO_HTTP_SERVER(ghsrv_observer_event)
 #define ghsrv_observed_errors GHOTIIO_HTTP_SERVER(ghsrv_observed_errors)
 #define ghsrv_observer_give GHOTIIO_HTTP_SERVER(ghsrv_observer_give)
+#define ghsrv_server_test_stop_returning GHOTIIO_HTTP_SERVER(ghsrv_server_test_stop_returning)
 #define ghsrv_events_init GHOTIIO_HTTP_SERVER(ghsrv_events_init)
 #define ghsrv_events_tell GHOTIIO_HTTP_SERVER(ghsrv_events_tell)
 #define ghsrv_events_tell_stop GHOTIIO_HTTP_SERVER(ghsrv_events_tell_stop)

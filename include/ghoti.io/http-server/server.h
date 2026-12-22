@@ -605,8 +605,10 @@ GHSRV_API GHSRV_Result ghsrv_server_stop(GHSRV_Server * server,
  * have ended (net's `on_closed`); `net` counts the listener until then.
  *
  * A destroy is refused while a listen, a reload, a rotation or an attach runs
- * on another thread, and one that goes ahead refuses any that would begin. No
- * call may begin after
+ * on another thread, and one that goes ahead refuses any that would begin. It
+ * waits for a ::ghsrv_server_stop that has not returned: the server can have
+ * drained, and ::ghsrv_server_join on this thread have returned, while the
+ * thread that asked for the stop is still leaving it. No call may begin after
  * it has returned ::GHSRV_OK, as the server is gone.
  *
  * @param server The server; NULL does nothing.

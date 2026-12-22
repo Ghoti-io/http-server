@@ -1686,17 +1686,16 @@ plant drain-deadline-ignored src/driver/driver.c testServer_stop \
 # outlives the drain and the linger.
 plant backstop-fixed-hour src/server/server.c testServer_stop \
   'ServerStop.NetsBackstopIsTheDrainPlusTheLinger @ backstop-not-past-drain-plus-linger' \
-    '  return from_net(gnio_server_stop(server->net, net_ms));' \
-    '  (void)net_ms;
-  return from_net(gnio_server_stop(server->net, 3600000));'
+    '      from_net(gnio_server_stop(server->net, net_ms));' \
+    '      from_net(gnio_server_stop(server->net, net_ms > 0 ? 3600000 : 0));'
 
 # net's backstop set to the drain alone, so a lingering close is cut off at
 # the drain deadline.
 plant backstop-drain-alone src/server/server.c testServer_stop \
   'ServerStop.NetsBackstopIsTheDrainPlusTheLinger @ backstop-not-before-drain-plus-linger' \
-    '  return from_net(gnio_server_stop(server->net, net_ms));' \
-    '  (void)net_ms;
-  return from_net(gnio_server_stop(server->net, drain_ms < room ? drain_ms : room));'
+    '      from_net(gnio_server_stop(server->net, net_ms));' \
+    '      from_net(gnio_server_stop(server->net,
+          net_ms == 0 || drain_ms < room ? drain_ms : room));'
 
 # The engine given a drain deadline a second later than the stop's.
 plant drain-deadline-late src/driver/driver.c testServer_stop \
@@ -10399,6 +10398,11 @@ plant event-reload-unnamed src/server/server.c testEvents \
 plant event-record-unnamed src/server/listener.c testEvents \
   'Events.EachReload @ event-reload-says' \
     '      config->net.name != NULL ? config->net.name : "");' '      "");'
+# A stop lets go of the server before its last use of it.
+plant stop-lets-go-early src/server/server.c testEvents \
+  'Events.ADestroyWaitsForAStopToReturn @ stop-holds-server' \
+    '  while (server->in_stop) {' '  while (0) {'
+
 # Told inside the call that led to it.
 plant event-inline src/server/events.c testEvents \
   'Events.NoneIsToldInsideTheCallThatLedToIt @ event-inside-a-call' \

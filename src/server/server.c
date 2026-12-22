@@ -36,6 +36,7 @@
 #include "revocation.h"
 
 #include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/cutil/cond.h>
 #include <ghoti.io/cutil/mutex.h>
 
 #include <ghoti.io/net/budget.h>
@@ -88,6 +89,8 @@ struct GHSRV_Server {
   uint64_t drain_deadline;         ///< The first stop's, on the system clock.
   size_t calls;                    ///< Listens, reloads and rotations running.
   int destroying;                  ///< A destroy is going ahead.
+  int in_stop;                     ///< The first stop has not yet returned.
+  GCU_Cond stop_done;              ///< It has.
 };
 
 /** What a connection keeps from its accept to its end. A block of them is held
@@ -504,6 +507,11 @@ GHSRV_Result ghsrv_server_create(
     gcu_allocator_free(base, s);
     return GHSRV_ERR_OOM;
   }
+  if (gcu_cond_create(&s->stop_done) != 0) {
+    (void)GCU_MUTEX_DESTROY(s->lock);
+    gcu_allocator_free(base, s);
+    return GHSRV_ERR_OOM;
+  }
   GNIO_ServerConfig nc;
   gnio_server_config_default(&nc);
   nc.limits = config->net_limits;
@@ -514,6 +522,7 @@ GHSRV_Result ghsrv_server_create(
   nc.ctx = s;
   GNIO_Result r = gnio_server_create(&nc, &s->net);
   if (r != GNIO_OK) {
+    (void)gcu_cond_destroy(&s->stop_done);
     (void)GCU_MUTEX_DESTROY(s->lock);
     gcu_allocator_free(base, s);
     return from_net(r);
@@ -521,6 +530,7 @@ GHSRV_Result ghsrv_server_create(
   GHSRV_Result made = ghsrv_events_init(&s->events, &s->observer, s->net, base);
   if (made != GHSRV_OK) {
     (void)gnio_server_destroy(s->net, NULL);
+    (void)gcu_cond_destroy(&s->stop_done);
     (void)GCU_MUTEX_DESTROY(s->lock);
     gcu_allocator_free(base, s);
     return made;
@@ -529,6 +539,7 @@ GHSRV_Result ghsrv_server_create(
   if (made != GHSRV_OK) {
     ghsrv_events_destroy(&s->events);
     (void)gnio_server_destroy(s->net, NULL);
+    (void)gcu_cond_destroy(&s->stop_done);
     (void)GCU_MUTEX_DESTROY(s->lock);
     gcu_allocator_free(base, s);
     return made;
@@ -546,6 +557,7 @@ GHSRV_Result ghsrv_server_create(
   if (made != GHSRV_OK) {
     ghsrv_events_destroy(&s->events);
     (void)gnio_server_destroy(s->net, NULL);
+    (void)gcu_cond_destroy(&s->stop_done);
     (void)GCU_MUTEX_DESTROY(s->lock);
     gcu_allocator_free(base, s);
     return made;
@@ -873,6 +885,16 @@ GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
   return result;
 }
 
+// For tests: run by a stop that has asked everything of the server, before its
+// last use of it.
+static void (*stop_returning)(void * user);
+static void * stop_returning_user;
+
+void ghsrv_server_test_stop_returning(void (*fn)(void * user), void * user) {
+  stop_returning = fn;
+  stop_returning_user = user;
+}
+
 GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   if (server == NULL) {
     return GHSRV_ERR_INVALID;
@@ -889,7 +911,7 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   if (first) {
     server->stopping = 1;
     server->drain_deadline = now + (drain_ms < room ? drain_ms : room);
-    server->calls++;
+    server->in_stop = 1;
   }
   // Read with the stop, so that a reload after it moves nothing of it.
   const uint64_t linger = server->timeouts.linger_ms;
@@ -905,7 +927,6 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   f.kind = GHSRV_EVENT_STOP_BEGUN;
   f.drain_ms = drain_ms;
   ghsrv_events_tell_stop(&server->events, &f);
-  call_done(server);
   // The sessions cancel at the drain deadline and close; `net` ends what is
   // still open (a lingering close, say) only after the linger has run. Kept
   // within the same bound, so that `net` adding it to its clock cannot
@@ -915,7 +936,18 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
   if (net_ms > room) {
     net_ms = room;
   }
-  return from_net(gnio_server_stop(server->net, net_ms));
+  const GHSRV_Result result =
+      from_net(gnio_server_stop(server->net, net_ms));
+  if (stop_returning != NULL) {
+    stop_returning(stop_returning_user);
+  }
+  // The loops may have drained by now, and the thread that waited for them be
+  // destroying the server: it waits for this, the last use.
+  (void)GCU_MUTEX_LOCK(server->lock);
+  server->in_stop = 0;
+  (void)gcu_cond_broadcast(&server->stop_done);
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return result;
 }
 
 static size_t held(GHSRV_Server * server) {
@@ -949,8 +981,16 @@ GHSRV_Result ghsrv_server_destroy(
     return GHSRV_OK;
   }
   // A listen, a reload or a rotation running on another thread holds the
-  // server: none begins once this goes ahead.
+  // server: none begins once this goes ahead. So does a stop, until it has
+  // returned; but the server can have drained under it, and whoever waited for
+  // that is right to destroy it, so the rest of the stop, which waits for
+  // nothing, is waited for here.
   (void)GCU_MUTEX_LOCK(server->lock);
+  while (server->in_stop) {
+    if (gcu_cond_wait(&server->stop_done, &server->lock) != 0) {
+      break;
+    }
+  }
   size_t n = server->calls;
   server->destroying = n == 0;
   (void)GCU_MUTEX_UNLOCK(server->lock);
@@ -1003,6 +1043,7 @@ GHSRV_Result ghsrv_server_destroy(
   ghsrv_early_store_destroy(server->early_store);
   ghsrv_revocation_destroy(server->revocation);
   ghsrv_events_destroy(&server->events);
+  (void)gcu_cond_destroy(&server->stop_done);
   (void)GCU_MUTEX_DESTROY(server->lock);
   gcu_allocator_free(server->base, server);
   return GHSRV_OK;
