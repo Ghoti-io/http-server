@@ -208,6 +208,7 @@ def held_window(port, cafile):
         {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 65535})
     c.flush()
     c.until(lambda: c.over(sid), "the rest")
+    check("content length", len(c.streams[sid].body), n)
     check("content", bytes(c.streams[sid].body), pattern(n))
 
 

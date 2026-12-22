@@ -22,6 +22,7 @@ the connection was judged to be.
 """
 
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -122,24 +123,31 @@ def serve(tree, prefix, app_dir, work, args, fn):
         fn(server)
 
 
+def present(work, port, leaf):
+    return s_client(work, port, ["-tls1_3", "-cert", leaf + ".pem", "-key",
+                                 leaf + ".key", "-ign_eof"],
+                    get(port, "Connection: close\r\n"))
+
+
+def alert(work, port, leaf):
+    """The alert a client that presents @p leaf is refused with, or None."""
+    found = re.search(r"alert ([a-z ]+)", present(work, port, leaf))
+    return found and found.group(1)
+
+
 def whoami(work, port, leaf):
     """What the example says of a client that presents @p leaf, or None when
     it was refused (no answer)."""
-    out = s_client(work, port, ["-tls1_3", "-cert", leaf + ".pem", "-key",
-                                leaf + ".key", "-ign_eof"],
-                   get(port, "Connection: close\r\n"))
+    out = present(work, port, leaf)
     if "HTTP/1.1 200" not in out:
         return None
     return said(out[out.index("HTTP/1.1 200"):].replace("\r", ""))
 
 
-HITS = []
-
-
 def expect_served(what, facts, **want):
     if facts is None:
         raise Failure("%s: the client was refused (the list server was asked "
-                      "for %r)" % (what, HITS[-1].hits if HITS else None))
+                      "for %r)" % (what, FetchServer.last.hits if FetchServer.last else None))
     for key, value in want.items():
         key = key.replace("_", "-")
         if facts.get(key) != value:
@@ -172,8 +180,10 @@ def ocsp_openssl(tree, prefix, app_dir):
                         ["openssl", "ocsp", "-issuer", "ca.pem", "-cert",
                          "good.pem", "-url", url, "-CAfile", "ca.pem",
                          "-resp_text"])
-                    raise Failure("OCSP good: refused; the responder says: "
-                                  "%s %s" % (o[-1500:], e[-500:]))
+                    raise Failure("OCSP good: refused with the alert %s; the "
+                                  "responder says: %s %s" % (
+                                      alert(work, server.port, "good"),
+                                      o[-1500:], e[-500:]))
                 expect_served("OCSP good", f, client_auth="authenticated",
                               revocation="checked")
                 if whoami(work, server.port, "good-revoked") is not None:
@@ -192,7 +202,6 @@ def crl_server(tree, prefix, app_dir):
             pki(tree, work, [("good", ext(crl=crl)),
                              ("good-revoked", ext(crl=crl))])
             fs.load(os.path.join(work, "ca.crl.der"))
-            HITS.append(fs)
 
             def run(server):
                 f = whoami(work, server.port, "good")
@@ -470,7 +479,6 @@ def non_http_urls(tree, prefix, app_dir):
                 ("ldap", "crlDistributionPoints=URI:ldap://%s/cn=ca\\n"
                  % LOCAL)])
             fs.load(os.path.join(work, "ca.crl.der"))
-            HITS.append(fs)
 
             def run(server):
                 f = whoami(work, server.port, "mixed")

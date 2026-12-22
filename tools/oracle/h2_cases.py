@@ -18,12 +18,13 @@ import os
 import re
 import shutil
 import signal
+import socket
 import threading
 import time
 
 from common import Failure
-from tls_cases import (curl, expect, fixtures, peer, said, status, tls_args,
-                       with_server)
+from tls_cases import (LOCAL, curl, expect, fixtures, peer, said, status,
+                       tls_args, with_server)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = "toy.test"
@@ -141,9 +142,30 @@ def cleartext(server, work, flag):
     return headers, said(body)
 
 
+def answered(port, octets):
+    """What a client that begins with @p octets is sent first."""
+    with socket.create_connection((LOCAL, port), 10) as s:
+        s.settimeout(10)
+        try:
+            s.sendall(octets)
+            return s.recv(12)
+        except OSError as why:
+            return why
+
+
 def curl_h2_prior_knowledge(tree, prefix, app_dir):
     def run(server, work):
-        headers, facts = cleartext(server, work, "--http2-prior-knowledge")
+        try:
+            headers, facts = cleartext(server, work, "--http2-prior-knowledge")
+        except Failure as why:
+            raise Failure("HTTP/2's preface was answered with %r and an "
+                          "HTTP/1.1 request with %r; %s" % (
+                              answered(server.port,
+                                       b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                                       b"\0\0\0\4\0\0\0\0\0"),
+                              answered(server.port,
+                                       b"GET / HTTP/1.1\r\nHost: 127.0.0.1:%d"
+                                       b"\r\n\r\n" % server.port), why))
         h2_200("prior knowledge", headers)
         expect("prior knowledge", facts, protocol="HTTP/2", scheme="http",
                tls="none")

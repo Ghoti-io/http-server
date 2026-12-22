@@ -16,6 +16,7 @@ and h2load).
 
     interop.py check  --tree DIR --prefix DIR [--build KIND] [--only CASE]... [--repeat N]
     interop.py plants --tree DIR --prefix DIR [--build KIND] [--only PLANT]...
+    interop.py stub   --tree DIR --prefix DIR [--build KIND] [--only CASE]...
     interop.py peers  --tree DIR --prefix DIR [--build KIND]
     interop.py all    --tree DIR --prefix DIR [--build KIND]
                       each with [--jobs N] [--containers N]
@@ -27,11 +28,15 @@ have to be too), runs every case once
 `plants` builds one copy of the tree and for each plant a copy of that copy
 with one defect planted by an exact textual edit, and requires that the case
 written for that defect fail, and that it pass on the first copy; an anchor
-that does not match exactly once is an error of its own, never a pass. `peers`
-builds one copy with a plant for every peer in it (containers/PEERS) and
-requires each peer's case to fail as that plant makes it, all in one run; and
-a second copy with one plant left out, where that peer alone has to pass.
-`all` is the three, each case run once. `--only` runs the cases or plants it
+that does not match exactly once is an error of its own, never a pass. Each
+of those cases is run too against a server that does nothing (stub.c), which
+must not make it say what it says of the defect: a text that a dead server
+gives shows nothing. `stub` is that alone, with the cases no plant has too.
+`peers` builds one copy with a plant for every peer in it
+(containers/PEERS) and requires each peer's case to fail as that plant makes
+it, all in one run; and for each peer a copy with every plant but its own,
+where that peer has to pass.
+`all` is all of it, each case run once. `--only` runs the cases or plants it
 names and no others, for working on one; the make targets run them all.
 
 Each case and each plant is a process of its own (this file with the mode
@@ -1090,7 +1095,8 @@ EXPECT = {
     'interop-name-skipped': 'curl-get: 0 verdicts, not 1',
     'interop-name-twice': 'curl-get: 2 verdicts, not 1',
     'interop-client-cert-lost': "client-certificate is 'none'",
-    'interop-s_client-no-tls12': 's_client -tls1_2 was not served',
+    'interop-s_client-no-tls12': (
+        's_client -tls1_2 was not served', 'tlsv1 alert protocol version'),
     'interop-s_client-any-name': 'an unknown server name was not refused',
     'interop-renegotiation-unheard': 'did not end its connection',
     'interop-testssl-nist-ignored': "the NIST preset's suites",
@@ -1098,19 +1104,29 @@ EXPECT = {
     'interop-ocsp-unknown-served': 'a client of unknown status was served',
     'interop-ocsp-no-nonce': 'two requests carried one nonce, or none',
     'interop-ocsp-unshared': 'two clients at once were 2 requests',
-    'interop-crl-type-read': 'a list as text/html: the client was refused',
+    'interop-crl-type-read': 'a list as text/html: the client was refused '
+        "(the list server was asked for {'/type.crl': 1})",
     'interop-pha-demand-softened': 'a client that declined a demand was',
-    'interop-pha-unchecked': 'a good client was not checked',
+    'interop-pha-unchecked': (
+        'a good client was not checked', 'tls alert certificate unknown'),
     'interop-pha-clock-short': 'did not answer was let go after 5.',
-    'interop-pha-pipelined-old-identity-gnutls': 'not declined in both answers',
+    'interop-pha-pipelined-old-identity-gnutls': (
+        'not declined in both answers', 'client-auth=declined',
+        'client-auth=not-requested'),
     'interop-fetch-addr-open': 'a fetch to loopback was allowed',
     'interop-fetch-nonhttp-dialed': 'mixed: /',
-    'interop-fetch-answer-dropped-ocsp': 'OCSP good:',
-    'interop-fetch-answer-dropped-crl': 'CRL good:',
-    'interop-fetch-answer-dropped-gnutls': 'gnutls-cli: a good client',
-    'interop-fetch-url-clock-off': 'soft /slow.crl',
+    'interop-fetch-answer-dropped-ocsp': (
+        'OCSP good: refused with the alert certificate unknown; the '
+        'responder says:', 'good.pem: good'),
+    'interop-fetch-answer-dropped-crl':
+        "CRL good: refused (asked for {'/ca.crl': 1})",
+    'interop-fetch-answer-dropped-gnutls': (
+        'gnutls-cli: a good client', 'Received alert [46]: Unknown certificate'),
+    'interop-fetch-url-clock-off': 'soft /slow.crl: the client was refused '
+        "(the list server was asked for {'/slow.crl': 1})",
     'interop-revocation-hard-ignored': 'hard: an ldap-only client was served',
-    'interop-pha-record-stale-gnutls': 'the question was not answered',
+    'interop-pha-record-stale-gnutls': (
+        'the question was not answered', 'pha=ok\nclient-auth=none'),
     'interop-h2-asks-tls': 'the stream was not reset',
     'interop-pha-pipelined-old-identity': 'request behind the question',
     'interop-pha-record-stale': 'the asking request did not read',
@@ -1122,38 +1138,57 @@ EXPECT = {
     'interop-stop-without-drain': 'before a download of about two seconds could finish',
     'interop-curl-certificate-unchecked': 'a Host outside the certificate',
     'interop-s_client-no-close-notify': 'no close_notify on the idle close',
-    'interop-gnutls-any-name': 'an unknown server name was not refused',
+    'interop-gnutls-any-name':
+        'an unknown server name was not refused: exit 0',
     'interop-testssl-hsts-missing': 'HSTS for a year is not offered',
     'interop-haproxy-forged-believed': "scheme is 'http', not 'https'",
-    'interop-testssl-no-tls12': 'TLS1_2 not offered',
+    'interop-testssl-no-tls12':
+        'testssl.sh, own: listed and not a finding of this run: '
+        'FS_TLS12_sig_algs; testssl.sh, native: TLS1_2 not offered',
     'interop-haproxy-authority-unchecked': 're-encrypt: another host',
     'interop-curl-h2-not-served': 'curl exited 16',
-    'interop-nghttp-trailers-dropped': "no 'x-echo-length: 5000'",
-    'interop-h2load-places-kept': 'h2load over https exited 0',
+    'interop-nghttp-trailers-dropped': (
+        "no 'x-echo-length: 5000'", 'recv DATA frame <length=5000'),
+    'interop-h2load-places-kept': (
+        'h2load over https exited 0', 'status codes: 400 2xx'),
     'interop-h2verify-crossed-streams': 'bytes that are not the',
-    'interop-h2spec-trailers-end-the-connection': 'Sends a POST request with trailers',
+    # The first that is not listed: a server that fails everything has
+    # others before it.
+    'interop-h2spec-trailers-end-the-connection':
+        '147 cases\n  failed and not listed: generic/4\t'
+        'Sends a POST request with trailers',
     'interop-browser-crumbs-capped': "a jar of 150 cookies: '431",
     'interop-chromium-own-name-served': 'sent again on its own connection after 421',
     'interop-firefox-own-name-served': 'sent again on its own connection after 421',
     'interop-h2-goaway-announced-once': 'not [(2147483647, 0), (1, 0)]',
     'interop-h2-goaway-final-unawaited': 'nothing before the PING was answered',
-    'interop-h2-window-opened-unheard': 'h2 held-window exited 1',
+    'interop-h2-window-opened-unheard': (
+        'h2 held-window exited 1', 'content length: '),
     'interop-h2-refused-cap-too-high': 'served: 100, not 110',
     'interop-h2-misdirected-served': "'200', not '421'",
     'interop-curl-h2-421-served': '421 and then the next',
     'interop-h2-request-trailers-swallowed': "'85944171f73967e8'}, not",
     'interop-firefox-crumbs-capped': "a jar of 150 cookies: '431",
     'interop-curl-h2-100-dropped': 'curl exited 92',
-    'interop-curl-h2-prior-knowledge-unserved': 'curl exited 16',
+    'interop-curl-h2-prior-knowledge-unserved':
+        "HTTP/2's preface was answered with b'' and an HTTP/1.1 request with "
+        "b'HTTP/1.1 200'",
     'interop-curl-h2-upgrade-answered': 'curl exited 56',
-    'interop-nghttp-one-stream-at-a-time': 'multiplexed: [',
+    'interop-nghttp-one-stream-at-a-time':
+        "multiplexed: [('/slow/1500', '200')]",
     'interop-nghttp-credit-short': 'nghttp did not finish',
-    'interop-h2load-cleartext-places-kept': 'h2load over http exited 0',
+    'interop-h2load-cleartext-places-kept': (
+        'h2load over http exited 0', 'status codes: 400 2xx'),
     'interop-h2verify-cleartext-crossed-streams': 'bytes that are not the',
-    'interop-h2spec-tls-trailers-end-the-connection': 'Sends a POST request with trailers',
+    'interop-h2spec-tls-trailers-end-the-connection':
+        '147 cases\n  failed and not listed: generic/4\t'
+        'Sends a POST request with trailers',
     'interop-ws-message-cap-off': '9.1.4: behaviorClose OK, listed FAILED',
-    'interop-ws-utf8-off': '6.3.1: FAILED/FAILED and not listed',
-    'interop-ws-ping-unanswered': '2.1: FAILED/FAILED and not listed',
+    'interop-ws-utf8-off': (
+        'ws-default: 66 problem(s)', '6.3.1: FAILED/FAILED and not listed'),
+    # A server that answers nothing fails the rest of the part too.
+    'interop-ws-ping-unanswered': (
+        'ws-default: 8 problem(s)', '2.1: FAILED/FAILED and not listed'),
     'interop-ws-no-fin': 'ws-default 7.1.1: OK/FAILED BY CLIENT',
     'interop-ws-masking-ignored': '1.1.1: OK/WRONG CODE and not listed',
     'interop-ws-tunnel-end-lost': "timed out waiting for the server's END_STREAM",
@@ -1167,7 +1202,7 @@ EXPECT = {
     'interop-ws-any-method-upgrades': 'a POST with Upgrade',
     'interop-ws-forwarded-scheme-ignored': "the page's own origin: 'HTTP/1.1 403",
     'interop-ws-bridge-tunnel-end-lost': 'h2ws-default 7.1.1: OK/FAILED BY CLIENT',
-    'interop-ws-bridge-octet-lost': 'h2wss-default 1.1.2: FAILED/',
+    'interop-ws-bridge-octet-lost': 'h2wss-default 1.1.2: FAILED/WRONG CODE',
     'interop-ws-http10-upgrade': '/whoami: with Upgrade',
     'interop-early-relay-accepts': 'a replay ran twice',
     'interop-early-unsafe-runs': 'it was not held for the handshake',
@@ -1199,10 +1234,10 @@ EXPECT = {
     'interop-fit-reload-nothing': 'was not closed by the setting it brought',
     'interop-fit-log-line-lost': 'the log has',
     'interop-fit-ends-uncounted': 'requests were dispatched',
-    'interop-fit-crossed-uploads': 'h2verify exited 1',
+    'interop-fit-crossed-uploads': 'HTTP/2.0 400 "not a whole form',
     'interop-fit-sleep-unwoken': 'fibers after a reset in a sleep: 1, not 0',
-    'interop-fit-window-opened-unheard': 'h2 windows exited 1',
-    'interop-fit-stop-without-drain': 'h2 goaway exited 1',
+    'interop-fit-window-opened-unheard': 'windows: never: seven octets',
+    'interop-fit-stop-without-drain': 'h2 goaway exited 1: ready',
     'interop-fit-body-timeouts-uncounted': 'timeouts.body_progress is 0, not 200',
     'interop-fit-write-timeouts-uncounted': 'timeouts.write_progress is 0, not 200',
     'interop-fit-forged-believed': 'from no listed proxy',
@@ -1399,6 +1434,60 @@ def run_copied_case(tree, prefix, app_dir, case, path):
 SCHEDULER = ("tools/oracle/interop.py", "tools/oracle/runner.py")
 
 
+# ---- The server that does nothing ------------------------------------------------------
+
+STUB_DIR = "build/stub/apps"
+
+
+def build_stub(tree):
+    """stub.c as each of the examples the cases start, in @p tree."""
+    cmd = lifetime.command(
+        ENGINE, BUILD_IMAGE,
+        ["sh", "-c", "mkdir -p %s/examples && cc -std=c17 -D_DEFAULT_SOURCE "
+         "-O1 -Wall -Wextra -Werror -o %s/examples/echo_server "
+         "tools/oracle/stub.c && cp %s/examples/echo_server "
+         "%s/examples/fit_server" % ((STUB_DIR,) * 4)], BUILD_LIFETIME,
+        engine_args() + ["-v", "%s:%s:z" % (tree, tree), "-w", tree])
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    never_started("the stub's build", r.returncode, r.stderr)
+    if r.returncode != 0:
+        raise Failure("the stub did not build: " + r.stdout + r.stderr)
+
+
+def told_by_nothing(said, texts):
+    """The names of @p texts ({name: what it is known by}) that @p said, which
+    a case said of a server that does nothing, would be taken for."""
+    return sorted(name for name, want in texts.items()
+                  if all(w in said for w in want))
+
+
+def try_stub(tree, prefix, case):
+    """Whether @p case fails against a server that does nothing, and says of it
+    nothing that one of its plants is known by."""
+    passed, said = run_case(tree, prefix, STUB_DIR, case)
+    if passed:
+        print("interop-stub: %s PASSED against a server that does nothing"
+              % case)
+        return False
+    if not told_by_nothing(said, {"its own": (said[len(said) // 2:],)}):
+        print("interop-stub: %s: its own words were not found in it" % case)
+        return False
+    same = told_by_nothing(said, {p[0]: expected(p[0]) for p in PLANTS
+                                  if p[2] == case})
+    for name in same:
+        print("interop-stub: %s is known by %r, which %s says of a server "
+              "that does nothing too" % (name, expected(name), case))
+    return not same
+
+
+def stub_cases(plants, every):
+    """The cases of @p plants, and with @p every all the others but
+    Autobahn's parts, of which the plants have a few cases each."""
+    return list(dict.fromkeys(
+        [p[2] for p in plants] + [n for n, _ in CASES if every and
+                                  not n.startswith("autobahn-")]))
+
+
 def build_plant(name, control, scratch, prefix, http_tree):
     """The built copy @p control with the plant @p name in it, built again, as
     @p scratch/tree. Only what the edit touches is compiled: a build that did
@@ -1487,7 +1576,9 @@ PIN_CONTROLS = {
 def run_one(a, tree, prefix):
     """The mode `one`: a task of the scheduler's."""
     a.without = a.without.split(",") if a.without else []
-    if a.case:
+    if a.stub:
+        ok = try_stub(tree, prefix, a.stub)
+    elif a.case:
         ok, _ = run_case(tree, prefix, a.app_dir, a.case)
     elif a.control_of_pins:
         wrong = PIN_CONTROLS[a.control_of_pins]()
@@ -1519,7 +1610,7 @@ def plant_names():
 
 
 def chosen_plants(a):
-    return [] if a.mode in ("check", "peers") else \
+    return [] if a.mode in ("check", "stub", "peers") else \
         [p for p in PLANTS if a.mode == "all" or not a.only or p[0] in a.only]
 
 
@@ -1539,7 +1630,7 @@ def schedule(a, tree, prefix, scratch):
             name, me + args, limit, how.pop("cost", cost),
             quiet=not build and case.startswith(QUIET), **how))
 
-    cases = [] if a.mode in ("plants", "peers") else \
+    cases = [] if a.mode in ("plants", "stub", "peers") else \
         [n for n, _ in CASES if a.mode == "all" or not a.only or n in a.only]
     plants = chosen_plants(a)
     # A plant caught by a case that fails without it would have been caught
@@ -1580,6 +1671,11 @@ def schedule(a, tree, prefix, scratch):
         for peer_name, case, _plant in last:
             add("%s:%s" % (word, peer_name), args + ["--peer", peer_name],
                 case, needs=[word + ":build"])
+    stubs = stub_cases(PLANTS if a.mode == "stub" else plants,
+                       a.mode in ("stub", "all"))
+    for case in stubs if a.mode != "stub" or not a.only else a.only:
+        add("stub:" + case, ["--stub", case, "--tree", tree], case)
+        tasks[-1].quiet = False     # how long it takes shows nothing
     for name in PIN_CONTROLS if a.mode in ("plants", "all") else ():
         if a.mode == "all" or not a.only or name in a.only:
             add(name, ["--control-of-pins", name, "--tree", tree], name,
@@ -1596,6 +1692,8 @@ def run_all(a, tree, prefix):
             copy_sources(tree, copy)
             tree = copy
         build_example(tree, prefix)
+        if chosen_plants(a) or a.mode == "stub":
+            build_stub(tree)
         names, tasks = schedule(a, tree, prefix, scratch)
         jobs = a.jobs or runner.default_jobs()
         bound = a.containers or runner.default_containers(jobs)
@@ -1632,8 +1730,8 @@ def run_all(a, tree, prefix):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=["check", "plants", "peers", "all",
-                                     "one"])
+    ap.add_argument("mode", choices=["check", "plants", "stub", "peers",
+                                     "all", "one"])
     ap.add_argument("--tree", required=True)
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--build", default="release",
@@ -1658,7 +1756,7 @@ def main():
                          "all that runs; by default %d for each job"
                          % runner.CONTAINERS_PER_JOB)
     # The scheduler's, for `one`.
-    for hidden in ("--case", "--plant", "--scratch", "--control",
+    for hidden in ("--case", "--stub", "--plant", "--scratch", "--control",
                    "--control-of-pins", "--peer", "--without"):
         ap.add_argument(hidden, help=argparse.SUPPRESS)
     ap.add_argument("--build-only", action="store_true",
@@ -1678,9 +1776,12 @@ def main():
     try:
         if a.mode == "one":
             return run_one(a, tree, prefix)
+        if a.mode != "check":
+            repository(tree, "--tree")
         preflight(tree, a.http_tree, chosen_plants(a))
         print("interop: " + check_pins(), flush=True)
-        known = plant_names() if a.mode == "plants" else [n for n, _ in CASES]
+        known = plant_names() if a.mode == "plants" else [
+            n for n, _ in CASES + (PLANT_CASES if a.mode == "stub" else [])]
         for name in a.only or []:
             if name not in known:
                 raise Failure("no %s named %s" % (

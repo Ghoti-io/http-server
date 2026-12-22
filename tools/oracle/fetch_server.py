@@ -44,7 +44,11 @@ from common import helper_failed
 
 
 class FetchServer:
+    # The last one made, for what a case says of a refusal.
+    last = None
+
     def __init__(self):
+        FetchServer.last = self
         self.crl = b""
         # How many of /endless.crl's fields were taken, the last time.
         self.fields = 0

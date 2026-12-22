@@ -300,7 +300,10 @@ def s_client_close_notify(tree, prefix, app_dir):
                        get(server.port), hold=4)
         received = [l for l in out.split("\n")
                     if l.startswith("<<<") and "close_notify" in l]
-        if "scheme=https" not in out or not received:
+        if "scheme=https" not in out:
+            raise Failure("s_client: no answer before the idle close: %s"
+                          % out[-800:])
+        if not received:
             raise Failure("s_client: no close_notify on the idle close: %s"
                           % out[-800:])
     with_server(tree, prefix, app_dir,

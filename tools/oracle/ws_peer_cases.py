@@ -330,9 +330,15 @@ def s_client_close_notify(tree, prefix, app_dir):
         out = s_client(work, server.port, ["-ign_eof", "-msg"], request, hold=4)
         received = [l for l in out.split("\n")
                     if l.startswith("<<<") and "close_notify" in l]
-        if "101 Switching Protocols" not in out or not received:
+        if "Cipher is TLS_" not in out:
+            raise Failure("s_client did not connect: %s" % out[-800:])
+        # Before the answer: a connection that is reset loses that too.
+        if not received:
             raise Failure("s_client: no close_notify after the WebSocket's "
                           "close: %s" % out[-800:])
+        if "101 Switching Protocols" not in out:
+            raise Failure("s_client: the handshake was not taken: %s"
+                          % out[-800:])
     with_server(tree, prefix, app_dir, tls_args(tree), run)
 
 
