@@ -442,6 +442,7 @@ BUILD_LIMIT = 1800
 # server and its peer, where nothing else is said.
 CONTAINERS = [
     ("autobahn-h2", 3),         # the bridge to HTTP/2
+    ("haproxy-early", 4),       # two clients, where one is not let go
     ("haproxy-", 3),
     ("fit-haproxy", 3),
     ("ws-haproxy-", 3),

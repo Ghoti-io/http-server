@@ -30,7 +30,7 @@ import time
 import differences
 import lifetime
 from common import (ENGINE, EchoServer, Failure, engine_args, free_port,
-                    images, never_started)
+                    images, NotStarted, never_started)
 
 LOCAL = "127.0.0.1"
 # The address a client behind haproxy connects from, so that it can be told
@@ -63,8 +63,10 @@ def peer(name, work, command, stdin=None, timeout=120, extra=(),
     try:
         r = subprocess.run(cmd, input=stdin, capture_output=True,
                            timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise Failure("%s did not finish in %d s" % (command[0], timeout))
+    except subprocess.TimeoutExpired as late:
+        said = (late.stdout or b"") + (late.stderr or b"")
+        raise Failure("%s did not finish in %d s; it had said: %s" % (
+            command[0], timeout, said.decode(errors="replace")[:1500]))
     never_started(command[0], r.returncode, r.stderr)
     return (r.returncode, r.stdout.decode(errors="replace"),
             r.stderr.decode(errors="replace"))
@@ -403,8 +405,8 @@ def testssl(tree, prefix, app_dir):
     """Two runs. With testssl.sh's own ClientHellos, which reach what the
     local OpenSSL cannot ask (SSL 2 and 3) but no TLS 1.2 here, for want of
     the extended master secret; and with OpenSSL making the handshakes, which
-    reaches TLS 1.2."""
-    def run(server, work):
+    reaches TLS 1.2. What either finds is said, not the first one's alone."""
+    def own(server, work):
         by_id = testssl_judge(
             testssl_report(work, server.port, "own.json", []),
             "own",
@@ -419,12 +421,26 @@ def testssl(tree, prefix, app_dir):
         if "31536000" not in hsts:
             raise Failure("testssl.sh: HSTS for a year is not offered (%r)"
                           % hsts)
+
+    def native(server, work):
         testssl_judge(
             testssl_report(work, server.port, "native.json",
                            ["--ssl-native"]),
             "native",
             [("TLS1", "not offered"), ("TLS1_1", "not offered"),
              ("TLS1_2", "offered"), ("TLS1_3", "offered")])
+
+    def run(server, work):
+        wrong = []
+        for judge in (own, native):
+            try:
+                judge(server, work)
+            except NotStarted:
+                raise
+            except Failure as why:
+                wrong.append(str(why))
+        if wrong:
+            raise Failure("; ".join(wrong))
     # testssl.sh names no port in Host, which means 443.
     port = str(free_port())
     with_server(tree, prefix, app_dir,

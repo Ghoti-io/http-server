@@ -246,7 +246,7 @@ def h2load_cleartext(tree, prefix, app_dir):
 def h2verify(server, work, tls, more=()):
     command = ["h2verify", "-addr", "127.0.0.1:%d" % server.port, "-name",
                NAME] + (["-ca", "root.pem"] if tls else []) + list(more)
-    rc, out, err = peer("h2verify", work, command, timeout=600, extra=NAMED)
+    rc, out, err = peer("h2verify", work, command, timeout=240, extra=NAMED)
     if rc != 0 or out.count("wrong 0, connections 1") != 3:
         raise Failure("h2verify exited %d: %s" % (rc, (out + err)[-1500:]))
 
