@@ -483,10 +483,12 @@ TEST(MessageRefusal, EachCauseHasItsStatusAndClosesHttp1) {
       {GHSRV_REFUSE_OVER_BUDGET, 503},
       {GHSRV_REFUSE_DRAINING, 503},
       {GHSRV_REFUSE_MISDIRECTED, 421},
+      {GHSRV_REFUSE_EXPECTATION, 417},
+      {GHSRV_REFUSE_CONNECT_PROTOCOL, 501},
   };
   static_assert(sizeof rows / sizeof rows[0] ==
-          GHSRV_REFUSE_MISDIRECTED - GHSRV_REFUSE_MALFORMED + 1,
-      "every cause has a row");
+          GHSRV_REFUSE_CONNECT_PROTOCOL - GHSRV_REFUSE_MALFORMED + 1,
+      "every cause with an outcome has a row");
   for (const auto & r : rows) {
     GHSRV_ExchangeState s = NoState();
     GHSRV_Outcome o = Untouched();
@@ -528,7 +530,7 @@ GHSRV_Outcome H2Refuse(GHSRV_RefusalCause cause,
 // only for a request nothing has seen, and any other refusal is answered with
 // its status while one can still be sent.
 TEST(MessageRefusal, Http2OutcomesAreTheTable) {
-  for (int c = GHSRV_REFUSE_MALFORMED; c <= GHSRV_REFUSE_MISDIRECTED; c++) {
+  for (int c = GHSRV_REFUSE_MALFORMED; c <= GHSRV_REFUSE_CONNECT_PROTOCOL; c++) {
     const auto cause = static_cast<GHSRV_RefusalCause>(c);
     const bool retry = cause == GHSRV_REFUSE_OVER_BUDGET ||
         cause == GHSRV_REFUSE_DRAINING;
@@ -573,7 +575,7 @@ TEST(MessageRefusal, Http2OutcomesAreTheTable) {
 
 TEST(MessageRefusal, TheClientsTablesAreBuiltWithItsEngines) {
   GHSRV_ExchangeState s = NoState();
-  for (int cause = GHSRV_REFUSE_MALFORMED; cause <= GHSRV_REFUSE_MISDIRECTED;
+  for (int cause = GHSRV_REFUSE_MALFORMED; cause <= GHSRV_REFUSE_CONNECT_PROTOCOL;
        cause++) {
     for (auto [role, kind] : {std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1},
              std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP2}}) {
@@ -586,7 +588,10 @@ TEST(MessageRefusal, TheClientsTablesAreBuiltWithItsEngines) {
     }
   }
   GHSRV_Outcome o;
-  for (int cause : {0, GHSRV_REFUSE_MISDIRECTED + 1}) {
+  // A 425 is written by the engines themselves, only before a dispatch, and
+  // has no row.
+  for (int cause : {0, static_cast<int>(GHSRV_REFUSE_TOO_EARLY),
+           GHSRV_REFUSE_TOO_EARLY + 1}) {
     EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
                   GHSRV_ENGINE_HTTP1, static_cast<GHSRV_RefusalCause>(cause),
                   &s, &o),

@@ -203,6 +203,54 @@ static void fail_waiting(GHSRV_Request * r, GHSRV_Result result) {
   r->writes_tail = &r->writes;
 }
 
+// The first thing that ended a request is what it is counted under; what
+// follows from it changes nothing.
+static void note(GHSRV_Request * r, GHSRV_RequestOutcome outcome) {
+  if (r->end.outcome == 0) {
+    r->end.outcome = outcome;
+  }
+}
+
+static void note_cancel(GHSRV_Request * r, GHSRV_CancelCause cause,
+    GHSRV_TimeoutKind timeout, GHSRV_RefusalCause refusal) {
+  if (r->end.outcome != 0) {
+    return;
+  }
+  r->end.outcome = refusal == GHSRV_REFUSE_OUT_OF_MEMORY
+      ? GHSRV_REQUEST_OUT_OF_MEMORY
+      : GHSRV_REQUEST_CANCELED;
+  r->end.cancel = cause;
+  r->end.timeout = timeout;
+  r->end.refusal = refusal;
+}
+
+// The connection ended under the request, for the connection's reason.
+static void note_lost(GHSRV_Session * s, GHSRV_Request * r) {
+  GHSRV_CancelCause cause;
+  GHSRV_TimeoutKind timeout;
+  ghsrv_engine_end_cancels(&s->engine->end, &cause, &timeout);
+  note_cancel(r, cause, timeout, 0);
+}
+
+// The request has ended: counted, once.
+static void count_end(GHSRV_Session * s, GHSRV_Request * r) {
+  if (r->ws_opened) {
+    // Its own Close says how that ended.
+    memset(&r->end, 0, sizeof r->end);
+    r->end.outcome = GHSRV_REQUEST_WEBSOCKET;
+  }
+  if (!r->dispatched) {
+    return;
+  }
+  if (r->end.outcome == 0) {
+    // Every way out names itself; one that did not is a mistake here.
+    s->engine->internal_errors++;
+    r->end.outcome = GHSRV_REQUEST_CANCELED;
+    r->end.cancel = GHSRV_CANCEL_ENGINE_FAILURE;
+  }
+  s->stats.requests_ended[r->end.outcome]++;
+}
+
 // The library is done with the request: its response ended, or it was
 // canceled. Its waiting calls are told, and the library's reference goes.
 static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
@@ -211,6 +259,7 @@ static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
   }
   ghsrv_sess_pha_gone(s, r);
   unlink_request(s, r);
+  count_end(s, r);
   r->response_ended = 1;
   fail_waiting(r, r->cancelled ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID);
   const int held = r->held;
@@ -302,12 +351,20 @@ static void deliver(GHSRV_Request * r) {
 static void fail_exchange(GHSRV_Session * s, GHSRV_Request * r) {
   // An exchange the engine has already ended answers INVALID, which leaves
   // nothing to do. A canceled one did not fail: its place is given back.
+  s->engine->answered = 0;
   if (r->cancelled) {
     (void)ghsrv_engine_abort(s->engine, now(s), r->exchange);
-  } else if (!ghsrv_request_memory_refused(r) ||
-      s->engine->ops->out_of_memory(s->engine, now(s), r->exchange) !=
+  } else if (ghsrv_request_memory_refused(r) &&
+      s->engine->ops->out_of_memory(s->engine, now(s), r->exchange) ==
           GHSRV_OK) {
+    note(r, GHSRV_REQUEST_OUT_OF_MEMORY);
+  } else {
     (void)ghsrv_engine_fail(s->engine, now(s), r->exchange);
+    note(r, r->head_sent ? GHSRV_REQUEST_FAILED_CUT
+                         : GHSRV_REQUEST_FAILED_ANSWERED);
+  }
+  if (!r->head_sent && r->status == 0) {
+    r->status = s->engine->answered;
   }
   let_go(s, r);
 }
@@ -319,12 +376,17 @@ static void fail_exchange(GHSRV_Session * s, GHSRV_Request * r) {
 static void out_of_memory(GHSRV_Session * s, GHSRV_Request * r,
     uint64_t exchange) {
   if (r != NULL) {
+    note(r, GHSRV_REQUEST_OUT_OF_MEMORY);
     fail_waiting(r, GHSRV_ERR_OOM);
   }
+  s->engine->answered = 0;
   if (s->engine->ops->out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {
     (void)ghsrv_engine_fail(s->engine, now(s), exchange);
   }
   if (r != NULL) {
+    if (r->status == 0) {
+      r->status = s->engine->answered;
+    }
     cancel(s, r);
   }
 }
@@ -368,8 +430,12 @@ static void hand_over(GHSRV_Session * s, GHSRV_Request * r) {
       ghsrv_request_release(r);
       return;
     }
+    r->dispatched = 1;
+    s->stats.requests_dispatched++;
     s->config.ws_upgrade(r, s->config.ws_user);
   } else {
+    r->dispatched = 1;
+    s->stats.requests_dispatched++;
     s->config.handler(r, s->config.handler_user);
   }
   // A handler that returned with no final response sent has not refused the
@@ -601,6 +667,12 @@ static void handle(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     // where it is the only one, and where there are more, when the
     // application is done with the request.
     r = find(s, ev->exchange);
+    if (r != NULL) {
+      note_cancel(r, ev->cause, ev->timeout, ev->refusal);
+      if (r->status == 0) {
+        r->status = ev->status;
+      }
+    }
     // An open WebSocket's tunnel ends here, whether or not a request still
     // holds it; where one does, the request stays for its CLOSE.
     if (ghsrv_sessws_carrier_gone(s, ev->exchange)) {
@@ -620,6 +692,7 @@ static void handle(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   case GHSRV_ENGINE_EVENT_CLOSE:
     s->closed = 1;
     while (s->live_count > 0) {
+      note_lost(s, s->live[s->live_count - 1]);
       cancel(s, s->live[s->live_count - 1]);
     }
     break;
@@ -736,6 +809,7 @@ static int write_step(GHSRV_Session * s, GHSRV_Request * r, int * more) {
   const int ends = c->kind == GHSRV_CALL_FINISH || c->end;
   ghsrv_call_complete(c, result);
   if (result == GHSRV_OK && ends) {
+    note(r, GHSRV_REQUEST_COMPLETE);
     let_go(s, r);
     return 1;
   }
@@ -996,9 +1070,11 @@ static GHSRV_Result perform(
       const int ends = c->end && final_head;
       if (final_head) {
         r->head_sent = 1;
+        r->status = c->head.status;
       }
       ghsrv_call_complete(c, GHSRV_OK);
       if (ends) {
+        note(r, GHSRV_REQUEST_COMPLETE);
         let_go(s, r);
       }
     }
@@ -1030,6 +1106,7 @@ static GHSRV_Result perform(
       return result;
     }
     ghsrv_call_complete(c, GHSRV_OK);
+    note(r, GHSRV_REQUEST_ABORTED);
     let_go(s, r);
     break;
   case GHSRV_CALL_READ:
@@ -1155,6 +1232,7 @@ void ghsrv_session_destroy(GHSRV_Session * s) {
     return;
   }
   while (s->live_count > 0) {
+    note_lost(s, s->live[s->live_count - 1]);
     cancel(s, s->live[s->live_count - 1]);
   }
   ghsrv_sessws_destroy(s);
@@ -1242,7 +1320,8 @@ GHSRV_Result ghsrv_session_input(
   if (s->pha_pending && s->in_len > s->engine->limits.pha_max_buffered_bytes) {
     // More held behind the question than the bound: the connection is closed
     // rather than the held octets given to the protocol early.
-    ghsrv_sess_pha_fail(s);
+    ghsrv_engine_note_limit(s->engine, GHSRV_LIMIT_PHA_MAX_BUFFERED_BYTES);
+    ghsrv_sess_pha_fail(s, GHSRV_CANCEL_CONNECTION_LOST, 0);
   }
   settle(s);
   leave(s);
@@ -1363,6 +1442,16 @@ uint64_t ghsrv_session_next_deadline(const GHSRV_Session * s) {
   return d;
 }
 
+void ghsrv_session_stats(
+    const GHSRV_Session * s, GHSRV_SessionStats * out_stats) {
+  *out_stats = s->stats;
+  ghsrv_engine_stats(s->engine, &out_stats->engine);
+}
+
+void ghsrv_session_end(const GHSRV_Session * s, GHSRV_EngineEnd * out_end) {
+  ghsrv_engine_end(s->engine, out_end);
+}
+
 int ghsrv_session_response_cut(const GHSRV_Session * s) {
   return s != NULL && s->engine->response_cut;
 }
@@ -1433,6 +1522,15 @@ uint64_t ghsrv_sess_now(GHSRV_Session * s) {
 
 GHSRV_Request * ghsrv_sess_find(GHSRV_Session * s, uint64_t exchange) {
   return find(s, exchange);
+}
+
+void ghsrv_sess_note(GHSRV_Request * r, GHSRV_RequestOutcome outcome) {
+  note(r, outcome);
+}
+
+void ghsrv_sess_note_cancel(GHSRV_Request * r, GHSRV_CancelCause cause,
+    GHSRV_TimeoutKind timeout, GHSRV_RefusalCause refusal) {
+  note_cancel(r, cause, timeout, refusal);
 }
 
 void ghsrv_sess_let_go(GHSRV_Session * s, GHSRV_Request * r) {

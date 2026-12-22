@@ -356,6 +356,7 @@ static void push_event(H1 * h, GHSRV_EngineEventType type, uint64_t exchange) {
     // so the connection is ended at once; its state says so, as there is no
     // room to report the close either.
     h->e->internal_errors++;
+    ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_INTERNAL);
     h->e->close_state = GHSRV_ENGINE_ABORTED;
     h->rd = H1_READ_STOPPED;
     h->linger_running = 0;
@@ -528,6 +529,15 @@ static int put_simple_response(H1 * h, unsigned status) {
   ghsrv_rate_set_grace(
       &h->wr, h->e->now_ms, h->e->timeouts.write_rate_grace_ms);
   output_started(h, before);
+  h->e->answered = status;
+  h->e->end.status = (uint16_t)status;
+  ghsrv_engine_count_response(h->e, status);
+  // A cancellation still to be reported says what the client was told.
+  for (size_t i = 0; i < h->pending_count; i++) {
+    if (h->pending[i].type == GHSRV_ENGINE_EVENT_CANCELLED) {
+      h->pending[i].status = (uint16_t)status;
+    }
+  }
   return 1;
 }
 
@@ -609,14 +619,30 @@ static void cut_off_response(H1 * h) {
   }
   GHSRV_EngineCloseState how =
       delimited ? cut_close(h) : GHSRV_ENGINE_CLOSED;
+  // Only the application cuts a response short this way.
+  ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_APPLICATION);
   exchange_forget(h);
   close_now(h, how);
 }
 
-static void cancel_exchange(H1 * h) {
+// Why an exchange is canceled, as its event says it.
+typedef struct H1Why {
+  GHSRV_CancelCause cause;
+  GHSRV_TimeoutKind timeout;
+  GHSRV_RefusalCause refusal;
+} H1Why;
+
+static void cancel_exchange(H1 * h, H1Why why) {
   if (h->x.id != 0 && !h->x.cancelled) {
     h->x.cancelled = 1;
     push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);
+    GHSRV_EngineEvent * ev =
+        h->pending_count > 0 ? &h->pending[h->pending_count - 1] : NULL;
+    if (ev != NULL && ev->type == GHSRV_ENGINE_EVENT_CANCELLED) {
+      ev->cause = why.cause;
+      ev->timeout = why.timeout;
+      ev->refusal = why.refusal;
+    }
   }
 }
 
@@ -625,7 +651,9 @@ static void cancel_exchange(H1 * h) {
 // cancelled, as nothing more of it can be trusted.
 static void internal_failure(H1 * h) {
   h->e->internal_errors++;
-  cancel_exchange(h);
+  ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_INTERNAL);
+  const H1Why why = {GHSRV_CANCEL_ENGINE_FAILURE, 0, 0};
+  cancel_exchange(h, why);
   GHSRV_EngineCloseState cs = h->e->close_state;
   if (cs == GHSRV_ENGINE_CLOSED || cs == GHSRV_ENGINE_ABORTED) {
     return;
@@ -664,9 +692,9 @@ static GHSRV_ExchangeState rule_state(const H1 * h) {
 
 // Acts on an outcome of the message layer: cancel, then respond and close or
 // close.
-static void apply_outcome(H1 * h, const GHSRV_Outcome * o) {
+static void apply_outcome(H1 * h, const GHSRV_Outcome * o, H1Why why) {
   if (o->cancel_handler) {
-    cancel_exchange(h);
+    cancel_exchange(h, why);
   }
   switch (o->action) {
   case GHSRV_OUTCOME_RESPOND_AND_CLOSE:
@@ -694,18 +722,75 @@ static void apply_outcome(H1 * h, const GHSRV_Outcome * o) {
   }
 }
 
+// Whether a request head is being read and none has been reported: what ends
+// it now is told to the session, which will hear of it no other way.
+static int unreported(const H1 * h) {
+  return h->x.id == 0 && h->rd == H1_READ_HEAD;
+}
+
+static void tell_refused(
+    H1 * h, GHSRV_RefusalCause cause, GHSRV_TimeoutKind timeout) {
+  if (h->e->refused == NULL) {
+    return;
+  }
+  GHSRV_RefusedRequest r;
+  memset(&r, 0, sizeof r);
+  r.cause = cause;
+  r.timeout = timeout;
+  r.status = (uint16_t)h->e->answered;
+  r.head = h->x.head.method != NULL ? &h->x.head : NULL;
+  r.major = 1;
+  r.minor = h->x.version_minor;
+  h->e->refused(h->e->refused_user, &r);
+}
+
+// What a refusal is to the exchange it cancels.
+static H1Why refusal_why(const H1 * h, GHSRV_RefusalCause cause) {
+  H1Why why = {GHSRV_CANCEL_REFUSED, 0, cause};
+  if (cause == GHSRV_REFUSE_MALFORMED) {
+    why.cause = h->peer_eof ? GHSRV_CANCEL_CONNECTION_LOST
+                            : GHSRV_CANCEL_CODEC_ERROR;
+  } else if (cause == GHSRV_REFUSE_INTERNAL) {
+    why.cause = GHSRV_CANCEL_ENGINE_FAILURE;
+  }
+  return why;
+}
+
 static void refuse(H1 * h, GHSRV_RefusalCause cause) {
+  const int first = unreported(h);
+  if (h->rd != H1_READ_DISCARD) {
+    // What is discarded belongs to a request already answered.
+    ghsrv_engine_count_refusal(h->e, cause);
+  }
+  if (h->peer_eof && cause == GHSRV_REFUSE_MALFORMED) {
+    // Cut short by the peer's close, not written wrong.
+    ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_PEER_CLOSED);
+  } else {
+    ghsrv_engine_note_refusal(h->e, cause);
+  }
+  h->e->answered = 0;
   GHSRV_ExchangeState st = rule_state(h);
   GHSRV_Outcome o;
   if (rule_result(h, ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
                  GHSRV_ENGINE_HTTP1, cause, &st, &o)) != GHSRV_OK) {
     internal_failure(h);
-    return;
+  } else {
+    apply_outcome(h, &o, refusal_why(h, cause));
   }
-  apply_outcome(h, &o);
+  if (first) {
+    tell_refused(h, cause, 0);
+  }
 }
 
 static void on_timeout(H1 * h, GHSRV_TimeoutKind which) {
+  const int first = unreported(h) && which == GHSRV_TIMEOUT_H1_HEAD;
+  const H1Why why = {which == GHSRV_TIMEOUT_DRAIN
+          ? GHSRV_CANCEL_DRAIN_DEADLINE
+          : GHSRV_CANCEL_TIMEOUT,
+      which, 0};
+  ghsrv_engine_count_timeout(h->e, which);
+  ghsrv_engine_note_timeout(h->e, which);
+  h->e->answered = 0;
   GHSRV_ExchangeState st = rule_state(h);
   GHSRV_Outcome o;
   if (rule_result(h, ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
@@ -717,12 +802,15 @@ static void on_timeout(H1 * h, GHSRV_TimeoutKind which) {
     // A peer that does not read would hold the output forever, and a drain
     // that has run out does not wait for it either.
     if (o.cancel_handler) {
-      cancel_exchange(h);
+      cancel_exchange(h, why);
     }
     close_now(h, GHSRV_ENGINE_ABORTED);
     return;
   }
-  apply_outcome(h, &o);
+  apply_outcome(h, &o, why);
+  if (first) {
+    tell_refused(h, 0, which);
+  }
 }
 
 // The codec's refusal as a status (RFC 9112 sections 2.3, 3, 6.3 and 7.1.1;
@@ -737,7 +825,7 @@ static void refuse_codec(H1 * h, GHTTP_Result r) {
     // closed without a response, which it could not read.
     if (h->prefix_len >= sizeof kH2Preface - 1 &&
         memcmp(h->prefix, kH2Preface, sizeof kH2Preface - 1) == 0) {
-      cancel_exchange(h);
+      ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_CODEC_ERROR);
       close_now(h, GHSRV_ENGINE_CLOSED);
       return;
     }
@@ -1116,12 +1204,7 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
     return;
   }
   if (expect == GHSRV_EXPECT_FAILED) {
-    h->rd = H1_READ_STOPPED;
-    if (!put_simple_response(h, 417)) {
-      close_now(h, GHSRV_ENGINE_CLOSED);
-      return;
-    }
-    staged_close(h);
+    refuse(h, GHSRV_REFUSE_EXPECTATION);
     return;
   }
 
@@ -1148,9 +1231,11 @@ static void on_end(H1 * h, GHSRV_EngineEvent * ev) {
     h->rd = H1_READ_IDLE;
     h->idle_start = h->e->now_ms;
     if (h->peer_eof) {
+      ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_PEER_CLOSED);
       close_now(h, GHSRV_ENGINE_CLOSED);
       pop_event(h, ev);
     } else if (h->draining) {
+      ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_DRAIN);
       staged_close(h);
     }
     return;
@@ -1290,6 +1375,7 @@ static int run_timers(H1 * h, uint64_t now) {
   }
   if (cs == GHSRV_ENGINE_WRITE_DONE) {
     if (h->linger_running && now >= add_sat(h->linger_start, t->linger_ms)) {
+      ghsrv_engine_count_timeout(h->e, GHSRV_TIMEOUT_LINGER);
       close_now(h, GHSRV_ENGINE_CLOSED);
       return 1;
     }
@@ -1602,6 +1688,7 @@ static GHSRV_Result h1_finish(
   }
   switch (h->rd) {
   case H1_READ_IDLE:
+    ghsrv_engine_note_end(e, GHSRV_CONNECTION_PEER_CLOSED);
     close_now(h, GHSRV_ENGINE_CLOSED);
     break;
   case H1_READ_HEAD:
@@ -1615,6 +1702,7 @@ static GHSRV_Result h1_finish(
       refuse_codec(h, r);
     } else if (h->rd == H1_READ_HEAD) {
       // Only empty lines had arrived, which come before a request.
+      ghsrv_engine_note_end(e, GHSRV_CONNECTION_PEER_CLOSED);
       close_now(h, GHSRV_ENGINE_CLOSED);
     } else {
       // A request without content whose end was not yet reported.
@@ -1730,11 +1818,15 @@ static void response_done(H1 * h) {
   // here, after a complete response.
   int closing = h->x.closing || h->draining;
   exchange_forget(h);
+  if (h->draining) {
+    ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_DRAIN);
+  }
   if (closing) {
     staged_close(h);
     return;
   }
   if (h->peer_eof) {
+    ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_PEER_CLOSED);
     close_now(h, GHSRV_ENGINE_CLOSED);
     return;
   }
@@ -1877,6 +1969,10 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
   }
   ghsrv_rate_set_grace(&h->wr, e->now_ms, e->timeouts.write_rate_grace_ms);
   output_started(h, before);
+  ghsrv_engine_count_response(e, status);
+  if (closing) {
+    e->end.status = (uint16_t)status;
+  }
   h->x.wr = H1_WRITE_BODY;
   h->x.st.response_started = 1;
   if (!h->body_on && h->x.framing != GHTTP_FRAMING_NONE &&
@@ -2099,6 +2195,7 @@ static GHSRV_Result h1_fail(
   // whose state the failure leaves unknown, closes after it. The answer is
   // written while the exchange is still known: whether the request was https,
   // and so whether a policy goes with it, is the exchange's to say.
+  ghsrv_engine_note_end(e, GHSRV_CONNECTION_APPLICATION);
   h->rd = H1_READ_STOPPED;
   int written = put_simple_response(h, 500);
   exchange_forget(h);
@@ -2121,6 +2218,7 @@ static GHSRV_Result h1_shutdown(
   // Between requests there is nothing to finish.
   if (e->close_state == GHSRV_ENGINE_OPEN && h->rd == H1_READ_IDLE &&
       h->x.id == 0) {
+    ghsrv_engine_note_end(e, GHSRV_CONNECTION_DRAIN);
     staged_close(h);
   }
   return GHSRV_OK;
@@ -2175,6 +2273,7 @@ GHSRV_Result ghsrv_h1_too_early(
     return GHSRV_ERR_INVALID;
   }
   engine->now_ms = now_ms;
+  ghsrv_engine_count_refusal(engine, GHSRV_REFUSE_TOO_EARLY);
   GHSRV_MessageInfo request;
   fill_info(h, &request);
   GHSRV_ExpectAction expect;
@@ -2200,6 +2299,11 @@ GHSRV_Result ghsrv_h1_too_early(
   ghsrv_rate_set_grace(&h->wr, engine->now_ms,
       engine->timeouts.write_rate_grace_ms);
   output_started(h, before);
+  engine->answered = 425;
+  ghsrv_engine_count_response(engine, 425);
+  if (closing) {
+    engine->end.status = 425;
+  }
   h->x.closing = closing;
   // Which also times what is left of the content to be discarded.
   response_done(h);
@@ -2290,6 +2394,8 @@ GHSRV_Result ghsrv_h1_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
   }
   ghsrv_rate_set_grace(&h->wr, now_ms, engine->timeouts.write_rate_grace_ms);
   output_started(h, before);
+  ghsrv_engine_count_response(engine, status);
+  engine->end.status = (uint16_t)status;
   h->x.wr = H1_WRITE_BODY;
   h->x.closing = 1;
   response_done(h);
@@ -2364,4 +2470,5 @@ const GHSRV_EngineOps ghsrv_h1_server_ops = {
     NULL,
     NULL,
     h1_hold_input,
+    NULL,
 };

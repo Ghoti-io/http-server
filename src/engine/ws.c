@@ -28,6 +28,7 @@
 
 #include "ws_internal.h"
 
+#include "engine_internal.h"
 #include "rate_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
@@ -47,6 +48,7 @@ struct GHSRV_Ws {
   size_t quantum;
   size_t max_message;
   int write_clocks;
+  GHSRV_Engine * carrier; // NULL for none
   uint64_t now;
 
   GHSRV_WsPhase phase;
@@ -59,6 +61,7 @@ struct GHSRV_Ws {
   int final_pending;      // an end with no Close event: one is to be made
   uint16_t final_code;
   int final_delivered;
+  uint16_t end_code;      // 0 until it has ended
 
   // The closing handshake.
   int close_marked;       // a Close has been queued
@@ -69,6 +72,7 @@ struct GHSRV_Ws {
   uint64_t close_at;
   int drain_on;
   uint64_t drain_at;
+  GHSRV_TimeoutKind drain_as;
 
   // Clocks of a peer that is being listened to.
   int held_app;  // a message's reader has not returned: decode no further
@@ -163,6 +167,7 @@ GHSRV_Result ghsrv_ws_create(
   ws->buffered_max = ws->output_max + GHSRV_WS_FRAME_WORST(quantum) + GHSRV_WS_CONTROL_SLACK;
   ws->max_message = msg;
   ws->write_clocks = p->write_clocks;
+  ws->carrier = p->carrier;
   ws->now = now_ms;
   ws->phase = GHSRV_WS_OPEN;
 
@@ -216,7 +221,26 @@ static size_t out_size(const GHSRV_Ws * ws) {
   return ws->phase == GHSRV_WS_ABORTED ? 0 : ghttp_ws_conn_output_size(ws->c);
 }
 
+// Whether the connection ends with this WebSocket, and is to be told why.
+static int carries_the_connection(const GHSRV_Ws * ws) {
+  return ws->carrier != NULL && ws->write_clocks;
+}
+
+static void timeout_fired(GHSRV_Ws * ws, GHSRV_TimeoutKind which) {
+  if (ws->carrier == NULL) {
+    return;
+  }
+  ghsrv_engine_count_timeout(ws->carrier, which);
+  // A Ping that was due ends nothing.
+  if (which != GHSRV_TIMEOUT_WS_PING && carries_the_connection(ws)) {
+    ghsrv_engine_note_timeout(ws->carrier, which);
+  }
+}
+
 static void end_event(GHSRV_Ws * ws, uint16_t code) {
+  if (ws->end_code == 0) {
+    ws->end_code = code;
+  }
   if (!ws->close_event_seen && !ws->final_pending) {
     ws->final_pending = 1;
     ws->final_code = code;
@@ -260,6 +284,17 @@ static void codec_failed(GHSRV_Ws * ws) {
     ws->phase = GHSRV_WS_DONE;
     ws->fr_on = 0;
     ws->close_timer_on = 0;
+    if (carries_the_connection(ws)) {
+      if (code == GHTTP_WS_CLOSE_MESSAGE_TOO_BIG) {
+        ghsrv_engine_note_limit(ws->carrier, GHSRV_LIMIT_WS_SIZE);
+      } else if (code == GHTTP_WS_CLOSE_POLICY_VIOLATION) {
+        ghsrv_engine_note_limit(ws->carrier, GHSRV_LIMIT_WS_CALM);
+      } else if (code == 0 || code == GHTTP_WS_CLOSE_INTERNAL_ERROR) {
+        ghsrv_engine_note_end(ws->carrier, GHSRV_CONNECTION_INTERNAL);
+      } else {
+        ghsrv_engine_note_end(ws->carrier, GHSRV_CONNECTION_CODEC_ERROR);
+      }
+    }
   }
   end_event(ws, code ? code : 1011);
 }
@@ -353,6 +388,9 @@ static void hold(GHSRV_Ws * ws, const GHTTP_WsEvent * ev) {
     h->code = ev->code;
     h->clean = 1;
     ws->close_event_seen = 1;
+    if (ws->end_code == 0) {
+      ws->end_code = ev->code;
+    }
   } else {
     h->type = GHSRV_WS_EV_MESSAGE;
     h->binary = ev->type == GHTTP_WS_EVENT_BINARY;
@@ -711,6 +749,7 @@ static void run_timers(GHSRV_Ws * ws) {
   if (ws->write_clocks && ws->wr_on && out_size(ws) > 0 && ws->phase != GHSRV_WS_ABORTED) {
     roll_write(ws, now);
     if (ws->wr.failed || now >= ghsrv_rate_stall_at(&ws->wr, ws->t.write_stall_ms)) {
+      timeout_fired(ws, GHSRV_TIMEOUT_WRITE_PROGRESS);
       abort_ws(ws);
     }
   }
@@ -718,10 +757,12 @@ static void run_timers(GHSRV_Ws * ws) {
     return;
   }
   if (ws->drain_on && now >= ws->drain_at) {
+    timeout_fired(ws, ws->drain_as);
     abort_ws(ws);
     return;
   }
   if (ws->close_timer_on && ws->phase == GHSRV_WS_CLOSING && now >= ws->close_at) {
+    timeout_fired(ws, GHSRV_TIMEOUT_WS_CLOSE);
     abort_ws(ws);
     return;
   }
@@ -730,6 +771,7 @@ static void run_timers(GHSRV_Ws * ws) {
     ghsrv_rate_roll(&ws->fr, now, ws->t.body_rate_window_ms, ws->t.body_min_bytes_per_second);
     if (ws->fr.failed || now >= ghsrv_rate_stall_at(&ws->fr, ws->t.body_stall_ms)) {
       ws->fr_on = 0;
+      timeout_fired(ws, GHSRV_TIMEOUT_BODY_PROGRESS);
       close_for(ws, 1008, "too slow");
       if (ws->phase == GHSRV_WS_ABORTED) {
         return;
@@ -738,11 +780,13 @@ static void run_timers(GHSRV_Ws * ws) {
   }
   if (peer_clocks_run(ws) && !ws->fr_on) {
     if (now >= ws->idle_at) {
+      timeout_fired(ws, GHSRV_TIMEOUT_WS_IDLE);
       close_for(ws, 1000, "idle");
     }
     // Each clock that has run out changes state or moves its own time, so a
     // deadline is never left in the past.
     if (peer_clocks_run(ws) && now >= ws->ping_at) {
+      timeout_fired(ws, GHSRV_TIMEOUT_WS_PING);
       if (ping_room(ws, 0)) {
         (void)ghttp_ws_conn_send_ping(ws->c, NULL, 0);
         sync(ws);
@@ -794,6 +838,11 @@ uint64_t ghsrv_ws_next_deadline(const GHSRV_Ws * ws) {
 // ---- Ends -------------------------------------------------------------------
 
 void ghsrv_ws_shutdown(GHSRV_Ws * ws, uint64_t now_ms, uint64_t deadline_ms) {
+  ghsrv_ws_shutdown_as(ws, now_ms, deadline_ms, GHSRV_TIMEOUT_DRAIN);
+}
+
+void ghsrv_ws_shutdown_as(GHSRV_Ws * ws, uint64_t now_ms, uint64_t deadline_ms,
+    GHSRV_TimeoutKind which) {
   if (!ws) {
     return;
   }
@@ -804,6 +853,7 @@ void ghsrv_ws_shutdown(GHSRV_Ws * ws, uint64_t now_ms, uint64_t deadline_ms) {
   if (!ws->drain_on || deadline_ms < ws->drain_at) {
     ws->drain_on = 1;
     ws->drain_at = deadline_ms;
+    ws->drain_as = which;
   }
   if (ws->phase == GHSRV_WS_OPEN) {
     close_for(ws, 1001, "going away");
@@ -824,6 +874,9 @@ void ghsrv_ws_input_ended(GHSRV_Ws * ws, uint64_t now_ms) {
   }
   enter(ws, now_ms);
   if (ws->phase != GHSRV_WS_DONE) {
+    if (ws->phase != GHSRV_WS_ABORTED && carries_the_connection(ws)) {
+      ghsrv_engine_note_end(ws->carrier, GHSRV_CONNECTION_PEER_CLOSED);
+    }
     abort_ws(ws);
   }
 }
@@ -846,6 +899,9 @@ void ghsrv_ws_out_of_memory(GHSRV_Ws * ws, uint64_t now_ms) {
     return;
   }
   enter(ws, now_ms);
+  if (ws->phase < GHSRV_WS_DONE && carries_the_connection(ws)) {
+    ghsrv_engine_note_end(ws->carrier, GHSRV_CONNECTION_OUT_OF_MEMORY);
+  }
   if (ws->phase == GHSRV_WS_OPEN && ghttp_ws_conn_state(ws->c) == GHTTP_WS_STATE_OPEN) {
     close_for(ws, 1011, "out of memory");
     if (ws->phase < GHSRV_WS_DONE) {
@@ -859,6 +915,10 @@ void ghsrv_ws_out_of_memory(GHSRV_Ws * ws, uint64_t now_ms) {
 
 GHSRV_WsPhase ghsrv_ws_phase(const GHSRV_Ws * ws) {
   return ws ? ws->phase : GHSRV_WS_ABORTED;
+}
+
+uint16_t ghsrv_ws_end_code(const GHSRV_Ws * ws) {
+  return ws && ws->end_code != 0 ? ws->end_code : GHTTP_WS_CLOSE_ABNORMAL;
 }
 
 int ghsrv_ws_in_frame(const GHSRV_Ws * ws) {

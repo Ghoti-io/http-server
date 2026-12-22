@@ -93,7 +93,7 @@ struct GHSRV_WsConn {
   /** HTTP/2: the engine canceled the stream under the open WebSocket, and
    *  keeps its place until the application lets the request go. */
   int carrier_reset;
-  int counted;             ///< Counted in the server's open WebSockets.
+  int open;                ///< Accepted, and not yet ended.
   GHSRV_Call * sends;      ///< Sends waiting for room in the output.
   GHSRV_Call ** sends_tail;
   // How many sends have been queued and how many have left the queue; how
@@ -319,11 +319,40 @@ int ghsrv_sessws_attach(GHSRV_Session * s, GHSRV_Request * r) {
 
 // ---- Small helpers ----------------------------------------------------------------
 
+static GHSRV_WsEndClass end_class(uint16_t code) {
+  switch (code) {
+  case GHTTP_WS_CLOSE_NORMAL:
+    return GHSRV_WS_END_NORMAL;
+  case GHTTP_WS_CLOSE_GOING_AWAY:
+    return GHSRV_WS_END_GOING_AWAY;
+  case GHTTP_WS_CLOSE_PROTOCOL_ERROR:
+  case GHTTP_WS_CLOSE_UNSUPPORTED_DATA:
+  case GHTTP_WS_CLOSE_INVALID_PAYLOAD:
+  case GHTTP_WS_CLOSE_MANDATORY_EXTENSION:
+    return GHSRV_WS_END_PROTOCOL;
+  case GHTTP_WS_CLOSE_NO_STATUS:
+    return GHSRV_WS_END_NO_STATUS;
+  case GHTTP_WS_CLOSE_ABNORMAL:
+    return GHSRV_WS_END_ABNORMAL;
+  case GHTTP_WS_CLOSE_POLICY_VIOLATION:
+    return GHSRV_WS_END_POLICY;
+  case GHTTP_WS_CLOSE_MESSAGE_TOO_BIG:
+    return GHSRV_WS_END_TOO_BIG;
+  case GHTTP_WS_CLOSE_INTERNAL_ERROR:
+    return GHSRV_WS_END_INTERNAL;
+  default:
+    return GHSRV_WS_END_OTHER;
+  }
+}
+
 // The WebSocket has ended, or is being freed: it is open no longer. Once.
 static void uncount(GHSRV_WsConn * wc) {
-  if (wc->counted) {
-    wc->counted = 0;
-    (void)gcu_atomic_size_fetch_sub(wc->s->config.ws_open, 1);
+  if (wc->open) {
+    wc->open = 0;
+    wc->s->stats.ws_ended[end_class(ghsrv_ws_end_code(wc->ws))]++;
+    if (wc->s->config.ws_open != NULL) {
+      (void)gcu_atomic_size_fetch_sub(wc->s->config.ws_open, 1);
+    }
   }
 }
 
@@ -385,7 +414,13 @@ static void refuse(GHSRV_WsConn * wc, unsigned status, const GHSRV_Field * field
   if (res != GHSRV_OK) {
     // Not answerable (memory, or the exchange is gone): the failure the
     // engine itself answers.
+    s->engine->answered = 0;
     (void)ghsrv_engine_fail(s->engine, ghsrv_sess_now(s), r->exchange);
+    ghsrv_sess_note(r, GHSRV_REQUEST_OUT_OF_MEMORY);
+    r->status = s->engine->answered;
+  } else {
+    ghsrv_sess_note(r, GHSRV_REQUEST_COMPLETE);
+    r->status = status;
   }
   r->head_sent = 1;
   if (wc->accept != NULL) {
@@ -618,6 +653,7 @@ static void progress(GHSRV_WsConn * wc) {
   // HTTP/1.1: the engine's own clocks run on what the connection writes. In a
   // tunnel they are the stream's, which the HTTP/2 engine keeps.
   p.write_clocks = wc->h2 ? 0 : 1;
+  p.carrier = s->engine;
   GHSRV_Ws * ws = NULL;
   uint64_t t = ghsrv_sess_now(s);
   if (ghsrv_ws_create(&p, t, &ws) != GHSRV_OK) {
@@ -636,8 +672,10 @@ static void progress(GHSRV_WsConn * wc) {
   }
   wc->ws = ws;
   wc->state = WSC_OPEN;
+  wc->open = 1;
+  r->ws_opened = 1;
+  s->stats.ws_opened++;
   if (s->config.ws_open != NULL && s->config.ws_accepted != NULL) {
-    wc->counted = 1;
     (void)gcu_atomic_size_fetch_add(s->config.ws_accepted, 1);
     (void)gcu_atomic_size_fetch_add(s->config.ws_open, 1);
   }
@@ -650,6 +688,7 @@ static void progress(GHSRV_WsConn * wc) {
     s->ws_upgraded = ghsrv_h1_is_upgraded(s->engine);
   }
   r->head_sent = 1;
+  r->status = wc->h2 ? 200 : 101;
   GHSRV_Call * c = wc->accept;
   wc->accept = NULL;
   ghsrv_call_report_accept(c, GHSRV_OK, wc->h2 ? 200 : 101);
@@ -702,7 +741,10 @@ static void tunnel_octets(
         ghsrv_ws_out_of_memory(wc->ws, ghsrv_sess_now(s));
         mark_dirty(wc);
       } else {
+        s->engine->answered = 0;
         (void)ghsrv_engine_fail(s->engine, ghsrv_sess_now(s), ev->exchange);
+        ghsrv_sess_note(wc->r, GHSRV_REQUEST_OUT_OF_MEMORY);
+        wc->r->status = s->engine->answered;
         ghsrv_sess_let_go(s, wc->r);
       }
       return;
@@ -1176,7 +1218,8 @@ int ghsrv_sessws_poll(GHSRV_Session * s) {
   for (size_t i = 0; i < s->wtun_n; i++) {
     GHSRV_WsConn * wc = s->wtun[i];
     if (wc->ws != NULL) {
-      ghsrv_ws_shutdown(wc->ws, t, t + s->engine->timeouts.ws_close_ms);
+      ghsrv_ws_shutdown_as(wc->ws, t, t + s->engine->timeouts.ws_close_ms,
+          GHSRV_TIMEOUT_WS_CLOSE);
       mark_dirty(wc);
     }
   }
@@ -1301,6 +1344,9 @@ int ghsrv_sessws_abort(GHSRV_Session * s, GHSRV_Request * r) {
   if (wc == NULL || wc->state != WSC_OPEN) {
     return 0;
   }
+  if (!wc->h2) {
+    ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_APPLICATION);
+  }
   ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
   mark_dirty(wc);
   return 1;
@@ -1336,6 +1382,9 @@ int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r) {
   // and dropped so that its Close can arrive.
   wc->orphan = 1;
   if (ghsrv_ws_phase(wc->ws) == GHSRV_WS_OPEN) {
+    if (!wc->h2) {
+      ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_APPLICATION);
+    }
     (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);
   }
   ghsrv_request_cancelled(r);
@@ -1453,6 +1502,7 @@ int ghsrv_sessws_wants_read(const GHSRV_Session * s) {
 void ghsrv_sessws_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
   GHSRV_WsConn * wc = s->wsc;
   if (wc != NULL && wc->ws != NULL) {
+    ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_DRAIN);
     ghsrv_ws_shutdown(wc->ws, ghsrv_sess_now(s), deadline_ms);
   }
 }

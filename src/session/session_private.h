@@ -47,6 +47,10 @@ void ghsrv_sess_settle(GHSRV_Session * s);
 uint64_t ghsrv_sess_now(GHSRV_Session * s);
 /** The live request of an exchange; NULL for none. */
 GHSRV_Request * ghsrv_sess_find(GHSRV_Session * s, uint64_t exchange);
+/** The first thing that ended the request, before it is let go. */
+void ghsrv_sess_note(GHSRV_Request * r, GHSRV_RequestOutcome outcome);
+void ghsrv_sess_note_cancel(GHSRV_Request * r, GHSRV_CancelCause cause,
+    GHSRV_TimeoutKind timeout, GHSRV_RefusalCause refusal);
 /** The library is done with the request: its calls told, its reference let go. */
 void ghsrv_sess_let_go(GHSRV_Session * s, GHSRV_Request * r);
 /** The request's post-handshake authentication call (session/pha.c). */
@@ -60,9 +64,10 @@ void ghsrv_sess_pha_start_deferred(GHSRV_Session * s);
 /** The request is gone: its call, if it holds the wait, is canceled and the
  *  wait ends. */
 void ghsrv_sess_pha_gone(GHSRV_Session * s, GHSRV_Request * r);
-/** The wait ends in failure: the call is canceled and the connection is to be
- *  closed. */
-void ghsrv_sess_pha_fail(GHSRV_Session * s);
+/** The wait ends in failure: the call is canceled, its request for the reason
+ *  given, and the connection is to be closed. */
+void ghsrv_sess_pha_fail(
+    GHSRV_Session * s, GHSRV_CancelCause cause, GHSRV_TimeoutKind timeout);
 
 /** The engine ended the request's exchange (the engine's own cancel). */
 void ghsrv_sess_cancel(GHSRV_Session * s, GHSRV_Request * r);

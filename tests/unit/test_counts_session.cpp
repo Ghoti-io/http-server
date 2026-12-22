@@ -1,0 +1,731 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * How each request a session handed over ended, and what the session and its
+ * WebSockets counted: one row for each way out, each reading every count.
+ */
+
+#include "../../src/session/session_internal.h"
+#include "../counting_allocator.h"
+#include "../h2_rig.h"
+#include "../ws_rig.h"
+
+#include <ghoti.io/cutil/loop.h>
+
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace {
+
+using h2rig::Data;
+using h2rig::Fields;
+using h2rig::Headers;
+using h2rig::Rst;
+
+struct Ended {
+  GHSRV_RequestOutcome outcome;
+  GHSRV_CancelCause cancel;
+  GHSRV_TimeoutKind timeout;
+  GHSRV_RefusalCause refusal;
+  unsigned status;
+};
+
+struct Rig {
+  counting_allocator::Counting counting;
+  GCU_Loop * loop = nullptr;
+  GHSRV_Session * s = nullptr;
+  uint64_t now = 1000000;
+  GHSRV_Limits limits;
+  GHSRV_Timeouts timeouts;
+  GHSRV_EngineKind kind;
+  std::vector<GHSRV_Request *> got;
+  std::function<void(GHSRV_Request *)> on_request;
+  h2rig::Reader frames;
+  std::string out;
+
+  explicit Rig(GHSRV_EngineKind k = GHSRV_ENGINE_HTTP1) : kind(k) {
+    ghsrv_limits_default(&limits);
+    ghsrv_timeouts_default(&timeouts);
+  }
+  void Make() {
+    ASSERT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
+    GHSRV_SessionConfig c{};
+    c.kind = kind;
+    c.allocator = &counting.allocator;
+    c.limits = &limits;
+    c.timeouts = &timeouts;
+    c.loop = loop;
+    c.handler = [](GHSRV_Request * r, void * u) {
+      Rig * self = static_cast<Rig *>(u);
+      self->got.push_back(r);
+      if (self->on_request) {
+        self->on_request(r);
+      }
+    };
+    c.handler_user = this;
+    c.ws_upgrade = c.handler;
+    c.ws_user = this;
+    c.pha_start = [](void *, GTLS_ClientAuthMode) { return GHSRV_OK; };
+    c.pha_user = this;
+    c.now_ms = [](void * u) { return static_cast<Rig *>(u)->now; };
+    c.clock_user = this;
+    ASSERT_EQ(ghsrv_session_create(&c, &s), GHSRV_OK);
+    if (kind == GHSRV_ENGINE_HTTP2) {
+      In(h2rig::Preface() + h2rig::SettingsAck());
+      Out();
+    }
+  }
+  ~Rig() {
+    ghsrv_session_destroy(s);
+    Spin();
+    for (GHSRV_Request * r : got) {
+      if (r != nullptr) {
+        ghsrv_request_release(r);
+      }
+    }
+    Spin();
+    gcu_loop_destroy(loop);
+  }
+  void Spin() {
+    for (int i = 0; i < 100 && gcu_loop_pending(loop) > 0; i++) {
+      gcu_loop_run_once(loop, 0);
+    }
+  }
+  void In(const std::string & b) {
+    ASSERT_EQ(ghsrv_session_input(
+                  s, reinterpret_cast<const uint8_t *>(b.data()), b.size()),
+        GHSRV_OK);
+    Spin();
+  }
+  void Out() {
+    for (;;) {
+      size_t n = 0;
+      const uint8_t * p = ghsrv_session_output(s, &n);
+      if (n == 0) {
+        break;
+      }
+      const std::string some(reinterpret_cast<const char *>(p), n);
+      out += some;
+      if (kind == GHSRV_ENGINE_HTTP2) {
+        frames.Add(some);
+      }
+      ASSERT_EQ(ghsrv_session_output_consume(s, n), GHSRV_OK);
+    }
+    Spin();
+  }
+  void Tick(uint64_t to) {
+    now = to;
+    ASSERT_EQ(ghsrv_session_tick(s), GHSRV_OK);
+    Spin();
+  }
+  // A request on its own exchange, ended for GET, open for POST.
+  void Ask(bool post = false) {
+    if (kind == GHSRV_ENGINE_HTTP2) {
+      In(Headers(static_cast<uint32_t>(got.size() * 2 + 1),
+          post ? h2rig::Post() : h2rig::Get(), !post));
+    } else if (post) {
+      In("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n");
+    } else {
+      In("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+  }
+  void Release(size_t i) {
+    ghsrv_request_release(got.at(i));
+    got[i] = nullptr;
+    Spin();
+  }
+  GHSRV_SessionStats Stats() const {
+    GHSRV_SessionStats st;
+    std::memset(&st, 0xA5, sizeof st);
+    ghsrv_session_stats(s, &st);
+    return st;
+  }
+  GHSRV_EngineEnd End() const {
+    GHSRV_EngineEnd e;
+    ghsrv_session_end(s, &e);
+    return e;
+  }
+};
+
+GHSRV_Result Respond(GHSRV_Request * r, unsigned status, int end) {
+  GHSRV_ResponseHead h{};
+  h.status = static_cast<uint16_t>(status);
+  return ghsrv_request_respond(r, &h, end, nullptr);
+}
+
+Ended HowEnded(const GHSRV_Request * r) {
+  return {r->end.outcome, r->end.cancel, r->end.timeout, r->end.refusal,
+      r->status};
+}
+
+// Exactly one request was handed over, and it ended so.
+void ExpectOne(Rig & rig, const Ended & want, const std::string & what) {
+  const GHSRV_SessionStats st = rig.Stats();
+  EXPECT_EQ(st.requests_dispatched, 1u) << what;
+  for (int i = 0; i < GHSRV_REQUEST_OUTCOME_COUNT; i++) {
+    EXPECT_EQ(st.requests_ended[i], i == want.outcome ? 1u : 0u)
+        << what << " outcome " << i << " [check: request-outcome]";
+  }
+  EXPECT_EQ(st.engine.internal_errors, 0u) << what;
+}
+
+void ExpectEnded(const GHSRV_Request * r, const Ended & want,
+    const std::string & what) {
+  const Ended e = HowEnded(r);
+  EXPECT_EQ(e.outcome, want.outcome) << what;
+  EXPECT_EQ(e.cancel, want.cancel) << what << " [check: request-cancel-cause]";
+  EXPECT_EQ(e.timeout, want.timeout) << what;
+  EXPECT_EQ(e.refusal, want.refusal) << what;
+  EXPECT_EQ(e.status, want.status) << what << " [check: request-status]";
+}
+
+constexpr auto kNoT = static_cast<GHSRV_TimeoutKind>(0);
+constexpr auto kNoR = static_cast<GHSRV_RefusalCause>(0);
+
+} // namespace
+
+TEST(CountsSession, NothingIsCountedBeforeAnything) {
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    Rig r(kind);
+    r.Make();
+    const GHSRV_SessionStats st = r.Stats();
+    EXPECT_EQ(st.requests_dispatched, 0u);
+    for (uint64_t n : st.requests_ended) {
+      EXPECT_EQ(n, 0u);
+    }
+    EXPECT_EQ(st.ws_opened, 0u);
+    for (uint64_t n : st.ws_ended) {
+      EXPECT_EQ(n, 0u);
+    }
+    EXPECT_EQ(st.engine.size, sizeof st.engine);
+  }
+}
+
+// What the application does with a request, one row each, on both protocols.
+TEST(CountsSession, EachThingTheApplicationDoesIsItsOwnOutcome) {
+  struct Row {
+    std::string name;
+    std::function<void(Rig &)> act;
+    GHSRV_RequestOutcome outcome;
+    unsigned status;
+  };
+  const Row rows[] = {
+      {"responds",
+          [](Rig & r) { EXPECT_EQ(Respond(r.got[0], 204, 1), GHSRV_OK); },
+          GHSRV_REQUEST_COMPLETE, 204},
+      {"responds and writes",
+          [](Rig & r) {
+            EXPECT_EQ(Respond(r.got[0], 200, 0), GHSRV_OK);
+            EXPECT_EQ(ghsrv_request_write(r.got[0], "ab", 2, 0, nullptr),
+                GHSRV_OK);
+            EXPECT_EQ(r.Stats().requests_ended[GHSRV_REQUEST_COMPLETE], 0u);
+            EXPECT_EQ(ghsrv_request_write(r.got[0], "c", 1, 1, nullptr),
+                GHSRV_OK);
+          },
+          GHSRV_REQUEST_COMPLETE, 200},
+      {"finishes",
+          [](Rig & r) {
+            EXPECT_EQ(Respond(r.got[0], 201, 0), GHSRV_OK);
+            EXPECT_EQ(ghsrv_request_finish(r.got[0], nullptr, 0, nullptr),
+                GHSRV_OK);
+          },
+          GHSRV_REQUEST_COMPLETE, 201},
+      {"aborts",
+          [](Rig & r) {
+            EXPECT_EQ(ghsrv_request_abort(r.got[0], nullptr), GHSRV_OK);
+          },
+          GHSRV_REQUEST_ABORTED, 0},
+  };
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    for (const Row & row : rows) {
+      const std::string what = row.name + " on " + std::to_string(kind);
+      Rig r(kind);
+      r.Make();
+      r.Ask();
+      ASSERT_EQ(r.got.size(), 1u) << what;
+      EXPECT_EQ(r.Stats().requests_dispatched, 1u) << what;
+      row.act(r);
+      r.Out();
+      const Ended want{row.outcome, GHSRV_CANCEL_NONE, kNoT, kNoR, row.status};
+      ExpectOne(r, want, what);
+      ExpectEnded(r.got[0], want, what);
+      // Its release, later, ends nothing again.
+      r.Release(0);
+      ExpectOne(r, want, what);
+    }
+  }
+}
+
+// An application that lets go: with nothing sent it is answered 500, and with
+// a response begun that is cut off. A request that ran out of memory is not
+// an application that failed.
+TEST(CountsSession, LettingGoIsTheApplicationsFailure) {
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    const std::string what = std::to_string(kind);
+    for (int began : {0, 1}) {
+      Rig r(kind);
+      r.Make();
+      r.Ask();
+      if (began) {
+        ASSERT_EQ(Respond(r.got[0], 200, 0), GHSRV_OK);
+      }
+      const Ended want{began ? GHSRV_REQUEST_FAILED_CUT
+                             : GHSRV_REQUEST_FAILED_ANSWERED,
+          GHSRV_CANCEL_NONE, kNoT, kNoR, began ? 200u : 500u};
+      // The request goes with its last reference: the counts are what is left.
+      r.Release(0);
+      ExpectOne(r, want, what);
+      r.Out();
+      EXPECT_EQ(r.Stats().engine.responses[began ? 2 : 5], 1u) << what;
+    }
+    Rig r(kind);
+    r.Make();
+    r.Ask();
+    GHSRV_Request * q = r.got[0];
+    r.counting.fail_at = static_cast<long>(r.counting.allocations.load());
+    ASSERT_EQ(Respond(q, 200, 1), GHSRV_ERR_OOM);
+    r.counting.fail_at = -1;
+    r.Release(0);
+    ExpectOne(r,
+        {GHSRV_REQUEST_OUT_OF_MEMORY, GHSRV_CANCEL_NONE, kNoT, kNoR, 503},
+        what);
+  }
+}
+
+// What cancels a request, one row each; HTTP/2 keeps its place until the
+// application lets go, and it is counted then.
+TEST(CountsSession, EachCancellationSaysWhatItWas) {
+  {
+    Rig r(GHSRV_ENGINE_HTTP2);
+    r.Make();
+    r.Ask(true);
+    r.In(Rst(1, GHTTP_H2_CANCEL));
+    const Ended want{GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_PEER_RESET, kNoT,
+        kNoR, 0};
+    ExpectEnded(r.got[0], want, "reset");
+    EXPECT_EQ(r.Stats().requests_ended[GHSRV_REQUEST_CANCELED], 0u);
+    r.Release(0);
+    ExpectOne(r, want, "reset");
+  }
+  {
+    Rig r;
+    r.limits.body_max_bytes = 4;
+    r.Make();
+    r.In("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n");
+    ASSERT_EQ(r.got.size(), 1u);
+    r.In("5\r\nabcde\r\n");
+    const Ended want{GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_REFUSED, kNoT,
+        GHSRV_REFUSE_BODY, 413};
+    ExpectOne(r, want, "too large");
+    ExpectEnded(r.got[0], want, "too large");
+  }
+  {
+    // A status the client has is not replaced by what ended its response.
+    Rig r;
+    r.Make();
+    r.Ask(true);
+    ASSERT_EQ(Respond(r.got[0], 200, 0), GHSRV_OK);
+    ASSERT_EQ(ghsrv_session_input_end(r.s), GHSRV_OK);
+    const Ended want{GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_CONNECTION_LOST,
+        kNoT, kNoR, 200};
+    const Ended e = HowEnded(r.got[0]);
+    EXPECT_EQ(e.outcome, want.outcome);
+    EXPECT_EQ(e.cancel, want.cancel);
+    EXPECT_EQ(e.status, 200u);
+    ExpectOne(r, want, "lost");
+  }
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    const std::string what = std::to_string(kind);
+    Rig r(kind);
+    r.Make();
+    r.Ask();
+    ASSERT_EQ(ghsrv_session_shutdown(r.s, r.now + 10), GHSRV_OK);
+    r.Tick(r.now + 10);
+    const Ended want{GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_DRAIN_DEADLINE,
+        GHSRV_TIMEOUT_DRAIN, kNoR, 0};
+    ExpectEnded(r.got[0], want, what);
+    r.Release(0);
+    ExpectOne(r, want, what);
+  }
+  // The connection going away under it with nothing said of why.
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    Rig r(kind);
+    r.Make();
+    r.Ask();
+    ghsrv_session_destroy(r.s);
+    r.s = nullptr;
+    ExpectEnded(r.got[0],
+        {GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_CONNECTION_LOST, kNoT, kNoR, 0},
+        "destroyed");
+  }
+}
+
+// ---- Post-handshake authentication -------------------------------------------------
+
+TEST(CountsSession, ThePostHandshakeWaitSaysWhatEndedIt) {
+  {
+    Rig r;
+    r.timeouts.pha_answer_ms = 200;
+    r.Make();
+    r.Ask();
+    ASSERT_EQ(ghsrv_request_request_client_auth(
+                  r.got[0], GTLS_CLIENT_AUTH_REQUEST, nullptr),
+        GHSRV_OK);
+    r.Tick(r.now + 199);
+    EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_PHA_ANSWER], 0u);
+    r.Tick(r.now + 1);
+    r.Tick(r.now + 1);
+    EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_PHA_ANSWER], 1u)
+        << "[check: pha-timeout-counted]";
+    const Ended want{GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_TIMEOUT,
+        GHSRV_TIMEOUT_PHA_ANSWER, kNoR, 0};
+    ExpectOne(r, want, "clock");
+    ExpectEnded(r.got[0], want, "clock");
+    EXPECT_EQ(r.End().cause, GHSRV_CONNECTION_TIMEOUT);
+    EXPECT_EQ(r.End().timeout, GHSRV_TIMEOUT_PHA_ANSWER);
+  }
+  {
+    Rig r;
+    r.limits.pha_max_buffered_bytes = 1024;
+    r.Make();
+    r.Ask();
+    ASSERT_EQ(ghsrv_request_request_client_auth(
+                  r.got[0], GTLS_CLIENT_AUTH_REQUEST, nullptr),
+        GHSRV_OK);
+    r.In(std::string(1025, 'x'));
+    ExpectOne(r, {GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_CONNECTION_LOST, kNoT,
+                     kNoR, 0},
+        "bound");
+    EXPECT_EQ(r.End().cause, GHSRV_CONNECTION_LIMIT);
+    EXPECT_EQ(r.End().limit, GHSRV_LIMIT_PHA_MAX_BUFFERED_BYTES);
+    EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_PHA_ANSWER], 0u);
+  }
+  {
+    Rig r(GHSRV_ENGINE_HTTP2);
+    r.Make();
+    r.Ask();
+    ASSERT_EQ(ghsrv_request_request_client_auth(
+                  r.got[0], GTLS_CLIENT_AUTH_REQUEST, nullptr),
+        GHSRV_ERR_UNSUPPORTED);
+    const Ended want{GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_HTTP11_REQUIRED,
+        kNoT, kNoR, 0};
+    ExpectOne(r, want, "http2");
+    ExpectEnded(r.got[0], want, "http2");
+    r.Out();
+    EXPECT_EQ(r.Stats().engine.h2_resets_sent[GHTTP_H2_HTTP_1_1_REQUIRED], 1u);
+  }
+}
+
+// ---- WebSockets ----------------------------------------------------------------------
+
+namespace {
+
+std::string Handshake(const std::string & version = "13") {
+  return "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n"
+         "Connection: Upgrade\r\nSec-WebSocket-Key: "
+         "dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: " +
+      version + "\r\n\r\n";
+}
+
+// A session of either protocol with one WebSocket open, and a client's frames
+// carried as that protocol does.
+struct WsRig : Rig {
+  explicit WsRig(GHSRV_EngineKind k) : Rig(k) {}
+  GHSRV_Result accepted = GHSRV_ERR_INTERNAL;
+  bool two() const { return kind == GHSRV_ENGINE_HTTP2; }
+  void Ask(const std::string & version = "13") {
+    if (two()) {
+      In(Headers(1,
+          {{":method", "CONNECT"}, {":scheme", "http"},
+              {":protocol", "websocket"}, {":authority", "example.com"},
+              {":path", "/chat"}, {"sec-websocket-version", version}},
+          false));
+    } else {
+      In(Handshake(version));
+    }
+    ASSERT_EQ(got.size(), 1u);
+  }
+  void Answer() {
+    ASSERT_EQ(ghsrv_ws_accept(
+                  got[0], nullptr,
+                  [](GHSRV_Request *, GHSRV_Result result, unsigned, void * u) {
+                    *static_cast<GHSRV_Result *>(u) = result;
+                  },
+                  &accepted, nullptr),
+        GHSRV_OK);
+    Spin();
+    Out();
+  }
+  void Accept() {
+    Answer();
+    ASSERT_EQ(accepted, GHSRV_OK);
+  }
+  void Open() {
+    Make();
+    Ask();
+    Accept();
+    ASSERT_EQ(Stats().ws_opened, 1u);
+  }
+  void Frame(const std::string & f) {
+    In(two() ? Data(1, f) : f);
+    Out();
+  }
+  void Read() {
+    (void)ghsrv_ws_read(got[0],
+        [](GHSRV_Request *, GHSRV_Result, const GHSRV_WsEvent *, void *) {},
+        nullptr, nullptr);
+    Spin();
+    Out();
+  }
+};
+
+void ExpectWs(const Rig & r, GHSRV_WsEndClass cls, const std::string & what) {
+  const GHSRV_SessionStats st = r.Stats();
+  EXPECT_EQ(st.ws_opened, 1u) << what;
+  for (int i = 0; i < GHSRV_WS_END_COUNT; i++) {
+    EXPECT_EQ(st.ws_ended[i], i == cls ? 1u : 0u)
+        << what << " class " << i << " [check: ws-end-class]";
+  }
+}
+
+} // namespace
+
+// The Close a peer sends, by its code: one class each, on both carriers, and
+// the request that opened it is a WebSocket's and nothing else's.
+TEST(CountsSession, AWebSocketIsCountedByItsClose) {
+  const struct {
+    int code; // 0: a Close with none
+    GHSRV_WsEndClass cls;
+  } rows[] = {
+      {1000, GHSRV_WS_END_NORMAL}, {1001, GHSRV_WS_END_GOING_AWAY},
+      {1002, GHSRV_WS_END_PROTOCOL}, {1003, GHSRV_WS_END_PROTOCOL},
+      {1007, GHSRV_WS_END_PROTOCOL}, {1010, GHSRV_WS_END_PROTOCOL},
+      {0, GHSRV_WS_END_NO_STATUS}, {1008, GHSRV_WS_END_POLICY},
+      {1009, GHSRV_WS_END_TOO_BIG}, {1011, GHSRV_WS_END_INTERNAL},
+      {3000, GHSRV_WS_END_OTHER}, {4999, GHSRV_WS_END_OTHER},
+  };
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    for (const auto & row : rows) {
+      const std::string what =
+          std::to_string(kind) + " code " + std::to_string(row.code);
+      WsRig r(kind);
+      r.Open();
+      r.Read();
+      r.Frame(wsrig::close_frame(static_cast<uint16_t>(row.code)));
+      ExpectWs(r, row.cls, what);
+      const Ended want{GHSRV_REQUEST_WEBSOCKET, GHSRV_CANCEL_NONE, kNoT, kNoR,
+          r.two() ? 200u : 101u};
+      ExpectOne(r, want, what);
+      ExpectEnded(r.got[0], want, what);
+      EXPECT_EQ(r.End().cause, GHSRV_CONNECTION_NONE) << what;
+      // The switch is not a final response; the tunnel's 200 is.
+      EXPECT_EQ(r.Stats().engine.responses[2], r.two() ? 1u : 0u) << what;
+    }
+  }
+}
+
+// What this end's engine decides, with why the connection it held ended.
+TEST(CountsSession, AWebSocketsOwnEndsSayWhyTheConnectionEnded) {
+  struct Row {
+    std::string name;
+    std::function<void(WsRig &)> act;
+    GHSRV_WsEndClass cls;
+    GHSRV_ConnectionCause cause;
+    GHSRV_TimeoutKind timeout;
+    GHSRV_LimitKind limit;
+    GHSRV_TimeoutKind counted;
+  };
+  const Row rows[] = {
+      {"an unmasked frame",
+          [](WsRig & r) { r.Frame(std::string("\x81\x01x", 3)); },
+          GHSRV_WS_END_PROTOCOL, GHSRV_CONNECTION_CODEC_ERROR, kNoT,
+          GHSRV_LIMIT_NONE, kNoT},
+      {"a frame too large",
+          [](WsRig & r) { r.Frame(wsrig::header_only(2, 1u << 30)); },
+          GHSRV_WS_END_TOO_BIG, GHSRV_CONNECTION_LIMIT, kNoT,
+          GHSRV_LIMIT_WS_SIZE, kNoT},
+      {"a flood of Pings",
+          [](WsRig & r) {
+            std::string all;
+            for (int i = 0; i < 2000; i++) {
+              all += wsrig::ping();
+            }
+            r.Frame(all);
+          },
+          GHSRV_WS_END_POLICY, GHSRV_CONNECTION_LIMIT, kNoT,
+          GHSRV_LIMIT_WS_CALM, kNoT},
+      {"a frame too slow",
+          [](WsRig & r) {
+            r.Frame(wsrig::header_only(2, 1000));
+            for (int i = 0; i < 100 &&
+                 r.Stats().engine.timeouts[GHSRV_TIMEOUT_BODY_PROGRESS] == 0;
+                 i++) {
+              r.Tick(ghsrv_session_next_deadline(r.s));
+            }
+            r.Out();
+            r.Tick(r.now + r.timeouts.ws_close_ms);
+          },
+          GHSRV_WS_END_ABNORMAL, GHSRV_CONNECTION_TIMEOUT,
+          GHSRV_TIMEOUT_BODY_PROGRESS, GHSRV_LIMIT_NONE,
+          GHSRV_TIMEOUT_BODY_PROGRESS},
+      {"silence",
+          [](WsRig & r) {
+            r.Tick(r.now + r.timeouts.ws_idle_ms);
+            r.Out();
+            r.Tick(r.now + r.timeouts.ws_close_ms);
+          },
+          GHSRV_WS_END_ABNORMAL, GHSRV_CONNECTION_TIMEOUT,
+          GHSRV_TIMEOUT_WS_IDLE, GHSRV_LIMIT_NONE, GHSRV_TIMEOUT_WS_IDLE},
+      {"no answer to a Close",
+          [](WsRig & r) {
+            ASSERT_EQ(ghsrv_ws_close(r.got[0], 1000, nullptr, 0, nullptr),
+                GHSRV_OK);
+            r.Out();
+            r.Tick(r.now + r.timeouts.ws_close_ms);
+          },
+          GHSRV_WS_END_ABNORMAL, GHSRV_CONNECTION_TIMEOUT,
+          GHSRV_TIMEOUT_WS_CLOSE, GHSRV_LIMIT_NONE, GHSRV_TIMEOUT_WS_CLOSE},
+      {"an abort",
+          [](WsRig & r) {
+            ASSERT_EQ(ghsrv_request_abort(r.got[0], nullptr), GHSRV_OK);
+          },
+          GHSRV_WS_END_ABNORMAL, GHSRV_CONNECTION_APPLICATION, kNoT,
+          GHSRV_LIMIT_NONE, kNoT},
+      {"a stop's deadline",
+          [](WsRig & r) {
+            ASSERT_EQ(ghsrv_session_shutdown(r.s, r.now + 10), GHSRV_OK);
+            r.Out();
+            r.Tick(r.now + 10);
+          },
+          GHSRV_WS_END_ABNORMAL, GHSRV_CONNECTION_STOPPED_AT_DEADLINE, kNoT,
+          GHSRV_LIMIT_NONE, GHSRV_TIMEOUT_DRAIN},
+      {"the peer's close",
+          [](WsRig & r) {
+            ASSERT_EQ(ghsrv_session_input_end(r.s), GHSRV_OK);
+          },
+          GHSRV_WS_END_ABNORMAL, GHSRV_CONNECTION_PEER_CLOSED, kNoT,
+          GHSRV_LIMIT_NONE, kNoT},
+  };
+  for (const Row & row : rows) {
+    WsRig r(GHSRV_ENGINE_HTTP1);
+    // As seldom as is allowed: a Ping due is counted, and ends nothing.
+    r.timeouts.ws_ping_interval_ms = r.timeouts.ws_idle_ms / 2;
+    r.Open();
+    row.act(r);
+    r.Out();
+    ExpectWs(r, row.cls, row.name);
+    const GHSRV_EngineEnd e = r.End();
+    EXPECT_EQ(e.cause, row.cause) << row.name;
+    EXPECT_EQ(e.timeout, row.timeout) << row.name;
+    EXPECT_EQ(e.limit, row.limit) << row.name;
+    if (row.counted != 0) {
+      EXPECT_EQ(r.Stats().engine.timeouts[row.counted], 1u)
+          << row.name << " [check: ws-timeout-counted]";
+    }
+  }
+}
+
+// The same on a tunnel ends the stream alone: its timeouts are counted, and
+// the connection has not ended for them.
+TEST(CountsSession, ATunnelsEndIsNotItsConnections) {
+  WsRig r(GHSRV_ENGINE_HTTP2);
+  r.timeouts.ws_ping_interval_ms = 1000;
+  r.timeouts.ws_idle_ms = 2500;
+  r.Open();
+  r.Tick(r.now + 1000);
+  r.Out();
+  r.Tick(r.now + 1000);
+  r.Out();
+  EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_PING], 2u);
+  r.Tick(r.now + 500);
+  r.Out();
+  EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_IDLE], 1u);
+  r.Tick(r.now + r.timeouts.ws_close_ms);
+  r.Out();
+  EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_CLOSE], 1u);
+  EXPECT_EQ(r.End().cause, GHSRV_CONNECTION_NONE);
+  ExpectWs(r, GHSRV_WS_END_ABNORMAL, "tunnel");
+}
+
+// The client leaving is answered with a Close and a wait, which is the
+// WebSocket's own and not a stop's.
+TEST(CountsSession, AClientsGoawayTimesTheClosingHandshake) {
+  WsRig r(GHSRV_ENGINE_HTTP2);
+  r.Open();
+  r.In(h2rig::Goaway(0, 0));
+  r.Out();
+  r.Tick(r.now + r.timeouts.ws_close_ms);
+  EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_CLOSE], 1u)
+      << "[check: ws-goaway-kind]";
+  EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_DRAIN], 0u);
+}
+
+// An application that lets go of an open one, and a handshake refused.
+TEST(CountsSession, AWebSocketsRequestHasOneOutcome) {
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    const std::string what = std::to_string(kind);
+    {
+      WsRig r(kind);
+      r.Open();
+      r.Release(0);
+      r.Out();
+      ExpectOne(r, {GHSRV_REQUEST_WEBSOCKET, GHSRV_CANCEL_NONE, kNoT, kNoR, 0},
+          what);
+      r.Frame(wsrig::close_frame(1011));
+      ExpectWs(r, GHSRV_WS_END_INTERNAL, what);
+      EXPECT_EQ(r.End().cause,
+          r.two() ? GHSRV_CONNECTION_NONE : GHSRV_CONNECTION_APPLICATION)
+          << what;
+    }
+    {
+      WsRig r(kind);
+      r.Make();
+      r.Ask("12");
+      r.Answer();
+      ASSERT_NE(r.accepted, GHSRV_OK) << what;
+      const Ended want{
+          GHSRV_REQUEST_COMPLETE, GHSRV_CANCEL_NONE, kNoT, kNoR,
+          r.two() ? 400u : 426u};
+      ExpectOne(r, want, what);
+      ExpectEnded(r.got[0], want, what);
+      EXPECT_EQ(r.Stats().ws_opened, 0u) << what;
+      EXPECT_EQ(r.Stats().engine.responses[4], 1u) << what;
+    }
+    {
+      // Destroyed while open: one end, and an abnormal one, which a count
+      // read after cannot show; the handle says it was a WebSocket.
+      WsRig r(kind);
+      r.Open();
+      ghsrv_session_destroy(r.s);
+      r.s = nullptr;
+      EXPECT_EQ(HowEnded(r.got[0]).outcome, GHSRV_REQUEST_WEBSOCKET) << what;
+    }
+  }
+}
+
+int main(int argc, char ** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

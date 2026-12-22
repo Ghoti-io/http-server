@@ -174,6 +174,14 @@ typedef struct GHSRV_WatchRecord {
 } GHSRV_WatchRecord;
 
 /** @brief A request. */
+/** How a request ended, as it is counted and reported. */
+typedef struct GHSRV_RequestEnd {
+  GHSRV_RequestOutcome outcome; ///< 0 until it has.
+  GHSRV_CancelCause cancel;     ///< With ::GHSRV_REQUEST_CANCELED.
+  GHSRV_TimeoutKind timeout;    ///< The timeout that canceled it.
+  GHSRV_RefusalCause refusal;   ///< The refusal that canceled it.
+} GHSRV_RequestEnd;
+
 struct GHSRV_Request {
   /** The reference word; see the file's description. */
   GCU_Atomic_Size refs;
@@ -248,6 +256,10 @@ struct GHSRV_Request {
   uint64_t exchange;
   int cancelled;             ///< Canceled by the library.
   int head_sent;             ///< A final response head was sent.
+  unsigned status;           ///< The final response's; 0 while there is none.
+  GHSRV_RequestEnd end;      ///< The first thing that ended it.
+  int dispatched;            ///< Handed to the application.
+  int ws_opened;             ///< Answered with a WebSocket.
   int response_ended;        ///< Ended, failed or aborted.
   int content_wanted;        ///< A read has been asked for.
   /** The handler returned with calls of its own still posted, which may

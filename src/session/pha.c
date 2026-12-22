@@ -79,6 +79,7 @@ GHSRV_Result ghsrv_sess_pha_begin(
     // over. The reset is the server's own, not the peer's.
     if (ghsrv_h2_http11_required(s->engine, ghsrv_sess_now(s), r->exchange) ==
         GHSRV_OK) {
+      ghsrv_sess_note_cancel(r, GHSRV_CANCEL_HTTP11_REQUIRED, 0, 0);
       ghsrv_request_cancelled(r);
       ghsrv_sess_let_go(s, r);
     }
@@ -174,11 +175,14 @@ int ghsrv_sess_pha_tick(GHSRV_Session * s) {
   if (!s->pha_pending || ghsrv_sess_now(s) < s->pha_deadline) {
     return 0;
   }
-  ghsrv_sess_pha_fail(s);
+  ghsrv_engine_count_timeout(s->engine, GHSRV_TIMEOUT_PHA_ANSWER);
+  ghsrv_engine_note_timeout(s->engine, GHSRV_TIMEOUT_PHA_ANSWER);
+  ghsrv_sess_pha_fail(s, GHSRV_CANCEL_TIMEOUT, GHSRV_TIMEOUT_PHA_ANSWER);
   return 1;
 }
 
-void ghsrv_sess_pha_fail(GHSRV_Session * s) {
+void ghsrv_sess_pha_fail(
+    GHSRV_Session * s, GHSRV_CancelCause cause, GHSRV_TimeoutKind timeout) {
   if (!s->pha_pending) {
     return;
   }
@@ -189,6 +193,7 @@ void ghsrv_sess_pha_fail(GHSRV_Session * s) {
     ghsrv_call_complete(c, GHSRV_ERR_CANCELLED);
   }
   if (r != NULL) {
+    ghsrv_sess_note_cancel(r, cause, timeout, 0);
     ghsrv_sess_cancel(s, r);
   }
 }

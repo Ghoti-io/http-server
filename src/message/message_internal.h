@@ -49,6 +49,7 @@
 
 #include <ghoti.io/http-server/engine.h>
 #include <ghoti.io/http-server/limits.h>
+#include <ghoti.io/http-server/observe.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -142,74 +143,6 @@ typedef struct GHSRV_SentLength {
   uint64_t length;        ///< The declared length.
   uint64_t sent;          ///< Bytes of content sent so far.
 } GHSRV_SentLength;
-
-/** @brief Why a request was refused before its handler finished it. */
-typedef enum GHSRV_RefusalCause {
-  GHSRV_REFUSE_MALFORMED = 1,   ///< Bytes the protocol forbids (400).
-  GHSRV_REFUSE_VERSION,         ///< An HTTP version not served (505).
-  GHSRV_REFUSE_TRANSFER_CODING, ///< A transfer coding not implemented (501).
-  GHSRV_REFUSE_TARGET,          ///< The request target over its cap (414).
-  GHSRV_REFUSE_METHOD,          ///< The method over its cap (501).
-  GHSRV_REFUSE_FIELDS,          ///< The field section over its cap (431).
-  GHSRV_REFUSE_BODY,            ///< The content over its cap (413).
-  GHSRV_REFUSE_CHUNK_LINE,      ///< A chunk-size line or extension over its cap (400).
-  GHSRV_REFUSE_TRAILERS,        ///< The trailer section over its cap (431).
-  GHSRV_REFUSE_OUT_OF_MEMORY,   ///< An allocation failed (503).
-  GHSRV_REFUSE_INTERNAL,        ///< This library's own fault (500).
-  /**
-   * Starting the request would take the server over its memory budget.
-   * HTTP/1.1: 503 and close; HTTP/2: `RST_STREAM REFUSED_STREAM`. Arises only
-   * before dispatch; a client engine's request that would start an exchange
-   * returns ::GHSRV_ERR_REFUSED.
-   */
-  GHSRV_REFUSE_OVER_BUDGET,
-  /**
-   * The server is draining and starts no new request. HTTP/1.1: 503 and
-   * close; HTTP/2: `RST_STREAM REFUSED_STREAM` for a stream above the last one
-   * the GOAWAY admitted. Arises only before dispatch; a client engine's
-   * request returns ::GHSRV_ERR_REFUSED.
-   */
-  GHSRV_REFUSE_DRAINING,
-  /**
-   * The request is for a scheme, port or host this connection does not
-   * answer for (RFC 9110 sections 7.4 and 15.5.20). HTTP/1.1: 421 and close;
-   * HTTP/2: 421 on the stream. Arises only before dispatch.
-   */
-  GHSRV_REFUSE_MISDIRECTED
-} GHSRV_RefusalCause;
-
-/** @brief Each timeout of ::GHSRV_Timeouts, as the thing that fired. */
-typedef enum GHSRV_TimeoutKind {
-  GHSRV_TIMEOUT_H1_HEAD = 1,
-  GHSRV_TIMEOUT_H1_IDLE,
-  GHSRV_TIMEOUT_H2_HEADER_BLOCK,
-  /**
-   * The peer's connection preface and first SETTINGS are overdue. It runs on
-   * GHSRV_Timeouts::h2_header_block_ms.
-   */
-  GHSRV_TIMEOUT_H2_PREFACE,
-  GHSRV_TIMEOUT_H2_IDLE,
-  GHSRV_TIMEOUT_H2_SETTINGS_ACK,
-  GHSRV_TIMEOUT_BODY_PROGRESS, ///< The body stall or the body rate floor.
-  /**
-   * The write stall or the write rate floor of one response: the HTTP/1.1
-   * connection, or one HTTP/2 stream held by its own window.
-   */
-  GHSRV_TIMEOUT_WRITE_PROGRESS,
-  /**
-   * HTTP/2: the same rules applied to the connection, when the transport is
-   * not taking what there is to write.
-   */
-  GHSRV_TIMEOUT_H2_CONNECTION_WRITE,
-  GHSRV_TIMEOUT_PHA_ANSWER,
-  GHSRV_TIMEOUT_REVOCATION_FETCH,
-  GHSRV_TIMEOUT_REVOCATION_URL,
-  GHSRV_TIMEOUT_WS_CLOSE,
-  GHSRV_TIMEOUT_WS_PING,
-  GHSRV_TIMEOUT_WS_IDLE,
-  GHSRV_TIMEOUT_LINGER,
-  GHSRV_TIMEOUT_DRAIN          ///< The deadline given to a stop.
-} GHSRV_TimeoutKind;
 
 /** @brief What the engine does about a refusal or a timeout. */
 typedef enum GHSRV_OutcomeAction {

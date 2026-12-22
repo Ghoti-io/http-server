@@ -925,18 +925,10 @@ plant fuzz-write-after-close src/engine/h1.c fuzz-replay \
 # A request refused with 417 handed to the application as well.
 plant fuzz-handler-for-refused src/engine/h1.c fuzz-replay \
   'a handler run for a refused request' \
-    '    if (!put_simple_response(h, 417)) {
-      close_now(h, GHSRV_ENGINE_CLOSED);
-      return;
-    }
-    staged_close(h);
+    '    refuse(h, GHSRV_REFUSE_EXPECTATION);
     return;
   }' \
-    '    if (!put_simple_response(h, 417)) {
-      close_now(h, GHSRV_ENGINE_CLOSED);
-      return;
-    }
-    staged_close(h);
+    '    refuse(h, GHSRV_REFUSE_EXPECTATION);
   }'
 
 # Content reported past the unread bound.
@@ -1853,7 +1845,8 @@ plant 503-without-close src/engine/h1.c testBudget_pressure \
   refuse(h, GHSRV_REFUSE_OVER_BUDGET);
   return GHSRV_OK;' \
     '  engine->now_ms = now_ms;
-  cancel_exchange(h);
+  const H1Why why = {GHSRV_CANCEL_REFUSED, 0, GHSRV_REFUSE_OVER_BUDGET};
+  cancel_exchange(h, why);
   size_t before = h->out_len;
   h->own_write = 1;
   if (put_status_line(h, 503) && put_date(h) &&
@@ -1982,7 +1975,8 @@ plant h2-session-write-per-frame src/session/session.c testSession \
   if (s->pha_pending && s->in_len > s->engine->limits.pha_max_buffered_bytes) {
     // More held behind the question than the bound: the connection is closed
     // rather than the held octets given to the protocol early.
-    ghsrv_sess_pha_fail(s);
+    ghsrv_engine_note_limit(s->engine, GHSRV_LIMIT_PHA_MAX_BUFFERED_BYTES);
+    ghsrv_sess_pha_fail(s, GHSRV_CANCEL_CONNECTION_LOST, 0);
   }
   settle(s);
   leave(s);' \
@@ -2248,9 +2242,9 @@ plant echo-misdirected-unreachable examples/echo.h testEcho \
 
 plant h2-fail-hsts-from-the-exchange src/engine/h2.c testH2_engine \
     'H2Parity.AFailedRequestIsAnsweredForItsSchemeNotTheTransports @ h2-fail-hsts-from-the-exchange' \
-    '    answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
+    '    (void)answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
         s->https, 0);' \
-    '    answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
+    '    (void)answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
         h->e->secure, 0);'
 plant h2-oversize-hsts-from-transport src/engine/h2.c testH2_engine \
     'H2Parity.AnOversizeHeadIsAnsweredForTheTransportInBothProtocols @ h2-oversize-hsts-from-transport' \
@@ -2266,10 +2260,10 @@ plant h2-oversize-hsts-from-transport src/engine/h2.c testH2_engine \
 plant h2-fail-held-head-answered src/engine/h2.c testH2_engine \
     'H2Response.AFailureWhileTheHeadIsHeldCutsItOffAndWritesNoHead @ h2-fail-held-head-answered' \
     '  if (known(h, exchange, &s) == GHSRV_OK && !s->responded) {
-    answer(h, s->id, 500,' \
+    (void)answer(h, s->id, 500,' \
     '  if (known(h, exchange, &s) == GHSRV_OK &&
       (!s->responded || s->held_final != NULL)) {
-    answer(h, s->id, 500,'
+    (void)answer(h, s->id, 500,'
 
 plant h2-bound-refusal-counted-twice src/engine/h2.c testH2_engine \
     'H2Refusals.ARefusalTheClientProvokesIsCounted @ h2-bound-refusal-counted-twice' \
@@ -3612,11 +3606,13 @@ plant ws-oom-after-close-kept-open src/engine/ws.c testWs_engine_verify \
 plant ws-close-timer-early src/engine/ws.c testWs_engine_verify \
   'WsEngineVerify.AnIdleCloseWithASilentPeerEndsAtTheCloseTime @ close-silent-peer' \
     'now >= ws->close_at) {
+    timeout_fired(ws, GHSRV_TIMEOUT_WS_CLOSE);
     abort_ws(ws);
     return;
   }
   // A frame that is taking too long.' \
     'now + 1 >= ws->close_at) {
+    timeout_fired(ws, GHSRV_TIMEOUT_WS_CLOSE);
     abort_ws(ws);
     return;
   }
@@ -4053,9 +4049,7 @@ plant h2-rapid-reset src/engine/h2.c testH2_engine \
 plant h2-answers-uncounted src/engine/h2.c testH2_engine \
     'H2Refusals.ARefusalTheClientProvokesIsCounted @ h2-answers-uncounted' \
     '    (void)ghttp_h2_conn_count_refusal(h->codec);
-  }
-}' '  }
-}'
+  }' '  }'
 plant h2-refusals-uncounted src/engine/h2.c testH2_engine \
     'H2Refusals.ARefusalTheClientProvokesIsCounted @ h2-refusals-uncounted' \
     '  return counted ? ghttp_h2_conn_refuse_stream(h->codec, id, code)
@@ -4081,14 +4075,12 @@ plant h2-refused-after-response src/engine/h2.c testH2_engine \
 
 plant h2-refused-connect-left-open src/engine/h2.c testH2_engine \
     'H2Refusals.AConnectAnsweredAfterItsHeadIsNotLeftOpen @ h2-refused-connect-left-open' \
-    'cause, s->st.content_complete && !s->is_connect,' \
-    'cause, s->st.content_complete,'
+    '        s->st.content_complete && !s->is_connect, s->https, provoked(cause));' \
+    '        s->st.content_complete, s->https, provoked(cause));'
 plant h2-ended-connect-uncounted src/engine/h2.c testH2_engine \
     'H2Refusals.AConnectAnsweredAfterItsHeadIsNotLeftOpen @ h2-ended-connect-uncounted' \
     '    (void)ghttp_h2_conn_count_refusal(h->codec);
-  }
-}' '  }
-}'
+  }' '  }'
 plant h2-server-refusals-counted src/engine/h2.c testH2_engine \
     'H2Refusals.AConnectAnsweredAfterItsHeadIsNotLeftOpen @ h2-server-refusals-counted' \
     '  return cause != GHSRV_REFUSE_OUT_OF_MEMORY &&
@@ -4138,22 +4130,22 @@ plant h2-eof-waits-for-window src/engine/h2.c testH2_engine \
     'H2End.AClosedClientIsServedWhatItSentWhole @ h2-eof-waits-for-window' \
     '  while (h->peer_eof && (s = first(h, H2_BY_SHUT)) != NULL) {
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
-    stream_cancel(h, s);
+    stream_cancel(h, s, GHSRV_CANCEL_CONNECTION_LOST);
   }
   while (h->peer_eof && any_connection_shut(h)) {
     s = first(h, H2_BY_NEED);
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
-    stream_cancel(h, s);
+    stream_cancel(h, s, GHSRV_CANCEL_CONNECTION_LOST);
   }
 ' \
     '  while (!h->peer_eof && (s = first(h, H2_BY_SHUT)) != NULL) {
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
-    stream_cancel(h, s);
+    stream_cancel(h, s, GHSRV_CANCEL_CONNECTION_LOST);
   }
   while (!h->peer_eof && any_connection_shut(h)) {
     s = first(h, H2_BY_NEED);
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
-    stream_cancel(h, s);
+    stream_cancel(h, s, GHSRV_CANCEL_CONNECTION_LOST);
   }
 '
 plant h2-renegotiation-ignored src/engine/h2.c testH2_engine \
@@ -4179,9 +4171,9 @@ plant h2-settings-flood src/engine/h2.c testH2_engine \
 plant h2-stream-error-ends-connection src/engine/h2.c testH2_engine \
     'H2Abuse.AnEmptyFieldNameIsItsStreamsError @ h2-stream-error-ends-connection' \
     '  case GHTTP_H2_EVENT_STREAM_ERROR:
-    on_stream_gone(h, cev->stream_id);' '  case GHTTP_H2_EVENT_STREAM_ERROR:
+    on_stream_error(h, cev->stream_id, cev->error_code);' '  case GHTTP_H2_EVENT_STREAM_ERROR:
     end_connection(h, GHTTP_H2_PROTOCOL_ERROR);
-    on_stream_gone(h, cev->stream_id);'
+    on_stream_error(h, cev->stream_id, cev->error_code);'
 plant h2-internal-buffering src/engine/h2.c testH2_engine \
     'H2Abuse.AClientThatReadsNothingHoldsNoMoreThanTheBound @ h2-internal-buffering' \
     '  if (queued >= bound) {
@@ -4475,11 +4467,10 @@ plant h2-sliver-at-the-bound src/engine/h2.c testH2_engine \
 
 plant h2-stream-error-ignored src/engine/h2.c testH2_engine \
   'H2Content.AStreamErrorAfterDispatchCancelsTheExchange @ h2-stream-error-ignored' \
-    '  case GHTTP_H2_EVENT_STREAM_RESET:
-  case GHTTP_H2_EVENT_STREAM_ERROR:
-' \
-    '  case GHTTP_H2_EVENT_STREAM_RESET:
-'
+    '    stream_cancel(h, s, cause == GHSRV_REFUSE_TRAILERS
+            ? GHSRV_CANCEL_REFUSED
+            : GHSRV_CANCEL_CODEC_ERROR);' \
+    '    (void)s;'
 
 plant h2-unfinished-refusal-uncounted src/engine/h2.c testH2_engine \
   'H2Abuse.RefusalsOfEveryShapeAreCounted_CVE_2025_8671 @ h2-unfinished-refusal-uncounted' \
@@ -4763,15 +4754,17 @@ plant fuzz-h2-cancel-untold src/engine/h2.c fuzz-replay \
 plant h2-renegotiation-after-the-end src/engine/h2.c testH2_engine \
     'H2End.ARenegotiationAfterTheEndWritesNothing @ h2-renegotiation-after-the-end' \
     '  if (engine->close_state == GHSRV_ENGINE_OPEN) {
+    ghsrv_engine_note_end(engine, GHSRV_CONNECTION_RENEGOTIATION);
     end_connection(h, GHTTP_H2_PROTOCOL_ERROR);' \
     '  if (engine != NULL) {
+    ghsrv_engine_note_end(engine, GHSRV_CONNECTION_RENEGOTIATION);
     end_connection(h, GHTTP_H2_PROTOCOL_ERROR);'
 
 plant h2-held-write-failure-unnoticed src/engine/h2.c testH2_engine \
     'H2End.AFailureWhileAHeldHeadIsWrittenEndsTheConnectionAtOnce @ h2-held-write-failure-unnoticed' \
     '    flush_held(h);
     if (codec_failed(h)) {
-      staged_close(h);
+      codec_ended(h);
     }
 ' \
     '    flush_held(h);
@@ -4859,9 +4852,9 @@ plant ws-close-no-letgo src/session/session_ws.c testWs_session_h2 \
 plant ws-release-no-close src/session/session_ws.c testWs_session \
   'WsSession.ReleasingTheHandleWithoutClosingIs1011 @ release-no-close' \
     '  if (ghsrv_ws_phase(wc->ws) == GHSRV_WS_OPEN) {
-    (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);' \
+    if (!wc->h2) {' \
     '  if (0) {
-    (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);'
+    if (!wc->h2) {'
 
 plant ws-drain-no-1001-session src/session/session.c testWs_session \
   'WsSession.AStopSendsClose1001ToAnOpenWebSocket @ drain-session-1001' \
@@ -5303,6 +5296,7 @@ plant ws-sock-h2-misdirected src/driver/driver.c testWs_combos \
 plant ws-sock-stop-h1-no-1001 src/session/session_ws.c testWs_combos \
   'WsCombos.AStopWithARequest @ ws-sock-stop-mixed-h1' \
     '  if (wc != NULL && wc->ws != NULL) {
+    ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_DRAIN);
     ghsrv_ws_shutdown(wc->ws, ghsrv_sess_now(s), deadline_ms);
   }' \
     '  (void)wc;
@@ -5875,8 +5869,9 @@ plant ws-second-read-accepted-h1 src/session/session_ws.c testWs_session \
 
 plant ws-501-counted-not src/engine/h2.c testWs_session_h2 \
   'WsSessionH2Calls.A501ForAnotherProtocolIsCounted @ ws-501-counted-not' \
-    '      answer(h, id, 501, ended, h->e->secure, 1);' \
-    '      answer(h, id, 501, ended, h->e->secure, 0);'
+    '      refuse(h, id, GHSRV_REFUSE_CONNECT_PROTOCOL, ended, h->e->secure);' \
+    '      (void)refuse_as(h, id, GHSRV_REFUSE_CONNECT_PROTOCOL, ended,
+          h->e->secure, 0);'
 
 plant ws-refusal-fields-dropped src/session/session_ws.c testWs_session \
   'WsSessionWire.ARefusalThatNamesAnUpgradeSaysSoInConnection @ h1-refusal-fields' \
@@ -7270,36 +7265,38 @@ plant early-425-after-head src/engine/h1.c testH1_engine \
     return GHSRV_ERR_INVALID;
   }
   engine->now_ms = now_ms;
+  ghsrv_engine_count_refusal(engine, GHSRV_REFUSE_TOO_EARLY);
   GHSRV_MessageInfo request;' \
     'h->x.cancelled) {
     return GHSRV_ERR_INVALID;
   }
   engine->now_ms = now_ms;
+  ghsrv_engine_count_refusal(engine, GHSRV_REFUSE_TOO_EARLY);
   GHSRV_MessageInfo request;'
 
 # A 425 counted against the peer.
 plant early-425-counted src/engine/h2.c testH2_engine \
   'H2TooEarly.ManyOfThemDoNotEndTheConnection @ early-425-h2-counted' \
-    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+    '    (void)answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
         0);' \
-    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+    '    (void)answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
         1);'
 
 # A 425 under this end's bound on its refusals.
 plant early-425-pressure src/engine/h2.c testH2_engine \
   'H2TooEarly.ManyOfThemDoNotEndTheConnection @ early-425-h2-counted' \
-    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+    '    (void)answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
         0);' \
-    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+    '    (void)answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
         0);
     pressure_refused(h);'
 
 # A request still arriving left open after its 425.
 plant early-425-h2-open src/engine/h2.c testH2_engine \
   'H2TooEarly.ARequestIsAnswered425OnItsStreamAlone @ early-425-h2-incomplete-open' \
-    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+    '    (void)answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
         0);' \
-    '    answer(h, s->id, 425, 1, s->https, 0);'
+    '    (void)answer(h, s->id, 425, 1, s->https, 0);'
 
 # A 425 that leaves an event behind.
 plant early-425-h2-event src/engine/h2.c testH2_engine \
@@ -7309,7 +7306,7 @@ plant early-425-h2-event src/engine/h2.c testH2_engine \
 }
 
 static GHSRV_Result h2_respond(' \
-    '  stream_cancel(h, s);
+    '  stream_cancel(h, s, GHSRV_CANCEL_REFUSED);
   return settled(h, exchange, GHSRV_OK);
 }
 
@@ -8105,9 +8102,9 @@ plant early-held-bound src/engine/h2.c testEarly_session \
 # A 425 counted as a refusal.
 plant early-425-many src/engine/h2.c testEarly_session \
   'EarlySession.ManyTooEarlyAnswersDoNotEndTheConnection @ early-425-many' \
-    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+    '    (void)answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
         0);' \
-    '    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+    '    (void)answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
         1);'
 
 # A client told nothing when its request cannot be made.
@@ -8287,9 +8284,19 @@ plant early-425-draining src/engine/h1.c testH1_engine \
 plant early-425-write-clock src/engine/h1.c testH1_engine \
   'H1TooEarly.ItsWriteIsTimedAsAnyResponses @ early-425-write-clock' \
     '  output_started(h, before);
+  engine->answered = 425;
+  ghsrv_engine_count_response(engine, 425);
+  if (closing) {
+    engine->end.status = 425;
+  }
   h->x.closing = closing;
   // Which also times' \
-    '  h->x.closing = closing;
+    '  engine->answered = 425;
+  ghsrv_engine_count_response(engine, 425);
+  if (closing) {
+    engine->end.status = 425;
+  }
+  h->x.closing = closing;
   // Which also times'
 
 # An early CONNECT's 425 leaving its stream open.
@@ -9514,6 +9521,141 @@ plant fiber-ws-handover-always-text src/request/fiber.c testFiber_ws \
     '        request, binary, data, len, end, release, release_user, &done);' \
     '        request, false, data, len, end, release, release_user, &done);
     (void)binary;'
+
+# ---- What an engine and a session count ----------------------------------------
+
+# A timeout that fired and was not counted.
+plant count-h1-timeout src/engine/h1.c testCounts_engine \
+  'CountsEngine.Http1CountsEachTimeoutUnderItsKind @ h1-timeout-counted' \
+    '  ghsrv_engine_count_timeout(h->e, which);' ''
+
+# The canceled exchange says a timeout, and not which.
+plant count-h1-timeout-cause src/engine/h1.c testCounts_engine \
+  'CountsEngine.Http1CountsEachTimeoutUnderItsKind @ h1-timeout-cause' \
+    '          : GHSRV_CANCEL_TIMEOUT,
+      which, 0};' \
+    '          : GHSRV_CANCEL_TIMEOUT,
+      GHSRV_TIMEOUT_H1_HEAD, 0};'
+
+# The deadline of a stop told as any timeout.
+plant count-h1-drain-cause src/engine/h1.c testCounts_engine \
+  'CountsEngine.Http1CountsEachTimeoutUnderItsKind @ h1-drain-cause' \
+    '          ? GHSRV_CANCEL_DRAIN_DEADLINE
+          : GHSRV_CANCEL_TIMEOUT,' \
+    '          ? GHSRV_CANCEL_TIMEOUT
+          : GHSRV_CANCEL_TIMEOUT,'
+
+# A broken protocol told as a refusal.
+plant count-h1-cancel-cause src/engine/h1.c testCounts_engine \
+  'CountsEngine.Http1RefusesContentUnderItsOwnCause @ h1-cancel-cause' \
+    '                            : GHSRV_CANCEL_CODEC_ERROR;' \
+    '                            : GHSRV_CANCEL_REFUSED;'
+
+# A head the engine refused, which nobody is told of.
+plant count-h1-refusal-untold src/engine/h1.c testCounts_engine \
+  'CountsEngine.Http1RefusesEachHeadUnderItsOwnCause @ h1-refusal-told' \
+    '    tell_refused(h, cause, 0);' '    (void)cause;'
+
+# A request the session has, told again as one it never had.
+plant count-h1-refusal-told-twice src/engine/h1.c testCounts_engine \
+  'CountsEngine.Http1RefusesContentUnderItsOwnCause @ h1-refusal-told-twice' \
+    '  if (first) {
+    tell_refused(h, cause, 0);' \
+    '  if (first || cause != 0) {
+    tell_refused(h, cause, 0);'
+
+plant count-h2-refusal src/engine/h2.c testCounts_engine \
+  'CountsEngine.Http2RefusesEachHeadUnderItsOwnCause @ h2-refusal-counted' \
+    '  unsigned status = 0;
+  ghsrv_engine_count_refusal(h->e, cause);' \
+    '  unsigned status = 0;'
+
+# A head the codec reset before the engine saw it.
+plant count-h2-refusal-untold src/engine/h2.c testCounts_engine \
+  'CountsEngine.Http2RefusesEachHeadUnderItsOwnCause @ h2-refusal-told' \
+    '    tell_refused(h, cause, 0, NULL);' ''
+
+plant count-h2-cancel-cause src/engine/h2.c testCounts_engine \
+  'CountsEngine.Http2SaysWhyAStreamWasCanceled @ h2-cancel-cause' \
+    'GHSRV_CANCEL_PEER_RESET' 'GHSRV_CANCEL_CONNECTION_LOST'
+
+# The peer's resets counted as this end's.
+plant count-h2-resets-swapped src/engine/h2.c testCounts_engine \
+  'CountsEngine.Http2SaysWhyAStreamWasCanceled @ h2-resets-each-way' \
+    '  memcpy(out->h2_resets_sent, c.resets_sent, sizeof c.resets_sent);' \
+    '  memcpy(out->h2_resets_sent, c.resets_received, sizeof c.resets_sent);'
+
+plant count-h2-timeout-cause src/engine/h2.c testCounts_engine \
+  'CountsEngine.Http2SaysWhyAStreamWasCanceled @ h2-timeout-cause' \
+    '  s->timeout = which;' '  (void)which;'
+
+plant count-h2-timeout src/engine/h2.c testCounts_engine \
+  'CountsEngine.Http2CountsEachConnectionTimeout @ h2-timeout-counted' \
+    '  ghsrv_engine_count_timeout(h->e, due.kind);' ''
+
+plant count-h2-timeout-kind src/engine/h2.c testCounts_engine \
+  'CountsEngine.Http2CountsEachConnectionTimeout @ h2-timeout-kind' \
+    '    ghsrv_engine_note_timeout(h->e, due.kind);' \
+    '    ghsrv_engine_note_timeout(h->e, GHSRV_TIMEOUT_H2_PREFACE);'
+
+# The streams a connection takes with it, told only that it is gone.
+plant count-h2-connection-cancels src/engine/engine.c testCounts_engine \
+  'CountsEngine.Http2SaysWhyTheConnectionEnded @ h2-connection-cancels' \
+    '    *cause = GHSRV_CANCEL_DRAIN_DEADLINE;' ''
+
+# What followed from the end told as its cause.
+plant count-first-cause src/engine/engine.c testCounts_engine \
+  'CountsEngine.TheFirstCauseThatIsNotOrderlyIsKept @ first-cause-kept' \
+    '  if (!was_orderly(&e->end) ||
+' \
+    '  if ((!was_orderly(&e->end) && end_is_orderly(cause)) ||
+'
+
+# A response given whole in parts, which nothing says ended.
+plant count-request-outcome src/session/session.c testCounts_session \
+  'CountsSession.EachThingTheApplicationDoesIsItsOwnOutcome @ request-outcome' \
+    '    note(r, GHSRV_REQUEST_ABORTED);' '    note(r, GHSRV_REQUEST_COMPLETE);'
+
+plant count-request-cancel-cause src/session/session.c testCounts_session \
+  'CountsSession.EachCancellationSaysWhatItWas @ request-cancel-cause' \
+    '  r->end.cancel = cause;' '  r->end.cancel = GHSRV_CANCEL_CONNECTION_LOST;
+  (void)cause;'
+
+# The status the engine wrote for a canceled request is lost.
+plant count-request-status src/session/session.c testCounts_session \
+  'CountsSession.EachCancellationSaysWhatItWas @ request-status' \
+    '        r->status = ev->status;' '        r->status = 0;'
+
+plant count-pha-timeout src/session/pha.c testCounts_session \
+  'CountsSession.ThePostHandshakeWaitSaysWhatEndedIt @ pha-timeout-counted' \
+    '  ghsrv_engine_count_timeout(s->engine, GHSRV_TIMEOUT_PHA_ANSWER);' ''
+
+# A Close with no code taken for no Close.
+plant count-ws-end-class src/session/session_ws.c testCounts_session \
+  'CountsSession.AWebSocketIsCountedByItsClose @ ws-end-class' \
+    '    return GHSRV_WS_END_NO_STATUS;' '    return GHSRV_WS_END_ABNORMAL;'
+
+plant count-ws-timeout src/engine/ws.c testCounts_session \
+  'CountsSession.AWebSocketsOwnEndsSayWhyTheConnectionEnded @ ws-timeout-counted' \
+    '  ghsrv_engine_count_timeout(ws->carrier, which);' ''
+
+# A client that leaves timed as a stop of the server's.
+plant count-ws-goaway-kind src/session/session_ws.c testCounts_session \
+  'CountsSession.AClientsGoawayTimesTheClosingHandshake @ ws-goaway-kind' \
+    '          GHSRV_TIMEOUT_WS_CLOSE);' '          GHSRV_TIMEOUT_DRAIN);'
+
+# The fuzz harnesses hold the counts to what was reported and written.
+plant count-fuzz-response src/engine/h1.c fuzz-replay \
+  'responses counted are not the responses written' \
+    '  ghsrv_engine_count_response(h->e, status);' ''
+
+plant count-fuzz-refusal src/engine/h1.c fuzz-replay \
+  'a refusal not counted under its cause' \
+    '    ghsrv_engine_count_refusal(h->e, cause);' ''
+
+plant count-fuzz-resets src/engine/h2.c fuzz-replay \
+  'a frame written and not counted under its code' \
+    '  memcpy(out->h2_resets_sent, c.resets_sent, sizeof c.resets_sent);' ''
 
 # ---- Run what was queued above ---------------------------------------------------
 

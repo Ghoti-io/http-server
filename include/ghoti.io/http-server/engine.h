@@ -98,6 +98,7 @@
 #include <ghoti.io/http-server/allocator.h>
 #include <ghoti.io/http-server/core.h>
 #include <ghoti.io/http-server/limits.h>
+#include <ghoti.io/http-server/observe.h>
 #include <ghoti.io/http-server/timeouts.h>
 
 #include <stddef.h>
@@ -280,6 +281,16 @@ typedef struct GHSRV_EngineEvent {
   /** ::GHSRV_ENGINE_EVENT_TRAILERS: the trailer fields. */
   const GHSRV_Field * fields;
   size_t field_count;         ///< ::GHSRV_ENGINE_EVENT_TRAILERS: how many.
+  /** ::GHSRV_ENGINE_EVENT_CANCELLED: what canceled the exchange. */
+  GHSRV_CancelCause cause;
+  /** With ::GHSRV_CANCEL_TIMEOUT and ::GHSRV_CANCEL_DRAIN_DEADLINE: the
+   *  timeout that fired; else 0. */
+  GHSRV_TimeoutKind timeout;
+  /** The refusal, when the engine refused the rest of the request; else 0. */
+  GHSRV_RefusalCause refusal;
+  /** ::GHSRV_ENGINE_EVENT_CANCELLED: the final status the engine wrote of its
+   *  own for the exchange (a 408, a 413); 0 when it wrote none. */
+  uint16_t status;
 } GHSRV_EngineEvent;
 
 /** @brief An engine; opaque. */
@@ -417,6 +428,28 @@ GHSRV_API GHSRV_Result ghsrv_engine_set_wall_clock(
  * @return The count; 0 for NULL.
  */
 GHSRV_API uint64_t ghsrv_engine_internal_errors(const GHSRV_Engine * engine);
+
+/**
+ * @brief What the engine has counted since it was made.
+ *
+ * Changes nothing. A count only rises, and each thing is counted once.
+ *
+ * @param engine The engine.
+ * @param[out] out_stats Filled, its size first; all zero counts for a NULL
+ *        @p engine.
+ */
+GHSRV_API void ghsrv_engine_stats(
+    const GHSRV_Engine * engine, GHSRV_EngineStats * out_stats);
+
+/**
+ * @brief Why the connection ended or is ending; ::GHSRV_CONNECTION_NONE while
+ *        nothing has gone wrong.
+ *
+ * @param engine The engine.
+ * @param[out] out_end Filled; all zero for a NULL @p engine.
+ */
+GHSRV_API void ghsrv_engine_end(
+    const GHSRV_Engine * engine, GHSRV_EngineEnd * out_end);
 
 /** @name Bytes in */
 /// @{

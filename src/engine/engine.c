@@ -191,6 +191,7 @@ GHSRV_Result ghsrv_engine_create_ws(GHSRV_Role role, GHSRV_EngineKind kind,
   e->ws_enabled = ws_enabled != 0;
   e->state = NULL;
   e->close_state = GHSRV_ENGINE_OPEN;
+  e->stats.size = sizeof e->stats;
   e->has_wall_clock = 0;
   e->wall_clock_s = 0;
   e->internal_errors = 0;
@@ -276,6 +277,195 @@ GHSRV_Result ghsrv_engine_set_wall_clock(
 
 uint64_t ghsrv_engine_internal_errors(const GHSRV_Engine * engine) {
   return engine == NULL ? 0 : engine->internal_errors;
+}
+
+void ghsrv_engine_stats(
+    const GHSRV_Engine * engine, GHSRV_EngineStats * out_stats) {
+  if (out_stats == NULL) {
+    return;
+  }
+  if (engine == NULL) {
+    memset(out_stats, 0, sizeof *out_stats);
+  } else {
+    *out_stats = engine->stats;
+    out_stats->internal_errors = engine->internal_errors;
+    if (engine->ops != NULL && engine->ops->add_stats != NULL) {
+      engine->ops->add_stats(engine, out_stats);
+    }
+  }
+  out_stats->size = sizeof *out_stats;
+}
+
+void ghsrv_engine_end(const GHSRV_Engine * engine, GHSRV_EngineEnd * out_end) {
+  if (out_end == NULL) {
+    return;
+  }
+  if (engine == NULL) {
+    memset(out_end, 0, sizeof *out_end);
+  } else {
+    *out_end = engine->end;
+  }
+}
+
+// ---- What an engine counts --------------------------------------------------
+
+void ghsrv_engine_count_refusal(
+    GHSRV_Engine * engine, GHSRV_RefusalCause cause) {
+  engine->stats.refusals[cause]++;
+}
+
+void ghsrv_engine_count_response(GHSRV_Engine * engine, unsigned status) {
+  if (status >= 200 && status < 600) {
+    engine->stats.responses[status / 100]++;
+  }
+}
+
+void ghsrv_engine_count_timeout(
+    GHSRV_Engine * engine, GHSRV_TimeoutKind which) {
+  engine->stats.timeouts[which]++;
+}
+
+// Whether nothing has gone wrong yet: what ended the connection in order may
+// still give way to what stopped it from ending so.
+static int end_is_orderly(GHSRV_ConnectionCause cause) {
+  return cause == GHSRV_CONNECTION_NONE || cause == GHSRV_CONNECTION_DRAIN ||
+      cause == GHSRV_CONNECTION_PEER_CLOSED ||
+      cause == GHSRV_CONNECTION_GOAWAY_RECEIVED;
+}
+
+// An idle connection's time is an orderly end too.
+static int was_orderly(const GHSRV_EngineEnd * end) {
+  return end_is_orderly(end->cause) ||
+      (end->cause == GHSRV_CONNECTION_TIMEOUT &&
+          (end->timeout == GHSRV_TIMEOUT_H1_IDLE ||
+              end->timeout == GHSRV_TIMEOUT_H2_IDLE));
+}
+
+static int note_end(GHSRV_Engine * e, GHSRV_ConnectionCause cause) {
+  if (!was_orderly(&e->end) ||
+      (e->end.cause != GHSRV_CONNECTION_NONE && end_is_orderly(cause))) {
+    return 0;
+  }
+  const uint16_t status = e->end.status;
+  memset(&e->end, 0, sizeof e->end);
+  e->end.cause = cause;
+  e->end.status = status;
+  return 1;
+}
+
+void ghsrv_engine_note_end(
+    GHSRV_Engine * engine, GHSRV_ConnectionCause cause) {
+  (void)note_end(engine, cause);
+}
+
+void ghsrv_engine_note_timeout(
+    GHSRV_Engine * engine, GHSRV_TimeoutKind which) {
+  if (which == GHSRV_TIMEOUT_LINGER) {
+    // The end of an end that had its cause.
+    return;
+  }
+  if (which == GHSRV_TIMEOUT_DRAIN) {
+    (void)note_end(engine, GHSRV_CONNECTION_STOPPED_AT_DEADLINE);
+  } else if (note_end(engine, GHSRV_CONNECTION_TIMEOUT)) {
+    engine->end.timeout = which;
+  }
+}
+
+void ghsrv_engine_note_limit(GHSRV_Engine * engine, GHSRV_LimitKind which) {
+  if (note_end(engine, GHSRV_CONNECTION_LIMIT)) {
+    engine->end.limit = which;
+  }
+}
+
+void ghsrv_engine_note_refusal(
+    GHSRV_Engine * engine, GHSRV_RefusalCause cause) {
+  GHSRV_ConnectionCause end = GHSRV_CONNECTION_REFUSED;
+  GHSRV_LimitKind limit = GHSRV_LIMIT_NONE;
+  switch (cause) {
+  case GHSRV_REFUSE_MALFORMED:
+  case GHSRV_REFUSE_VERSION:
+  case GHSRV_REFUSE_TRANSFER_CODING:
+    end = GHSRV_CONNECTION_CODEC_ERROR;
+    break;
+  case GHSRV_REFUSE_TARGET:
+    limit = GHSRV_LIMIT_TARGET;
+    break;
+  case GHSRV_REFUSE_METHOD:
+    limit = GHSRV_LIMIT_METHOD;
+    break;
+  case GHSRV_REFUSE_FIELDS:
+    limit = GHSRV_LIMIT_FIELD_SECTION;
+    break;
+  case GHSRV_REFUSE_BODY:
+    limit = GHSRV_LIMIT_BODY_MAX_BYTES;
+    break;
+  case GHSRV_REFUSE_CHUNK_LINE:
+    limit = GHSRV_LIMIT_CHUNK_LINE;
+    break;
+  case GHSRV_REFUSE_TRAILERS:
+    limit = GHSRV_LIMIT_TRAILER_SECTION;
+    break;
+  case GHSRV_REFUSE_OUT_OF_MEMORY:
+    end = GHSRV_CONNECTION_OUT_OF_MEMORY;
+    break;
+  case GHSRV_REFUSE_INTERNAL:
+    end = GHSRV_CONNECTION_INTERNAL;
+    break;
+  case GHSRV_REFUSE_DRAINING:
+    end = GHSRV_CONNECTION_DRAIN;
+    break;
+  case GHSRV_REFUSE_OVER_BUDGET:
+  case GHSRV_REFUSE_MISDIRECTED:
+  case GHSRV_REFUSE_EXPECTATION:
+  case GHSRV_REFUSE_CONNECT_PROTOCOL:
+  case GHSRV_REFUSE_TOO_EARLY:
+    break;
+  }
+  if (limit != GHSRV_LIMIT_NONE) {
+    end = GHSRV_CONNECTION_LIMIT;
+  }
+  if (note_end(engine, end)) {
+    engine->end.limit = limit;
+    engine->end.refusal = cause;
+  }
+}
+
+void ghsrv_engine_end_cancels(const GHSRV_EngineEnd * end,
+    GHSRV_CancelCause * cause, GHSRV_TimeoutKind * timeout) {
+  *cause = GHSRV_CANCEL_CONNECTION_LOST;
+  *timeout = 0;
+  switch (end->cause) {
+  case GHSRV_CONNECTION_STOPPED_AT_DEADLINE:
+    *cause = GHSRV_CANCEL_DRAIN_DEADLINE;
+    *timeout = GHSRV_TIMEOUT_DRAIN;
+    break;
+  case GHSRV_CONNECTION_TIMEOUT:
+    // An idle connection had no exchange: one it has now is lost with what
+    // ended the connection since.
+    if (end->timeout != GHSRV_TIMEOUT_H1_IDLE &&
+        end->timeout != GHSRV_TIMEOUT_H2_IDLE) {
+      *cause = GHSRV_CANCEL_TIMEOUT;
+      *timeout = end->timeout;
+    }
+    break;
+  case GHSRV_CONNECTION_CODEC_ERROR:
+  case GHSRV_CONNECTION_LIMIT:
+  case GHSRV_CONNECTION_RENEGOTIATION:
+    *cause = GHSRV_CANCEL_CODEC_ERROR;
+    break;
+  case GHSRV_CONNECTION_INTERNAL:
+  case GHSRV_CONNECTION_OUT_OF_MEMORY:
+    *cause = GHSRV_CANCEL_ENGINE_FAILURE;
+    break;
+  default:
+    break;
+  }
+}
+
+void ghsrv_engine_set_refused(
+    GHSRV_Engine * engine, GHSRV_RefusedFn fn, void * user) {
+  engine->refused = fn;
+  engine->refused_user = user;
 }
 
 GHSRV_Role ghsrv_engine_role(const GHSRV_Engine * engine) {

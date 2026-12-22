@@ -82,7 +82,10 @@
  * - at the end of the input, the client having closed, every exchange
  *   reported has had its end or its cancel, unless the application ended it
  *   itself, and the engine waits on nothing;
- * - once the engine is closing, its output never grows.
+ * - once the engine is closing, its output never grows;
+ * - what the engine counts agrees with what it reports (counts.h), and every
+ *   RST_STREAM and GOAWAY written was counted under its code, and at the end
+ *   no other.
  *
  * `make fuzz-replay` feeds the committed corpus through this harness in the
  * ordinary build as part of `make test`.
@@ -94,6 +97,7 @@
 
 #include "../../src/engine/engine_internal.h"
 #include "../counting_allocator.h"
+#include "counts.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -227,7 +231,12 @@ struct Run {
   std::set<uint32_t> finished; // Streams written to their end, or reset.
   size_t closing_at = SIZE_MAX;
 
+  uint64_t resets[GHSRV_H2_CODE_COUNT] = {};
+  uint64_t goaways[GHSRV_H2_CODE_COUNT] = {};
+  bool dropped = false; // Output was dropped: ended abortively.
+
   // What the engine has reported.
+  fuzz_counts::Tally tally;
   uint64_t last = 0;
   std::vector<uint64_t> ids;
   std::set<uint64_t> head_method; // Exchanges whose method is HEAD.
@@ -280,6 +289,9 @@ struct Run {
       // refused with it.
       finished.insert(stream);
     }
+    if (type == GHTTP_H2_RST_STREAM && p.size() == 4) {
+      resets[std::min<uint32_t>(Read32(p, 0), GHSRV_H2_CODE_COUNT - 1)]++;
+    }
     if (type == GHTTP_H2_SETTINGS && (flags & GHTTP_H2_FLAG_ACK)) {
       if (!unacked_windows.empty()) {
         acked_window = unacked_windows.front();
@@ -293,6 +305,7 @@ struct Run {
         Broken("a GOAWAY's last stream id rose");
       }
       goaway_id = id;
+      goaways[std::min<uint32_t>(Read32(p, 4), GHSRV_H2_CODE_COUNT - 1)]++;
     } else if (type == GHTTP_H2_DATA) {
       // The larger of what is in force and what is on its way: the client
       // cannot tell which the engine has read.
@@ -315,7 +328,8 @@ struct Run {
     const uint8_t * out = ghsrv_engine_output(e, &len);
     const size_t total = wire + len;
     if (total < examined) {
-      return; // Dropped: the connection ended abortively.
+      dropped = true;
+      return;
     }
     if (total > closing_at) {
       Broken("a write after close");
@@ -343,6 +357,25 @@ struct Run {
         ghsrv_engine_close_state(e) != GHSRV_ENGINE_OPEN) {
       closing_at = examined;
     }
+    tally.Check(e);
+    FramesCounted(false);
+  }
+
+  // What is counted may still wait behind the output's bound; what is written
+  // was counted.
+  void FramesCounted(bool all) {
+    GHSRV_EngineStats st;
+    ghsrv_engine_stats(e, &st);
+    for (size_t c = 0; c < GHSRV_H2_CODE_COUNT; c++) {
+      if (st.h2_resets_sent[c] < resets[c] ||
+          st.h2_goaways_sent[c] < goaways[c]) {
+        Broken("a frame written and not counted under its code");
+      }
+      if (all && (st.h2_resets_sent[c] != resets[c] ||
+                     st.h2_goaways_sent[c] != goaways[c])) {
+        Broken("a frame counted and never written");
+      }
+    }
   }
 
   size_t Held() const {
@@ -359,6 +392,7 @@ struct Run {
   }
 
   void Event(const GHSRV_EngineEvent & ev) {
+    tally.Event(e, ev);
     if (ev.type == GHSRV_ENGINE_EVENT_NONE ||
         ev.type == GHSRV_ENGINE_EVENT_CLOSE) {
       return;
@@ -549,6 +583,9 @@ struct Run {
       Tick();
     }
     const GHSRV_EngineCloseState state = ghsrv_engine_close_state(e);
+    if (!dropped && state == GHSRV_ENGINE_CLOSED) {
+      FramesCounted(true);
+    }
     if (state != GHSRV_ENGINE_CLOSED && state != GHSRV_ENGINE_ABORTED) {
       // A response the application never gave keeps it open.
       return;
@@ -764,6 +801,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
             nullptr, kStart, &memory.allocator, &run.e) != GHSRV_OK) {
       Broken("an engine with valid settings not made");
     }
+    run.tally.Watch(run.e);
     if (((settings >> 6) & 1) == 0) {
       (void)ghsrv_engine_set_wall_clock(run.e, 784111777);
     }

@@ -157,6 +157,17 @@ typedef struct GHSRV_SessionConfig {
   GCU_Atomic_Size * ws_accepted;
 } GHSRV_SessionConfig;
 
+/** @brief What a session has counted since it was made. */
+typedef struct GHSRV_SessionStats {
+  GHSRV_EngineStats engine;
+  /** Requests handed to a handler or to the WebSocket hook. */
+  uint64_t requests_dispatched;
+  /** Those that ended, by ::GHSRV_RequestOutcome. */
+  uint64_t requests_ended[GHSRV_REQUEST_OUTCOME_COUNT];
+  uint64_t ws_opened;                    ///< WebSockets accepted.
+  uint64_t ws_ended[GHSRV_WS_END_COUNT]; ///< By ::GHSRV_WsEndClass.
+} GHSRV_SessionStats;
+
 /** One WebSocket on a session: the request that is its handle, and its engine. */
 typedef struct GHSRV_WsConn GHSRV_WsConn;
 
@@ -180,6 +191,8 @@ struct GHSRV_Session {
   /** Those with content or an end that a waiting read has not been given. */
   GHSRV_Request * deliver_first;
   GCU_Atomic_Size unseen;  ///< Releases no notice of which arrived.
+  /** What it counts itself; `engine` is unused here. */
+  GHSRV_SessionStats stats;
   int closed;              ///< The engine reported the connection over.
   int input_ended;         ///< The peer's stream ended.
   int finished;            ///< The engine was told so.
@@ -268,6 +281,14 @@ void ghsrv_session_early_window(GHSRV_Session * session);
  *  window open. */
 void ghsrv_session_handshake_done(
     GHSRV_Session * session, struct GHSRV_TlsRecord * record);
+
+/** What the session and its engine have counted; never lower than before. */
+void ghsrv_session_stats(
+    const GHSRV_Session * session, GHSRV_SessionStats * out_stats);
+
+/** Why the connection ended, as far as HTTP can tell (::ghsrv_engine_end). */
+void ghsrv_session_end(
+    const GHSRV_Session * session, GHSRV_EngineEnd * out_end);
 
 /** @brief The peer has closed its sending side. */
 GHSRV_Result ghsrv_session_input_end(GHSRV_Session * session);

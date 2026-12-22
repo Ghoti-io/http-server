@@ -79,6 +79,28 @@ typedef struct GHSRV_HeadVerdict {
 typedef void (*GHSRV_HeadCheckFn)(void * user, const GHSRV_RequestHead * head,
     int absolute, GHSRV_HeadVerdict * verdict);
 
+/** @brief A request the engine answered or refused before it reported it. */
+typedef struct GHSRV_RefusedRequest {
+  /** The refusal, or 0 when a timeout ended a head not finished. */
+  GHSRV_RefusalCause cause;
+  GHSRV_TimeoutKind timeout;
+  uint16_t status; ///< As written; 0 when the stream was only reset.
+  /** The head as far as it was read, valid during the call; NULL when none
+   *  of it could be. Its target and authority may be missing. */
+  const GHSRV_RequestHead * head;
+  unsigned major;
+  unsigned minor; ///< Meaningful with a head.
+} GHSRV_RefusedRequest;
+
+/**
+ * @brief Told of each request the engine ended before reporting it, once.
+ *
+ * It runs inside the engine's call: it may copy what it is given and nothing
+ * else, and must not call the engine.
+ */
+typedef void (*GHSRV_RefusedFn)(
+    void * user, const GHSRV_RefusedRequest * refused);
+
 /** The largest HTTP/2 stream identifier (RFC 9113, section 5.1.1). */
 #define GHSRV_H2_STREAM_MAX UINT64_C(0x7FFFFFFF)
 
@@ -159,6 +181,8 @@ typedef struct GHSRV_EngineOps {
   /** The input is held back (@p hold) or let go: the peer is not given the
    *  time the wait took. NULL where nothing is timed on the input. */
   void (*hold_input)(GHSRV_Engine * engine, uint64_t now_ms, int hold);
+  /** Adds what the protocol's codec counted; NULL where it counts nothing. */
+  void (*add_stats)(const GHSRV_Engine * engine, GHSRV_EngineStats * stats);
 } GHSRV_EngineOps;
 
 /** @brief An engine: what every protocol shares, then the protocol's own. */
@@ -206,7 +230,51 @@ struct GHSRV_Engine {
   int input_early;
   /** An octet of the head last reported arrived as early data. */
   int head_early;
+  /** What this engine counted; the codec's own counts and
+   *  ::internal_errors are added by ghsrv_engine_stats(). */
+  GHSRV_EngineStats stats;
+  GHSRV_EngineEnd end; ///< Why the connection ended.
+  /** The status of the last response the engine wrote itself. A caller that
+   *  would know what a call of its own came to sets it to 0 first. */
+  unsigned answered;
+  GHSRV_RefusedFn refused; ///< NULL for none.
+  void * refused_user;
 };
+
+// ---- What an engine counts ------------------------------------------------
+
+/** A request was refused: once for each, where it is decided. */
+void ghsrv_engine_count_refusal(
+    GHSRV_Engine * engine, GHSRV_RefusalCause cause);
+/** A final response head was accepted or written. A 1xx is not counted. */
+void ghsrv_engine_count_response(GHSRV_Engine * engine, unsigned status);
+/** A timeout fired, whatever comes of it. */
+void ghsrv_engine_count_timeout(
+    GHSRV_Engine * engine, GHSRV_TimeoutKind which);
+
+/**
+ * The connection is ending for @p cause. The first cause is kept, except that
+ * an orderly one (a stop, a client's GOAWAY, its close, an idle connection's
+ * time) gives way to one that is not.
+ */
+void ghsrv_engine_note_end(GHSRV_Engine * engine, GHSRV_ConnectionCause cause);
+/** The same for a timeout, which it names. */
+void ghsrv_engine_note_timeout(
+    GHSRV_Engine * engine, GHSRV_TimeoutKind which);
+/** The same for a cap, which it names. */
+void ghsrv_engine_note_limit(GHSRV_Engine * engine, GHSRV_LimitKind which);
+/** The same for a refusal that ends the connection: what it comes to (a cap,
+ *  a broken protocol, want of memory), and which it was. */
+void ghsrv_engine_note_refusal(
+    GHSRV_Engine * engine, GHSRV_RefusalCause cause);
+
+/** What a connection's end is to an exchange it takes with it. */
+void ghsrv_engine_end_cancels(const GHSRV_EngineEnd * end,
+    GHSRV_CancelCause * cause, GHSRV_TimeoutKind * timeout);
+
+/** Tell @p fn of each request the engine ends before reporting it. */
+void ghsrv_engine_set_refused(
+    GHSRV_Engine * engine, GHSRV_RefusedFn fn, void * user);
 
 /**
  * @brief The table for a protocol in a role.

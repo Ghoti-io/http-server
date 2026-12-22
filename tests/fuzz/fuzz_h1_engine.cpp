@@ -75,7 +75,10 @@
  *   request;
  * - content reported and not taken stays within the unread bound;
  * - a request the head check refused is never reported, and
- *   Strict-Transport-Security is written only once a request was https.
+ *   Strict-Transport-Security is written only once a request was https;
+ * - what the engine counts agrees with what it reports (counts.h), with at
+ *   most one refusal, which ends the connection, and with one final response
+ *   counted for each on the wire, under its own hundreds.
  *
  * `make fuzz-replay` feeds the committed corpus through this harness in the
  * ordinary build as part of `make test`.
@@ -89,6 +92,7 @@
 
 #include "../../src/engine/engine_internal.h"
 #include "../../src/message/message_internal.h"
+#include "counts.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -150,6 +154,8 @@ struct Run {
   size_t finals_made = 0;  // Final responses the application caused.
   size_t ended_by_app = 0; // Responses the application ended whole.
   bool closed = false;
+  fuzz_counts::Tally tally;
+  uint64_t by_class[GHSRV_STATUS_CLASS_COUNT] = {}; // Final heads read.
 
   // The output as a client reads it: what the peer has read, then what
   // waits. It only grows at its end, except when the engine drops what
@@ -213,6 +219,7 @@ struct Run {
           Broken("a response of the engine's own that does not close");
         }
         heads_seen++;
+        by_class[final_status / 100]++;
         in_final = true;
       }
     } else if (ev == GHTTP_EVENT_END && final_status >= 200) {
@@ -273,6 +280,21 @@ struct Run {
       Broken("internal error");
     }
     ReadAsClient();
+    tally.Check(e);
+    GHSRV_EngineStats st;
+    ghsrv_engine_stats(e, &st);
+    uint64_t refused = 0;
+    for (uint64_t n : st.refusals) {
+      refused += n;
+    }
+    if (refused > 1) {
+      Broken("a connection that ended at a refusal counted another");
+    }
+    for (size_t c = 0; c < GHSRV_STATUS_CLASS_COUNT && !dropped; c++) {
+      if (st.responses[c] != by_class[c]) {
+        Broken("responses counted are not the responses written");
+      }
+    }
   }
 
   // At the end: the peer reads everything; every response the application
@@ -315,6 +337,7 @@ struct Run {
   }
 
   void Event(const GHSRV_EngineEvent & ev) {
+    tally.Event(e, ev);
     switch (ev.type) {
     case GHSRV_ENGINE_EVENT_HEAD:
       if (ev.exchange != last + 1) {
@@ -590,6 +613,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
           nullptr, kStart, nullptr, &run.e) != GHSRV_OK) {
     Broken("an engine with valid settings not made");
   }
+  run.tally.Watch(run.e);
   if (((settings >> 6) & 1) == 0) {
     (void)ghsrv_engine_set_wall_clock(run.e, kWall);
   }

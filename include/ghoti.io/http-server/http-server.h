@@ -35,6 +35,7 @@
 #include <ghoti.io/http-server/fiber.h>
 #include <ghoti.io/http-server/libver.h>
 #include <ghoti.io/http-server/limits.h>
+#include <ghoti.io/http-server/observe.h>
 #include <ghoti.io/http-server/request.h>
 #include <ghoti.io/http-server/revocation.h>
 #include <ghoti.io/http-server/server.h>

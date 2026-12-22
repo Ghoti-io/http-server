@@ -497,6 +497,13 @@ static uint16_t refusal_status(GHSRV_RefusalCause cause) {
     return 503;
   case GHSRV_REFUSE_MISDIRECTED:
     return 421;
+  case GHSRV_REFUSE_EXPECTATION:
+    return 417;
+  case GHSRV_REFUSE_CONNECT_PROTOCOL:
+    return 501;
+  case GHSRV_REFUSE_TOO_EARLY:
+    // Not this table's: the engines answer it and keep the connection.
+    return 0;
   }
   return 0;
 }
@@ -597,7 +604,7 @@ GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
     const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome) {
   if (!role_is_valid(role) || !kind_is_valid(kind) || state == NULL ||
       out_outcome == NULL || cause < GHSRV_REFUSE_MALFORMED ||
-      cause > GHSRV_REFUSE_MISDIRECTED) {
+      cause > GHSRV_REFUSE_CONNECT_PROTOCOL) {
     return GHSRV_ERR_INVALID;
   }
   if (role != GHSRV_ROLE_SERVER) {

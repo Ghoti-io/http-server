@@ -99,6 +99,10 @@ enum {
  *  or one canceled and not yet let go of. */
 typedef struct H2Stream {
   uint32_t id;
+  GHSRV_CancelCause cause;    ///< Once canceled, why; for its event.
+  GHSRV_TimeoutKind timeout;
+  GHSRV_RefusalCause refusal;
+  uint16_t answered;          ///< The status the engine wrote for it itself.
   /** Its place in each order, counted from 1; 0 when it is not in it. */
   size_t at[H2_ORDERS];
   uint64_t key[H2_ORDERS]; ///< What it is ordered by.
@@ -223,6 +227,7 @@ typedef struct H2 {
   int announced;
   int final_sent;
   int peer_goaway; ///< The client said it opens no more.
+  uint32_t last_seen; ///< The highest stream whose request was looked at.
   int draining;    ///< The server is stopping, by `drain_deadline`.
   uint64_t drain_deadline;
   uint64_t ping_deadline; ///< How long the PING's answer is waited for.
@@ -442,11 +447,12 @@ static void stream_drop(H2 * h, H2Stream * s) {
 }
 
 // The application is told, and the exchange stays until it is let go of.
-static void stream_cancel(H2 * h, H2Stream * s) {
+static void stream_cancel(H2 * h, H2Stream * s, GHSRV_CancelCause cause) {
   if (s->cancelled) {
     return;
   }
   s->cancelled = 1;
+  s->cause = cause;
   // No clock runs on an exchange that has ended.
   s->body_running = 0;
   s->write_pending = 0;
@@ -458,9 +464,17 @@ static void stream_cancel(H2 * h, H2Stream * s) {
   restate(h, s);
 }
 
+// Every exchange ends with the connection, for the connection's reason.
 static void cancel_all(H2 * h) {
+  GHSRV_CancelCause cause;
+  GHSRV_TimeoutKind timeout;
+  ghsrv_engine_end_cancels(&h->e->end, &cause, &timeout);
   for (size_t i = 0; i < h->stream_count; i++) {
-    stream_cancel(h, h->streams[i]);
+    H2Stream * s = h->streams[i];
+    if (!s->cancelled) {
+      s->timeout = timeout;
+    }
+    stream_cancel(h, s, cause);
   }
 }
 
@@ -486,6 +500,12 @@ static int pop_event(H2 * h, GHSRV_EngineEvent * ev) {
     ev->type = s->end_pending ? GHSRV_ENGINE_EVENT_END
                               : GHSRV_ENGINE_EVENT_CANCELLED;
     ev->exchange = s->id;
+    if (ev->type == GHSRV_ENGINE_EVENT_CANCELLED) {
+      ev->cause = s->cause;
+      ev->timeout = s->timeout;
+      ev->refusal = s->refusal;
+      ev->status = s->answered;
+    }
     s->end_pending = 0;
     s->cancel_pending = 0;
     order_set(h, H2_BY_EVENT, s, 0, 0);
@@ -552,12 +572,33 @@ static void end_connection(H2 * h, uint32_t code) {
   // A connection that has failed has already queued its GOAWAY, and a frame
   // the codec could not allocate is not sent: either way the connection ends.
   (void)ghttp_h2_conn_shutdown(h->codec, code, NULL, 0);
+  h->e->end.h2_code = code;
   staged_close(h);
 }
 
 // Whether the codec has ended the connection itself, its GOAWAY queued.
 static int codec_failed(const H2 * h) {
   return ghttp_h2_conn_error(h->codec, NULL, NULL) != GHTTP_OK;
+}
+
+// The connection's end after that, with why.
+static void codec_ended(H2 * h) {
+  uint32_t code = 0;
+  const GHTTP_Result r = ghttp_h2_conn_error(h->codec, &code, NULL);
+  GHSRV_Engine * e = h->e;
+  if (e->close_state == GHSRV_ENGINE_OPEN) {
+    if (r == GHTTP_ERR_OOM) {
+      ghsrv_engine_note_end(e, GHSRV_CONNECTION_OUT_OF_MEMORY);
+    } else if (r == GHTTP_ERR_INTERNAL || code == GHTTP_H2_INTERNAL_ERROR) {
+      ghsrv_engine_note_end(e, GHSRV_CONNECTION_INTERNAL);
+    } else if (code == GHTTP_H2_ENHANCE_YOUR_CALM) {
+      ghsrv_engine_note_limit(e, GHSRV_LIMIT_H2_CALM);
+    } else {
+      ghsrv_engine_note_end(e, GHSRV_CONNECTION_CODEC_ERROR);
+    }
+    e->end.h2_code = code;
+  }
+  staged_close(h);
 }
 
 // ---- The end in two steps ---------------------------------------------------
@@ -570,7 +611,7 @@ static void drain_final(H2 * h) {
   h->final_sent = 1;
   (void)ghttp_h2_conn_shutdown(h->codec, GHTTP_H2_NO_ERROR, NULL, 0);
   if (codec_failed(h)) {
-    staged_close(h);
+    codec_ended(h);
   }
 }
 
@@ -1035,12 +1076,12 @@ static void finish_drain(H2 * h) {
   H2Stream * s;
   while (h->peer_eof && (s = first(h, H2_BY_SHUT)) != NULL) {
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
-    stream_cancel(h, s);
+    stream_cancel(h, s, GHSRV_CANCEL_CONNECTION_LOST);
   }
   while (h->peer_eof && any_connection_shut(h)) {
     s = first(h, H2_BY_NEED);
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_CANCEL);
-    stream_cancel(h, s);
+    stream_cancel(h, s, GHSRV_CANCEL_CONNECTION_LOST);
   }
   if (h->live > 0) {
     return;
@@ -1101,14 +1142,16 @@ static void retime(H2 * h) {
 
 // Ends one stream on a clock: reset, counted against the peer as its own
 // resets are, and the handler canceled.
-static void stream_timeout(H2 * h, H2Stream * s, const GHSRV_Outcome * o) {
+static void stream_timeout(H2 * h, H2Stream * s, GHSRV_TimeoutKind which,
+    const GHSRV_Outcome * o) {
   if (o->action != GHSRV_OUTCOME_RESET_STREAM) {
     h->e->internal_errors++;
   }
   (void)ghttp_h2_conn_refuse_stream(h->codec, s->id, o->code);
-  stream_cancel(h, s);
+  s->timeout = which;
+  stream_cancel(h, s, GHSRV_CANCEL_TIMEOUT);
   if (codec_failed(h)) {
-    staged_close(h);
+    codec_ended(h);
   }
   retime_sending(h);
 }
@@ -1128,6 +1171,7 @@ static int run_timers(H2 * h, uint64_t now) {
   if (due.ws_end) {
     // The closing handshake is over and the peer has not ended its half: the
     // stream is reset CANCEL (RFC 9113 section 8.1) and let go.
+    ghsrv_engine_count_timeout(h->e, GHSRV_TIMEOUT_WS_CLOSE);
     H2Stream * w = stream_find(h, due.stream);
     if (w != NULL) {
       (void)ghttp_h2_conn_reset_stream(h->codec, w->id, GHTTP_H2_CANCEL);
@@ -1137,6 +1181,10 @@ static int run_timers(H2 * h, uint64_t now) {
     return 1;
   }
   H2Stream * s = due.stream != 0 ? stream_find(h, due.stream) : NULL;
+  ghsrv_engine_count_timeout(h->e, due.kind);
+  if (s == NULL) {
+    ghsrv_engine_note_timeout(h->e, due.kind);
+  }
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);
   if (s != NULL) {
@@ -1146,11 +1194,12 @@ static int run_timers(H2 * h, uint64_t now) {
   if (ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
           due.kind, &state, &o) != GHSRV_OK) {
     h->e->internal_errors++;
+    ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_INTERNAL);
     close_now(h, GHSRV_ENGINE_ABORTED);
     return 1;
   }
   if (s != NULL) {
-    stream_timeout(h, s, &o);
+    stream_timeout(h, s, due.kind, &o);
   } else if (due.kind == GHSRV_TIMEOUT_H2_CONNECTION_WRITE &&
       h->e->close_state != GHSRV_ENGINE_OPEN) {
     // The GOAWAY was not taken either.
@@ -1268,7 +1317,7 @@ static int output_has_room(const H2 * h) {
 // this end's, and the application is told.
 static void abandon(H2 * h, H2Stream * s) {
   (void)ghttp_h2_conn_reset_stream(h->codec, s->id, GHTTP_H2_INTERNAL_ERROR);
-  stream_cancel(h, s);
+  stream_cancel(h, s, GHSRV_CANCEL_ENGINE_FAILURE);
 }
 
 // This end has ended the tunnel it carries: its END_STREAM is out. The peer's
@@ -1412,8 +1461,9 @@ static int provoked(GHSRV_RefusalCause cause) {
 // 8.1): the status, then RST_STREAM NO_ERROR if the client has not finished.
 // What the peer provoked is counted with the resets (CVE-2025-8671); what the
 // server did to itself is not, or a client that does nothing wrong would be
-// ended for it, and with it every stream it has that is being served.
-static void answer(H2 * h, uint32_t id, unsigned status, int ended, int https,
+// ended for it, and with it every stream it has that is being served. Returns
+// the status, 0 when none could be sent.
+static unsigned answer(H2 * h, uint32_t id, unsigned status, int ended, int https,
     int counted) {
   GHTTP_Response * r = build_response(h, https, status, NULL, 0, NULL);
   GHTTP_Result sent = GHTTP_ERR_OOM;
@@ -1431,6 +1481,12 @@ static void answer(H2 * h, uint32_t id, unsigned status, int ended, int https,
   } else if (counted) {
     (void)ghttp_h2_conn_count_refusal(h->codec);
   }
+  if (sent != GHTTP_OK) {
+    return 0;
+  }
+  h->e->answered = status;
+  ghsrv_engine_count_response(h->e, status);
+  return status;
 }
 
 // A refusal that is the server's own is counted apart from the peer's resets,
@@ -1444,14 +1500,18 @@ static void pressure_refused(H2 * h) {
     h->pressure_refused = 0;
   }
   if (++h->pressure_refused > h->pressure_cap && !codec_failed(h)) {
+    ghsrv_engine_note_limit(h->e, GHSRV_LIMIT_H2_CALM);
     end_connection(h, GHTTP_H2_ENHANCE_YOUR_CALM);
   }
 }
 
 // What the shared table says of a request refused before it is handed on.
-// @p counted: spent from the peer's budget of resets and refusals.
-static void refuse_as(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
-    int https, int counted) {
+// @p counted: spent from the peer's budget of resets and refusals. Returns the
+// status sent, 0 for none.
+static unsigned refuse_as(H2 * h, uint32_t id, GHSRV_RefusalCause cause,
+    int ended, int https, int counted) {
+  unsigned status = 0;
+  ghsrv_engine_count_refusal(h->e, cause);
   h->idle_since = h->e->now_ms;
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);
@@ -1461,18 +1521,39 @@ static void refuse_as(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
     h->e->internal_errors++;
     (void)reset_unserved(h, id, GHTTP_H2_INTERNAL_ERROR, 0);
   } else if (o.action == GHSRV_OUTCOME_RESPOND_AND_RESET) {
-    answer(h, id, o.status, ended, https, counted);
+    status = answer(h, id, o.status, ended, https, counted);
   } else {
     (void)reset_unserved(h, id, o.code, counted);
   }
   if (!counted) {
     pressure_refused(h);
   }
+  return status;
 }
 
+// Tells the session of a request it will hear of no other way.
+static void tell_refused(H2 * h, GHSRV_RefusalCause cause, unsigned status,
+    const GHSRV_RequestHead * head) {
+  if (h->e->refused == NULL) {
+    return;
+  }
+  GHSRV_RefusedRequest r;
+  memset(&r, 0, sizeof r);
+  r.cause = cause;
+  r.status = (uint16_t)status;
+  r.head = head;
+  r.major = 2;
+  h->e->refused(h->e->refused_user, &r);
+}
+
+// Refuses a request whose head is being looked at. Its method is known unless
+// the head was too large to keep.
 static void refuse(H2 * h, uint32_t id, GHSRV_RefusalCause cause, int ended,
     int https) {
-  refuse_as(h, id, cause, ended, https, provoked(cause));
+  const unsigned status =
+      refuse_as(h, id, cause, ended, https, provoked(cause));
+  tell_refused(h, cause, status,
+      cause == GHSRV_REFUSE_FIELDS ? NULL : &h->head);
 }
 
 // ---- What the peer sends ----------------------------------------------------
@@ -1554,6 +1635,7 @@ static void on_request(
     H2 * h, const GHTTP_H2Event * cev, GHSRV_EngineEvent * ev) {
   const uint32_t id = cev->stream_id;
   const int ended = cev->end_stream != 0;
+  h->last_seen = id;
   if (cev->header_list_too_large) {
     // The codec decoded the whole block, so the connection's compression state
     // is exact, and kept none of it. RFC 9110 section 5.4 asks for an answer
@@ -1591,7 +1673,7 @@ static void on_request(
     // setting that lets a client send one was never advertised).
     if (!h->e->ws_enabled ||
         !bytes_are(head->protocol, head->protocol_len, "websocket")) {
-      answer(h, id, 501, ended, h->e->secure, 1);
+      refuse(h, id, GHSRV_REFUSE_CONNECT_PROTOCOL, ended, h->e->secure);
       return;
     }
   }
@@ -1701,7 +1783,7 @@ static void on_request(
   // An expectation other than 100-continue cannot be met (RFC 9110 section
   // 10.1.1).
   if (at_head == GHSRV_EXPECT_FAILED) {
-    answer(h, id, 417, ended, https, 1);
+    refuse(h, id, GHSRV_REFUSE_EXPECTATION, ended, https);
     return;
   }
   H2Stream * s = stream_add(h, id);
@@ -1737,6 +1819,8 @@ static void on_request(
 // given, else the stream is reset. The handler is canceled either way.
 static void content_too_large(H2 * h, H2Stream * s) {
   GHSRV_Outcome o;
+  ghsrv_engine_count_refusal(h->e, GHSRV_REFUSE_BODY);
+  s->refusal = GHSRV_REFUSE_BODY;
   if (ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
           GHSRV_REFUSE_BODY, &s->st, &o) != GHSRV_OK) {
     h->e->internal_errors++;
@@ -1750,13 +1834,16 @@ static void content_too_large(H2 * h, H2Stream * s) {
     if (r == NULL ||
         ghttp_h2_conn_send_response(h->codec, s->id, r, 1) != GHTTP_OK) {
       code = GHTTP_H2_INTERNAL_ERROR;
+    } else {
+      s->answered = o.status;
+      ghsrv_engine_count_response(h->e, o.status);
     }
     ghttp_response_destroy(r);
   }
   if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
     (void)ghttp_h2_conn_reset_stream(h->codec, s->id, code);
   }
-  stream_cancel(h, s);
+  stream_cancel(h, s, GHSRV_CANCEL_REFUSED);
 }
 
 static void content_ended(H2 * h, H2Stream * s) {
@@ -1839,12 +1926,40 @@ static void on_trailers(
   content_ended(h, s);
 }
 
-// The stream is closed: the peer reset it, or the codec did for a stream
-// error of the peer's.
-static void on_stream_gone(H2 * h, uint32_t id) {
+// The peer reset the stream.
+static void on_stream_reset(H2 * h, uint32_t id) {
   H2Stream * s = stream_find(h, id);
   if (s != NULL) {
-    stream_cancel(h, s);
+    stream_cancel(h, s, GHSRV_CANCEL_PEER_RESET);
+  }
+}
+
+// The codec reset the stream for an error of the peer's. On a stream whose
+// request was never reported, that is a request refused: its head broke the
+// protocol, or it was opened where none may be.
+static void on_stream_error(H2 * h, uint32_t id, uint32_t code) {
+  GHSRV_RefusalCause cause = GHSRV_REFUSE_MALFORMED;
+  if (id > h->last_seen) {
+    h->last_seen = id;
+    if (code == GHTTP_H2_REFUSED_STREAM) {
+      cause = h->final_sent ? GHSRV_REFUSE_DRAINING : GHSRV_REFUSE_OVER_BUDGET;
+    } else if (code == GHTTP_H2_ENHANCE_YOUR_CALM) {
+      cause = GHSRV_REFUSE_CONNECT_PROTOCOL; // its `:protocol` over the cap
+    }
+    ghsrv_engine_count_refusal(h->e, cause);
+    tell_refused(h, cause, 0, NULL);
+    return;
+  }
+  H2Stream * s = stream_find(h, id);
+  if (s != NULL && !s->cancelled) {
+    if (code == GHTTP_H2_ENHANCE_YOUR_CALM) {
+      cause = GHSRV_REFUSE_TRAILERS;
+    }
+    ghsrv_engine_count_refusal(h->e, cause);
+    s->refusal = cause;
+    stream_cancel(h, s, cause == GHSRV_REFUSE_TRAILERS
+            ? GHSRV_CANCEL_REFUSED
+            : GHSRV_CANCEL_CODEC_ERROR);
   }
 }
 
@@ -1873,14 +1988,20 @@ static void on_codec_event(
     on_trailers(h, cev, ev);
     break;
   case GHTTP_H2_EVENT_STREAM_RESET:
+    on_stream_reset(h, cev->stream_id);
+    break;
   case GHTTP_H2_EVENT_STREAM_ERROR:
-    on_stream_gone(h, cev->stream_id);
+    on_stream_error(h, cev->stream_id, cev->error_code);
     break;
   case GHTTP_H2_EVENT_GOAWAY:
     // The peer opens no more streams. In order, what is open is finished
     // first (finish_drain); with an error, nothing is worth finishing.
+    ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_GOAWAY_RECEIVED);
     if (cev->error_code != GHTTP_H2_NO_ERROR) {
       end_connection(h, GHTTP_H2_NO_ERROR);
+    }
+    if (h->e->end.cause == GHSRV_CONNECTION_GOAWAY_RECEIVED) {
+      h->e->end.h2_code = cev->error_code;
     }
     h->peer_goaway = 1;
     break;
@@ -1936,7 +2057,7 @@ static GHSRV_Result h2_feed(GHSRV_Engine * e, uint64_t now_ms,
         h->codec, used < len ? data + used : NULL, most, &n, &cev);
     used += n;
     if (r != GHTTP_OK) {
-      staged_close(h);
+      codec_ended(h);
       break;
     }
     if (cev.type == GHTTP_H2_EVENT_NEED_MORE) {
@@ -1953,7 +2074,7 @@ static GHSRV_Result h2_feed(GHSRV_Engine * e, uint64_t now_ms,
       track_early_unit(h);
     }
     if (codec_failed(h)) {
-      staged_close(h);
+      codec_ended(h);
       if (ev->type != GHSRV_ENGINE_EVENT_NONE) {
         break;
       }
@@ -1994,6 +2115,7 @@ static GHSRV_Result h2_finish(
   const int first = !h->peer_eof;
   h->peer_eof = 1;
   if (first && e->close_state == GHSRV_ENGINE_OPEN) {
+    ghsrv_engine_note_end(e, GHSRV_CONNECTION_PEER_CLOSED);
     if (ghttp_h2_conn_finish(h->codec) != GHTTP_OK) {
       // Cut off inside a frame or a header block: not a close (RFC 9113
       // section 5.4).
@@ -2006,7 +2128,7 @@ static GHSRV_Result h2_finish(
         if (!s->cancelled && !s->st.content_complete) {
           (void)ghttp_h2_conn_reset_stream(
               h->codec, s->id, GHTTP_H2_CANCEL);
-          stream_cancel(h, s);
+          stream_cancel(h, s, GHSRV_CANCEL_CONNECTION_LOST);
         }
       }
     }
@@ -2053,7 +2175,7 @@ static GHSRV_Result h2_output_consume(
     pass_gates(h);
     flush_held(h);
     if (codec_failed(h)) {
-      staged_close(h);
+      codec_ended(h);
     }
     linger_start_if_flushed(h);
     retime_sending(h);
@@ -2102,7 +2224,7 @@ static void rules_info(const H2Stream * s, GHSRV_MessageInfo * info) {
 // the exchange the call was about, which may be gone.
 static GHSRV_Result settled(H2 * h, uint64_t id, GHSRV_Result r) {
   if (codec_failed(h)) {
-    staged_close(h);
+    codec_ended(h);
   }
   restate_id(h, (uint32_t)id);
   retime_sending(h);
@@ -2130,10 +2252,11 @@ static GHSRV_Result refuse_reported(GHSRV_Engine * engine, uint64_t now_ms,
   if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
     // A CONNECT is complete with its head, though the client has not ended
     // its stream.
-    refuse(h, s->id, cause, s->st.content_complete && !s->is_connect,
-        s->https);
+    s->answered = (uint16_t)refuse_as(h, s->id, cause,
+        s->st.content_complete && !s->is_connect, s->https, provoked(cause));
   }
-  stream_cancel(h, s);
+  s->refusal = cause;
+  stream_cancel(h, s, GHSRV_CANCEL_REFUSED);
   return settled(h, exchange, GHSRV_OK);
 }
 
@@ -2164,7 +2287,8 @@ GHSRV_Result ghsrv_h2_too_early(
   if (ghttp_h2_conn_stream_is_active(h->codec, s->id)) {
     // RFC 8470 section 5.2. Counted neither as a reset the peer provoked nor
     // among this end's refusals for want of room.
-    answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
+    ghsrv_engine_count_refusal(engine, GHSRV_REFUSE_TOO_EARLY);
+    (void)answer(h, s->id, 425, s->st.content_complete && !s->is_connect, s->https,
         0);
   }
   stream_drop(h, s);
@@ -2238,6 +2362,7 @@ static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
   s->no_data = rule == GHSRV_CONTENT_NONE || status == 205;
   s->end_held = end != 0;
   if (h->order[H2_BY_HELD].n > 0 || !output_has_room(h)) {
+    ghsrv_engine_count_response(e, status);
     hold(h, s, r, 0);
     return GHSRV_OK;
   }
@@ -2249,6 +2374,7 @@ static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
   if (!ok) {
     return settled(h, exchange, GHSRV_ERR_CANCELLED);
   }
+  ghsrv_engine_count_response(e, status);
   if (end) {
     response_done(h, s);
   }
@@ -2390,7 +2516,7 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
       // Past the interval's budget the connection ends, ENHANCE_YOUR_CALM.
       (void)ghttp_h2_conn_count_refusal(h->codec);
       if (codec_failed(h)) {
-        staged_close(h);
+        codec_ended(h);
         return settled(h, exchange, GHSRV_OK);
       }
     }
@@ -2554,7 +2680,7 @@ static GHSRV_Result h2_fail(
   H2Stream * s = NULL;
   tell_time(h, now_ms);
   if (known(h, exchange, &s) == GHSRV_OK && !s->responded) {
-    answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
+    (void)answer(h, s->id, 500, s->st.content_complete && !s->is_connect,
         s->https, 0);
     stream_drop(h, s);
     return settled(h, exchange, GHSRV_OK);
@@ -2567,6 +2693,9 @@ static GHSRV_Result h2_shutdown(
   H2 * h = state_of(e);
   tell_time(h, now_ms);
   h->draining = 1;
+  if (e->close_state == GHSRV_ENGINE_OPEN) {
+    ghsrv_engine_note_end(e, GHSRV_CONNECTION_DRAIN);
+  }
   h->drain_deadline = min_u64(h->drain_deadline, deadline_ms);
   h->ping_deadline = min_u64(h->ping_deadline, h->drain_deadline);
   begin_drain(h);
@@ -2585,6 +2714,7 @@ GHSRV_Result ghsrv_h2_renegotiation(GHSRV_Engine * engine, uint64_t now_ms) {
   engine->now_ms = now_ms;
   tell_time(h, now_ms);
   if (engine->close_state == GHSRV_ENGINE_OPEN) {
+    ghsrv_engine_note_end(engine, GHSRV_CONNECTION_RENEGOTIATION);
     end_connection(h, GHTTP_H2_PROTOCOL_ERROR);
   }
   retime_sending(h);
@@ -2660,6 +2790,7 @@ GHSRV_Result ghsrv_h2_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
     return GHSRV_ERR_INTERNAL;
   }
   if (h->order[H2_BY_HELD].n > 0 || !output_has_room(h)) {
+    ghsrv_engine_count_response(engine, status);
     hold(h, s, r, 0);
     return settled(h, exchange, GHSRV_OK);
   }
@@ -2669,6 +2800,7 @@ GHSRV_Result ghsrv_h2_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
   if (!ok) {
     return settled(h, exchange, GHSRV_ERR_CANCELLED);
   }
+  ghsrv_engine_count_response(engine, status);
   if (!accept) {
     response_done(h, s);
   }
@@ -2875,6 +3007,21 @@ static void h2_want_write(GHSRV_Engine * e, uint64_t exchange, size_t left) {
   retime_sending(h);
 }
 
+static void h2_add_stats(const GHSRV_Engine * e, GHSRV_EngineStats * out) {
+  GHTTP_H2Counts c;
+  if (ghttp_h2_conn_counts(state_of(e)->codec, &c) != GHTTP_OK) {
+    return;
+  }
+  _Static_assert(GHSRV_H2_CODE_COUNT == GHTTP_H2_COUNT_CODES,
+      "the codec counts the codes this library reports");
+  memcpy(out->h2_resets_sent, c.resets_sent, sizeof c.resets_sent);
+  memcpy(out->h2_resets_received, c.resets_received,
+      sizeof c.resets_received);
+  memcpy(out->h2_goaways_sent, c.goaways_sent, sizeof c.goaways_sent);
+  memcpy(out->h2_goaways_received, c.goaways_received,
+      sizeof c.goaways_received);
+}
+
 static unsigned h2_request_minor(const GHSRV_Engine * e) {
   (void)e;
   return 0;
@@ -2911,4 +3058,5 @@ const GHSRV_EngineOps ghsrv_h2_server_ops = {
     .out_of_memory = ghsrv_h2_out_of_memory,
     .next_writer = h2_next_writer,
     .want_write = h2_want_write,
+    .add_stats = h2_add_stats,
 };

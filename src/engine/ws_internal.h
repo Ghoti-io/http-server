@@ -117,6 +117,12 @@ typedef struct GHSRV_WsParams {
    * stream and the connection, and this is 0.
    */
   int write_clocks;
+  /**
+   * The engine that carries it, told of each timeout that fires here; NULL
+   * for none. With ::write_clocks the connection is this WebSocket's, and the
+   * carrier is told why it ends too. It must outlive the WebSocket.
+   */
+  GHSRV_Engine * carrier;
 } GHSRV_WsParams;
 
 /** How far the WebSocket is through ending. */
@@ -255,6 +261,19 @@ uint64_t ghsrv_ws_next_deadline(const GHSRV_Ws * ws);
  *        whatever the peer does.
  */
 void ghsrv_ws_shutdown(GHSRV_Ws * ws, uint64_t now_ms, uint64_t deadline_ms);
+
+/**
+ * @brief The same for a reason other than a stop: a deadline that passes is
+ *        counted as @p which rather than as ::GHSRV_TIMEOUT_DRAIN.
+ */
+void ghsrv_ws_shutdown_as(GHSRV_Ws * ws, uint64_t now_ms, uint64_t deadline_ms,
+    GHSRV_TimeoutKind which);
+
+/**
+ * @brief The status code of its end: the peer's Close, or this end's where the
+ *        peer sent none, or 1006 when neither ended it.
+ */
+uint16_t ghsrv_ws_end_code(const GHSRV_Ws * ws);
 
 /** @brief The transport reset or ended with no Close: ended, 1006. */
 void ghsrv_ws_abort(GHSRV_Ws * ws, uint64_t now_ms);

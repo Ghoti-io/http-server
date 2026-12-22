@@ -676,4 +676,5 @@ const GHSRV_EngineOps ghsrv_h1_client_ops = {
     NULL,
     NULL,
     NULL,
+    NULL,
 };
