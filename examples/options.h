@@ -121,18 +121,7 @@ static inline void opt_default(OptListen * o, const char * program) {
 
 /** `ADDRESS/BITS`. */
 static inline int opt_prefix(const char * text, GNIO_AddressPrefix * out) {
-  char address[64];
-  const char * slash = strchr(text, '/');
-  uint64_t bits = 0;
-  if (slash == NULL || (size_t)(slash - text) >= sizeof address ||
-      !opt_number(slash + 1, &bits) || bits > 128) {
-    return 0;
-  }
-  memcpy(address, text, (size_t)(slash - text));
-  address[slash - text] = '\0';
-  memset(out, 0, sizeof *out);
-  out->bits = (unsigned)bits;
-  return gcu_socket_address_parse(&out->address, address, 0) == GCU_SOCKET_OK;
+  return gnio_prefix_parse(text, strlen(text), out) == GNIO_OK;
 }
 
 /**

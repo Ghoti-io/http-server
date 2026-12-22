@@ -148,7 +148,12 @@ TEST(Options, ANumberIsDigitsAlone) {
   EXPECT_EQ(opt_take(&o, "--threads", " +2"), -1);
   GNIO_AddressPrefix prefix;
   EXPECT_EQ(opt_prefix("10.0.0.0/8", &prefix), 1);
-  EXPECT_EQ(opt_prefix("10.0.0.0/+8", &prefix), 0);
+  EXPECT_EQ(prefix.bits, 8u);
+  // Bits beyond the length: that host, or the network it is in?
+  for (const char * bad : {"10.0.0.0/+8", "10.0.0.1", "10.0.0.1/8", "::1/64"}) {
+    EXPECT_EQ(opt_prefix(bad, &prefix), 0)
+        << bad << " [check: option-prefix-strict]";
+  }
 }
 
 // ---- Certificates ---------------------------------------------------------------
