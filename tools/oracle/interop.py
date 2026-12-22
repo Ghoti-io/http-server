@@ -366,8 +366,8 @@ CURL_CASES = [
 # The cases a whole `check` runs and the plants `plants` does, as numbers that
 # are written down: one that stops being listed, or is added and never counted,
 # fails the gate.
-EXPECTED_CASES = 162
-EXPECTED_PLANTS = 124
+EXPECTED_CASES = 171
+EXPECTED_PLANTS = 133
 
 
 def curl_case(fn):
@@ -596,6 +596,35 @@ PLANTS = [
        "      ghsrv_session_renegotiation")]),
     ("interop-testssl-nist-ignored", "examples/options.h", "testssl-nist",
      [("  if (o->nist) {\n", "  if (o->nist && o->id_count == 0) {\n")]),
+    # How a list or a status is asked for.
+    ("interop-ocsp-long-get", "src/fetch/request.c", "openssl-ocsp-post",
+     [("    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&",
+       "    if (cr == GCERT_OK && n <= 4096 &&")]),
+    ("interop-ocsp-unknown-served", "examples/echo_server.c",
+     "openssl-ocsp-unknown", HARD_IGNORED),
+    ("interop-ocsp-no-nonce", "examples/echo_server.c", "openssl-ocsp-nonce",
+     [("        ? GTLS_REVOCATION_FETCH_NONCE : GTLS_REVOCATION_FETCH_ON;",
+       "        ? GTLS_REVOCATION_FETCH_ON : GTLS_REVOCATION_FETCH_ON;")]),
+    ("interop-ocsp-unshared", "src/fetch/fetch.c", "openssl-ocsp-shared",
+     [("    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&",
+       "    if (f->done && f->kind == kind && f->bound == bound &&")]),
+    ("interop-crl-type-read", "src/fetch/fetch.c", "crl-content-type",
+     [('    if (name_is(f, "transfer-encoding") && !value_is(f, "chunked")) {',
+       '    if ((name_is(f, "content-type") &&\n'
+       '            !value_is(f, "application/pkix-crl")) ||\n'
+       '        (name_is(f, "transfer-encoding") && !value_is(f, "chunked"))) {')]),
+    # The question after the handshake.
+    ("interop-pha-demand-softened", "examples/echo_server.c",
+     "s_client-pha-declined",
+     [("        echo.pha_mode = GTLS_CLIENT_AUTH_REQUIRE;",
+       "        echo.pha_mode = GTLS_CLIENT_AUTH_REQUEST;")]),
+    ("interop-pha-unchecked", "src/fetch/fetch.c", "s_client-pha-revoked",
+     ANSWER_DROPPED),
+    ("interop-pha-clock-short", "src/session/pha.c", "s_client-pha-clock",
+     [("  return span > UINT64_MAX - t ? UINT64_MAX : t + span;",
+       "  return span > UINT64_MAX - t ? UINT64_MAX : t + span / 2;")]),
+    ("interop-pha-pipelined-old-identity-gnutls", "src/driver/driver.c",
+     "gnutls-pha-declined", [("    hold_tls(d, fresh);\n  }", "  }")]),
     # Revocation fetching.
     ("interop-fetch-addr-open", "src/fetch/fetch.c", "crl-address-policy",
      [("    if (family != 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {",
@@ -1021,6 +1050,15 @@ EXPECT = {
     'interop-s_client-any-name': 'an unknown server name was not refused',
     'interop-renegotiation-unheard': 'did not end its connection',
     'interop-testssl-nist-ignored': "the NIST preset's suites",
+    'interop-ocsp-long-get': 'not one POST',
+    'interop-ocsp-unknown-served': 'a client of unknown status was served',
+    'interop-ocsp-no-nonce': 'two requests carried one nonce, or none',
+    'interop-ocsp-unshared': 'two clients at once were 2 requests',
+    'interop-crl-type-read': 'a list as text/html: the client was refused',
+    'interop-pha-demand-softened': 'a client that declined a demand was',
+    'interop-pha-unchecked': 'a good client was not checked',
+    'interop-pha-clock-short': 'did not answer was let go after 5.',
+    'interop-pha-pipelined-old-identity-gnutls': 'not declined in both answers',
     'interop-fetch-addr-open': 'a fetch to loopback was allowed',
     'interop-fetch-nonhttp-dialed': 'mixed: /',
     'interop-fetch-answer-dropped-ocsp': 'OCSP good:',

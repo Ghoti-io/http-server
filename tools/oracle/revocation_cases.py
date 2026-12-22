@@ -25,9 +25,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 import lifetime
+import ocsp_relay
+import replay_relay
 from common import (ENGINE, EchoServer, Failure, engine_args, free_port,
                     images, never_started)
 from fetch_server import FetchServer
@@ -223,7 +226,8 @@ def crl_server(tree, prefix, app_dir):
 
 
 PATHOLOGIES = ["/slow.crl", "/huge.crl", "/redirect.crl", "/garbage.crl",
-               "/status500.crl", "/empty.crl"]
+               "/status500.crl", "/empty.crl", "/endless.crl",
+               "/trickle.crl"]
 
 
 def crl_pathologies(tree, prefix, app_dir):
@@ -262,8 +266,168 @@ def crl_pathologies(tree, prefix, app_dir):
                   fetch_args(tree, work, hard=True), hard)
             if fs.count("/ca.crl") != 0:
                 raise Failure("a redirect was followed to /ca.crl")
+            # The head is bounded in octets as well as in time: what a socket
+            # holds on the way to a fetcher that stopped reading is far less
+            # than what one that read for its whole two seconds would take.
+            if fs.fields * 100 > 8 << 20:
+                raise Failure("/endless.crl: %d fields of a head were taken"
+                              % fs.fields)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def crl_content_type(tree, prefix, app_dir):
+    """A list served as another type is the list: nothing in a response but
+    its status and its framing is read, and what the octets are is for the
+    certificate library to say (they are signed)."""
+    work = workdir(tree)
+    try:
+        with FetchServer() as fs:
+            url = "http://%s:%d/type.crl" % (LOCAL, fs.port)
+            pki(tree, work, [("good", ext(crl=url)),
+                             ("good-revoked", ext(crl=url))])
+            fs.load(os.path.join(work, "ca.crl.der"))
+
+            def run(server):
+                expect_served("a list as text/html",
+                              whoami(work, server.port, "good"),
+                              client_auth="authenticated",
+                              revocation="checked")
+                if whoami(work, server.port, "good-revoked") is not None:
+                    raise Failure("a list as text/html: a revoked client was "
+                                  "served")
+            serve(tree, prefix, app_dir, work,
+                  fetch_args(tree, work, hard=True), run)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def with_responder(tree, prefix, app_dir, leaves, fn, more=(), hold=0.0,
+                   unknown=()):
+    """fn(server, relay, work) with the example checking, hard, client
+    certificates whose OCSP URLs lead through a relay (ocsp_relay.py) to
+    `openssl ocsp`. @p leaves are (name, what follows the port in its URL);
+    the responder's index does not have those of @p unknown."""
+    work = workdir(tree)
+    try:
+        port, upstream = free_port(), free_port()
+        pki(tree, work, [
+            (name, ext(ocsp="http://%s:%d%s" % (LOCAL, port, path)))
+            for name, path in leaves])
+        index = os.path.join(work, "index.txt")
+        with open(index) as f:
+            lines = [l for l in f
+                     if not l.rstrip("\n").endswith(
+                         tuple("/CN=" + n for n in unknown) or "\0")]
+        with open(index, "w") as f:
+            f.writelines(lines)
+        with Responder(work, upstream), \
+                ocsp_relay.Relay(port, upstream, hold) as relay:
+            serve(tree, prefix, app_dir, work,
+                  fetch_args(tree, work, hard=True) + list(more),
+                  lambda server: fn(server, relay, work))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def ocsp_post(tree, prefix, app_dir):
+    """A request whose URL would pass 255 octets is a POST, and a shorter one
+    a GET (RFC 6960 appendix A.1, RFC 5019 section 5)."""
+    long = "/" + "a" * 230
+
+    def run(server, relay, work):
+        for name, method in (("good", "GET"), ("long", "POST")):
+            before = len(relay.asked)
+            facts = whoami(work, server.port, name)
+            asked = relay.asked[before:]
+            if [a.method for a in asked] != [method]:
+                raise Failure("OCSP for %s was asked %r, not one %s" % (
+                    name, [(a.method, len(a.target)) for a in asked], method))
+            expect_served("OCSP by " + method, facts,
+                          client_auth="authenticated", revocation="checked")
+        if (asked[0].target, asked[0].type) != (
+                long, "application/ocsp-request") or not asked[0].body:
+            raise Failure("OCSP: the POST was %r" % (asked[0],))
+        if whoami(work, server.port, "long-revoked") is not None:
+            raise Failure("OCSP by POST: a revoked client was served")
+    with_responder(tree, prefix, app_dir, [
+        ("good", "/"), ("long", long), ("long-revoked", long)], run)
+
+
+def ocsp_unknown(tree, prefix, app_dir):
+    """`unknown` is no answer (RFC 6960 section 2.2): the client is refused
+    where one is demanded."""
+    def run(server, relay, work):
+        expect_served("OCSP good", whoami(work, server.port, "good"),
+                      revocation="checked")
+        if whoami(work, server.port, "stranger") is not None:
+            raise Failure("OCSP: a client of unknown status was served")
+        if len(relay.asked) != 2 or b"200 OK" not in relay.answers[-1]:
+            raise Failure("OCSP: the responder was not asked of the stranger")
+    with_responder(tree, prefix, app_dir, [("good", "/"), ("stranger", "/")],
+                   run, unknown=["stranger"])
+
+
+def ocsp_nonce(tree, prefix, app_dir):
+    """Every request carries a nonce of its own (RFC 8954), and an answer that
+    carries another, the one to the request before, is refused. An answer
+    with none is taken: a responder that signs ahead of time sends none (RFC
+    5019 section 4), and this mode does not require one."""
+    def run(server, relay, work):
+        for _ in range(2):
+            expect_served("OCSP with a nonce",
+                          whoami(work, server.port, "good"),
+                          client_auth="authenticated", revocation="checked")
+        first, second = relay.asked
+        if first[1:] == second[1:]:
+            raise Failure("OCSP: two requests carried one nonce, or none")
+        relay.replay()
+        if whoami(work, server.port, "good") is not None:
+            raise Failure("OCSP: the answer to another nonce was taken")
+        rc, out, err = peer("openssl-ocsp", work, [
+            "openssl", "ocsp", "-issuer", "ca.pem", "-cert", "good.pem",
+            "-url", "http://%s:%d/" % (LOCAL, relay.upstream), "-CAfile",
+            "ca.pem", "-no_nonce", "-respout", "bare.der"])
+        if rc != 0 or "good.pem: good" not in out:
+            raise Failure("openssl ocsp: %s %s" % (out, err))
+        with open(os.path.join(work, "bare.der"), "rb") as f:
+            relay.give(f.read())
+        expect_served("OCSP, an answer with no nonce",
+                      whoami(work, server.port, "good"),
+                      revocation="checked")
+        if len(relay.asked) != 4:
+            raise Failure("OCSP: %d requests, not 4" % len(relay.asked))
+    with_responder(tree, prefix, app_dir, [("good", "/")], run,
+                   more=["--revocation-nonce"])
+
+
+def ocsp_shared(tree, prefix, app_dir):
+    """Two clients that wait for the same answer at once are one request at
+    the responder."""
+    def run(server, relay, work):
+        got = [None, None]
+
+        def ask(n):
+            try:
+                got[n] = whoami(work, server.port, "good")
+            except Failure as why:
+                got[n] = why
+        clients = [threading.Thread(target=ask, args=(n,)) for n in (0, 1)]
+        for c in clients:
+            c.start()
+        for c in clients:
+            c.join()
+        for facts in got:
+            if isinstance(facts, Failure):
+                raise facts
+            expect_served("OCSP, two at once", facts,
+                          client_auth="authenticated", revocation="checked")
+        if len(relay.asked) != 1:
+            raise Failure("OCSP: two clients at once were %d requests"
+                          % len(relay.asked))
+    # Within the server's two seconds for a URL, and long enough for the
+    # second client to have come.
+    with_responder(tree, prefix, app_dir, [("good", "/")], run, hold=1.5)
 
 
 def crl_address_policy(tree, prefix, app_dir):
@@ -406,6 +570,159 @@ def gnutls_pha(tree, prefix, app_dir):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def pha_request(port, behind=False):
+    """/pha, and with @p behind a /whoami pipelined after it."""
+    ask = "GET /pha HTTP/1.1\r\nHost: toy.test:%d\r\n" % port
+    if not behind:
+        return (ask + "Connection: close\r\n\r\n").encode()
+    return (ask + "\r\n").encode() + get(port, "Connection: close\r\n")
+
+
+def pha_args(tree, work, *more):
+    return tls_args(tree, "--client-ca", os.path.join(work, "ca.pem"),
+                    "--pha", *more)
+
+
+PHA_CLIENT = ["-tls1_3", "-enable_pha", "-ign_eof"]
+
+
+def s_client_pha_declined(tree, prefix, app_dir):
+    """A client that answers the question with an empty certificate goes on,
+    unauthenticated, where one was requested, and is refused
+    certificate_required where one was demanded (RFC 8446 section 4.4.2.4)."""
+    work = workdir(tree)
+    try:
+        pki(tree, work, [("good", "")])
+
+        def request(server):
+            out = s_client(work, server.port, PHA_CLIENT,
+                           pha_request(server.port, behind=True), hold=2)
+            parts = out.split("HTTP/1.1 200 OK")
+            if len(parts) != 3 or "pha=ok" not in parts[1] or \
+                    "client-auth=declined" not in parts[1] or \
+                    "client-auth=declined" not in parts[2]:
+                raise Failure("s_client: declining a question that may be "
+                              "declined: %s" % out[-1200:])
+
+        def require(server):
+            out = s_client(work, server.port, PHA_CLIENT,
+                           pha_request(server.port, behind=True), hold=2)
+            if "HTTP/1.1 " in out:
+                raise Failure("s_client: a client that declined a demand was "
+                              "answered: %s" % out[-1200:])
+            if "SSL alert number 116" not in out:
+                raise Failure("s_client: declining a demand was not refused "
+                              "certificate_required: %s" % out[-1200:])
+        serve(tree, prefix, app_dir, work, pha_args(tree, work), request)
+        serve(tree, prefix, app_dir, work,
+              pha_args(tree, work, "--pha-mode", "require"), require)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def s_client_pha_revoked(tree, prefix, app_dir):
+    """The certificate that answers the question is checked for revocation as
+    one of the handshake is."""
+    work = workdir(tree)
+    try:
+        with FetchServer() as fs:
+            crl = "http://%s:%d/ca.crl" % (LOCAL, fs.port)
+            pki(tree, work, [("good", ext(crl=crl)),
+                             ("good-revoked", ext(crl=crl))])
+            fs.load(os.path.join(work, "ca.crl.der"))
+
+            def run(server):
+                def ask(leaf):
+                    return s_client(
+                        work, server.port, PHA_CLIENT +
+                        ["-cert", leaf + ".pem", "-key", leaf + ".key"],
+                        pha_request(server.port, behind=True), hold=3)
+                out = ask("good")
+                if out.count("client-auth=authenticated") != 2 or \
+                        "revocation=checked" not in out:
+                    raise Failure("s_client: a good client was not checked "
+                                  "after the handshake: %s" % out[-1200:])
+                if fs.count("/ca.crl") < 1:
+                    raise Failure("the list was never fetched")
+                out = ask("good-revoked")
+                if "HTTP/1.1 " in out:
+                    raise Failure("s_client: a client revoked after the "
+                                  "handshake was answered: %s" % out[-1200:])
+                if "SSL alert number 44" not in out:
+                    raise Failure("s_client: a revoked client was not refused "
+                                  "certificate_revoked: %s" % out[-1200:])
+            serve(tree, prefix, app_dir, work,
+                  fetch_args(tree, work, hard=True) + ["--pha"], run)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# pha_answer_ms is ten seconds; what the client and the machine add.
+PHA_ANSWER_S = 10
+PHA_SLACK_S = 3
+
+
+def s_client_pha_clock(tree, prefix, app_dir):
+    """A client whose answer never comes is let go when its time is up: what
+    s_client says after its request is kept from the server."""
+    work = workdir(tree)
+    try:
+        pki(tree, work, [("good", "")])
+
+        def run(server):
+            # Its Finished and its request are the two records let through.
+            relay = replay_relay.Muted(server.port, 2)
+            try:
+                out = s_client(work, relay.port, PHA_CLIENT + [
+                    "-cert", "good.pem", "-key", "good.key"],
+                    pha_request(server.port), hold=PHA_ANSWER_S + 8)
+            finally:
+                relay.close()
+            if "HTTP/1.1 " in out:
+                raise Failure("s_client: a question with no answer was "
+                              "answered: %s" % out[-1200:])
+            took = relay.closed_after
+            if took is None or not PHA_ANSWER_S - 1 <= took <= \
+                    PHA_ANSWER_S + PHA_SLACK_S:
+                raise Failure("a client that did not answer was let go after "
+                              "%s s, not %d" % (
+                                  took and round(took, 1), PHA_ANSWER_S))
+            return "let go after %.1f s" % took
+        serve(tree, prefix, app_dir, work, pha_args(tree, work), run)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def gnutls_pha_declined(tree, prefix, app_dir):
+    """gnutls-cli with nothing to present, and with a request pipelined behind
+    the question it answers."""
+    work = workdir(tree)
+    try:
+        pki(tree, work, [("good", "")])
+
+        def run(server):
+            def ask(*more):
+                _rc, out = gnutls(
+                    work, server.port,
+                    ["--priority", "NORMAL:-VERS-ALL:+VERS-TLS1.3",
+                     "--sni-hostname", "toy.test", "--verify-hostname",
+                     "toy.test", "--post-handshake-auth"] + list(more),
+                    pha_request(server.port, behind=True))
+                return out.split("HTTP/1.1 200 OK")
+            for who, more in (
+                    ("declined", ()),
+                    ("authenticated", ("--x509certfile", "good.pem",
+                                       "--x509keyfile", "good.key"))):
+                parts = ask(*more)
+                if len(parts) != 3 or "pha=ok" not in parts[1] or any(
+                        "client-auth=" + who not in p for p in parts[1:]):
+                    raise Failure("gnutls-cli: not %s in both answers: %s"
+                                  % (who, "".join(parts)[-1500:]))
+        serve(tree, prefix, app_dir, work, pha_args(tree, work), run)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def curl_h2_pha(tree, prefix, app_dir):
     """Over HTTP/2 the example never asks: the stream is reset
     HTTP_1_1_REQUIRED (RFC 8740 section 3, RFC 9113 sections 7 and 9.2.3)."""
@@ -460,9 +777,18 @@ CASES = [
     ("openssl-ocsp-responder", ocsp_openssl),
     ("crl-server", crl_server),
     ("crl-pathologies", crl_pathologies),
+    ("crl-content-type", crl_content_type),
     ("crl-address-policy", crl_address_policy),
+    ("openssl-ocsp-post", ocsp_post),
+    ("openssl-ocsp-unknown", ocsp_unknown),
+    ("openssl-ocsp-nonce", ocsp_nonce),
+    ("openssl-ocsp-shared", ocsp_shared),
     ("revocation-non-http-urls", non_http_urls),
     ("gnutls-client-cert-revocation", gnutls_client_cert),
     ("gnutls-pha", gnutls_pha),
+    ("gnutls-pha-declined", gnutls_pha_declined),
+    ("s_client-pha-declined", s_client_pha_declined),
+    ("s_client-pha-revoked", s_client_pha_revoked),
+    ("s_client-pha-clock", s_client_pha_clock),
     ("curl-h2-pha", curl_h2_pha),
 ]

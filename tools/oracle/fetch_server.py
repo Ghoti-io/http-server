@@ -20,6 +20,9 @@ peer for the echo example's revocation fetcher. It runs on the harness's host
     /garbage.crl     200 with bytes that are not a list
     /status500.crl   500
     /empty.crl       200 with no body
+    /type.crl        the list, as text/html
+    /endless.crl     200 and field after field, for a minute
+    /trickle.crl     the list, an octet at a time
 
 It is Python's standard library and is not pinned to a version: it writes every
 header it sends and reads nothing but the request line, so what it answers does
@@ -41,6 +44,8 @@ import time
 class FetchServer:
     def __init__(self):
         self.crl = b""
+        # How many of /endless.crl's fields were taken, the last time.
+        self.fields = 0
         self.hits = {}
         self.lock = threading.Lock()
         owner = self
@@ -68,9 +73,9 @@ class FetchServer:
                                        daemon=True)
 
     def answer(self, h, path):
-        def head(status, length, extra=()):
+        def head(status, length, extra=(), kind="application/pkix-crl"):
             h.send_response(status)
-            h.send_header("Content-Type", "application/pkix-crl")
+            h.send_header("Content-Type", kind)
             h.send_header("Content-Length", str(length))
             h.send_header("Connection", "close")
             for k, v in extra:
@@ -100,6 +105,22 @@ class FetchServer:
             head(500, 0)
         elif path == "/empty.crl":
             head(200, 0)
+        elif path == "/type.crl":
+            head(200, len(self.crl), kind="text/html")
+            h.wfile.write(self.crl)
+        elif path == "/endless.crl":
+            h.wfile.write(b"HTTP/1.1 200 OK\r\n")
+            end, n = time.monotonic() + 60, 0
+            while time.monotonic() < end:
+                h.wfile.write(b"X-Field-%d: %s\r\n" % (n, b"x" * 100))
+                n += 1
+                with self.lock:
+                    self.fields = n
+        elif path == "/trickle.crl":
+            head(200, len(self.crl))
+            for octet in self.crl:
+                h.wfile.write(bytes([octet]))
+                time.sleep(0.25)
         else:
             head(404, 0)
 

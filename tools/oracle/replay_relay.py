@@ -164,6 +164,58 @@ class Relay:
             pass
 
 
+class Muted(Relay):
+    """Forwards a client's first @p after application_data records and then no
+    more of it, so that what the client answers next is never heard; the
+    server's side goes on. `closed_after` is how many seconds after the last
+    record forwarded the server ended the connection, once it has."""
+
+    def __init__(self, target, after):
+        self.after = after
+        self.closed_after = None
+        super().__init__(target)
+
+    def _serve(self, client):
+        server = socket.create_connection((LOCAL, self.target), 10)
+        last = [None]
+
+        def up():
+            pending, sent = b"", 0
+            try:
+                while True:
+                    data = client.recv(65536)
+                    if not data:
+                        return
+                    whole, pending = records(pending + data)
+                    for kind, record in whole:
+                        if sent < self.after:
+                            server.sendall(record)
+                            sent += kind == APPLICATION_DATA
+                            if sent == self.after:
+                                last[0] = time.monotonic()
+            except OSError:
+                pass
+
+        threading.Thread(target=up, daemon=True).start()
+        try:
+            while True:
+                data = server.recv(65536)
+                if not data:
+                    break
+                client.sendall(data)
+        except OSError:
+            pass
+        if last[0] is not None:
+            self.closed_after = time.monotonic() - last[0]
+        server.close()
+        # up() is still reading it, and a close alone would wait for that.
+        try:
+            client.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        client.close()
+
+
 def capture(seconds=1.5):
     """A server that answers nothing, to take the first flight of a client
     that no server has yet seen. Returns its port, and a function that waits
