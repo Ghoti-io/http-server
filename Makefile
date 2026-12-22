@@ -111,8 +111,9 @@ else ifeq ($(UNAME_S), Darwin)
 	PC_LIB_DIR := $(LIB_INSTALL_PATH)/$(SUITE)
 	override BUILD := mac/$(BUILD)
 
-# TODO(windows): the Windows branches in this file have never been run for this
-# library.
+# TODO(windows): the MINGW64 branch has been run only cross-compiled, with its
+# tests under Wine; the MINGW32 branch has never been run, and neither has run
+# on a Windows machine.
 else ifeq ($(findstring MINGW32_NT,$(UNAME_S)),MINGW32_NT)
 	OS_NAME := Windows
 	LIB_EXTENSION := dll
@@ -180,6 +181,9 @@ CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wfloat-conversion -fstrict-ali
 ifeq ($(OS_NAME), Windows)
 CFLAGS += -DGHSRV_STATIC
 CXXFLAGS += -DGHSRV_STATIC
+# winsock2.h is an error after windows.h, which cutil's headers include, and
+# the tests' own sockets need it: so it comes before everything in every test.
+CXXFLAGS += -include winsock2.h
 endif
 LIB_CFLAGS := $(CFLAGS) -fvisibility=hidden -DGHSRV_BUILD $(EXTRA_CFLAGS)
 LDFLAGS := -L /usr/lib -lstdc++ -lm $(EXTRA_LDFLAGS)
@@ -213,6 +217,10 @@ DEP_PCS := $(foreach d,$(DEPS),ghoti.io-$(d)$(BRANCH))
 $(foreach pc,$(DEP_PCS),$(if $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --exists $(pc) 2>/dev/null && echo yes),,$(if $(SKIP_DEP_CHECK),,$(error $(pc) was not found by pkg-config. Build and install the suite's libraries in dependency order into a local prefix (the suite repository's install.sh does it), then pass the same PREFIX here - or point PKG_CONFIG_PATH at the directory holding its .pc file. There is deliberately no sibling-checkout fallback.))))
 DEP_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --cflags $(DEP_PCS) 2>/dev/null)
 DEP_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs $(DEP_PCS) 2>/dev/null)
+ifeq ($(OS_NAME), Windows)
+# Winsock, after everything that calls it: the tests' clients use it directly.
+DEP_LIBS += -lws2_32
+endif
 INCLUDE += $(DEP_CFLAGS)
 
 SOURCES := $(shell find src -type f -name '*.c')
