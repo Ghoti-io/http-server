@@ -23,8 +23,8 @@ NAMES = ("toy.test", "a.toy.test", "b.toy.test")
 
 
 def with_browser(tree, prefix, app_dir, name, package, args, fn,
-                 network="none", options=()):
-    """Starts the example with @p args and calls @p fn(server, work, drive),
+                 network="none", options=(), example="echo_server"):
+    """Starts @p example with @p args and calls @p fn(server, work, drive),
     where drive(*more, timeout=) runs browser_client.py for the browser @p name
     against it, with @p more after its arguments, and returns (exit status,
     stdout, stderr).
@@ -66,7 +66,7 @@ def with_browser(tree, prefix, app_dir, name, package, args, fn,
 
         fn(server, work, drive)
 
-    where = {}
+    where = {"example": example}
     if options:
         where["options"] = list(options)
     if alone:

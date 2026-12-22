@@ -101,7 +101,7 @@ class Protocol:
         self.ws = connect(url, max_size=None, proxy=None, open_timeout=30)
         self.n = 0
 
-    def call(self, method, params=None):
+    def call(self, method, params=None, may_fail=False):
         self.n += 1
         self.ws.send(json.dumps(
             {"id": self.n, "method": method, "params": params or {}}))
@@ -109,6 +109,8 @@ class Protocol:
             said = json.loads(self.ws.recv(timeout=90))
             if said.get("id") != self.n:
                 continue
+            if "error" in said and may_fail:
+                return {}
             if "error" in said:
                 fail("%s: %s %s" % (method, said["error"],
                                     said.get("message", "")))
@@ -147,13 +149,17 @@ class Chromium:
         self.p = Protocol(pages[0]["webSocketDebuggerUrl"])
         self.p.call("Page.enable")
 
-    def evaluate(self, script):
+    def evaluate(self, script, moving=False):
+        """The value of @p script; with @p moving, '' where the page it was
+        asked of has gone."""
         got = self.p.call("Runtime.evaluate", {
             "expression": script, "awaitPromise": True,
-            "returnByValue": True})
+            "returnByValue": True}, moving)
+        if moving and ("result" not in got or "exceptionDetails" in got):
+            return ""
         if "exceptionDetails" in got:
             fail("the page's script threw: %s" % got["exceptionDetails"])
-        return got["result"]["value"]
+        return got["result"].get("value")
 
     def navigate(self, url):
         # Chromium drops a navigation when it reads the trust store again.
@@ -216,13 +222,15 @@ class Firefox:
         self.context = self.p.call(
             "browsingContext.getTree")["contexts"][0]["context"]
 
-    def evaluate(self, script):
+    def evaluate(self, script, moving=False):
         got = self.p.call("script.evaluate", {
             "expression": script, "awaitPromise": True,
-            "target": {"context": self.context}})
+            "target": {"context": self.context}}, moving)
+        if moving and got.get("type") != "success":
+            return ""
         if got["type"] != "success":
             fail("the page's script threw: %s" % got)
-        return got["result"]["value"]
+        return got["result"].get("value")
 
     def navigate(self, url):
         self.p.call("browsingContext.navigate",
@@ -493,6 +501,91 @@ def run_early(browser, port, name):
     print("browser_client: %s early %s" % (name, json.dumps(seen)))
 
 
+# A form of the page's filled in and sent as one who pressed its button would;
+# what comes is a page of its own.
+FIT_FORM = """(() => {
+  const form = document.getElementById('form');
+  form.elements.name.value = '%s';
+  if ('%s') { form.action = '%s'; }
+  form.querySelector('button').click();
+})()"""
+
+FIT_UPLOAD = """(() => {
+  const data = new Uint8Array(%d);
+  for (let i = 0; i < data.length; i++) {
+    data[i] = (i * 31 + (i >> 8) * 17 + 7) & 255;
+  }
+  const form = document.getElementById('upload');
+  form.elements.note.value = 'a \u00e9 note';
+  const held = new DataTransfer();
+  held.items.add(new File([data], 'big file.bin'));
+  form.elements.file.files = held.files;
+  form.querySelector('button').click();
+})()"""
+
+FIT_WHERE = """(document.readyState === 'complete' ?
+  location.href + '\\n' + (document.body ? document.body.textContent : '') : '')"""
+
+FIT_BYTES = 20 << 20
+
+
+def fnv1a(data):
+    h = 0xcbf29ce484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return "%016x" % h
+
+
+def run_fit(browser, port):
+    """The application example's page: its forms, sent as a person sends them,
+    and the session and the origin that go with them."""
+    own = "https://toy.test:%d" % port
+    other = "https://a.toy.test:%d" % port
+
+    def arrived(url, seconds=120):
+        """What the document at @p url says, once a form has led there."""
+        for _ in range(seconds * 10):
+            where, _, text = browser.evaluate(FIT_WHERE, True).partition("\n")
+            if where == url and text:
+                return text
+            time.sleep(0.1)
+        fail("no answer came at %s, but %r at %r" % (url, text[:200], where))
+
+    def text_of(url):
+        browser.navigate(url)
+        return browser.evaluate("document.body.textContent")
+
+    said_ = text_of(own + "/t/session")
+    need("no session before there is one", said_ == "no session\n", said_)
+    browser.navigate(own + "/t/page")
+    browser.evaluate(FIT_FORM % ("Ada", "", ""))
+    said_ = arrived(own + "/t/form")
+    need("the form was taken", said_ == "begun\n", said_)
+    said_ = text_of(own + "/t/session")
+    need("the session the form began", said_ == "name=Ada\n", said_)
+
+    browser.navigate(own + "/t/page")
+    browser.evaluate(FIT_UPLOAD % FIT_BYTES)
+    said_ = arrived(own + "/t/upload")
+    note = "a \u00e9 note".encode()
+    data = bytes((i * 31 + (i >> 8) * 17 + 7) & 255 for i in range(FIT_BYTES))
+    want = ('part=1 name="note" bytes=%d fnv1a=%s\n'
+            'part=2 name="file" filename="big file.bin" bytes=%d fnv1a=%s\n'
+            % (len(note), fnv1a(note), FIT_BYTES, fnv1a(data)))
+    need("the upload's parts", said_ == want, (said_, want))
+
+    # The other site has no session of this one's, and may not post to it.
+    said_ = text_of(other + "/t/session")
+    need("another site's session", said_ == "no session\n", said_)
+    browser.navigate(other + "/t/page")
+    browser.evaluate(FIT_FORM % ("Eve", "x", own + "/t/form"))
+    said_ = arrived(own + "/t/form")
+    need("a form from another origin is refused",
+         said_ == "not from another site\n", said_)
+    said_ = text_of(own + "/t/session")
+    need("the session it left alone", said_ == "name=Ada\n", said_)
+
+
 def main():
     name, port, root = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     mode = sys.argv[4] if len(sys.argv) > 4 else "h2"
@@ -502,6 +595,8 @@ def main():
     try:
         if mode == "early":
             run_early(browser, port, name)
+        elif mode == "fit":
+            run_fit(browser, port)
         elif mode == "ws":
             print("browser_client: carrier=%s" % run_ws(browser, port, name))
         else:

@@ -15,9 +15,14 @@
 // another cannot pass. Some requests are canceled on the way and some read
 // their responses slowly, under several sizes of flow-control window.
 //
+// With -uploads it sends forms of two files to the application example's
+// /t/upload instead, and requires the answer to name the size and the digest
+// of each file it sent, in order; those canceled are canceled partway through
+// what they send.
+//
 // h2verify -addr 127.0.0.1:PORT -name NAME [-ca FILE] [-requests N]
-// [-concurrency N] [-seed N]. With -ca it speaks TLS and chooses h2 by ALPN;
-// without, it begins in the clear with the preface.
+// [-concurrency N] [-seed N] [-uploads]. With -ca it speaks TLS and chooses h2
+// by ALPN; without, it begins in the clear with the preface.
 package main
 
 import (
@@ -32,6 +37,7 @@ import (
 	"hash/fnv"
 	"io"
 	"math/rand"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"os"
@@ -51,6 +57,7 @@ var (
 	requests    = flag.Int("requests", 300, "requests in each round")
 	concurrency = flag.Int("concurrency", 64, "at once")
 	seed        = flag.Int64("seed", 1, "of the sizes and cancels")
+	uploads     = flag.Bool("uploads", false, "send forms of files")
 	version     = flag.Bool("version", false, "say the version")
 )
 
@@ -79,17 +86,40 @@ func (p pieces) Read(b []byte) (int, error) {
 	return p.r.Read(b)
 }
 
+// stopping hands over its bytes until some have gone, and then calls stop.
+type stopping struct {
+	r    io.Reader
+	left int
+	stop func()
+}
+
+func (s *stopping) Read(b []byte) (int, error) {
+	n, err := s.r.Read(b)
+	if s.left > 0 && n >= s.left {
+		s.stop()
+	}
+	s.left -= n
+	return n, err
+}
+
 type round struct {
 	client      *http.Client
 	url         string
 	connections *atomic.Int32
 }
 
+func path() string {
+	if *uploads {
+		return "/t/upload"
+	}
+	return "/trailers"
+}
+
 func setUp(window int) (round, error) {
 	r := round{connections: new(atomic.Int32)}
 	var dialer net.Dialer
 	if *ca == "" {
-		r.url = "http://" + *name + "/trailers"
+		r.url = "http://" + *name + path()
 		r.client = &http.Client{Transport: &http2.Transport{
 			AllowHTTP:                  true,
 			StrictMaxConcurrentStreams: true,
@@ -113,7 +143,7 @@ func setUp(window int) (round, error) {
 	if err != nil {
 		return r, err
 	}
-	r.url = "https://" + *name + ":" + port + "/trailers"
+	r.url = "https://" + *name + ":" + port + path()
 	t1 := &http.Transport{
 		MaxConnsPerHost: 1,
 		TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: *name},
@@ -183,14 +213,85 @@ func (r round) one(number, i int, size int, cancel, slow bool) string {
 		return fmt.Sprintf("answered with %d bytes that are not the %d sent",
 			got.Len(), size)
 	}
-	digest := fnv.New64a()
-	digest.Write(sent)
-	want := fmt.Sprintf("%016x", digest.Sum64())
+	want := digest(sent)
 	if res.Trailer.Get("x-echo-digest") != want {
 		return fmt.Sprintf("trailer digest %q, not %q",
 			res.Trailer.Get("x-echo-digest"), want)
 	}
 	return ""
+}
+
+func digest(data []byte) string {
+	h := fnv.New64a()
+	h.Write(data)
+	return fmt.Sprintf("%016x", h.Sum64())
+}
+
+// upload sends a form of two files; "" when the answer was of those two, or
+// when it was canceled.
+func (r round) upload(number, i int, size int, cancel bool) string {
+	files := [][]byte{content(number, 2*i, size), content(number, 2*i+1, size/3)}
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	want := ""
+	for k, file := range files {
+		name := fmt.Sprintf("file-%d-%d", i, k)
+		part, err := writer.CreateFormFile("data", name)
+		if err != nil {
+			return err.Error()
+		}
+		_, _ = part.Write(file)
+		want += fmt.Sprintf("part=%d name=\"data\" filename=\"%s\" bytes=%d "+
+			"fnv1a=%s\n", k+1, name, len(file), digest(file))
+	}
+	_ = writer.Close()
+	ctx, stop := context.WithTimeout(context.Background(), 60*time.Second)
+	defer stop()
+	length := int64(form.Len())
+	var body io.Reader = pieces{bytes.NewReader(form.Bytes())}
+	if cancel {
+		body = &stopping{body, form.Len() / 2, stop}
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", r.url, body)
+	if err != nil {
+		return err.Error()
+	}
+	req.ContentLength = length
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	res, err := r.client.Do(req)
+	if cancel {
+		if err == nil {
+			res.Body.Close()
+			return "a canceled upload was answered"
+		}
+		if ctx.Err() != context.Canceled {
+			return err.Error()
+		}
+		return ""
+	}
+	if err != nil {
+		return err.Error()
+	}
+	defer res.Body.Close()
+	got, err := io.ReadAll(res.Body)
+	if err != nil {
+		return err.Error()
+	}
+	if res.ProtoMajor != 2 || res.StatusCode != 200 {
+		return fmt.Sprintf("%s %d %q", res.Proto, res.StatusCode, got)
+	}
+	if string(got) != want {
+		return fmt.Sprintf("answered %q, not %q", got, want)
+	}
+	return ""
+}
+
+// send is one request of the kind asked for.
+func (r round) send(number, i int, size int, cancel, slow bool) string {
+	if *uploads {
+		return r.upload(number, i, size, cancel)
+	}
+	return r.one(number, i, size, cancel, slow)
 }
 
 func main() {
@@ -224,7 +325,7 @@ func main() {
 			wait.Add(1)
 			go func(i, size int, cancel, slow bool) {
 				defer func() { <-slots; wait.Done() }()
-				why := r.one(number, i, size, cancel, slow)
+				why := r.send(number, i, size, cancel, slow)
 				switch {
 				case why != "":
 					if bad.Add(1) <= 5 {
@@ -246,7 +347,7 @@ func main() {
 			settled.Add(1)
 			go func(i int) {
 				defer settled.Done()
-				if why := r.one(number, 100000+i, 500, false, false); why != "" {
+				if why := r.send(number, 100000+i, 500, false, false); why != "" {
 					if late.Add(1) <= 5 {
 						fmt.Printf("after the storm, request %d: %s\n", i, why)
 					}

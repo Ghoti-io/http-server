@@ -10,14 +10,14 @@
 # it under the terms of the GNU Lesser General Public License version 3 as
 # published by the Free Software Foundation.
 #
-"""Interoperability: independent peers against the echo example (curl,
+"""Interoperability: independent peers against the examples (curl,
 slowhttptest, `openssl s_client`, `gnutls-cli`, testssl.sh, haproxy, nghttp
 and h2load).
 
     interop.py check  --tree DIR --prefix DIR [--app-dir DIR] [--only CASE]... [--repeat N]
     interop.py plants --tree DIR --prefix DIR [--app-dir DIR] [--only PLANT]...
 
-`check` builds the tree's echo example in the build image (`make examples`,
+`check` builds the tree's examples in the build image (`make examples`,
 into --app-dir, by default build/linux/release/apps), runs every case once
 (--repeat N times) against it, and fails if any run of any case does. `plants` copies the tree once per plant,
 plants one defect by an exact textual edit, builds the example in the copy,
@@ -27,7 +27,7 @@ the cases or plants it names and no others, for working on one; the make
 targets run them all.
 
 Runs on a host with a container engine (podman or docker; $GHSRV_CONTAINER
-names one), never inside the build image. The echo example runs in the build
+names one), never inside the build image. The examples run in the build
 image ($GHSRV_BUILD_IMAGE, default localhost/ghoti-build:gcc16), against the
 libraries under --prefix, and each peer in the image containers/IMAGES names
 for it; all of them share the host's network, so the peers reach the example
@@ -58,6 +58,7 @@ sys.path.insert(0, HERE)
 import browser_cases  # noqa: E402
 import common  # noqa: E402
 import early_cases  # noqa: E402
+import fit_cases  # noqa: E402
 import h2_cases  # noqa: E402
 import h2spec_cases  # noqa: E402
 import lifetime  # noqa: E402
@@ -351,7 +352,7 @@ CURL_CASES = [
 
 # The cases a whole `check` runs, as a number that is written down: a case
 # that stops being run, or one added and never counted, fails the gate.
-EXPECTED_CASES = 109
+EXPECTED_CASES = 124
 PASSED = []
 
 
@@ -459,7 +460,8 @@ def edit(copy, path, old, new):
     open(target, "w").write(text.replace(old, new))
 
 
-H2_CASES = h2_cases.CASES + h2spec_cases.CASES + browser_cases.CASES
+H2_CASES = h2_cases.CASES + h2spec_cases.CASES + browser_cases.CASES + \
+    fit_cases.CASES
 
 # WebSocket: what `check` runs, and the narrower runs a plant is seen at.
 WS_CASES = ws_autobahn.CASES + ws_peer_cases.CASES
@@ -485,6 +487,18 @@ CROSSED_STREAMS = [(
     "      whose = ev->exchange;\n"
     "    }\n"
     "  }\n")]
+
+TIMEOUTS_UNCOUNTED = [("  engine->stats.timeouts[which]++;\n",
+                       "  (void)engine;\n  (void)which;\n")]
+
+ENDS_UNCOUNTED = [
+    ("  s->stats.requests_ended[r->end.outcome]++;\n",
+     "  if (s->stats.requests_ended[r->end.outcome] % 1000 != 999) {\n"
+     "    s->stats.requests_ended[r->end.outcome]++;\n  }\n")]
+
+# A window the peer opens by its SETTINGS wakes no writer.
+WINDOW_UNHEARD = [("    h->settings_seen = 1;\n    restate_all(h);",
+                   "    h->settings_seen = 1;")]
 
 # The example's reload, not made; and a listener's allowance, not set.
 RELOAD_NOTHING = ("ghsrv_server_reload_tls(server, listener, &tls.opt.settings)",
@@ -665,10 +679,8 @@ PLANTS = [
     ("interop-h2-goaway-final-unawaited", "src/engine/h2.c", "h2-goaway",
      [("  h->announced = 1;\n  h->ping_deadline = min_u64(",
        "  h->announced = 1;\n  drain_final(h);\n  h->ping_deadline = min_u64(")]),
-    # A window the peer opens by its SETTINGS wakes no writer.
     ("interop-h2-window-opened-unheard", "src/engine/h2.c", "h2-held-window",
-     [("    h->settings_seen = 1;\n    restate_all(h);",
-       "    h->settings_seen = 1;")]),
+     WINDOW_UNHEARD),
     # More streams advertised than the dispatch bound serves.
     ("interop-h2-refused-cap-too-high", "src/engine/h2.c", "h2-refused",
      [("  cl->max_concurrent_streams = (uint32_t)l->h2_max_dispatched_streams;",
@@ -840,6 +852,71 @@ PLANTS = [
     ("interop-early-safe-waits", "src/early/policy.c", "firefox-early",
      [("    d.mark = forwarded ? GHSRV_EARLY_FORWARDED : GHSRV_EARLY_BEFORE_HANDSHAKE;",
        "    d.mark = GHSRV_EARLY_DEFERRED;")]),
+    # ---- The application example (fit_cases.py) ----
+    # An octet that began a delimiter and did not end as one, dropped.
+    ("interop-fit-false-start-lost", "examples/fit_upload.h",
+     "fit-curl-upload",
+     [("      fit_upload_keep(part, u->delimiter + from, u->matched - from);",
+       "      fit_upload_keep(part, u->delimiter + from, 0);")]),
+    # A form taken from any origin: seen by curl, and by a browser.
+    ("interop-fit-any-origin", "examples/fit.h", "fit-curl-refused",
+     [("static inline int fit_same_origin(const GHSRV_RequestHead * head) {\n",
+       "static inline int fit_same_origin(const GHSRV_RequestHead * head) {\n"
+       "  if (head != NULL) {\n    return 1;\n  }\n")]),
+    ("interop-fit-any-origin-chromium", "examples/fit.h", "fit-chromium",
+     [("static inline int fit_same_origin(const GHSRV_RequestHead * head) {\n",
+       "static inline int fit_same_origin(const GHSRV_RequestHead * head) {\n"
+       "  if (head != NULL) {\n    return 1;\n  }\n")]),
+    # A cookie a browser may not keep: one named __Host- and not Secure.
+    ("interop-fit-cookie-not-secure", "examples/fit.h", "fit-firefox",
+     [("=%s; Path=/; Secure; HttpOnly;", "=%s; Path=/; HttpOnly;")]),
+    # The fiber of a client that left counted as alive.
+    ("interop-fit-fiber-left", "examples/fit.h", "fit-curl-export",
+     [("  if (result != GHSRV_OK) {\n    return 0;\n  }\n"
+       "  if (why == GHSRV_FIBER_DEADLINE) {",
+       "  if (result != GHSRV_OK) {\n"
+       "    (void)gcu_atomic_size_fetch_add(&call->app->fibers, 1);\n"
+       "    return 0;\n  }\n"
+       "  if (why == GHSRV_FIBER_DEADLINE) {")]),
+    # A reload that does nothing, and says it did.
+    ("interop-fit-reload-nothing", "examples/fit_server.c", "fit-signals",
+     [("            : ghsrv_server_reload_settings(server, &settings.limits,\n"
+       "                  &settings.timeouts, &settings.net, NULL);",
+       "            : GHSRV_OK;")]),
+    # One request in a thousand missing from the log.
+    ("interop-fit-log-line-lost", "examples/fit.h", "fit-h2load-page",
+     [("  const FitApp * app = (const FitApp *)user_data;\n"
+       "  FitText line = {NULL, 0, 0, 0};\n"
+       "  fit_printf(&line, \"request id=",
+       "  const FitApp * app = (const FitApp *)user_data;\n"
+       "  FitText line = {NULL, 0, 0, 0};\n"
+       "  if (report->request_id % 1000 == 0) {\n    return;\n  }\n"
+       "  fit_printf(&line, \"request id=")]),
+    # Requests that ended whole not all counted.
+    ("interop-fit-ends-uncounted", "src/session/session.c",
+     "fit-h2load-export", ENDS_UNCOUNTED),
+    ("interop-fit-crossed-uploads", "src/session/session.c",
+     "fit-go-uploads", CROSSED_STREAMS),
+    # A fiber asleep that no cancel wakes.
+    ("interop-fit-sleep-unwoken", "src/request/fiber.c", "fit-h2-resets",
+     [("  GHSRV_Result result = ghsrv_request_watch_own(request,\n"
+       "      deadline_ms == GHSRV_FIBER_NO_DEADLINE, on_over, w, w->loop, &watch);",
+       "  GHSRV_Result result = GHSRV_ERR_INVALID;")]),
+    # A window a client opens by its SETTINGS wakes no writer.
+    ("interop-fit-window-opened-unheard", "src/engine/h2.c", "fit-h2-windows",
+     WINDOW_UNHEARD),
+    # Stopped with no time for what is under way.
+    ("interop-fit-stop-without-drain", "examples/fit_server.c",
+     "fit-h2-goaway", [("    fit_stop(&app, drain_ms);",
+                        "    fit_stop(&app, 0);")]),
+    # The clocks that ran out not counted.
+    ("interop-fit-body-timeouts-uncounted", "src/engine/engine.c",
+     "fit-slow-body", TIMEOUTS_UNCOUNTED),
+    ("interop-fit-write-timeouts-uncounted", "src/engine/engine.c",
+     "fit-slow-read", TIMEOUTS_UNCOUNTED),
+    # What any client says of who it is, believed.
+    ("interop-fit-forged-believed", "src/driver/driver.c", "fit-haproxy",
+     [("  if (d->from_proxy) {", "  if (d->from_proxy || l != NULL) {")]),
 ] + WS_PLANTS
 
 
@@ -934,6 +1011,21 @@ EXPECT = {
     'interop-early-ordinary-marked-chromium': 'was marked',
     'interop-early-no-425': 'with Early-Data: 1',
     'interop-early-safe-waits': 'was marked',
+    'interop-fit-false-start-lost': 'an upload of 3000001 octets',
+    'interop-fit-any-origin': 'from another origin was asked for',
+    'interop-fit-any-origin-chromium': 'a form from another origin is refused',
+    'interop-fit-cookie-not-secure': 'the session the form began',
+    'interop-fit-fiber-left': '1 fibers and 0 requests were left',
+    'interop-fit-reload-nothing': 'was not closed by the setting it brought',
+    'interop-fit-log-line-lost': 'the log has',
+    'interop-fit-ends-uncounted': 'requests were dispatched',
+    'interop-fit-crossed-uploads': 'h2verify exited 1',
+    'interop-fit-sleep-unwoken': 'fibers after a reset in a sleep: 1, not 0',
+    'interop-fit-window-opened-unheard': 'h2 windows exited 1',
+    'interop-fit-stop-without-drain': 'h2 goaway exited 1',
+    'interop-fit-body-timeouts-uncounted': 'timeouts.body_progress is 0, not 200',
+    'interop-fit-write-timeouts-uncounted': 'timeouts.write_progress is 0, not 200',
+    'interop-fit-forged-believed': 'from no listed proxy',
 }
 
 

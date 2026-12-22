@@ -25,21 +25,21 @@
 #   own libraries' `make oracle-build` and `make oracle-build-gnutls`)
 
 curl	localhost/ghoti-http-server-oracle-peers:deb13-3	8.14.1-2+deb13u5	An HTTP/1.1 and HTTP/1.0 client: methods, Content-Length and chunked uploads, Expect: 100-continue, several requests on one connection; early data with --tls-earlydata, over HTTP/1.1 and HTTP/2 (curl-early, curl-early-h2)
-slowhttptest	localhost/ghoti-http-server-oracle-peers:deb13-3	1.9.0-1+b1	Slow head (-H), slow body (-B) and slow read (-X), over many connections, with a per-second CSV of the connections' states
+slowhttptest	localhost/ghoti-http-server-oracle-peers:deb13-3	1.9.0-1+b1	Slow head (-H), slow body (-B) and slow read (-X), over many connections, with a per-second CSV of the connections' states; the application example's upload and export (fit-slow-body, fit-slow-read)
 testssl.sh	localhost/ghoti-http-server-oracle-peers:deb13-3	3.2.1+dfsg-1	The protocols, ALPN and HSTS a TLS listener offers, and its known weaknesses
 haproxy	localhost/ghoti-http-server-oracle-peers:deb13-3	3.0.11-1+deb13u3	A proxy in front: the PROXY protocol, Forwarded and X-Forwarded-*, TLS terminated and TLS again; allow-0rtt, what it holds until the handshake completes, and a client's Early-Data field to a cleartext listener (haproxy-early)
 nghttp2-client	localhost/ghoti-http-server-oracle-peers:deb13-3	1.64.0-1.1+deb13u1	nghttp and h2load: HTTP/2 streams multiplexed, trailers, small flow-control windows, many requests on few connections
 openssl	localhost/ghoti-certificate-oracle-openssl:3.5.7	3.5.7	openssl s_client: ALPN, client certificates, close_notify; early data resumed from a saved session, and a replayed first flight (s_client-early, s_client-early-refused, replay-relay)
 gnutls-cli	localhost/ghoti-tls-oracle-gnutls:3.8.9	3.8.9	gnutls-cli: TLS 1.2 and 1.3, server names, ALPN; resuming a session whose ticket allows early data (gnutls-early)
 openssl-ocsp	localhost/ghoti-certificate-oracle-openssl:3.5.7	3.5.7	openssl ocsp as an OCSP responder, openssl ca as the maker of lists, and the certificates the revocation cases present
-h2verify	localhost/ghoti-http-server-oracle-h2:deb13-4	x/net v0.50.0 go1.24.4	Go's golang.org/x/net/http2 as a client that checks each of many concurrent streams is answered with its own bytes
-h2	localhost/ghoti-http-server-oracle-h2:deb13-4	4.4.1 (hpack 4.2.0, hyperframe 6.1.0)	Python's h2: scripted trailers, per-stream 421, held windows, refused streams and the two GOAWAY of a stop
-h2spec	localhost/ghoti-http-server-oracle-h2:deb13-4	2.6.0 (70ac2294010887f48b18e2d64f5cccd48421fad1)	The HTTP/2 conformance suite, strict, over TLS and in the clear
+h2verify	localhost/ghoti-http-server-oracle-h2:deb13-5	x/net v0.50.0 go1.24.4	Go's golang.org/x/net/http2 as a client that checks each of many concurrent streams is answered with its own bytes, and that each uploaded file is told by its own digest (fit-go-uploads)
+h2	localhost/ghoti-http-server-oracle-h2:deb13-5	4.4.1 (hpack 4.2.0, hyperframe 6.1.0)	Python's h2: scripted trailers, per-stream 421, held windows, refused streams and the two GOAWAY of a stop
+h2spec	localhost/ghoti-http-server-oracle-h2:deb13-5	2.6.0 (70ac2294010887f48b18e2d64f5cccd48421fad1)	The HTTP/2 conformance suite, strict, over TLS and in the clear
 chromium	localhost/ghoti-http-server-oracle-browsers:deb13-1	153.0.8010.47-2~deb13u1	Chromium, headless over its debugging protocol; whether it sends early data (chromium-early)
 firefox-esr	localhost/ghoti-http-server-oracle-browsers:deb13-1	140.16.0esr-1~deb13u1	Firefox ESR, headless over WebDriver BiDi; early data it sends on a resumption (firefox-early)
 chromium-common	localhost/ghoti-http-server-oracle-browsers:deb13-1	153.0.8010.47-2~deb13u1	Chromium's shared files, installed at the same version as chromium
 libnss3-tools	localhost/ghoti-http-server-oracle-browsers:deb13-1	2:3.110-1+deb13u4	The NSS tools that trust the test root in each browser's store
 autobahn	docker.io/crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074	autobahntestsuite 25.10.1 autobahn 0.10.9 twisted 19.10.0 pypy 7.3.20	The WebSocket conformance suite: wstest fuzzingclient runs its 517 cases of RFC 6455 and RFC 7692 against /ws/echo
-websockets	localhost/ghoti-http-server-oracle-h2:deb13-4	websockets 17.2	Python's websockets, its sans-I/O protocol, as a WebSocket over HTTP/2 client (RFC 8441) joined to h2, and as an HTTP/1.1 client
-gorilla	localhost/ghoti-http-server-oracle-h2:deb13-4	gorilla/websocket v1.5.3 go1.24.4	gorilla/websocket as an HTTP/1.1 WebSocket client over ws: and wss:
-wstunnel	localhost/ghoti-http-server-oracle-h2:deb13-4	wstunnel x/net v0.50.0 go1.24.4	Go's golang.org/x/net/http2 as a client of many Extended CONNECT tunnels on one connection, each checked for its own octets
+websockets	localhost/ghoti-http-server-oracle-h2:deb13-5	websockets 17.2	Python's websockets, its sans-I/O protocol, as a WebSocket over HTTP/2 client (RFC 8441) joined to h2, and as an HTTP/1.1 client
+gorilla	localhost/ghoti-http-server-oracle-h2:deb13-5	gorilla/websocket v1.5.3 go1.24.4	gorilla/websocket as an HTTP/1.1 WebSocket client over ws: and wss:
+wstunnel	localhost/ghoti-http-server-oracle-h2:deb13-5	wstunnel x/net v0.50.0 go1.24.4	Go's golang.org/x/net/http2 as a client of many Extended CONNECT tunnels on one connection, each checked for its own octets

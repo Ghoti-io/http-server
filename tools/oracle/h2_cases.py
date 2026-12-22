@@ -216,12 +216,12 @@ def nghttp_small_windows(tree, prefix, app_dir):
     with_server(tree, prefix, app_dir, tls_args(tree), run)
 
 
-def load(server, work, scheme, requests):
-    """h2load's @p requests GETs, 100 streams at a time on each of 4
+def load(server, work, scheme, requests, path="/large/100"):
+    """h2load's @p requests GETs of @p path, 100 streams at a time on each of 4
     connections: a GOAWAY, a refusal or a reset would show as requests not
     succeeding."""
     command = ["h2load", "-n", str(requests), "-m", "100", "-c", "4",
-               url(server, "/large/100", scheme)]
+               url(server, path, scheme)]
     rc, out, err = peer("nghttp2-client", work, command, timeout=600,
                         extra=NAMED)
     want = ("requests: %d total, %d started, %d done, %d succeeded, 0 failed, "
@@ -243,9 +243,9 @@ def h2load_cleartext(tree, prefix, app_dir):
 
 # ---- Go's x/net/http2, checking what it is answered ---------------------------
 
-def h2verify(server, work, tls):
+def h2verify(server, work, tls, more=()):
     command = ["h2verify", "-addr", "127.0.0.1:%d" % server.port, "-name",
-               NAME] + (["-ca", "root.pem"] if tls else [])
+               NAME] + (["-ca", "root.pem"] if tls else []) + list(more)
     rc, out, err = peer("h2verify", work, command, timeout=600, extra=NAMED)
     if rc != 0 or out.count("wrong 0, connections 1") != 3:
         raise Failure("h2verify exited %d: %s" % (rc, (out + err)[-1500:]))
@@ -263,10 +263,11 @@ def h2verify_cleartext(tree, prefix, app_dir):
 
 # ---- Python's h2 ------------------------------------------------------------------
 
-def scripted(server, work, scenario, tls):
-    shutil.copy2(os.path.join(HERE, "h2_client.py"),
-                 os.path.join(work, "h2_client.py"))
-    command = ["python3", "h2_client.py", scenario, str(server.port)] + \
+def scripted(server, work, scenario, tls, script="h2_client.py"):
+    """Runs @p scenario of @p script, which is h2_client.py or uses it."""
+    for name in {"h2_client.py", script}:
+        shutil.copy2(os.path.join(HERE, name), os.path.join(work, name))
+    command = ["python3", "-B", script, scenario, str(server.port)] + \
         (["root.pem"] if tls else [])
     rc, out, err = peer("h2", work, command, extra=NAMED)
     if rc != 0:
@@ -281,33 +282,34 @@ def h2_case(scenario, tls):
     return run
 
 
-def h2_stop(tree, prefix, app_dir):
-    """The example stopped with a request under way: the client sees the two
-    GOAWAY and the whole response, and the example exits 0."""
-    def run(server, work):
-        ready = os.path.join(work, "ready")
-        stopped = []
-
-        def stop_when_ready():
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and not os.path.exists(ready):
-                time.sleep(0.05)
-            if os.path.exists(ready):
-                stopped.append(server.stop(signal.SIGTERM))
-
-        watcher = threading.Thread(target=stop_when_ready)
-        watcher.start()
-        try:
-            scripted(server, work, "goaway", True)
-        finally:
-            watcher.join()
-        if not stopped or stopped[0][0] != 0:
-            raise Failure("the example did not stop cleanly: %r" % stopped)
+def stopped_under(server, work, script="h2_client.py"):
+    """The example stopped with the requests of @p script's `goaway` under
+    way: the client sees the two GOAWAY and all it was to be answered, and the
+    example exits 0."""
+    ready = os.path.join(work, "ready")
+    stopped = []
     # The client may run as another user and writes into the work directory.
-    def open_work(server, work):
-        os.chmod(work, 0o777)
-        run(server, work)
-    with_server(tree, prefix, app_dir, tls_args(tree), open_work)
+    os.chmod(work, 0o777)
+
+    def stop_when_ready():
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not os.path.exists(ready):
+            time.sleep(0.05)
+        if os.path.exists(ready):
+            stopped.append(server.stop(signal.SIGTERM))
+
+    watcher = threading.Thread(target=stop_when_ready)
+    watcher.start()
+    try:
+        scripted(server, work, "goaway", True, script)
+    finally:
+        watcher.join()
+    if not stopped or stopped[0][0] != 0:
+        raise Failure("the example did not stop cleanly: %r" % stopped)
+
+
+def h2_stop(tree, prefix, app_dir):
+    with_server(tree, prefix, app_dir, tls_args(tree), stopped_under)
 
 
 CASES = [

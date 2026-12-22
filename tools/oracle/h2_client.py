@@ -92,6 +92,8 @@ class Client:
                 {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: window})
         self.flush()
         self.streams = {}
+        self.unread = set()    # the streams given no credit back
+        self.pongs = 0
         self.terminated = None
 
     def flush(self):
@@ -99,12 +101,13 @@ class Client:
         if data:
             self.sock.sendall(data)
 
-    def request(self, path, method="GET", end=True, authority=None):
+    def request(self, path, method="GET", end=True, authority=None,
+                fields=()):
         sid = self.conn.get_next_available_stream_id()
         self.conn.send_headers(sid, [
             (":method", method), (":scheme", self.scheme),
-            (":authority", authority or self.authority), (":path", path)],
-            end_stream=end)
+            (":authority", authority or self.authority),
+            (":path", path)] + list(fields), end_stream=end)
         self.streams[sid] = Stream()
         self.flush()
         return sid
@@ -120,8 +123,11 @@ class Client:
                 s.status = dict(event.headers)[":status"]
             elif isinstance(event, h2.events.DataReceived):
                 s.body += event.data
-                self.conn.acknowledge_received_data(
-                    event.flow_controlled_length, event.stream_id)
+                if event.stream_id not in self.unread:
+                    self.conn.acknowledge_received_data(
+                        event.flow_controlled_length, event.stream_id)
+            elif isinstance(event, h2.events.PingAckReceived):
+                self.pongs += 1
             elif isinstance(event, h2.events.TrailersReceived):
                 s.trailers = dict(event.headers)
             elif isinstance(event, h2.events.StreamEnded):
@@ -136,7 +142,11 @@ class Client:
     def until(self, done, what):
         deadline = time.monotonic() + 30
         while not done():
-            if time.monotonic() > deadline or not self.read():
+            try:
+                more = time.monotonic() <= deadline and self.read()
+            except socket.timeout:
+                more = False
+            if not more:
                 raise Failed("never: %s" % what)
 
     def over(self, sid):
@@ -218,7 +228,7 @@ def refused(port, cafile):
     check("GOAWAY", c.terminated, None)
 
 
-def goaway(port, cafile):
+def goaway(port, cafile, path="/slow/2500", content=b"slow\n"):
     """A server told to stop says so twice (RFC 9113 section 6.8): no more
     will be taken (the last stream id there is), then, its PING answered,
     which were; and what was taken is answered whole before the close. Says
@@ -229,7 +239,7 @@ def goaway(port, cafile):
     head = hf.HeadersFrame(1)
     head.data = encoder.encode([
         (":method", "GET"), (":scheme", "http" if cafile is None else "https"),
-        (":authority", "%s:%d" % (NAME, port)), (":path", "/slow/2500")])
+        (":authority", "%s:%d" % (NAME, port)), (":path", path)])
     head.flags.add("END_HEADERS")
     head.flags.add("END_STREAM")
     ping = hf.PingFrame(0)
@@ -288,15 +298,15 @@ def goaway(port, cafile):
     check("the order", order, ["GOAWAY", "PING", "GOAWAY"])
     check("nothing before the PING was answered", early, False)
     check("status", status, "200")
-    check("content", body, b"slow\n")
+    check("content", body, content)
 
 
 SCENARIOS = {f.__name__.replace("_", "-"): f
              for f in (misdirected, trailers, held_window, refused, goaway)}
 
 
-def main():
-    scenario = SCENARIOS[sys.argv[1]]
+def main(scenarios):
+    scenario = scenarios[sys.argv[1]]
     try:
         scenario(int(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else None)
     except (Failed, OSError) as why:
@@ -307,4 +317,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(SCENARIOS))

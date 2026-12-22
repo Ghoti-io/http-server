@@ -211,11 +211,13 @@ EXTRA_PREFIXES = []
 
 
 class EchoServer:
-    """The echo example, running in the build image on the host's network."""
+    """An example server, the echo example unless @p example names another,
+    running in the build image on the host's network."""
 
     def __init__(self, tree, prefix, app_dir, args=(), network="host",
-                 name=None, options=()):
-        self.exe = os.path.join(tree, app_dir, "examples", "echo_server")
+                 name=None, options=(), example="echo_server"):
+        self.what = example
+        self.exe = os.path.join(tree, app_dir, "examples", example)
         if not os.path.exists(self.exe):
             raise Failure("%s is not built (make examples)" % self.exe)
         mounts = []
@@ -238,8 +240,8 @@ class EchoServer:
         m = re.match(r"listening on 127\.0\.0\.1:(\d+)", line)
         if not m:
             self.proc.kill()
-            raise Failure("the echo example did not start: %r %s"
-                          % (line, self.proc.stderr.read()))
+            raise Failure("%s did not start: %r %s"
+                          % (self.what, line, self.proc.stderr.read()))
         self.port = int(m.group(1))
         return self
 
@@ -256,7 +258,7 @@ class EchoServer:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
-            raise Failure("the echo example did not stop on signal %d" % sig)
+            raise Failure("%s did not stop on signal %d" % (self.what, sig))
         return rc, time.monotonic() - t0
 
     def __exit__(self, *exc):
@@ -270,7 +272,9 @@ class EchoServer:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
-            raise Failure("the echo example did not stop on SIGTERM")
+            # What went wrong first is said first: this may only follow from it.
+            raise Failure("%s%s did not stop on SIGTERM" % (
+                "" if exc[0] is None else "%s; and " % exc[1], self.what))
         if exc[0] is None and rc != 0:
-            raise Failure("the echo example exited %d: %s"
-                          % (rc, self.proc.stderr.read()))
+            raise Failure("%s exited %d: %s"
+                          % (self.what, rc, self.proc.stderr.read()))
