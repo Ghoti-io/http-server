@@ -546,7 +546,11 @@ def curl_early_h2(tree, prefix, app_dir):
 
 # ---- The replay relay ----------------------------------------------------------------
 
-REPLAY_WINDOW = 8
+# A flight is replayed several times over, and its ticket's age is as old as
+# the flight by then: seconds on a machine that is busy, and past the window
+# the server rightly takes no pre-shared key. This is far past what the
+# replays take, and costs twice as long in the wait for the servers' start.
+REPLAY_WINDOW = 30
 
 
 def early_flight(tree, work, relay, port, via, tag, first, name_port=None):

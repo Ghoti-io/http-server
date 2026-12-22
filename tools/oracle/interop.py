@@ -431,6 +431,7 @@ TIMES = [("autobahn-%s-%s" % (mode, part), 7500,
     ("testssl", 1800, 40),
     ("h2spec-", 900, 18),
     ("ws-firefox", 900, 17),
+    ("replay-", 900, 90),       # most of it a wait
     ("fit-h2load-page", 900, 13),
     ("fit-signals", 900, 13),
     ("", 900, 5),
@@ -518,7 +519,7 @@ def _forwarding_early(name):
     indent = " " * 16
     call = "%s(tree, work, port, behind)\n" % name
     return (indent + call,
-            indent + "with served(tree, prefix, app_dir, window=WINDOW) as \\\n"
+            indent + "with served(tree, prefix, app_dir, window=12) as \\\n"
             + indent + "        (early_srv, early_work):\n"
             + indent + "    early_srv.wait_startup()\n"
             + indent + "    %s(\n" % name
