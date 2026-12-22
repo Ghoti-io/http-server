@@ -28,7 +28,7 @@
  * one queue, which one of the server's loops empties in order. With no loop
  * attached the queue waits for one; once the server is stopping none will
  * come, and what no loop took is counted as dropped, as is an event past the
- * most that may wait.
+ * most that may be untold.
  */
 
 #ifndef GHOTI_IO_GHSRV_SERVER_EVENTS_H
@@ -49,9 +49,9 @@
 extern "C" {
 #endif
 
-/** @brief The most that wait: a loop that is slow to tell of them must not have
- *         a program that reloads in a circle fill the memory. The stop's own is
- *         told past it. */
+/** @brief The most there are at a time whose hook has not returned: a loop that
+ *         is slow to tell of them must not have a program that reloads in a
+ *         circle fill the memory. The stop's own comes on top. */
 #define GHSRV_EVENTS_WAITING_MAX 256
 
 /** @brief An event waiting for a loop. */
@@ -69,7 +69,8 @@ typedef struct GHSRV_EventQueue {
   GCU_MUTEX_T lock; ///< Guards what follows; taken before any of `net`'s.
   GHSRV_EventNode * first;
   GHSRV_EventNode ** last;
-  size_t waiting;       ///< Of those with memory of their own.
+  size_t waiting;       ///< Those with memory of their own, until told: in
+                        ///< the queue, or taken from it by a loop.
   GHSRV_EventNode stop; ///< The stop's own, which needs no memory.
   int posted;           ///< `op` is on its way, or running.
   int stopping;         ///< No loop will be attached any more.
@@ -95,8 +96,8 @@ void ghsrv_events_tell_stop(
 /** @brief A loop has been attached: what waited for one goes to it. */
 void ghsrv_events_resume(GHSRV_EventQueue * queue);
 
-/** @brief Free the queue of a server that holds nothing. What waits in it is
- *         never told. */
+/** @brief Free the queue of a server that holds nothing. What waits in it for
+ *         a loop is not told, and is not counted: the counts go too. */
 void ghsrv_events_destroy(GHSRV_EventQueue * queue);
 
 #ifdef __cplusplus

@@ -56,13 +56,22 @@ static void node_free(GHSRV_EventQueue * q, GHSRV_EventNode * node) {
   }
 }
 
-// Takes all that waits. Under the lock.
+// Takes all that waits, which counts until it has been told. Under the lock.
 static GHSRV_EventNode * take(GHSRV_EventQueue * q) {
   GHSRV_EventNode * all = q->first;
   q->first = NULL;
   q->last = &q->first;
-  q->waiting = 0;
   return all;
+}
+
+// No loop will come for what waits, and none is telling. Under the lock.
+static void drop_waiting(GHSRV_EventQueue * q) {
+  for (GHSRV_EventNode *node = take(q), *next; node != NULL; node = next) {
+    next = node->next;
+    dropped(q);
+    node_free(q, node);
+  }
+  q->waiting = 0;
 }
 
 static void on_posted(GCU_Loop_Op * op, void * user_data);
@@ -87,45 +96,50 @@ static void send(GHSRV_EventQueue * q) {
   q->posted = 0;
   (void)gcu_atomic_size_fetch_sub(&q->to->posted, 1);
   if (q->stopping) {
-    for (GHSRV_EventNode *node = take(q), *next; node != NULL; node = next) {
-      next = node->next;
-      dropped(q);
-      node_free(q, node);
-    }
+    drop_waiting(q);
   }
 }
 
 // On a loop's thread, run by it or, when it is being destroyed, cancelled:
 // neither is inside a call of the application's into this library.
+//
+// One round: what waits as it begins. What its hooks lead to is for the next,
+// a turn of the loop later, so that a hook that always leads to another event
+// leaves the loop its other work; and with no loop to take a next one it is
+// not told, or the destroy of the last loop would never end.
 static void on_posted(GCU_Loop_Op * op, void * user_data) {
   (void)op;
   GHSRV_EventQueue * q = (GHSRV_EventQueue *)user_data;
-  for (;;) {
-    (void)GCU_MUTEX_LOCK(q->lock);
-    GHSRV_EventNode * node = take(q);
-    if (node == NULL) {
-      q->posted = 0;
+  (void)GCU_MUTEX_LOCK(q->lock);
+  GHSRV_EventNode * node = take(q);
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+  while (node != NULL) {
+    GHSRV_EventNode * next = node->next;
+    const int counted = node != &q->stop;
+    ghsrv_observer_give(q->to, &node->event);
+    node_free(q, node);
+    if (counted) {
+      (void)GCU_MUTEX_LOCK(q->lock);
+      q->waiting--;
       (void)GCU_MUTEX_UNLOCK(q->lock);
-      // Last: the server may be destroyed from here on.
-      (void)gcu_atomic_size_fetch_sub(&q->to->posted, 1);
+    }
+    node = next;
+  }
+  (void)GCU_MUTEX_LOCK(q->lock);
+  if (q->first != NULL) {
+    if (post(q)) {
+      (void)GCU_MUTEX_UNLOCK(q->lock);
       return;
     }
-    (void)GCU_MUTEX_UNLOCK(q->lock);
-    while (node != NULL) {
-      GHSRV_EventNode * next = node->next;
-      ghsrv_observer_give(q->to, &node->event);
-      node_free(q, node);
-      node = next;
-    }
-    // What a hook's own calls led to waits for the loop's next turn. When no
-    // loop takes it, this one's thread is the last there is.
-    (void)GCU_MUTEX_LOCK(q->lock);
-    const int again = q->first != NULL && post(q);
-    (void)GCU_MUTEX_UNLOCK(q->lock);
-    if (again) {
-      return;
+    // A server that is not stopping may be given another loop.
+    if (q->stopping) {
+      drop_waiting(q);
     }
   }
+  q->posted = 0;
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+  // Last: the server may be destroyed from here on.
+  (void)gcu_atomic_size_fetch_sub(&q->to->posted, 1);
 }
 
 // Under the lock.

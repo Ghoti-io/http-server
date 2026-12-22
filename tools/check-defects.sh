@@ -10448,7 +10448,14 @@ plant event-waiting-unbounded src/server/events.c testEvents \
     '  if (q->waiting == GHSRV_EVENTS_WAITING_MAX) {' '  if (0) {'
 plant event-waiting-for-ever src/server/events.c testEvents \
   'Events.SoManyWaitAndTheStop @ event-waiting-again' \
-    '  q->waiting = 0;' ''
+    '      q->waiting--;' ''
+plant event-taken-uncounted src/server/events.c testEvents \
+  'Events.SoManyAreUntoldWithTheOnesTaken @ event-taken-bound' \
+    '  q->last = &q->first;
+  return all;' '  q->last = &q->first;
+  q->waiting = 0;
+  return all;' \
+    '      q->waiting--;' ''
 plant event-newest-first src/server/events.c testEvents \
   'Events.NoneIsToldInsideTheCallThatLedToIt @ event-order' \
     '  *q->last = node;
@@ -10462,13 +10469,13 @@ plant event-server-not-held src/server/events.c testEvents \
   'Events.OneOnItsWayHoldsTheServer @ event-holds-server' \
     '  (void)gcu_atomic_size_fetch_add(&q->to->posted, 1);
   q->posted = 1;' '  q->posted = 1;' \
-    '      (void)gcu_atomic_size_fetch_sub(&q->to->posted, 1);
-      return;' '      return;'
+    '  // Last: the server may be destroyed from here on.
+  (void)gcu_atomic_size_fetch_sub(&q->to->posted, 1);' ''
 plant event-posted-once src/server/events.c testEvents \
   'Events.OneOnItsWayHoldsTheServer @ event-posted-again' \
-    '    if (node == NULL) {
-      q->posted = 0;' \
-    '    if (node == NULL) {'
+    '  q->posted = 0;
+  (void)GCU_MUTEX_UNLOCK(q->lock);' \
+    '  (void)GCU_MUTEX_UNLOCK(q->lock);'
 plant event-in-a-hook src/server/events.c testEvents \
   'Events.ALoopThatIsDestroyedTellsOfWhatItHad @ event-reentered' \
     '  if (q->waiting == GHSRV_EVENTS_WAITING_MAX) {' \
@@ -10480,12 +10487,44 @@ plant event-in-a-hook src/server/events.c testEvents \
   } else if (q->waiting == GHSRV_EVENTS_WAITING_MAX) {'
 plant event-loop-gone src/server/events.c testEvents \
   'Events.ALoopThatIsDestroyedTellsOfWhatItHad @ event-loop-destroyed' \
-    '    const int again = q->first != NULL && post(q);' \
-    '    const int again = q->first != NULL && (post(q) || 1);'
+    '    if (post(q)) {' '    if (post(q) || 1) {'
+plant event-last-round-endless src/server/events.c testEvents \
+  'Events.AHookThatRetriesTheSettingsLetsTheServerEnd @ event-last-round' \
+    '  (void)GCU_MUTEX_LOCK(q->lock);
+  GHSRV_EventNode * node = take(q);' \
+    'again:
+  (void)GCU_MUTEX_LOCK(q->lock);
+  GHSRV_EventNode * node = take(q);' \
+    '    if (q->stopping) {
+      drop_waiting(q);
+    }' \
+    '    (void)GCU_MUTEX_UNLOCK(q->lock);
+    goto again;'
+plant event-round-goes-on src/server/events.c testEvents \
+  'Events.OneRoundATurn @ event-round-a-turn' \
+    '  (void)GCU_MUTEX_LOCK(q->lock);
+  GHSRV_EventNode * node = take(q);' \
+    'again:
+  (void)GCU_MUTEX_LOCK(q->lock);
+  GHSRV_EventNode * node = take(q);' \
+    '    if (post(q)) {
+      (void)GCU_MUTEX_UNLOCK(q->lock);
+      return;
+    }' \
+    '    if (1) {
+      (void)GCU_MUTEX_UNLOCK(q->lock);
+      goto again;
+    }'
+plant event-dropped-with-no-stop src/server/events.c testEvents \
+  'Events.WhatADestroyedLoopsHooksLedToWaitsForTheNext @ event-kept-for-a-loop' \
+    '    if (q->stopping) {
+      drop_waiting(q);' \
+    '    {
+      drop_waiting(q);'
 plant event-no-loop-silent src/server/events.c testEvents \
   'Events.WithNoLoopToComeTheyAreCountedDropped @ event-no-loop-dropped' \
-    '      dropped(q);
-      node_free(q, node);' '      node_free(q, node);'
+    '    next = node->next;
+    dropped(q);' '    next = node->next;'
 plant event-drop-uncounted src/server/events.c testEvents \
   'Events.OneWithNoMemoryIsCountedDropped @ event-dropped' \
     '  if (node == NULL) {

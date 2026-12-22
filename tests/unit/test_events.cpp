@@ -252,7 +252,9 @@ struct OneLoop {
     if (loop != nullptr) {
       DestroyLoop();
     }
-    EXPECT_EQ(ghsrv_server_destroy(server, nullptr), GHSRV_OK);
+    if (server != nullptr) {
+      EXPECT_EQ(ghsrv_server_destroy(server, nullptr), GHSRV_OK);
+    }
     EXPECT_EQ(memory.allocations.load(), memory.frees.load())
         << "[check: event-freed]";
   }
@@ -277,10 +279,15 @@ TEST(Events, TheyWaitForALoop) {
   EXPECT_EQ(o.Dropped(), 0u);
 }
 
-// One that never had a loop is destroyed with them untold.
+// One that never had a loop is destroyed with them untold: they do not hold
+// it, and nobody can read a count of them afterwards.
 TEST(Events, AServerDestroyedWithSomeWaiting) {
   OneLoop o;
   EXPECT_EQ(o.Reload(), GHSRV_OK);
+  EXPECT_EQ(o.Dropped(), 0u);
+  EXPECT_EQ(ghsrv_server_destroy(o.server, nullptr), GHSRV_OK);
+  o.server = nullptr;
+  EXPECT_EQ(o.seen.Events().size(), 0u);
 }
 
 // The server is there until the hook has returned.
@@ -300,8 +307,104 @@ TEST(Events, OneOnItsWayHoldsTheServer) {
   EXPECT_EQ(o.seen.Events().size(), 2u) << "[check: event-posted-again]";
 }
 
-// A loop destroyed with events posted to it tells of them all the same, and of
-// what their hooks led to.
+// A hook that always leads to another event: each has a turn of the loop to
+// itself, and the loop does its other work in between.
+TEST(Events, OneRoundATurn) {
+  OneLoop o;
+  o.Attach();
+  o.seen.then_event = [&](const GHSRV_Event &) {
+    if (o.seen.Events().size() < 10) {
+      (void)o.Reload(false);
+    }
+  };
+  (void)o.Reload(false);
+  for (size_t turn = 1; turn <= 10; turn++) {
+    o.Turn();
+    EXPECT_EQ(o.seen.Events().size(), turn) << "[check: event-round-a-turn]";
+  }
+  o.Turn();
+  EXPECT_EQ(o.seen.Events().size(), 10u);
+  EXPECT_EQ(o.Dropped(), 0u);
+}
+
+namespace {
+
+// A server whose hook asks again for each reload that is refused, by @p again,
+// is stopped: its loop's destroy, and so the join, ends all the same, and
+// every reload was told of or counted as dropped.
+void RetriesThroughAStop(loopback::Server & s, tls_loopback::ServerTls & tls,
+    GHSRV_ReloadKind kind, const std::function<GHSRV_Result()> & again) {
+  std::atomic<bool> give_up{false};
+  std::atomic<uint64_t> told{0};
+  struct Hook {
+    const std::function<GHSRV_Result()> & again;
+    std::atomic<bool> & give_up;
+    std::atomic<uint64_t> & told;
+    std::atomic<bool> inside{false}; // one called in itself asks no more
+  } hook{again, give_up, told};
+  // Not the collector, which would keep each of them.
+  s.observe = false;
+  s.config.observe.user_data = &hook;
+  s.config.observe.on_event = [](void * u, const GHSRV_Event * e) {
+    Hook * h = static_cast<Hook *>(u);
+    if (e->kind == GHSRV_EVENT_RELOADED) {
+      h->told++;
+      if (!e->applied && !h->give_up && !h->inside.exchange(true)) {
+        (void)h->again();
+        h->inside = false;
+      }
+    }
+  };
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  s.Start(&config);
+  // The loop still takes connections and what is posted to it meanwhile.
+  EXPECT_NE(again(), GHSRV_OK);
+  ASSERT_TRUE(WaitFor([&] { return told.load() > 100; }));
+  tls_loopback::Client c;
+  EXPECT_TRUE(c.Connect(s.port)) << "the loop does nothing else";
+  c.sock.Close();
+  EXPECT_EQ(ghsrv_server_stop(s.server, 0), GHSRV_OK);
+  std::atomic<bool> joined{false};
+  std::thread join([&] {
+    EXPECT_EQ(ghsrv_server_join(s.server), GHSRV_OK);
+    joined = true;
+  });
+  const bool in_time = WaitFor([&] { return joined.load(); }, 10000);
+  give_up = true;
+  join.join();
+  s.stopped = true;
+  EXPECT_TRUE(in_time) << "[check: event-last-round]";
+  const GHSRV_ServerCounts n = s.Stats().counts;
+  EXPECT_EQ(n.reloads_refused[kind], told.load() + n.reports_dropped);
+}
+
+} // namespace
+
+TEST(Events, AHookThatRetriesTheSettingsLetsTheServerEnd) {
+  tls_loopback::ServerTls tls;
+  loopback::Server s;
+  RetriesThroughAStop(s, tls, GHSRV_RELOAD_SETTINGS, [&] {
+    GHSRV_Limits bad = s.config.limits;
+    bad.output_max_bytes = SIZE_MAX;
+    return ghsrv_server_reload_settings(
+        s.server, &bad, nullptr, nullptr, nullptr);
+  });
+}
+
+TEST(Events, AHookThatRetriesTheCertificateLetsTheServerEnd) {
+  tls_loopback::ServerTls tls;
+  GNIO_TlsSettings none = tls.settings;
+  none.config = nullptr;
+  loopback::Server s;
+  RetriesThroughAStop(s, tls, GHSRV_RELOAD_TLS, [&] {
+    return ghsrv_server_reload_tls(s.server, s.listener, &none);
+  });
+}
+
+// A loop destroyed with events posted to it tells of them all the same. What
+// their hooks lead to has no loop left, and the server is stopping.
 TEST(Events, ALoopThatIsDestroyedTellsOfWhatItHad) {
   OneLoop o;
   o.Attach();
@@ -315,9 +418,26 @@ TEST(Events, ALoopThatIsDestroyedTellsOfWhatItHad) {
   EXPECT_EQ(o.Reload(), GHSRV_OK);
   o.DestroyLoop();
   EXPECT_EQ(o.Kinds(),
-      (std::vector<int>{GHSRV_EVENT_RELOADED, GHSRV_EVENT_RELOADED,
-          GHSRV_EVENT_STOP_BEGUN}))
-      << "[check: event-loop-destroyed]";
+      (std::vector<int>{GHSRV_EVENT_RELOADED}));
+  EXPECT_EQ(o.Dropped(), 2u) << "[check: event-loop-destroyed]";
+}
+
+// The same with no stop: another loop may come, and what is left waits for it.
+TEST(Events, WhatADestroyedLoopsHooksLedToWaitsForTheNext) {
+  OneLoop o;
+  o.Attach();
+  o.seen.then_event = [&](const GHSRV_Event &) {
+    if (o.seen.Events().size() == 1) {
+      EXPECT_EQ(o.Reload(), GHSRV_OK);
+    }
+  };
+  EXPECT_EQ(o.Reload(false), GHSRV_ERR_INVALID);
+  o.DestroyLoop();
+  EXPECT_EQ(o.seen.Events().size(), 1u);
+  EXPECT_EQ(o.OnTheirWay(), 0u);
+  o.Attach();
+  o.Turn();
+  EXPECT_EQ(o.seen.Events().size(), 2u) << "[check: event-kept-for-a-loop]";
   EXPECT_EQ(o.Dropped(), 0u);
 }
 
@@ -349,6 +469,36 @@ TEST(Events, SoManyWaitAndTheStop) {
   EXPECT_EQ(o.Reload(), GHSRV_OK);
   o.Turn();
   EXPECT_EQ(o.Dropped(), 5u) << "[check: event-waiting-again]";
+}
+
+// Those a loop has taken and not told of count as well, the one whose hook is
+// running among them: there are never more than so many.
+TEST(Events, SoManyAreUntoldWithTheOnesTaken) {
+  OneLoop o;
+  o.Attach();
+  const size_t most = 256;
+  for (size_t i = 0; i < most; i++) {
+    EXPECT_EQ(o.Reload(), GHSRV_OK);
+  }
+  EXPECT_EQ(o.Dropped(), 0u);
+  o.seen.then_event = [&](const GHSRV_Event &) {
+    const size_t n = o.seen.Events().size();
+    if (n == 1) {
+      EXPECT_EQ(o.Reload(), GHSRV_OK);
+      EXPECT_EQ(o.Dropped(), 1u) << "[check: event-taken-bound]";
+    } else if (n == 2) {
+      // One has been told, and there is room for one.
+      EXPECT_EQ(o.Reload(), GHSRV_OK);
+      EXPECT_EQ(o.Dropped(), 1u);
+      EXPECT_EQ(o.Reload(), GHSRV_OK);
+      EXPECT_EQ(o.Dropped(), 2u);
+    }
+  };
+  o.Turn();
+  EXPECT_EQ(o.seen.Events().size(), most);
+  o.Turn();
+  EXPECT_EQ(o.seen.Events().size(), most + 1);
+  EXPECT_EQ(o.Dropped(), 2u);
 }
 
 TEST(Events, OneWithNoMemoryIsCountedDropped) {
