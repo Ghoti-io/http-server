@@ -2484,7 +2484,13 @@ no client when a listed proxy was to name it and was not read. A connection's
 report follows the last of its requests'. A connection refused at the accept
 was never one, and is only counted.
 
-**When a hook runs.** The facts are copied where the request ends, and the hook
+**The facts are the end's.** Everything a request's report says, its label
+among it, is fixed at one point: where the request ends, its response given
+whole or itself canceled. What the application does after that, before the
+report is given or while it is, changes nothing in it, and
+`ghsrv_request_set_label` refuses, whether or not anything is observed.
+
+**When a hook runs.** The facts are fixed where the request ends, and the hook
 is called when the outermost call into the connection returns, on its loop's
 thread. Nothing of the connection is then half done, so a hook may make request
 calls, read the counts and stop the server. It is never called on a fiber of

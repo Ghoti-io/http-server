@@ -8977,15 +8977,10 @@ plant label-any-byte src/request/request.c testWatch \
 plant label-unlocked src/request/request.c testWatch \
   'Watch.ALabelIsWrittenUnderTheRequestsLock @ label-locked' \
     '  (void)GCU_MUTEX_LOCK(request->lock);
-  if (n > 0) {
-    memcpy(request->label, label, n);
-  }
-  request->label[n] = '\''\0'\'';
-  (void)GCU_MUTEX_UNLOCK(request->lock);' \
-    '  if (n > 0) {
-    memcpy(request->label, label, n);
-  }
-  request->label[n] = '\''\0'\'';'
+  const int fixed = request->label_fixed;' \
+    '  const int fixed = request->label_fixed;' \
+    '  (void)GCU_MUTEX_UNLOCK(request->lock);
+  return fixed ?' '  return fixed ?'
 
 # ---- Request fibers ------------------------------------------------------------
 
@@ -10017,6 +10012,14 @@ plant report-uncounted src/observe/observe.c testReports \
     '  if (0) {
     ghsrv_counts_add(&c->to->counts->hook_calls[node'
 
+# A label given after the request has ended, before its report.
+plant report-label-not-fixed src/session/session.c testReports \
+  'Reports.TheLabelIsFixedWhenTheRequestEnds @ report-label-late' \
+    '  ghsrv_request_fix_label(r);' ''
+plant report-label-taken-late src/request/request.c testReports \
+  'Reports.TheLabelIsFixedWhenTheRequestEnds @ report-label-fixed' \
+    '  if (!fixed) {' '  {'
+
 # Given twice, never, and only once the application lets go of the request.
 plant report-twice src/session/session.c testReports \
   'Reports @ report-per-request' \
@@ -10537,9 +10540,6 @@ plant obs-in-a-number src/observe/observe.c testSentinels \
     '  if (f->head != NULL && f->head->target_len > 16) {
     memcpy(&out->request_bytes, f->head->target + 4, 8);
   }'
-plant obs-connection-sni src/driver/driver.c testSentinels \
-  'Sentinels.OverTls @ sentinel-connection' \
-    '  f->bytes_out = gnio_conn_bytes_out(conn);' \
 # A number the peer chose, as it was sent: its error code, and the length it
 # declared.
 plant report-h2-code-raw src/observe/observe.c testReports \
@@ -10565,6 +10565,9 @@ plant obs-declared-length src/observe/observe.c testSentinels \
       }
     }
   }'
+plant obs-connection-sni src/driver/driver.c testSentinels \
+  'Sentinels.OverTls @ sentinel-connection' \
+    '  f->bytes_out = gnio_conn_bytes_out(conn);' \
     '  f->bytes_out = gnio_conn_bytes_out(conn);
   const GHSRV_TlsInfo * info = ghsrv_tls_record_info(d->tls);
   char * name = d->observed->listener;

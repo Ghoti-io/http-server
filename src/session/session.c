@@ -259,6 +259,7 @@ static void finish(GHSRV_Session * s, GHSRV_Request * r) {
     return;
   }
   r->ended = 1;
+  ghsrv_request_fix_label(r);
   count_end(s, r);
   if (s->config.observed != NULL) {
     if (r->end.cancel == GHSRV_CANCEL_DRAIN_DEADLINE) {

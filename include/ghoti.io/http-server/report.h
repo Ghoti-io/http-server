@@ -27,7 +27,9 @@
  * **Nothing in a report is the client's text**, with one exception that is
  * asked for. A report is numbers, enumerations, flags and binary addresses;
  * its strings are the application's own (the listener's name and the request's
- * label). It holds no pointer, no field value, no authority, no server name
+ * label). A number the client chose is not in it either: an error code of no
+ * registry is one value for them all. It holds no pointer, no field value, no
+ * authority, no server name
  * and no query. The path, up to its query, is given only when
  * GHSRV_ObserveConfig::include_path asks for it, because what a path says is
  * the application's to judge: it can carry a password-reset token as easily as
@@ -151,8 +153,8 @@ typedef struct GHSRV_RequestReport {
   GCU_Socket_Address client;
   /** The listener's name, NUL-terminated. */
   char listener[GHSRV_REPORT_LISTENER_MAX + 1];
-  /** The label the application gave it (::ghsrv_request_set_label), "" for
-   *  none. */
+  /** The label the application gave it (::ghsrv_request_set_label) before it
+   *  ended, "" for none. */
   char label[GHSRV_LABEL_MAX + 1];
   /** The path of the target as it arrived, not decoded, up to its query, and
    *  NUL-terminated; "" unless asked for, for a target that is no path (`*`),

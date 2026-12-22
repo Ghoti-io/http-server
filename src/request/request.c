@@ -465,12 +465,23 @@ GHSRV_Result ghsrv_request_set_label(
     }
   }
   (void)GCU_MUTEX_LOCK(request->lock);
-  if (n > 0) {
-    memcpy(request->label, label, n);
+  const int fixed = request->label_fixed;
+  if (!fixed) {
+    if (n > 0) {
+      memcpy(request->label, label, n);
+    }
+    request->label[n] = '\0';
   }
-  request->label[n] = '\0';
   (void)GCU_MUTEX_UNLOCK(request->lock);
-  return GHSRV_OK;
+  return fixed ? GHSRV_ERR_INVALID : GHSRV_OK;
+}
+
+void ghsrv_request_fix_label(GHSRV_Request * request) {
+  if (request->has_lock) {
+    (void)GCU_MUTEX_LOCK(request->lock);
+    request->label_fixed = 1;
+    (void)GCU_MUTEX_UNLOCK(request->lock);
+  }
 }
 
 void ghsrv_request_label(

@@ -867,6 +867,27 @@ TEST(Reports, AHookNeverRunsInsideTheApplicationsCall) {
   }
 }
 
+// The facts and the label are those of the request's end, not of the time its
+// report is given: a label given between the two is refused.
+TEST(Reports, TheLabelIsFixedWhenTheRequestEnds) {
+  script_rig::Rig r;
+  std::vector<std::string> labels;
+  r.reports.then = [&](const Report & p) { labels.push_back(p.label); };
+  r.Start();
+  r.Send(script_rig::Get());
+  r.Run();
+  ASSERT_EQ(r.got.size(), 1u);
+  EXPECT_EQ(ghsrv_request_set_label(r.got[0], "/first"), GHSRV_OK);
+  EXPECT_EQ(ghsrv_request_set_label(r.got[0], "/in-time"), GHSRV_OK);
+  EXPECT_EQ(Respond(r.got[0], 204, 1), GHSRV_OK);
+  EXPECT_EQ(ghsrv_request_set_label(r.got[0], "/late"), GHSRV_ERR_INVALID)
+      << "[check: report-label-late]";
+  EXPECT_EQ(ghsrv_request_set_label(r.got[0], nullptr), GHSRV_ERR_INVALID);
+  r.Spin();
+  EXPECT_EQ(labels, (std::vector<std::string>{"/in-time"}))
+      << "[check: report-label-fixed]";
+}
+
 // A hook that ends the connection it is told of, with no other frame of the
 // connection's below it.
 TEST(Reports, AHookMayEndTheConnection) {

@@ -711,8 +711,14 @@ GHSRV_API uint64_t ghsrv_request_id(const GHSRV_Request * request);
  * the request. It is copied, may be replaced, and NULL or "" removes it. Any
  * thread.
  *
+ * It is fixed, with every other fact of the request's report, when the request
+ * ends: when its response has been given whole or it is canceled, though the
+ * report may be given later. After that it is refused. Give it before the call
+ * that ends the response; a cancellation can come at any time.
+ *
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL @p request, a request no
- *         connection made, or a byte that is not printable ASCII;
+ *         connection made, one that has ended, or a byte that is not printable
+ *         ASCII;
  *         ::GHSRV_ERR_LIMIT for more than ::GHSRV_LABEL_MAX bytes. A refused
  *         label leaves the one before it.
  */

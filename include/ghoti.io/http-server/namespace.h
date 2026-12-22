@@ -330,6 +330,7 @@
 #define ghsrv_request_watch_cancel GHOTIIO_HTTP_SERVER(ghsrv_request_watch_cancel)
 #define ghsrv_request_unwatch GHOTIIO_HTTP_SERVER(ghsrv_request_unwatch)
 #define ghsrv_request_set_label GHOTIIO_HTTP_SERVER(ghsrv_request_set_label)
+#define ghsrv_request_fix_label GHOTIIO_HTTP_SERVER(ghsrv_request_fix_label)
 #define ghsrv_request_label GHOTIIO_HTTP_SERVER(ghsrv_request_label)
 #define ghsrv_request_cancelled GHOTIIO_HTTP_SERVER(ghsrv_request_cancelled)
 #define ghsrv_request_watch_fire GHOTIIO_HTTP_SERVER(ghsrv_request_watch_fire)

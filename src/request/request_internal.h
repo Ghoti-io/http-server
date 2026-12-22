@@ -248,6 +248,7 @@ struct GHSRV_Request {
   GHSRV_Watch watch_ids;     ///< The last one issued.
   GHSRV_WatchState watch_state;
   char label[GHSRV_LABEL_MAX + 1];
+  int label_fixed; ///< The request has ended: `label` stays as it is.
   /** The waits of a fiber's read and WebSocket read, kept past a deadline
    *  until a later one takes them over (request/fiber.c); NULL for none. */
   GHSRV_FiberWait * fiber_read;
@@ -379,6 +380,9 @@ void ghsrv_request_cancelled(GHSRV_Request * request);
  *  carrier is gone and its end is still to be read. On the connection's
  *  thread. */
 void ghsrv_request_watch_fire(GHSRV_Request * request);
+
+/** @brief The request has ended: its label is not changed again. */
+void ghsrv_request_fix_label(GHSRV_Request * request);
 
 /** @brief Copy the request's label, "" for none. Any thread. */
 void ghsrv_request_label(
