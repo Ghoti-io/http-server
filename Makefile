@@ -463,10 +463,15 @@ INTEROP_BROWSERS := $(shell awk -F'\t' '$$1 == "chromium" {print $$2; exit}' too
 INTEROP_ARGS = --tree $(CURDIR) --app-dir $(APP_DIR) $(if $(PREFIX),--prefix $(PREFIX),--prefix /usr/local) \
 	$(if $(INTEROP_JOBS),--jobs $(INTEROP_JOBS))
 
+# The engine interop.py takes too. docker looks for no Containerfile unless told.
+INTEROP_ENGINE = $(or $(GHSRV_CONTAINER),$(shell command -v podman >/dev/null 2>&1 && echo podman || echo docker))
 interop-build: ## Build the pinned interoperability peers' images
-	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_PEERS) tools/oracle/containers/peers
-	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_H2) tools/oracle/containers/h2peers
-	$(or $(GHSRV_CONTAINER),podman) build -t $(INTEROP_BROWSERS) tools/oracle/containers/browsers
+	$(INTEROP_ENGINE) build -t $(INTEROP_PEERS) \
+		-f tools/oracle/containers/peers/Containerfile tools/oracle/containers/peers
+	$(INTEROP_ENGINE) build -t $(INTEROP_H2) \
+		-f tools/oracle/containers/h2peers/Containerfile tools/oracle/containers/h2peers
+	$(INTEROP_ENGINE) build -t $(INTEROP_BROWSERS) \
+		-f tools/oracle/containers/browsers/Containerfile tools/oracle/containers/browsers
 
 check-interop: ## Run the interoperability peers against the echo example (needs a container engine)
 	$(PYTHON) tools/oracle/interop.py check $(INTEROP_ARGS)
