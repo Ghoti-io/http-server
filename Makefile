@@ -344,7 +344,10 @@ endef
 $(foreach pair,$(TEST_PAIRS),\
 	$(eval $(call test-executable-rule,$(word 1,$(subst |, ,$(pair))),$(word 2,$(subst |, ,$(pair))))))
 
-$(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) \
+# An example is compiled and linked in one step, so there is no .d file to say
+# which headers it reads: it depends on every one beside it.
+EXAMPLE_HEADERS := $(wildcard examples/*.h)
+$(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(EXAMPLE_HEADERS) $(APP_DIR)/$(STATIC_TARGET) \
 		$(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
