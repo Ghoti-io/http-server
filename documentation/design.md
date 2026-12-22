@@ -2253,6 +2253,25 @@ that is out of the machine's memory is killed. A deployment that must hold
 - or `net.max_connections` lowered to what the budget holds, where a refusal by
   count is preferred to one by memory.
 
+**Wiping what was received.** No library here overwrites a request's octets when
+it frees them (keys and TLS secrets are another matter, and `tls` wipes those).
+An application that needs it gives the server an allocator that overwrites what
+it frees, as `GHSRV_ServerConfig.allocator`: everything a connection, its TLS,
+its parsers, its requests and its WebSocket messages hold comes from the budget,
+and the budget's memory from that allocator. `examples/wiping.h` is such an
+allocator, with the three things it has to get right.
+`Wiping.NothingReceivedIsLeftWhenTheAllocatorOverwrites` holds the libraries to
+it: a client in another process sends a secret in the target, the fields, the
+content, a trailer and WebSocket messages (one compressed), in the clear and over
+TLS 1.2 and 1.3, over HTTP/1.1 and HTTP/2, and when its connections have ended
+the test searches all of the server process's writable memory for the secret.
+One place is no allocator's: the WebSocket codec unmasks and inflates in pieces
+on the stack of the loop's thread, up to 8 KiB of them, and the last stay there
+until later calls overwrite them. `wiping_stack()` in the same header overwrites
+them from a callback posted to the loop, and the test calls it before it
+searches. Neither reaches what the application copied, the kernel's socket
+buffers, or a page written to swap.
+
 At the limit itself an allocation fails, and the rules for running out of
 memory apply: 503 and close before a response head, the response cut off
 after it. A call the application makes that is refused for want of memory

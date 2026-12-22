@@ -1,0 +1,513 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * An application's allocator sees every block that held received or decrypted
+ * octets. A client in a process of its own sends a secret in every part of a
+ * request, over each protocol, and once its connections have ended this
+ * process's memory is searched for the secret: with an allocator that
+ * overwrites what it frees (examples/wiping.h) it must be nowhere, whichever
+ * library held it. The secret is never whole in this process otherwise: it is
+ * kept, and compared, with a mask over it.
+ */
+
+#include <gtest/gtest.h>
+
+#include "../tls_loopback.h"
+
+#include "../../examples/wiping.h"
+
+#include <ghoti.io/http-server/http-server.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <future>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+#ifdef __linux__
+
+constexpr size_t kSecret = 16;
+constexpr uint8_t kMask = 0xA5;
+
+// Letters and digits under the mask.
+void MakeMasked(uint8_t * out) {
+  static const char kLetters[] =
+      "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  std::random_device random;
+  for (size_t i = 0; i < kSecret; i++) {
+    out[i] = static_cast<uint8_t>(kLetters[random() % (sizeof kLetters - 1)]) ^
+        kMask;
+  }
+}
+
+// Where in this process's writable memory the secret stands, one line each.
+// What is read is copied into one buffer, which is passed over.
+std::string Search(const uint8_t * masked) {
+  static uint8_t buffer[1 << 20];
+  const uintptr_t self = reinterpret_cast<uintptr_t>(buffer);
+  std::string found;
+  FILE * maps = std::fopen("/proc/self/maps", "r");
+  const int mem = open("/proc/self/mem", O_RDONLY);
+  if (maps == nullptr || mem < 0) {
+    return "the memory could not be read";
+  }
+  char line[512];
+  while (std::fgets(line, sizeof line, maps) != nullptr) {
+    unsigned long long from = 0;
+    unsigned long long to = 0;
+    char mode[8] = "";
+    // A sanitizer's shadow is terabytes of address space and holds no octets
+    // of ours.
+    if (std::sscanf(line, "%llx-%llx %7s", &from, &to, mode) != 3 ||
+        mode[0] != 'r' || mode[1] != 'w' || to - from > (1ull << 32)) {
+      continue;
+    }
+    for (unsigned long long at = from; at < to;) {
+      const size_t want = to - at < sizeof buffer ? to - at : sizeof buffer;
+      const ssize_t n = pread(mem, buffer, want, static_cast<off_t>(at));
+      if (n <= 0) {
+        break; // the mapping went, or cannot be read
+      }
+      const size_t len = static_cast<size_t>(n);
+      for (size_t i = 0; i + kSecret <= len; i++) {
+        const uintptr_t here = at + i;
+        if ((buffer[i] ^ kMask) != masked[0] ||
+            (here + kSecret > self && here < self + sizeof buffer)) {
+          continue;
+        }
+        size_t same = 1;
+        while (same < kSecret && (buffer[i + same] ^ kMask) == masked[same]) {
+          same++;
+        }
+        if (same == kSecret && found.size() < 2000) {
+          char where[64];
+          std::snprintf(where, sizeof where, "%llx in ",
+              static_cast<unsigned long long>(here));
+          found += where + std::string(line);
+        }
+      }
+      if (len < kSecret || at + len >= to) {
+        break;
+      }
+      at += len - (kSecret - 1);
+    }
+  }
+  close(mem);
+  std::fclose(maps);
+  return found;
+}
+
+// ---- What the client sends ---------------------------------------------------
+
+std::string Repeated(const std::string & secret, size_t times) {
+  std::string s;
+  for (size_t i = 0; i < times; i++) {
+    s += secret;
+  }
+  return s;
+}
+
+constexpr size_t kBody = 48000;
+
+// The secret in the target, a field, the content (in two chunks) and a
+// trailer; then, on the same connection, content of a declared length.
+std::string Http1(const std::string & secret, const std::string & host) {
+  const std::string body = Repeated(secret, kBody / kSecret);
+  char size[32];
+  std::snprintf(size, sizeof size, "%zx", body.size() / 2);
+  const std::string half = body.substr(0, body.size() / 2);
+  const std::string head = "POST /" + secret + "?q=" + secret +
+      " HTTP/1.1\r\nHost: " + host + "\r\nCookie: a=" + secret +
+      "\r\nX-Long: " + Repeated(secret, 100) + "\r\n";
+  return head + "Transfer-Encoding: chunked\r\nTrailer: X-Last\r\n\r\n" + size +
+      "\r\n" + half + "\r\n" + size + "\r\n" + half + "\r\n0\r\nX-Last: " +
+      secret + "\r\n\r\n" + head + "Connection: close\r\nContent-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+
+std::string H2Frame(int type, int flags, uint32_t stream,
+    const std::string & payload) {
+  std::string f;
+  f += static_cast<char>(payload.size() >> 16);
+  f += static_cast<char>(payload.size() >> 8);
+  f += static_cast<char>(payload.size());
+  f += static_cast<char>(type);
+  f += static_cast<char>(flags);
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    f += static_cast<char>(stream >> shift);
+  }
+  return f + payload;
+}
+
+// A string literal of HPACK, not Huffman coded.
+std::string H2String(const std::string & s) {
+  std::string out;
+  size_t n = s.size();
+  if (n < 127) {
+    out += static_cast<char>(n);
+  } else {
+    out += static_cast<char>(127);
+    for (n -= 127; n >= 128; n /= 128) {
+      out += static_cast<char>(n % 128 + 128);
+    }
+    out += static_cast<char>(n);
+  }
+  return out + s;
+}
+
+// One POST. The fields go into the decoder's dynamic table (RFC 7541 section
+// 6.2.1), which keeps them past the request.
+std::string Http2(const std::string & secret, const std::string & host) {
+  const std::string added(1, '\x40');
+  std::string fields = "\x83\x87"; // :method POST, :scheme https
+  fields += "\x44" + H2String("/" + secret);
+  fields += "\x41" + H2String(host);
+  fields += added + H2String("x-long") + H2String(Repeated(secret, 100));
+  fields += added + H2String("cookie") + H2String("a=" + secret);
+  std::string out = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + H2Frame(4, 0, 0, "") +
+      H2Frame(1, 4, 1, fields);
+  const std::string part = Repeated(secret, kBody / 3 / kSecret);
+  for (int i = 0; i < 3; i++) {
+    out += H2Frame(0, 0, 1, part);
+  }
+  return out + H2Frame(1, 5, 1, added + H2String("x-last") + H2String(secret));
+}
+
+// A client's frame, masked as RFC 6455 section 5.3 has it.
+std::string WsFrame(int first, const std::string & payload) {
+  std::string f(1, static_cast<char>(first));
+  f += static_cast<char>(0x80 | 126);
+  f += static_cast<char>(payload.size() >> 8);
+  f += static_cast<char>(payload.size());
+  const std::string key = "\x11\x22\x33\x44";
+  f += key;
+  for (size_t i = 0; i < payload.size(); i++) {
+    f += static_cast<char>(payload[i] ^ key[i % 4]);
+  }
+  return f;
+}
+
+// A message in two frames, a compressed one (a stored block of RFC 1951
+// section 3.2.4, then what is left of the empty one that RFC 7692 section
+// 7.2.1 cuts), and a Close whose reason is the secret.
+std::string WsMessages(const std::string & secret) {
+  const std::string half = Repeated(secret, kBody / 2 / kSecret);
+  const size_t n = half.size();
+  std::string stored(1, '\0');
+  stored += static_cast<char>(n);
+  stored += static_cast<char>(n >> 8);
+  stored += static_cast<char>(~n);
+  stored += static_cast<char>(~n >> 8);
+  stored += half + std::string(1, '\0');
+  return WsFrame(0x01, half) + WsFrame(0x80, half) + WsFrame(0xC2, stored) +
+      WsFrame(0x88, "\x03\xe8" + secret);
+}
+
+std::string WsHead(const std::string & secret, const std::string & host) {
+  return "GET /" + secret + " HTTP/1.1\r\nHost: " + host +
+      "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: a=" + secret +
+      "\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+}
+
+// Says what a TLS client had when it gave up.
+int Failed(int exchange, const tls_loopback::Client & c) {
+  std::fprintf(stderr, "client: exchange %d, ended %d, TLS result %d, got %s\n",
+      exchange, c.eof, static_cast<int>(c.failure), c.got.c_str());
+  return exchange;
+}
+
+// A WebSocket in clear: the upgrade, the messages, and the server's Close.
+bool WebSocketInClear(const std::string & secret, uint16_t port) {
+  loopback::Client c;
+  return c.Connect(port) &&
+      c.Send(WsHead(secret, "toy.test:" + std::to_string(port))) &&
+      c.ReadUntil([](const std::string & s) {
+        return s.find("\r\n\r\n") != std::string::npos;
+      }) &&
+      c.Send(WsMessages(secret)) && c.ReadToEnd();
+}
+
+// Everything, over each transport; which exchange failed, 0 for none.
+int RunClient(const std::string & secret, uint16_t clear, uint16_t tls) {
+  const std::string plain_host = "toy.test:" + std::to_string(clear);
+  const std::string tls_host = "toy.test:" + std::to_string(tls);
+  const auto answered = [](const std::string & got, size_t n) {
+    return loopback::HasResponses(got, n);
+  };
+  {
+    loopback::Client c;
+    if (!c.Connect(clear) || !c.Send(Http1(secret, plain_host)) ||
+        !c.ReadToEnd() || !answered(c.got, 2)) {
+      return 1;
+    }
+  }
+  if (!WebSocketInClear(secret, clear)) {
+    return 2;
+  }
+  for (unsigned version : {unsigned{GTLS_VERSION_TLS13}, unsigned{GTLS_VERSION_TLS12}}) {
+    tls_loopback::Offer offer;
+    offer.versions = version;
+    {
+      tls_loopback::Client c;
+      if (!c.Connect(tls, offer) || !c.Send(Http1(secret, tls_host)) ||
+          !c.ReadResponses(2)) {
+        return Failed(3, c);
+      }
+    }
+    {
+      tls_loopback::Client c;
+      if (!c.Connect(tls, offer) || !c.Send(WsHead(secret, tls_host)) ||
+          !c.ReadUntil("\r\n\r\n") || !c.Send(WsMessages(secret)) ||
+          !c.ReadToEnd()) {
+        return Failed(4, c);
+      }
+    }
+    {
+      offer.alpn = {"h2"};
+      tls_loopback::Client c;
+      if (!c.Connect(tls, offer) || c.Alpn() != "h2" ||
+          !c.Send(Http2(secret, tls_host)) || !c.ReadUntil("answered")) {
+        return Failed(5, c);
+      }
+    }
+  }
+  // Again and last, so that nothing later overwrites what it left on the
+  // stack of the server's loop.
+  return WebSocketInClear(secret, clear) ? 0 : 6;
+}
+
+// ---- The server ----------------------------------------------------------------
+
+std::atomic<size_t> g_content{0};
+std::atomic<size_t> g_messages{0};
+
+void ReadOn(GHSRV_Request * r);
+void OnContent(GHSRV_Request * r, GHSRV_Result result, const uint8_t *,
+    size_t len, int end, void *) {
+  if (result != GHSRV_OK) {
+    ghsrv_request_release(r);
+    return;
+  }
+  g_content += len;
+  if (!end) {
+    ReadOn(r);
+    return;
+  }
+  GHSRV_ResponseHead h{};
+  h.status = 200;
+  h.declares_length = 1;
+  h.content_length = 8;
+  (void)ghsrv_request_respond(r, &h, 0, nullptr);
+  (void)ghsrv_request_write(r, "answered", 8, 1, nullptr);
+  ghsrv_request_release(r);
+}
+void ReadOn(GHSRV_Request * r) {
+  if (ghsrv_request_read(r, OnContent, nullptr, nullptr) != GHSRV_OK) {
+    ghsrv_request_release(r);
+  }
+}
+
+void WsReadOn(GHSRV_Request * r);
+void OnWsEvent(GHSRV_Request * r, GHSRV_Result result, const GHSRV_WsEvent * e,
+    void *) {
+  if (result != GHSRV_OK || e == nullptr || e->type == GHSRV_WS_EV_CLOSE) {
+    ghsrv_request_release(r);
+    return;
+  }
+  g_messages += e->len;
+  WsReadOn(r);
+}
+void WsReadOn(GHSRV_Request * r) {
+  if (ghsrv_ws_read(r, OnWsEvent, nullptr, nullptr) != GHSRV_OK) {
+    ghsrv_request_release(r);
+  }
+}
+
+// Overwrites what the server's one loop left on its thread's stack, which is
+// no allocator's: the WebSocket codec's last pieces.
+void WipeStack(GHSRV_Server * server) {
+  std::promise<void> done;
+  GCU_Loop_Op op;
+  gcu_loop_op_init(&op, [](GCU_Loop_Op *, void * u) {
+    wiping_stack();
+    static_cast<std::promise<void> *>(u)->set_value();
+  }, &done);
+  ASSERT_EQ(gnio_server_post(ghsrv_server_net(server), &op), GNIO_OK);
+  done.get_future().wait();
+}
+
+// Runs the client against a server that allocates with @p allocator, and
+// searches: at once, or until nothing is found or some time has passed.
+void Exchange(const GHSRV_Allocator * allocator, bool wait, std::string * found) {
+  uint8_t masked[kSecret];
+  MakeMasked(masked);
+  int pipes[2];
+  ASSERT_EQ(pipe(pipes), 0);
+  // Before this process has a thread, and before it knows a port.
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    uint16_t ports[2];
+    if (read(pipes[0], ports, sizeof ports) !=
+        static_cast<ssize_t>(sizeof ports)) {
+      _exit(99);
+    }
+    std::string secret;
+    for (uint8_t b : masked) {
+      secret += static_cast<char>(b ^ kMask);
+    }
+    _exit(RunClient(secret, ports[0], ports[1]));
+  }
+  close(pipes[0]);
+  g_content = 0;
+  g_messages = 0;
+  tls_loopback::ServerTls tls;
+  tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  loopback::Server s;
+  s.config.allocator = allocator;
+  s.on_request = ReadOn;
+  s.websocket.upgrade = [](GHSRV_Request * r, void *) {
+    GHSRV_WsOptions o;
+    ghsrv_ws_options_default(&o);
+    o.deflate.enabled = 1;
+    if (ghsrv_ws_accept(r, &o,
+            [](GHSRV_Request * rq, GHSRV_Result result, unsigned, void *) {
+              if (result == GHSRV_OK) {
+                WsReadOn(rq);
+              } else {
+                ghsrv_request_release(rq);
+              }
+            },
+            nullptr, nullptr) != GHSRV_OK) {
+      ghsrv_request_release(r);
+    }
+  };
+  s.Start();
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = &tls.settings;
+  GCU_Socket_Address a;
+  ASSERT_EQ(
+      gcu_socket_address_loopback(&a, GCU_SOCKET_IPV4, 0), GCU_SOCKET_OK);
+  GNIO_Listener * second = nullptr;
+  ASSERT_EQ(ghsrv_server_listen(s.server, &a, &config, &second), GHSRV_OK);
+  ASSERT_EQ(gnio_listener_address(second, &a), GNIO_OK);
+  const uint16_t ports[2] = {s.port, a.port};
+  ASSERT_EQ(write(pipes[1], ports, sizeof ports),
+      static_cast<ssize_t>(sizeof ports));
+  close(pipes[1]);
+  int status = -1;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0) << "that exchange failed in the client";
+  EXPECT_EQ(g_content, 8u * kBody);
+  EXPECT_EQ(g_messages, 4u * (kBody + kBody / 2));
+  for (int i = 0; i < 500 * loopback::Slower(); i++) {
+    if (s.Stats().connections == 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(s.Stats().connections, 0u);
+  ASSERT_NO_FATAL_FAILURE(WipeStack(s.server));
+  *found = Search(masked);
+  for (int i = 0; wait && !found->empty() && i < 20; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    *found = Search(masked);
+  }
+}
+
+TEST(Wiping, NothingReceivedIsLeftWhenTheAllocatorOverwrites) {
+  const GHSRV_Allocator wiping = wiping_allocator();
+  std::string found;
+  ASSERT_NO_FATAL_FAILURE(Exchange(&wiping, true, &found));
+  EXPECT_EQ(found, "") << "[check: wiping-covers]";
+}
+
+// The search can see: with an allocator that overwrites nothing, it finds.
+TEST(Wiping, TheSearchFindsWhatIsLeftOtherwise) {
+  std::string found;
+  ASSERT_NO_FATAL_FAILURE(Exchange(nullptr, false, &found));
+  EXPECT_NE(found, "");
+}
+
+#else
+
+TEST(Wiping, TheSearchFindsWhatIsLeftOtherwise) {
+  GTEST_SKIP() << "the process's memory is searched through /proc";
+}
+TEST(Wiping, NothingReceivedIsLeftWhenTheAllocatorOverwrites) {
+  GTEST_SKIP() << "the process's memory is searched through /proc";
+}
+
+#endif
+
+// What the server asks of an allocator, of the example's.
+TEST(Wiping, TheExamplesAllocatorKeepsTheContract) {
+  const GHSRV_Allocator a = wiping_allocator();
+  char * p = static_cast<char *>(a.realloc_fn(a.ctx, nullptr, 5));
+  ASSERT_NE(p, nullptr);
+  std::memcpy(p, "abcd", 5);
+  p = static_cast<char *>(a.realloc_fn(a.ctx, p, 5000));
+  ASSERT_NE(p, nullptr);
+  EXPECT_STREQ(p, "abcd");
+  EXPECT_EQ(a.realloc_fn(a.ctx, p, SIZE_MAX), nullptr);
+  EXPECT_STREQ(p, "abcd");
+  p = static_cast<char *>(a.realloc_fn(a.ctx, p, 2));
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(std::memcmp(p, "ab", 2), 0);
+  a.free_fn(a.ctx, p);
+  a.free_fn(a.ctx, nullptr);
+  EXPECT_EQ(a.calloc_fn(a.ctx, SIZE_MAX / 2, 3), nullptr);
+  p = static_cast<char *>(a.calloc_fn(a.ctx, 10, 3));
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(std::string(p, 30), std::string(30, '\0'));
+  a.free_fn(a.ctx, p);
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+#ifdef _WIN32
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

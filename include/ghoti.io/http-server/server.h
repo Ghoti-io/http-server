@@ -132,7 +132,10 @@ typedef struct GHSRV_ServerConfig {
   /**
    * The allocator the budget forwards to; NULL for
    * ::ghsrv_allocator_default. It must be safe to use from every loop's
-   * thread.
+   * thread. All that connections receive and decrypt is held in memory from
+   * here, so one that overwrites what it frees wipes it, but for what a
+   * WebSocket message leaves on the loop's stack (`examples/wiping.h` has
+   * both).
    */
   const GHSRV_Allocator * allocator;
   /**

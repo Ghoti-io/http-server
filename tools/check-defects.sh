@@ -2823,6 +2823,29 @@ plant close-record-kept src/server/server.c testTls \
     '  const int gone = r->users == 0 && r->closed && r->given_back;' \
     '  const int gone = 0;'
 
+# Memory for what a connection receives that does not come from the
+# application's allocator.
+plant received-past-the-allocator src/server/server.c testWiping \
+  'Wiping.NothingReceivedIsLeftWhenTheAllocatorOverwrites @ wiping-covers' \
+    '  c.allocator = gnio_budget_allocator(gnio_server_budget(s->net));' \
+    '  c.allocator = ghsrv_allocator_default();'
+
+# A block that grew and left what it held behind.
+plant wiping-realloc-leaves examples/wiping.h testWiping \
+  'Wiping.NothingReceivedIsLeftWhenTheAllocatorOverwrites @ wiping-covers' \
+    '  wiping_free(ctx, p);
+  return q;' \
+    '  free((WipingHeader *)p - 1);
+  return q;'
+
+# What the loop's stack holds of the last message left there.
+plant wiping-stack-left examples/wiping.h testWiping \
+  'Wiping.NothingReceivedIsLeftWhenTheAllocatorOverwrites @ wiping-covers' \
+    '  below();
+}' \
+    '  (void)below;
+}'
+
 # The application's own `on_closed` taken and then overwritten.
 plant net-on-closed-taken src/server/listener.c testListener \
   'ListenerConfig.NetsFieldsTheServerSetsMustBeUnset @ net-on-closed-refused' \
