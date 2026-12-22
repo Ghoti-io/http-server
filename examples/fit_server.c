@@ -1,0 +1,227 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * A server for the small framework of fit.h, which says what it serves:
+ *
+ *     fit_server --port 8443 --cert chain.pem --key key.pem \
+ *         --tenant example.test=first --tenant other.test=second
+ *
+ * It prints `listening on ADDRESS` once it takes connections, and stops in
+ * order on SIGINT or SIGTERM, exiting 0 when nothing was left behind.
+ *
+ *  - `--address A`, `--port P`: where to listen; 127.0.0.1 and a port the
+ *    system picks unless given.
+ *  - `--threads N`: how many loops, each on a thread.
+ *  - `--cert FILE --key FILE`, repeatable: TLS with this PEM chain and key;
+ *    `--name NAME`, repeatable after them, the server names it answers to.
+ *  - `--hsts`: send `Strict-Transport-Security`.
+ *  - `--trusted-proxy ADDRESS/BITS`, repeatable: a proxy that is believed
+ *    about the client, through the fields `--forwarded` names; `--gateway`
+ *    when it ends TLS for this server. `--proxy` requires the PROXY protocol
+ *    header, from a listed proxy or, with none, from the loopback address.
+ *  - `--authority-port N`, repeatable: the ports a request over TLS may name,
+ *    instead of the one it connected to.
+ *  - `--tenant HOST=ID`, repeatable: a site and the name it is reached by.
+ *  - `--fibers-max N`: requests that may wait at once (1024); the next is
+ *    answered 503.
+ *  - `--request-deadline-ms N`: the time a request has in its fiber; no bound
+ *    unless given.
+ *  - `--log FILE`: append the log there instead of writing it to standard
+ *    error. `--log-path`: log each request's path, less its query.
+ *  - `--unready-ms N`: on being told to stop, answer `/ready` with 503 and go
+ *    on serving for this long first, so that a balancer has seen it.
+ *  - `--drain-ms N`: the time what is under way then has to finish (5000).
+ */
+
+#ifdef _WIN32
+#define _CRT_RAND_S // rand_s(), from the system's generator
+#endif
+
+#include "options.h"
+
+#include "fit.h"
+
+static int fit_random(void * out, size_t len) {
+#ifdef _WIN32
+  // TODO(windows): this arm has never been compiled or run.
+  for (size_t i = 0; i < len; i++) {
+    unsigned int n = 0;
+    if (rand_s(&n) != 0) {
+      return 0;
+    }
+    ((uint8_t *)out)[i] = (uint8_t)n;
+  }
+  return 1;
+#else
+  FILE * f = fopen("/dev/urandom", "rb");
+  if (f == NULL) {
+    return 0;
+  }
+  // No buffer, so that nothing read of it stays behind in memory.
+  (void)setvbuf(f, NULL, _IONBF, 0);
+  const size_t n = fread(out, 1, len, f);
+  (void)fclose(f);
+  return n == len;
+#endif
+}
+
+static int usage(const char * program) {
+  fprintf(stderr,
+      "usage: %s " OPT_USAGE
+      "[--tenant HOST=ID]... [--fibers-max N] [--request-deadline-ms N] "
+      "[--log FILE] [--log-path] [--unready-ms N] [--drain-ms N]\n",
+      program);
+  return 2;
+}
+
+int main(int argc, char ** argv) {
+  static OptListen listen;
+  static FitApp app;
+  static FitTenant tenants[FIT_TENANTS_MAX];
+  FitConfig fit;
+  const char * log_file = NULL;
+  uint64_t fibers_max = 1024;
+  uint64_t unready_ms = 0;
+  uint64_t drain_ms = 5000;
+  memset(&fit, 0, sizeof fit);
+  fit.tenants = tenants;
+  fit.random = fit_random;
+  fit.log = stderr;
+  opt_default(&listen, "fit_server");
+  for (int i = 1; i < argc;) {
+    const char * a = argv[i];
+    char * v = i + 1 < argc ? argv[i + 1] : NULL;
+    const int taken = opt_take(&listen, a, v);
+    int ok = v != NULL;
+    if (taken != 0) {
+      if (taken < 0) {
+        return usage(argv[0]);
+      }
+      i += taken;
+      continue;
+    }
+    if (strcmp(a, "--log-path") == 0) {
+      fit.log_path = true;
+      i++;
+      continue;
+    }
+    if (strcmp(a, "--tenant") == 0) {
+      char * equals = ok ? strchr(v, '=') : NULL;
+      ok = equals != NULL && equals != v && equals[1] != '\0' &&
+          fit.tenant_count < FIT_TENANTS_MAX;
+      if (ok) {
+        *equals = '\0';
+        tenants[fit.tenant_count].host = v;
+        tenants[fit.tenant_count].id = equals + 1;
+        fit.tenant_count++;
+      }
+    } else if (strcmp(a, "--fibers-max") == 0) {
+      ok = ok && opt_number(v, &fibers_max) && fibers_max > 0 &&
+          fibers_max <= SIZE_MAX;
+    } else if (strcmp(a, "--request-deadline-ms") == 0) {
+      ok = ok && opt_number(v, &fit.request_deadline_ms);
+    } else if (strcmp(a, "--log") == 0) {
+      log_file = v;
+    } else if (strcmp(a, "--unready-ms") == 0) {
+      ok = ok && opt_number(v, &unready_ms) && unready_ms <= UINT32_MAX;
+    } else if (strcmp(a, "--drain-ms") == 0) {
+      ok = ok && opt_number(v, &drain_ms);
+    } else {
+      ok = 0;
+    }
+    if (!ok) {
+      return usage(argv[0]);
+    }
+    i += 2;
+  }
+  fit.fibers_max = (size_t)fibers_max;
+  opt_watch();
+
+  if (log_file != NULL) {
+    fit.log = fopen(log_file, "a");
+    if (fit.log == NULL) {
+      fprintf(stderr, "fit_server: cannot write %s\n", log_file);
+      return 2;
+    }
+  }
+  if (listen.id_count > 0 && !opt_load_tls(&listen)) {
+    opt_free(&listen);
+    return 2;
+  }
+  GHSRV_ServerConfig config;
+  ghsrv_server_config_default(&config);
+  GHSRV_ListenerConfig listener_config;
+  ghsrv_listener_config_default(&listener_config);
+  opt_listener(&listen, &listener_config);
+  if (!opt_check(&listen, &listener_config)) {
+    opt_free(&listen);
+    return 2;
+  }
+  if (!fit_init(&app, &fit, &config)) {
+    fprintf(stderr, "fit_server: no fibers on this platform, or no memory\n");
+    opt_free(&listen);
+    return 1;
+  }
+  GHSRV_Server * server = NULL;
+  GNIO_Listener * listener = NULL;
+  GHSRV_Result r = ghsrv_server_create(&config, &server);
+  if (r == GHSRV_OK) {
+    r = fit_start(&app, server, (size_t)listen.threads)
+        ? opt_listen(&listen, server, &listener_config, &listener)
+        : GHSRV_ERR_OOM;
+  }
+  int status = 0;
+  if (r != GHSRV_OK) {
+    fprintf(stderr, "fit_server: %s\n", ghsrv_result_string(r));
+    status = 1;
+    drain_ms = 0;
+  } else {
+    while (opt_wait()) {
+      if (listen.id_count > 0) {
+        const GHSRV_Result again = !opt_reread_chains(&listen)
+            ? GHSRV_ERR_IO
+            : ghsrv_server_reload_tls(server, listener, &listen.settings);
+        fprintf(stderr, "fit_server: certificates: %s\n",
+            ghsrv_result_string(again));
+      }
+    }
+    fit_unready(&app);
+    gcu_thread_sleep((unsigned long)unready_ms);
+  }
+  if (server != NULL) {
+    size_t held = 0;
+    fit_stop(&app, drain_ms);
+    r = ghsrv_server_destroy(server, &held);
+    if (r != GHSRV_OK) {
+      fprintf(stderr, "fit_server: %s (%zu held)\n", ghsrv_result_string(r),
+          held);
+      return 1; // What is held may still be used: nothing is freed.
+    }
+  }
+  fit_free(&app);
+  opt_free(&listen);
+  if (log_file != NULL) {
+    (void)fclose(fit.log);
+  }
+  return status;
+}

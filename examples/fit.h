@@ -1,0 +1,1239 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * A small web framework over the server, and the site it serves: the shape an
+ * application framework has, so that what one needs of this library can be
+ * seen used. fit_server.c is the program around it, and the unit tests use it
+ * as it is.
+ *
+ * **Fibers.** The application runs the server's loops on threads of its own
+ * (::fit_start) and schedules its own fibers on them: a run queue for each
+ * loop, which a posted callback works through (::fit_park, ::fit_wake). A
+ * request to a route that may wait has a fiber to itself, so its code reads
+ * from top to bottom. No more than ::FitConfig.fibers_max are alive at once;
+ * past that a request is answered 503 with no stack made for it.
+ *
+ * **What it serves.**
+ *
+ *  - `/alive`, `/ready`: for whoever watches the server; no tenant needed.
+ *    `/ready` is 503 from the moment a stop is asked for.
+ *  - `/_stats`: every count of the server's and the framework's own, one to a
+ *    line, to clients on the loopback address only.
+ *  - `/t/...`: for a tenant, which the request's authority names
+ *    (::FitConfig.tenants); a name no tenant has is 404.
+ *    - `GET /t/page`: a page with the forms below on it.
+ *    - `GET /t/whoami`: the tenant, the scheme, and the client, with who says
+ *      so.
+ *    - `POST /t/form`: `name=...` begins a session, which a `__Host-session`
+ *      cookie names. A request from another origin is 403.
+ *    - `GET /t/session`: the name the session was begun with.
+ *
+ * **The log** is written from the server's report of each request (::fit_log),
+ * one line to a request, and never from the request itself. Everything in a
+ * line that is not a number or a fixed word is quoted, with quotes, control
+ * characters and anything outside ASCII escaped (::fit_quoted).
+ */
+
+#ifndef GHSRV_EXAMPLES_FIT_H
+#define GHSRV_EXAMPLES_FIT_H
+
+#include <ghoti.io/http-server/http-server.h>
+
+#include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/cutil/fiber.h>
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/mutex.h>
+#include <ghoti.io/cutil/semaphore.h>
+#include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/cutil/thread.h>
+
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/** The stack of a request's fiber. */
+#define FIT_STACK_BYTES ((size_t)256 * 1024)
+/** The most loops ::fit_start runs. */
+#define FIT_LOOPS_MAX 64
+/** The most tenants. */
+#define FIT_TENANTS_MAX 16
+/** The sessions remembered; the oldest gives way to a new one. */
+#define FIT_SESSIONS_MAX 256
+/** The octets of randomness in a session's token. */
+#define FIT_TOKEN_BYTES 16
+/** The longest name a session has. */
+#define FIT_NAME_MAX 64
+/** The most content a form post may have. */
+#define FIT_FORM_MAX 4096
+/** The cookie that names a session. Its prefix has a browser take it only over
+ *  TLS, for this host alone and the whole of it. */
+#define FIT_COOKIE "__Host-session"
+
+/** A site and the name it is reached by. */
+typedef struct FitTenant {
+  const char * host; ///< The authority's host, without its port.
+  const char * id;
+} FitTenant;
+
+/** How the application behaves. */
+typedef struct FitConfig {
+  size_t fibers_max;            ///< The most fibers alive; not 0.
+  uint64_t request_deadline_ms; ///< A request's time in its fiber; 0 for none.
+  const FitTenant * tenants;    ///< Borrowed.
+  size_t tenant_count;
+  FILE * log;                   ///< Where the log goes; NULL for none.
+  bool log_path;                ///< Log each request's path, less its query.
+  /** Fills @p out from the system's random generator; 0 when it cannot. */
+  int (*random)(void * out, size_t len);
+} FitConfig;
+
+/** A session: who, at which tenant. */
+typedef struct FitSession {
+  uint8_t token[FIT_TOKEN_BYTES];
+  const FitTenant * tenant; ///< NULL for a place not used.
+  char name[FIT_NAME_MAX + 1];
+} FitSession;
+
+struct FitApp;
+struct FitCall;
+
+/** One of the application's loops, and the fibers that run on it. */
+typedef struct FitLoop {
+  struct FitApp * app;
+  GCU_Loop * loop;
+  GNIO_Loop * handle; ///< The server's, for the loop.
+  GCU_Thread thread;
+  int result;         ///< 0 once it runs; -1 when it could not be made.
+  GNIO_FiberScheduler scheduler;
+  GHSRV_FiberEnv env;
+  // The rest is the loop's thread's alone.
+  size_t fibers;
+  struct FitCall * running; ///< The fiber that is.
+  struct FitCall * first; ///< The run queue.
+  struct FitCall ** last;
+  int posted;             ///< `turn` is on its way.
+  GCU_Loop_Op turn;
+  GCU_Loop_Op end;        ///< Posted once, by the stop.
+  GCU_Loop_Op again;      ///< And tried again by this.
+} FitLoop;
+
+/** The application. */
+typedef struct FitApp {
+  FitConfig config;
+  GHSRV_Server * server;
+  FitLoop loops[FIT_LOOPS_MAX];
+  size_t loop_count;
+  GCU_Semaphore started;
+  GCU_Atomic_Size stopping;
+  GCU_Atomic_Size fibers;      ///< Alive.
+  GCU_Atomic_Size fibers_most; ///< The most there have been.
+  GCU_Atomic_Size refused;     ///< Requests past the cap.
+  GCU_MUTEX_T lock;            ///< Holds what follows.
+  FitSession sessions[FIT_SESSIONS_MAX];
+  size_t session_next;
+} FitApp;
+
+/** One request being served. */
+typedef struct FitCall {
+  FitApp * app;
+  FitLoop * home;                 ///< The loop whose thread it is on.
+  GHSRV_Request * request;
+  const GHSRV_RequestHead * head;
+  const FitTenant * tenant;       ///< NULL outside `/t/`.
+  const char * query;             ///< What follows the `?`; "" for none.
+  size_t query_len;
+  // With a fiber.
+  void (*run)(struct FitCall * call);
+  GCU_Fiber * fiber;
+  struct FitCall * next;          ///< In the run queue.
+  int queued;
+  uint64_t deadline;              ///< For the whole of it.
+  int responded;                  ///< A final head was given.
+} FitCall;
+
+// ---- Text ---------------------------------------------------------------------
+
+/** Text that grows; `failed` once memory ran out, and it is then not whole. */
+typedef struct FitText {
+  char * data;
+  size_t len;
+  size_t size;
+  int failed;
+} FitText;
+
+static inline void fit_put(FitText * t, const char * data, size_t len) {
+  if (t->failed) {
+    return;
+  }
+  if (t->size - t->len < len) {
+    size_t size = t->size == 0 ? 1024 : t->size;
+    while (size - t->len < len) {
+      size *= 2;
+    }
+    char * more = (char *)realloc(t->data, size);
+    if (more == NULL) {
+      t->failed = 1;
+      return;
+    }
+    t->data = more;
+    t->size = size;
+  }
+  memcpy(t->data + t->len, data, len);
+  t->len += len;
+}
+
+/** Formatted, for what fits 512 octets. */
+#if defined(__GNUC__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static inline void fit_printf(FitText * t, const char * format, ...) {
+  char text[512];
+  va_list args;
+  va_start(args, format);
+  const int n = vsnprintf(text, sizeof text, format, args);
+  va_end(args);
+  if (n < 0 || (size_t)n >= sizeof text) {
+    t->failed = 1;
+    return;
+  }
+  fit_put(t, text, (size_t)n);
+}
+
+/**
+ * ` name="value"`, the value made safe to be one word of one line whatever it
+ * holds: a quote and a backslash are escaped with a backslash, and every octet
+ * that is not printable ASCII is written `\xHH`. So a line break in it ends no
+ * line, a terminal's control sequence does nothing, and what was logged can be
+ * read back octet for octet.
+ */
+static inline void fit_quoted(FitText * t, const char * name,
+    const char * value) {
+  fit_printf(t, " %s=\"", name);
+  for (const char * p = value; *p != '\0'; p++) {
+    const unsigned char c = (unsigned char)*p;
+    if (c == '"' || c == '\\') {
+      const char escaped[2] = {'\\', (char)c};
+      fit_put(t, escaped, 2);
+    } else if (c < 0x20 || c > 0x7e) {
+      fit_printf(t, "\\x%02X", c);
+    } else {
+      fit_put(t, p, 1);
+    }
+  }
+  fit_put(t, "\"", 1);
+}
+
+/** The address, or `-` for none. */
+static inline void fit_address(FitText * t, const char * name, bool known,
+    const GCU_Socket_Address * address) {
+  char text[GCU_SOCKET_ADDRESS_STRING_MAX];
+  if (!known ||
+      gcu_socket_address_format(address, text, sizeof text) != GCU_SOCKET_OK) {
+    (void)snprintf(text, sizeof text, "-");
+  }
+  fit_printf(t, " %s=%s", name, text);
+}
+
+static inline int fit_same(
+    const char * text, size_t len, const char * constant) {
+  return strlen(constant) == len && memcmp(text, constant, len) == 0;
+}
+
+/** Without regard to the case of ASCII letters. */
+static inline int fit_same_letters(
+    const char * text, size_t len, const char * constant) {
+  if (strlen(constant) != len) {
+    return 0;
+  }
+  for (size_t i = 0; i < len; i++) {
+    const char a = text[i], b = constant[i];
+    const char la = a >= 'A' && a <= 'Z' ? (char)(a - 'A' + 'a') : a;
+    const char lb = b >= 'A' && b <= 'Z' ? (char)(b - 'A' + 'a') : b;
+    if (la != lb) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/**
+ * The one field of this name; NULL for none, and with @p out_count for how
+ * many there are, since a request may carry two of what should be one.
+ */
+static inline const GHSRV_Field * fit_field(
+    const GHSRV_RequestHead * head, const char * name, size_t * out_count) {
+  const GHSRV_Field * found = NULL;
+  size_t count = 0;
+  for (size_t i = 0; i < head->field_count; i++) {
+    const GHSRV_Field * f = &head->fields[i];
+    if (fit_same_letters(f->name, f->name_len, name)) {
+      found = found == NULL ? f : found;
+      count++;
+    }
+  }
+  if (out_count != NULL) {
+    *out_count = count;
+  }
+  return found;
+}
+
+// ---- The log ------------------------------------------------------------------
+
+// One call for the whole line, so that no other thread's falls inside it.
+static inline void fit_log_line(const FitApp * app, FitText * line) {
+  fit_put(line, "\n", 1);
+  if (!line->failed) {
+    (void)fwrite(line->data, 1, line->len, app->config.log);
+    (void)fflush(app->config.log);
+  }
+  free(line->data);
+}
+
+/** The server's `on_request`: one line. */
+static inline void fit_log(
+    void * user_data, const GHSRV_RequestReport * report) {
+  const FitApp * app = (const FitApp *)user_data;
+  FitText line = {NULL, 0, 0, 0};
+  fit_printf(&line, "request id=%llu connection=%llu",
+      (unsigned long long)report->request_id,
+      (unsigned long long)report->connection_id);
+  fit_quoted(&line, "listener", report->listener);
+  fit_address(&line, "client", report->has_client, &report->client);
+  fit_printf(&line, " source=%s protocol=%s tls=%d method=%s",
+      report->client_source == GHSRV_CLIENT_DIRECT ? "direct" : "proxy",
+      ghsrv_http_version_name(report->version), report->tls ? 1 : 0,
+      ghsrv_method_kind_name(report->method));
+  fit_quoted(&line, "route", report->label);
+  fit_printf(&line,
+      " status=%u outcome=%s cancel=%s timeout=%s refusal=%s in=%llu "
+      "out=%llu ms=%llu first_byte_ms=%llu",
+      (unsigned)report->status, ghsrv_request_outcome_name(report->outcome),
+      ghsrv_cancel_cause_name(report->cancel),
+      ghsrv_timeout_kind_name(report->timeout),
+      ghsrv_refusal_cause_name(report->refusal),
+      (unsigned long long)report->request_bytes,
+      (unsigned long long)report->response_bytes,
+      (unsigned long long)report->duration_ms,
+      (unsigned long long)report->first_byte_ms);
+  if (report->has_path) {
+    fit_quoted(&line, "path", report->path);
+    fit_printf(&line, " path_whole=%d", report->path_truncated ? 0 : 1);
+  }
+  fit_log_line(app, &line);
+}
+
+/** The server's `on_connection`: one line. */
+static inline void fit_log_connection(
+    void * user_data, const GHSRV_ConnectionReport * report) {
+  const FitApp * app = (const FitApp *)user_data;
+  FitText line = {NULL, 0, 0, 0};
+  fit_printf(&line, "connection id=%llu",
+      (unsigned long long)report->connection_id);
+  fit_quoted(&line, "listener", report->listener);
+  fit_address(&line, "peer", report->has_addresses, &report->peer);
+  fit_printf(&line,
+      " protocol=%s tls=%d requests=%llu cause=%s timeout=%s limit=%s "
+      "refusal=%s in=%llu out=%llu ms=%llu",
+      ghsrv_served_protocol_name(report->protocol), report->tls ? 1 : 0,
+      (unsigned long long)report->requests,
+      ghsrv_connection_cause_name(report->cause),
+      ghsrv_timeout_kind_name(report->timeout),
+      ghsrv_limit_kind_name(report->limit),
+      ghsrv_refusal_cause_name(report->refusal),
+      (unsigned long long)report->bytes_in,
+      (unsigned long long)report->bytes_out,
+      (unsigned long long)report->duration_ms);
+  fit_log_line(app, &line);
+}
+
+/** The server's `on_event`: one line. */
+static inline void fit_log_event(void * user_data, const GHSRV_Event * event) {
+  const FitApp * app = (const FitApp *)user_data;
+  FitText line = {NULL, 0, 0, 0};
+  fit_printf(&line, "event kind=%s", ghsrv_event_kind_name(event->kind));
+  switch (event->kind) {
+  case GHSRV_EVENT_LISTENER_FAILED:
+  case GHSRV_EVENT_ACCEPT_BACKOFF:
+    fit_quoted(&line, "listener", event->listener);
+    fit_printf(&line, " os_error=%d delay_ms=%llu", event->os_error,
+        (unsigned long long)event->delay_ms);
+    break;
+  case GHSRV_EVENT_STOP_BEGUN:
+    fit_printf(
+        &line, " drain_ms=%llu", (unsigned long long)event->drain_ms);
+    break;
+  case GHSRV_EVENT_DRAIN_DEADLINE:
+    fit_printf(&line, " connections=%llu requests=%llu",
+        (unsigned long long)event->connections,
+        (unsigned long long)event->requests);
+    break;
+  case GHSRV_EVENT_RELOADED:
+    fit_printf(&line, " of=%s applied=%d",
+        ghsrv_reload_kind_name(event->reload), event->applied ? 1 : 0);
+    fit_quoted(&line, "result", ghsrv_result_string(event->result));
+    break;
+  case GHSRV_EVENT_INTERNAL_ERROR:
+    fit_printf(&line, " place=%s count=%llu",
+        ghsrv_internal_error_place_name(event->place),
+        (unsigned long long)event->count);
+    break;
+  }
+  fit_log_line(app, &line);
+}
+
+// ---- The scheduler ------------------------------------------------------------
+//
+// A fiber that may go on is put in its loop's run queue, and one posted
+// callback runs the whole queue: so a fiber is never woken from inside a
+// callback of the library's, and what becomes runnable during a turn waits for
+// the next one, behind whatever else the loop has to do. Only its beginning is
+// run where it is made, inside the server's handler (fit_go).
+
+static inline void fit_wake_call(FitCall * call) {
+  FitLoop * l = call->home;
+  if (!call->queued) {
+    call->queued = 1;
+    call->next = NULL;
+    *l->last = call;
+    l->last = &call->next;
+  }
+  if (!l->posted) {
+    l->posted = gcu_loop_post(l->loop, &l->turn) == GCU_LOOP_OK;
+  }
+}
+
+static inline void fit_call_free(FitCall * call) {
+  ghsrv_request_release(call->request);
+  free(call);
+}
+
+// Runs a fiber until it waits or ends.
+static inline void fit_resume(FitCall * call) {
+  FitLoop * l = call->home;
+  l->running = call;
+  (void)gcu_fiber_switch_to(call->fiber);
+  l->running = NULL;
+  if (gcu_fiber_is_finished(call->fiber)) {
+    (void)gcu_fiber_destroy(call->fiber);
+    l->fibers--;
+    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    fit_call_free(call);
+  }
+}
+
+static inline void fit_turn(GCU_Loop_Op * op, void * user_data) {
+  FitLoop * l = (FitLoop *)user_data;
+  (void)op;
+  FitCall * call = l->first;
+  l->posted = 0;
+  l->first = NULL;
+  l->last = &l->first;
+  while (call != NULL) {
+    FitCall * next = call->next;
+    call->queued = 0;
+    fit_resume(call);
+    call = next;
+  }
+}
+
+static inline void fit_timer(GCU_Loop_Op * op, void * user_data) {
+  (void)op;
+  fit_wake_call((FitCall *)user_data);
+}
+
+/** The scheduler's `park`: @p park is the library's record of the wait, and
+ *  holds the timer until this returns. */
+static inline GNIO_Result fit_park(
+    void * ctx, GNIO_FiberPark * park, uint64_t delay_ms) {
+  FitLoop * l = (FitLoop *)ctx;
+  FitCall * call = l->running;
+  if (call == NULL) {
+    return GNIO_ERR_INVALID; // Not on one of this scheduler's fibers.
+  }
+  const int timed = delay_ms != GNIO_FIBER_NO_DEADLINE;
+  park->data = call;
+  if (timed) {
+    gcu_loop_op_init(&park->timer, fit_timer, call);
+    if (gcu_loop_timer_start(l->loop, &park->timer, delay_ms) != GCU_LOOP_OK) {
+      return GNIO_ERR_OOM;
+    }
+  }
+  (void)gcu_fiber_yield();
+  // Woken first: the timer's record must be the loop's no longer.
+  while (timed && gcu_loop_op_is_pending(&park->timer)) {
+    (void)gcu_loop_timer_cancel(l->loop, &park->timer);
+    (void)gcu_fiber_yield();
+  }
+  return GNIO_OK;
+}
+
+/** The scheduler's `wake`. */
+static inline void fit_wake(void * ctx, GNIO_FiberPark * park) {
+  (void)ctx;
+  fit_wake_call((FitCall *)park->data);
+}
+
+static inline void fit_fiber(void * user_data) {
+  FitCall * call = (FitCall *)user_data;
+  call->run(call);
+}
+
+// ---- Answers ------------------------------------------------------------------
+
+/**
+ * Gives a whole response, without waiting for it to be sent: the library has a
+ * copy. @p extra is one more field, or NULL.
+ */
+static inline void fit_answer(FitCall * call, uint16_t status,
+    const char * type, const char * text, size_t len,
+    const GHSRV_Field * extra) {
+  GHSRV_Field fields[4] = {
+      {"content-type", 12, type, strlen(type)},
+      {"cache-control", 13, "no-store", 8},
+      {"x-content-type-options", 22, "nosniff", 7},
+      {NULL, 0, NULL, 0},
+  };
+  GHSRV_ResponseHead head;
+  memset(&head, 0, sizeof head);
+  head.status = status;
+  head.fields = fields;
+  head.field_count = 3;
+  if (extra != NULL) {
+    fields[head.field_count++] = *extra;
+  }
+  head.declares_length = 1;
+  head.content_length = len;
+  const int bodiless =
+      len == 0 || fit_same(call->head->method, call->head->method_len, "HEAD");
+  call->responded = 1;
+  if (ghsrv_request_respond(call->request, &head, bodiless, NULL) ==
+          GHSRV_OK &&
+      !bodiless) {
+    (void)ghsrv_request_write(call->request, text, len, 1, NULL);
+  }
+}
+
+/** One line of text. */
+static inline void fit_say(
+    FitCall * call, uint16_t status, const char * line) {
+  fit_answer(call, status, "text/plain; charset=utf-8", line, strlen(line),
+      NULL);
+}
+
+/**
+ * What a call made on the fiber came to: 1 to go on. A request whose time ran
+ * out is answered 504, or, with its response begun, cut off, so that the
+ * client cannot take what it has for the whole.
+ */
+static inline int fit_went(
+    FitCall * call, GHSRV_Result result, GHSRV_FiberWake why) {
+  if (result != GHSRV_OK) {
+    return 0;
+  }
+  if (why == GHSRV_FIBER_DEADLINE) {
+    if (call->responded) {
+      (void)ghsrv_request_abort(call->request, NULL);
+    } else {
+      fit_say(call, 504, "out of time\n");
+    }
+    return 0;
+  }
+  return 1;
+}
+
+/** The next of the request's content; 0 when there will be no more to do. */
+static inline int fit_read(
+    FitCall * call, const uint8_t ** data, size_t * len, int * end) {
+  GHSRV_FiberWake why = GHSRV_FIBER_READY;
+  const GHSRV_Result r = ghsrv_fiber_read(
+      &call->home->env, call->request, call->deadline, data, len, end, &why);
+  return fit_went(call, r, why);
+}
+
+// ---- Who asks -----------------------------------------------------------------
+
+/** The host of an authority: up to the port, brackets and all. */
+static inline size_t fit_host_len(const char * authority, size_t len) {
+  if (len > 0 && authority[0] == '[') {
+    const char * end = (const char *)memchr(authority, ']', len);
+    return end == NULL ? len : (size_t)(end - authority) + 1;
+  }
+  const char * colon = (const char *)memchr(authority, ':', len);
+  return colon == NULL ? len : (size_t)(colon - authority);
+}
+
+static inline const FitTenant * fit_tenant(
+    const FitApp * app, const GHSRV_RequestHead * head) {
+  const size_t len = fit_host_len(head->authority, head->authority_len);
+  for (size_t i = 0; i < app->config.tenant_count; i++) {
+    if (fit_same_letters(head->authority, len, app->config.tenants[i].host)) {
+      return &app->config.tenants[i];
+    }
+  }
+  return NULL;
+}
+
+/** Whether the client is on this machine, whoever says who the client is. */
+static inline int fit_is_local(const GHSRV_Request * request) {
+  static const uint8_t mapped[12] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  static const uint8_t six[16] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+  GHSRV_ClientInfo client;
+  if (ghsrv_request_client(request, &client) != GHSRV_OK ||
+      !client.has_address) {
+    return 0;
+  }
+  const uint8_t * b = client.address.bytes;
+  if (client.address.family == GCU_SOCKET_IPV4) {
+    return b[0] == 127;
+  }
+  return memcmp(b, six, sizeof six) == 0 ||
+      (memcmp(b, mapped, sizeof mapped) == 0 && b[12] == 127);
+}
+
+/**
+ * Whether a request that changes something may: not when a browser says that
+ * another site's page made it. The cookie comes with such a request all the
+ * same, so the origin is what tells them apart. `Origin` has to be this
+ * request's own scheme and authority; `null` is not, nor are two of them.
+ * Without one, `Sec-Fetch-Site` decides if it is there, and a client that sends
+ * neither is no browser, and carries no one else's cookie.
+ */
+static inline int fit_same_origin(const GHSRV_RequestHead * head) {
+  size_t count = 0;
+  const GHSRV_Field * origin = fit_field(head, "origin", &count);
+  if (count > 1) {
+    return 0;
+  }
+  if (origin != NULL) {
+    return origin->value_len == head->scheme_len + 3 + head->authority_len &&
+        memcmp(origin->value, head->scheme, head->scheme_len) == 0 &&
+        memcmp(origin->value + head->scheme_len, "://", 3) == 0 &&
+        memcmp(origin->value + head->scheme_len + 3, head->authority,
+            head->authority_len) == 0;
+  }
+  const GHSRV_Field * site = fit_field(head, "sec-fetch-site", &count);
+  return count == 0 ||
+      (count == 1 && (fit_same(site->value, site->value_len, "same-origin") ||
+          fit_same(site->value, site->value_len, "none")));
+}
+
+// ---- Sessions -----------------------------------------------------------------
+
+static inline int fit_hex(char c) {
+  return c >= '0' && c <= '9' ? c - '0'
+      : c >= 'a' && c <= 'f' ? c - 'a' + 10
+      : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                             : -1;
+}
+
+/**
+ * The token of the request's session cookie: 1 when it carries exactly one, of
+ * the right form. Two of the name are none, since which of them is this
+ * server's cannot be told.
+ */
+static inline int fit_cookie(
+    const GHSRV_RequestHead * head, uint8_t token[FIT_TOKEN_BYTES]) {
+  const size_t name_len = strlen(FIT_COOKIE);
+  const char * found = NULL;
+  size_t found_len = 0;
+  size_t count = 0;
+  for (size_t i = 0; i < head->field_count; i++) {
+    const GHSRV_Field * f = &head->fields[i];
+    if (!fit_same_letters(f->name, f->name_len, "cookie")) {
+      continue;
+    }
+    const char * p = f->value;
+    const char * end = p + f->value_len;
+    while (p < end) {
+      const char * stop = (const char *)memchr(p, ';', (size_t)(end - p));
+      if (stop == NULL) {
+        stop = end;
+      }
+      while (p < stop && (*p == ' ' || *p == '\t')) {
+        p++;
+      }
+      if ((size_t)(stop - p) > name_len && p[name_len] == '=' &&
+          memcmp(p, FIT_COOKIE, name_len) == 0) {
+        found = p + name_len + 1;
+        found_len = (size_t)(stop - found);
+        count++;
+      }
+      p = stop + 1;
+    }
+  }
+  if (count != 1 || found_len != 2 * FIT_TOKEN_BYTES) {
+    return 0;
+  }
+  for (size_t i = 0; i < FIT_TOKEN_BYTES; i++) {
+    const int high = fit_hex(found[2 * i]);
+    const int low = fit_hex(found[2 * i + 1]);
+    if (high < 0 || low < 0) {
+      return 0;
+    }
+    token[i] = (uint8_t)(high * 16 + low);
+  }
+  return 1;
+}
+
+/** Copies the name of the request's session; 0 when it has none here. */
+static inline int fit_session_name(
+    FitCall * call, char name[FIT_NAME_MAX + 1]) {
+  uint8_t token[FIT_TOKEN_BYTES];
+  int found = 0;
+  if (!fit_cookie(call->head, token)) {
+    return 0;
+  }
+  (void)GCU_MUTEX_LOCK(call->app->lock);
+  for (size_t i = 0; i < FIT_SESSIONS_MAX; i++) {
+    const FitSession * s = &call->app->sessions[i];
+    // Every place and every octet is compared, so that the time says nothing
+    // of how much of a guess was right.
+    uint8_t differs = 0;
+    for (size_t k = 0; k < FIT_TOKEN_BYTES; k++) {
+      differs |= (uint8_t)(s->token[k] ^ token[k]);
+    }
+    if (differs == 0 && s->tenant == call->tenant) {
+      memcpy(name, s->name, FIT_NAME_MAX + 1);
+      found = 1;
+    }
+  }
+  (void)GCU_MUTEX_UNLOCK(call->app->lock);
+  return found;
+}
+
+/** Begins a session and writes its cookie's value; 0 with no randomness. */
+static inline int fit_session_begin(FitCall * call, const char * name,
+    char cookie[2 * FIT_TOKEN_BYTES + 1]) {
+  FitApp * app = call->app;
+  uint8_t token[FIT_TOKEN_BYTES];
+  if (app->config.random == NULL || !app->config.random(token, sizeof token)) {
+    return 0;
+  }
+  for (size_t i = 0; i < sizeof token; i++) {
+    (void)snprintf(cookie + 2 * i, 3, "%02x", token[i]);
+  }
+  (void)GCU_MUTEX_LOCK(app->lock);
+  FitSession * s = &app->sessions[app->session_next];
+  app->session_next = (app->session_next + 1) % FIT_SESSIONS_MAX;
+  memcpy(s->token, token, sizeof token);
+  s->tenant = call->tenant;
+  (void)snprintf(s->name, sizeof s->name, "%s", name);
+  (void)GCU_MUTEX_UNLOCK(app->lock);
+  return 1;
+}
+
+/**
+ * The value of @p field in a form's content (application/x-www-form-urlencoded)
+ * or a query, decoded; 0 when it is not there once, does not fit, is empty, or
+ * is anything but printable.
+ */
+static inline int fit_form_value(const char * text, size_t len,
+    const char * field, char * out, size_t size) {
+  const size_t name_len = strlen(field);
+  const char * end = text + len;
+  size_t count = 0;
+  size_t n = 0;
+  int bad = 0;
+  for (const char * p = text; p < end;) {
+    const char * stop = (const char *)memchr(p, '&', (size_t)(end - p));
+    if (stop == NULL) {
+      stop = end;
+    }
+    if ((size_t)(stop - p) > name_len && p[name_len] == '=' &&
+        memcmp(p, field, name_len) == 0) {
+      count++;
+      n = 0;
+      for (p += name_len + 1; p < stop && !bad; p++) {
+        int c = (unsigned char)*p;
+        if (c == '+') {
+          c = ' ';
+        } else if (c == '%') {
+          const int high = stop - p > 2 ? fit_hex(p[1]) : -1;
+          const int low = stop - p > 2 ? fit_hex(p[2]) : -1;
+          c = high < 0 || low < 0 ? -1 : high * 16 + low;
+          p += 2;
+        }
+        bad = c < 0x20 || c == 0x7f || n + 1 >= size;
+        if (!bad) {
+          out[n++] = (char)c;
+        }
+      }
+    }
+    p = stop + 1;
+  }
+  out[n] = '\0';
+  return count == 1 && !bad && n > 0;
+}
+
+/** A number in a query, or @p otherwise; 0 when there is one and it is not a
+ *  number of at most @p most. */
+static inline int fit_query_number(const FitCall * call, const char * name,
+    uint64_t most, uint64_t otherwise, uint64_t * out) {
+  const size_t name_len = strlen(name);
+  const char * p = call->query;
+  const char * end = p + call->query_len;
+  *out = otherwise;
+  while (p < end) {
+    const char * stop = (const char *)memchr(p, '&', (size_t)(end - p));
+    if (stop == NULL) {
+      stop = end;
+    }
+    if ((size_t)(stop - p) > name_len && p[name_len] == '=' &&
+        memcmp(p, name, name_len) == 0) {
+      uint64_t value = 0;
+      p += name_len + 1;
+      if (p == stop) {
+        return 0;
+      }
+      for (; p < stop; p++) {
+        if (*p < '0' || *p > '9' ||
+            value > (most - (uint64_t)(*p - '0')) / 10) {
+          return 0;
+        }
+        value = value * 10 + (uint64_t)(*p - '0');
+      }
+      *out = value;
+      return 1;
+    }
+    p = stop + 1;
+  }
+  return 1;
+}
+
+// ---- The routes ---------------------------------------------------------------
+
+static inline void fit_alive(FitCall * call) {
+  fit_say(call, 200, "alive\n");
+}
+
+static inline void fit_ready(FitCall * call) {
+  if (gcu_atomic_size_load(&call->app->stopping) != 0) {
+    fit_say(call, 503, "stopping\n");
+  } else {
+    fit_say(call, 200, "ready\n");
+  }
+}
+
+static inline void fit_stat(void * user_data, const char * name,
+    uint64_t value, GHSRV_StatKind kind) {
+  (void)kind;
+  fit_printf((FitText *)user_data, "%s %llu\n", name,
+      (unsigned long long)value);
+}
+
+static inline void fit_stats(FitCall * call) {
+  FitApp * app = call->app;
+  if (!fit_is_local(call->request)) {
+    fit_say(call, 403, "not from there\n");
+    return;
+  }
+  FitText text = {NULL, 0, 0, 0};
+  const GHSRV_Result r = ghsrv_stats_visit(app->server, fit_stat, &text);
+  fit_stat(&text, "fit.fibers", gcu_atomic_size_load(&app->fibers),
+      GHSRV_STAT_GAUGE);
+  fit_stat(&text, "fit.fibers_most", gcu_atomic_size_load(&app->fibers_most),
+      GHSRV_STAT_GAUGE);
+  fit_stat(&text, "fit.refused", gcu_atomic_size_load(&app->refused),
+      GHSRV_STAT_COUNTER);
+  if (r == GHSRV_OK && !text.failed) {
+    fit_answer(call, 200, "text/plain; charset=utf-8", text.data, text.len,
+        NULL);
+  } else {
+    fit_say(call, 503, "no memory\n");
+  }
+  free(text.data);
+}
+
+static inline void fit_page(FitCall * call) {
+  static const char page[] =
+      "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+      "<title>Fit</title></head><body>\n"
+      "<form id=\"form\" method=\"post\" action=\"/t/form\">"
+      "<input name=\"name\"><button>Begin</button></form>\n"
+      "</body></html>\n";
+  fit_answer(
+      call, 200, "text/html; charset=utf-8", page, sizeof page - 1, NULL);
+}
+
+static inline void fit_whoami(FitCall * call) {
+  FitText text = {NULL, 0, 0, 0};
+  GHSRV_ClientInfo client;
+  fit_printf(&text, "tenant=%s scheme=%s", call->tenant->id,
+      ghsrv_request_scheme(call->request));
+  if (ghsrv_request_client(call->request, &client) == GHSRV_OK) {
+    GCU_Socket_Address address = client.address;
+    address.port = 0; // The port is no part of who it is.
+    fit_address(&text, "client", client.has_address, &address);
+    fit_printf(&text, " source=%s\n",
+        client.source == GHSRV_CLIENT_DIRECT ? "direct"
+            : client.source == GHSRV_CLIENT_FORWARDED
+            ? "forwarded"
+            : "x-forwarded-for");
+  }
+  if (text.failed) {
+    fit_say(call, 503, "no memory\n");
+  } else {
+    fit_answer(call, 200, "text/plain; charset=utf-8", text.data, text.len,
+        NULL);
+  }
+  free(text.data);
+}
+
+static inline void fit_form(FitCall * call) {
+  char content[FIT_FORM_MAX];
+  size_t len = 0;
+  size_t count = 0;
+  const GHSRV_Field * type = fit_field(call->head, "content-type", &count);
+  static const char kind[] = "application/x-www-form-urlencoded";
+  if (!fit_same_origin(call->head)) {
+    fit_say(call, 403, "not from another site\n");
+    return;
+  }
+  if (count != 1 || type->value_len < sizeof kind - 1 ||
+      !fit_same_letters(type->value, sizeof kind - 1, kind) ||
+      (type->value_len > sizeof kind - 1 &&
+          type->value[sizeof kind - 1] != ';')) {
+    fit_say(call, 415, "not a form\n");
+    return;
+  }
+  for (int end = 0; !end;) {
+    const uint8_t * data = NULL;
+    size_t n = 0;
+    if (!fit_read(call, &data, &n, &end)) {
+      return;
+    }
+    if (n > sizeof content - len) {
+      fit_say(call, 413, "too much\n");
+      return;
+    }
+    if (n > 0) {
+      memcpy(content + len, data, n);
+      len += n;
+    }
+  }
+  char name[FIT_NAME_MAX + 1];
+  char token[2 * FIT_TOKEN_BYTES + 1];
+  if (!fit_form_value(content, len, "name", name, sizeof name)) {
+    fit_say(call, 400, "a name is wanted\n");
+    return;
+  }
+  if (!fit_session_begin(call, name, token)) {
+    fit_say(call, 503, "no session\n");
+    return;
+  }
+  char cookie[sizeof FIT_COOKIE + sizeof token + 64];
+  (void)snprintf(cookie, sizeof cookie,
+      FIT_COOKIE "=%s; Path=/; Secure; HttpOnly; SameSite=Lax", token);
+  const GHSRV_Field set = {"set-cookie", 10, cookie, strlen(cookie)};
+  fit_answer(call, 200, "text/plain; charset=utf-8", "begun\n", 6, &set);
+}
+
+static inline void fit_session(FitCall * call) {
+  char name[FIT_NAME_MAX + 1];
+  char line[FIT_NAME_MAX + 16];
+  if (!fit_session_name(call, name)) {
+    fit_say(call, 200, "no session\n");
+    return;
+  }
+  (void)snprintf(line, sizeof line, "name=%s\n", name);
+  fit_say(call, 200, line);
+}
+
+/** A route: the path is whole, and is what the log calls it. */
+typedef struct FitRoute {
+  const char * method; ///< `GET` serves HEAD too.
+  const char * path;
+  void (*run)(FitCall * call);
+  bool fiber;          ///< It may wait.
+} FitRoute;
+
+static inline const FitRoute * fit_routes(size_t * out_count) {
+  static const FitRoute routes[] = {
+      {"GET", "/alive", fit_alive, false},
+      {"GET", "/ready", fit_ready, false},
+      {"GET", "/_stats", fit_stats, false},
+      {"GET", "/t/page", fit_page, true},
+      {"GET", "/t/whoami", fit_whoami, true},
+      {"POST", "/t/form", fit_form, true},
+      {"GET", "/t/session", fit_session, true},
+  };
+  *out_count = sizeof routes / sizeof routes[0];
+  return routes;
+}
+
+// ---- A request ----------------------------------------------------------------
+
+static inline FitLoop * fit_loop_of(FitApp * app, const GCU_Loop * loop) {
+  for (size_t i = 0; i < app->loop_count; i++) {
+    if (app->loops[i].loop == loop) {
+      return &app->loops[i];
+    }
+  }
+  return NULL;
+}
+
+/** Takes a place among the fibers; 0 when there is none. */
+static inline int fit_admit(FitApp * app) {
+  const size_t now = gcu_atomic_size_fetch_add(&app->fibers, 1) + 1;
+  if (now > app->config.fibers_max) {
+    (void)gcu_atomic_size_fetch_sub(&app->fibers, 1);
+    (void)gcu_atomic_size_fetch_add(&app->refused, 1);
+    return 0;
+  }
+  size_t most = gcu_atomic_size_load(&app->fibers_most);
+  while (now > most &&
+      !gcu_atomic_size_compare_exchange(&app->fibers_most, &most, now)) {
+  }
+  return 1;
+}
+
+/** Gives @p call, which is copied, a fiber to run on; 0 when there is none to
+ *  be had. The fiber has the request from then on. */
+static inline int fit_go(const FitCall * call) {
+  FitApp * app = call->app;
+  if (!fit_admit(app)) {
+    return 0;
+  }
+  FitCall * own = (FitCall *)malloc(sizeof *own);
+  if (own != NULL) {
+    *own = *call;
+    own->deadline = app->config.request_deadline_ms > 0
+        ? ghsrv_fiber_deadline_in(app->config.request_deadline_ms)
+        : GHSRV_FIBER_NO_DEADLINE;
+    if (gcu_fiber_create(&own->fiber, fit_fiber, own, FIT_STACK_BYTES, NULL) ==
+        GCU_FIBER_OK) {
+      own->home->fibers++;
+      // As far as its first wait, here: a client that waits to be told to go
+      // on (`Expect: 100-continue`) is told as the handler returns, unless the
+      // content has been refused by then.
+      fit_resume(own);
+      return 1;
+    }
+    free(own);
+  }
+  (void)gcu_atomic_size_fetch_sub(&app->fibers, 1);
+  return 0;
+}
+
+/** What a request asks for, put together. */
+static inline void fit_call_init(
+    FitCall * call, FitApp * app, GHSRV_Request * request) {
+  memset(call, 0, sizeof *call);
+  call->app = app;
+  call->request = request;
+  call->head = ghsrv_request_head(request);
+  call->home = fit_loop_of(app, ghsrv_request_loop(request));
+  call->query = "";
+}
+
+static inline void fit_busy(FitCall * call) {
+  const GHSRV_Field later = {"retry-after", 11, "1", 1};
+  fit_answer(call, 503, "text/plain; charset=utf-8", "busy\n", 5, &later);
+}
+
+/** The server's handler. */
+static inline void fit_handler(GHSRV_Request * request, void * user_data) {
+  FitCall call;
+  fit_call_init(&call, (FitApp *)user_data, request);
+  const GHSRV_RequestHead * head = call.head;
+  size_t path_len = head->target_len;
+  const char * mark = (const char *)memchr(head->target, '?', path_len);
+  if (mark != NULL) {
+    path_len = (size_t)(mark - head->target);
+    call.query = mark + 1;
+    call.query_len = head->target_len - path_len - 1;
+  }
+  size_t count = 0;
+  const FitRoute * routes = fit_routes(&count);
+  const FitRoute * route = NULL;
+  const FitRoute * other = NULL; // The path, by another method.
+  for (size_t i = 0; i < count && route == NULL; i++) {
+    if (fit_same(head->target, path_len, routes[i].path)) {
+      other = &routes[i];
+      if (fit_same(head->method, head->method_len, routes[i].method) ||
+          (fit_same(head->method, head->method_len, "HEAD") &&
+              strcmp(routes[i].method, "GET") == 0)) {
+        route = &routes[i];
+      }
+    }
+  }
+  if (other != NULL) {
+    (void)ghsrv_request_set_label(request, other->path);
+  }
+  // The tenant first, so that a name nobody has learns nothing of the routes.
+  if (path_len >= 3 && memcmp(head->target, "/t/", 3) == 0) {
+    call.tenant = fit_tenant(call.app, head);
+    if (call.tenant == NULL) {
+      fit_say(&call, 404, "no such site\n");
+      ghsrv_request_release(request);
+      return;
+    }
+  }
+  if (other == NULL) {
+    fit_say(&call, 404, "no such page\n");
+  } else if (route == NULL) {
+    const GHSRV_Field allow = {"allow", 5,
+        strcmp(other->method, "GET") == 0 ? "GET, HEAD" : other->method,
+        strcmp(other->method, "GET") == 0 ? 9 : strlen(other->method)};
+    fit_answer(&call, 405, "text/plain; charset=utf-8", "not that\n", 9,
+        &allow);
+  } else if (!route->fiber) {
+    route->run(&call);
+  } else {
+    call.run = route->run;
+    if (fit_go(&call)) {
+      return;
+    }
+    fit_busy(&call);
+  }
+  ghsrv_request_release(request);
+}
+
+// ---- The application's life ---------------------------------------------------
+
+/** Sets @p app up and @p server to be served by it; 0 when it cannot be. Both
+ *  must outlive the server. */
+static inline int fit_init(
+    FitApp * app, const FitConfig * config, GHSRV_ServerConfig * server) {
+  memset(app, 0, sizeof *app);
+  app->config = *config;
+  gcu_atomic_size_init(&app->stopping, 0);
+  gcu_atomic_size_init(&app->fibers, 0);
+  gcu_atomic_size_init(&app->fibers_most, 0);
+  gcu_atomic_size_init(&app->refused, 0);
+  if (!GHSRV_FIBER_SUPPORTED || GCU_MUTEX_CREATE(app->lock) != 0) {
+    return 0;
+  }
+  if (gcu_semaphore_create(&app->started, 0) != 0) {
+    (void)GCU_MUTEX_DESTROY(app->lock);
+    return 0;
+  }
+  server->handler = fit_handler;
+  server->handler_user = app;
+  if (config->log != NULL) {
+    server->observe.on_request = fit_log;
+    server->observe.on_connection = fit_log_connection;
+    server->observe.on_event = fit_log_event;
+    server->observe.user_data = app;
+    server->observe.include_path = config->log_path;
+  }
+  return 1;
+}
+
+/** Frees what fit_init() made. After the server's destroy. */
+static inline void fit_free(FitApp * app) {
+  (void)gcu_semaphore_destroy(&app->started);
+  (void)GCU_MUTEX_DESTROY(app->lock);
+}
+
+// Ends the loop once nothing is left for it to run: its fibers are done, and
+// the server has let go of it, which it refuses while a connection is on it.
+static inline void fit_loop_end(GCU_Loop_Op * op, void * user_data) {
+  FitLoop * l = (FitLoop *)user_data;
+  (void)op;
+  if (l->fibers == 0 && gnio_server_detach_loop(l->handle) == GNIO_OK) {
+    l->handle = NULL;
+    (void)gcu_loop_stop(l->loop);
+    return;
+  }
+  (void)gcu_loop_timer_start(l->loop, &l->again, 5);
+}
+
+static inline GCU_THREAD_FUNC_RETURN_T GCU_THREAD_FUNC_CALLING_CONVENTION
+fit_loop_main(GCU_THREAD_FUNC_ARG_T arg) {
+  FitLoop * l = (FitLoop *)arg;
+  int made = gcu_loop_create(&l->loop, NULL) == GCU_LOOP_OK;
+  if (made &&
+      ghsrv_server_attach_loop(l->app->server, l->loop, &l->handle) !=
+          GHSRV_OK) {
+    (void)gcu_loop_destroy(l->loop);
+    l->loop = NULL;
+    made = 0;
+  }
+  l->result = made ? 0 : -1;
+  (void)gcu_semaphore_signal(&l->app->started);
+  if (made) {
+    (void)gcu_loop_run(l->loop);
+    (void)gcu_loop_destroy(l->loop);
+  }
+  return 0;
+}
+
+/** Has `/ready` say no, with everything still served: whoever sends requests
+ *  here can stop doing so before the listeners close. */
+static inline void fit_unready(FitApp * app) {
+  gcu_atomic_size_store(&app->stopping, 1);
+}
+
+/** Stops the server, which has @p drain_ms to finish what it is doing, and
+ *  waits for the loops to end. `/ready` says no from the start. */
+static inline void fit_stop(FitApp * app, uint64_t drain_ms) {
+  fit_unready(app);
+  (void)ghsrv_server_stop(app->server, drain_ms);
+  for (size_t i = 0; i < app->loop_count; i++) {
+    if (app->loops[i].result == 0) {
+      (void)gcu_loop_post(app->loops[i].loop, &app->loops[i].end);
+    }
+  }
+  for (size_t i = 0; i < app->loop_count; i++) {
+    (void)gcu_thread_join(app->loops[i].thread);
+  }
+  app->loop_count = 0;
+}
+
+/** Runs @p server's loops, @p count of them, each on a thread; 0, with none
+ *  left running and the server stopped, when they cannot be. */
+static inline int fit_start(
+    FitApp * app, GHSRV_Server * server, size_t count) {
+  int ok = count > 0 && count <= FIT_LOOPS_MAX;
+  app->server = server;
+  for (size_t i = 0; i < count && ok; i++) {
+    FitLoop * l = &app->loops[i];
+    memset(l, 0, sizeof *l);
+    l->app = app;
+    l->last = &l->first;
+    l->scheduler.ctx = l;
+    l->scheduler.park = fit_park;
+    l->scheduler.wake = fit_wake;
+    l->env.scheduler = &l->scheduler;
+    gcu_loop_op_init(&l->turn, fit_turn, l);
+    gcu_loop_op_init(&l->end, fit_loop_end, l);
+    gcu_loop_op_init(&l->again, fit_loop_end, l);
+    ok = gcu_thread_create(&l->thread, fit_loop_main, l) == 0;
+    if (ok) {
+      app->loop_count++;
+      (void)gcu_semaphore_wait(&app->started);
+      ok = l->result == 0;
+    }
+  }
+  if (!ok) {
+    fit_stop(app, 0);
+  }
+  return ok;
+}
+
+#endif // GHSRV_EXAMPLES_FIT_H

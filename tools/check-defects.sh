@@ -10688,6 +10688,230 @@ plant request-id-lost src/request/request.c testReports \
   '  (void)request;
   return 0;'
 
+# ---- The fit example ----
+
+# A fiber begun after the handler has returned: the client is asked for what is
+# then refused.
+plant fit-begun-late examples/fit.h testFit \
+  'Fit.AFormRefusedBeforeItIsSent @ fit-refused-unasked' \
+    '      fit_resume(own);
+      return 1;' \
+    '      fit_wake_call(own);
+      return 1;'
+
+# An application framework is only worth showing if what it promises holds, and
+# each of these is a promise examples/fit.h makes.
+plant fit-cap-unchecked examples/fit.h testFit \
+  'Fit.NoMoreFibersThanAsked @ fit-fiber-cap' \
+    '  if (now > app->config.fibers_max) {' '  if (now > SIZE_MAX - 1) {'
+plant fit-cap-kept examples/fit.h testFit \
+  'Fit.NoMoreFibersThanAsked @ fit-fiber-given-back' \
+    '    (void)gcu_atomic_size_fetch_sub(&app->fibers, 1);
+    (void)gcu_atomic_size_fetch_add(&app->refused, 1);' \
+    '    (void)gcu_atomic_size_fetch_add(&app->refused, 1);'
+plant fit-refused-uncounted examples/fit.h testFit \
+  'Fit.NoMoreFibersThanAsked @ fit-refused' \
+    '    (void)gcu_atomic_size_fetch_add(&app->refused, 1);' ''
+plant fit-fibers-most-stuck examples/fit.h testFit \
+  'Fit.TheCounts @ fit-fibers-most' \
+    '  while (now > most &&' '  while (now > most + 1 &&'
+plant fit-canceled-kept examples/fit.h testFit \
+  'Fit.NoMoreFibersThanAsked @ fit-fiber-canceled' \
+    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    fit_call_free(call);' \
+    '    if (call->responded) {
+      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    }
+    fit_call_free(call);'
+plant fit-reset-kept examples/fit.h testFit \
+  'Fit.AStormOfResetsOverFibers @ fit-reset-ends-fibers' \
+    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    fit_call_free(call);' \
+    '    if (strcmp(ghsrv_request_protocol(call->request), "HTTP/2") != 0) {
+      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    }
+    fit_call_free(call);'
+plant fit-one-loop-runs examples/fit.h testFit \
+  'Fit.FibersOnSeveralLoops @ fit-every-loop' \
+    '  for (size_t i = 0; i < app->loop_count; i++) {
+    if (app->loops[i].loop == loop) {' \
+    '  for (size_t i = 0; i < app->loop_count && i < 1; i++) {
+    if (app->loops[i].loop == loop) {' \
+    '  if (!fit_admit(app)) {' \
+    '  if (call->home == NULL || !fit_admit(app)) {'
+plant fit-deadline-silent examples/fit.h testFit \
+  'Fit.ARequestThatIsOutOfTime @ fit-out-of-time' \
+    '      fit_say(call, 504, "out of time\n");' \
+    '      fit_say(call, 408, "out of time\n");'
+plant fit-every-loop-is-the-first examples/fit.h testFit \
+  'Fit.WhatCannotBeStarted @ fit-loops' \
+    '  int ok = count > 0 && count <= FIT_LOOPS_MAX;' '  int ok = 1;'
+plant fit-tenant-any examples/fit.h testFit 'Fit.TheRoutes @ fit-route' \
+    '    if (fit_same_letters(head->authority, len, app->config.tenants[i].host)) {' \
+    '    if (len >= 8) {'
+plant fit-tenant-with-port examples/fit.h testFit 'Fit.TheRoutes @ fit-route' \
+    '  return colon == NULL ? len : (size_t)(colon - authority);' \
+    '  return colon == NULL ? len : len;'
+plant fit-tenant-literal examples/fit.h testFit 'Fit.TheRoutes @ fit-route' \
+    "  if (len > 0 && authority[0] == '[') {" \
+    "  if (len > 0 && authority[0] == ']') {"
+plant fit-tenant-late examples/fit.h testFit 'Fit.TheRoutes @ fit-route-says' \
+    '    if (call.tenant == NULL) {' '    if (call.tenant == NULL && route != NULL) {'
+plant fit-query-in-the-route examples/fit.h testFit 'Fit.TheRoutes @ fit-route' \
+    "  const char * mark = (const char *)memchr(head->target, '?', path_len);" \
+    "  const char * mark = (const char *)memchr(head->target, '#', path_len);"
+plant fit-head-refused examples/fit.h testFit 'Fit.TheRoutes @ fit-head' \
+    '              strcmp(routes[i].method, "GET") == 0)) {' \
+    '              strcmp(routes[i].method, "GET") != 0)) {'
+plant fit-client-is-the-peer examples/fit.h testFit \
+  'Fit.WhoAsksThroughAProxy @ fit-client' \
+    '    GCU_Socket_Address address = client.address;' \
+    '    GCU_Socket_Address address;
+    (void)ghsrv_request_peer_address(call->request, &address);'
+plant fit-stats-by-the-peer examples/fit.h testFit \
+  'Fit.WhoAsksThroughAProxy @ fit-stats-local' \
+    '  const uint8_t * b = client.address.bytes;' \
+    '  (void)ghsrv_request_peer_address(request, &client.address);
+  const uint8_t * b = client.address.bytes;'
+plant fit-stats-of-no-one examples/fit.h testFit \
+  'Fit.WhoAsksThroughAProxy @ fit-stats-unknown' \
+    '      !client.has_address) {
+    return 0;' \
+    '      !client.has_address) {
+    return 1;'
+plant fit-stats-for-all examples/fit.h testFit \
+  'Fit.WhichAddressesAreThisMachine @ fit-stats-address' \
+    '    return b[0] == 127;' '    return b[0] != 0;'
+plant fit-stats-mapped examples/fit.h testFit \
+  'Fit.WhichAddressesAreThisMachine @ fit-stats-address' \
+    '      (memcmp(b, mapped, sizeof mapped) == 0 && b[12] == 127);' \
+    '      memcmp(b, mapped, sizeof mapped) == 0;'
+plant fit-stats-cut examples/fit.h testFit 'Fit.TheCounts @ fit-stats-whole' \
+    '  fit_stat(&text, "fit.refused", gcu_atomic_size_load(&app->refused),
+      GHSRV_STAT_COUNTER);' ''
+plant fit-cookie-in-the-open examples/fit.h testFit \
+  'Fit.ASession @ fit-cookie-kept-in' \
+    'Path=/; Secure; HttpOnly; SameSite=Lax' 'Path=/; Secure; SameSite=Lax'
+plant fit-token-again examples/fit.h testFit \
+  'Fit.ASession @ fit-token-fresh' \
+    '  for (size_t i = 0; i < sizeof token; i++) {
+    (void)snprintf(' \
+    '  memset(token, 7, sizeof token);
+  for (size_t i = 0; i < sizeof token; i++) {
+    (void)snprintf('
+plant fit-token-half-compared examples/fit.h testFit 'Fit.ASession @ fit-session' \
+    '      differs |= (uint8_t)(s->token[k] ^ token[k]);' \
+    '      differs = (uint8_t)(s->token[k] ^ token[k]);'
+plant fit-token-prefix examples/fit.h testFit 'Fit.ASession @ fit-session' \
+    '  if (count != 1 || found_len != 2 * FIT_TOKEN_BYTES) {' \
+    '  if (count != 1 || found_len < 2 * FIT_TOKEN_BYTES) {'
+plant fit-cookie-two examples/fit.h testFit 'Fit.ASession @ fit-session' \
+    '  if (count != 1 || found_len != 2 * FIT_TOKEN_BYTES) {' \
+    '  if (count == 0 || found_len != 2 * FIT_TOKEN_BYTES) {'
+plant fit-session-any-tenant examples/fit.h testFit 'Fit.ASession @ fit-session' \
+    '    if (differs == 0 && s->tenant == call->tenant) {' \
+    '    if (differs == 0 && s->tenant != NULL) {'
+plant fit-session-newest-goes examples/fit.h testFit \
+  'Fit.TheOldestSessionGivesWay @ fit-session-oldest' \
+    '  app->session_next = (app->session_next + 1) % FIT_SESSIONS_MAX;' \
+    '  app->session_next += app->session_next + 1 < FIT_SESSIONS_MAX ? 1 : 0;'
+plant fit-token-guessable examples/fit.h testFit \
+  'Fit.NoRandomnessNoSession @ fit-no-random' \
+    '  if (app->config.random == NULL || !app->config.random(token, sizeof token)) {' \
+    '  if (app->config.random == NULL ||
+      app->config.random(token, sizeof token) < 0) {'
+plant fit-form-name-twice examples/fit.h testFit \
+  'Fit.WhichFormsAreTaken @ fit-form' \
+    '  return count == 1 && !bad && n > 0;' '  return count > 0 && !bad && n > 0;'
+plant fit-form-past-the-end examples/fit.h testFit \
+  'Fit.WhichFormsAreTaken @ fit-form' \
+    '        bad = c < 0x20 || c == 0x7f || n + 1 >= size;' \
+    '        bad = c < 0x20 || c == 0x7f || n >= size;'
+plant fit-form-of-any-size examples/fit.h testFit \
+  'Fit.WhichFormsAreTaken @ fit-form' \
+    '    if (n > sizeof content - len) {' '    if (n >= sizeof content - len) {'
+plant fit-form-of-any-type examples/fit.h testFit \
+  'Fit.WhichFormsAreTaken @ fit-form-type' \
+    '  if (count != 1 || type->value_len < sizeof kind - 1 ||' \
+    '  if (count == 0) {
+  } else if (count != 1 || type->value_len < sizeof kind - 1 ||'
+plant fit-origin-unread examples/fit.h testFit \
+  'Fit.WhoseFormItIs @ fit-origin' \
+    '  static const char kind[] = "application/x-www-form-urlencoded";
+  if (!fit_same_origin(call->head)) {' \
+    '  static const char kind[] = "application/x-www-form-urlencoded";
+  if (0) {'
+plant fit-origin-prefix examples/fit.h testFit \
+  'Fit.WhoseFormItIs @ fit-origin' \
+    '    return origin->value_len == head->scheme_len + 3 + head->authority_len &&' \
+    '    return origin->value_len >= head->scheme_len + 3 + head->authority_len &&'
+plant fit-origin-second examples/fit.h testFit \
+  'Fit.WhoseFormItIs @ fit-origin' \
+    '  if (count > 1) {
+    return 0;' \
+    '  if (count > 2) {
+    return 0;'
+plant fit-origin-same-site examples/fit.h testFit \
+  'Fit.WhoseFormItIs @ fit-origin' \
+    '"same-origin") ||' '"same-site") ||'
+plant fit-ready-in-stop examples/fit.h testFit \
+  'Fit.AStop @ fit-ready-in-stop' \
+    '  if (gcu_atomic_size_load(&call->app->stopping) != 0) {' \
+    '  if (gcu_atomic_size_load(&call->app->stopping) > 1) {'
+plant fit-stop-at-once examples/fit.h testFit \
+  'Fit.AStop @ fit-stop-finishes' \
+    '  (void)ghsrv_server_stop(app->server, drain_ms);' \
+    '  (void)ghsrv_server_stop(app->server, 0 * drain_ms);'
+plant fit-log-unescaped examples/fit.h testFit \
+  'Fit.AQuotedValueIsOneWordOfOneLine @ log-injection' \
+    '    } else if (c < 0x20 || c > 0x7e) {' '    } else if (c > 0x7e) {'
+plant fit-log-quote examples/fit.h testFit \
+  'Fit.AQuotedValueIsOneWordOfOneLine @ log-quote' \
+    "    if (c == '\"' || c == '\\\\') {" "    if (c == '\\\\') {"
+plant fit-log-high examples/fit.h testFit \
+  'Fit.AQuotedValueIsOneWordOfOneLine @ log-control' \
+    '    } else if (c < 0x20 || c > 0x7e) {' '    } else if (c < 0x20 || c == 0x7f) {'
+plant fit-log-path-raw examples/fit.h testFit \
+  'Fit.ALineIsOneRequest @ log-unescaped' \
+    '    fit_quoted(&line, "path", report->path);' \
+    '    fit_printf(&line, " path=\"%s\"", report->path);'
+plant fit-log-path-always examples/fit.h testFit \
+  'Fit.TheLogOfWhatIsAsked @ log-path-unasked' \
+    '    server->observe.include_path = config->log_path;' \
+    '    server->observe.include_path = true;'
+plant fit-log-path-never examples/fit.h testFit \
+  'Fit.TheLogWithPaths @ log-path' \
+    '    server->observe.include_path = config->log_path;' ''
+plant fit-log-label examples/fit.h testFit \
+  'Fit.TheLogOfWhatIsAsked @ fit-label' \
+    '    (void)ghsrv_request_set_label(request, other->path);' ''
+plant fit-log-connections examples/fit.h testFit \
+  'Fit.TheLogOfWhatIsAsked @ log-connections' \
+    '    server->observe.on_connection = fit_log_connection;' ''
+plant fit-log-nothing examples/fit.h testFit \
+  'Fit.TheLogOfWhatIsAsked @ log-one-each' \
+    '  const FitApp * app = (const FitApp *)user_data;
+  FitText line = {NULL, 0, 0, 0};
+  fit_printf(&line, "request id=%llu connection=%llu",' \
+    '  const FitApp * app = (const FitApp *)user_data;
+  FitText line = {NULL, 0, 0, 0};
+  if (report->outcome == GHSRV_REQUEST_ENGINE_ANSWERED) {
+    return;
+  }
+  fit_printf(&line, "request id=%llu connection=%llu",'
+plant fit-log-the-target examples/fit.h testFit \
+  'Fit.TheLogOfWhatIsAsked @ log-nothing-of-the-client' \
+    '  if (other != NULL) {
+    (void)ghsrv_request_set_label(request, other->path);' \
+    '  if (head->target_len < 100) {
+    char all[100] = {0};
+    memcpy(all, head->target, head->target_len);
+    (void)ghsrv_request_set_label(request, all);'
+plant fit-drain-doubled examples/fit.h testFit \
+  'Fit.AStopThatRunsOut @ fit-drain' \
+    '  (void)ghsrv_server_stop(app->server, drain_ms);' \
+    '  (void)ghsrv_server_stop(app->server, drain_ms / 2);'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued
@@ -10702,15 +10926,16 @@ run_queued
 # exited 0; "no red line in the log" and "the exit status" are two different
 # readings, and this block exists so that the second is the gate.
 # A tag in the tests of the counters, the reports, the revocation fetcher,
-# post-handshake authentication and early data must have a plant: a tag is a
-# promise that the test is seen to fail, and one nobody planted is a test never seen to. (The tests older than
-# these keep tags too, some without a plant; they are not read here.)
+# post-handshake authentication, early data and the fit example must have a
+# plant: a tag is a promise that the test is seen to fail, and one nobody
+# planted is a test never seen to. (The tests older than these keep tags too,
+# some without a plant; they are not read here.)
 untagged=''
 for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
     tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp \
     tests/unit/test_count*.cpp tests/unit/test_report*.cpp tests/counts.h \
     tests/unit/test_event*.cpp tests/unit/test_sentinel*.cpp \
-    tests/unit/test_names.cpp \
+    tests/unit/test_names.cpp tests/unit/test_fit*.cpp \
     tests/reports.h; do
   [ -f "$f" ] || continue
   for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
