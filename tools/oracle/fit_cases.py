@@ -138,7 +138,11 @@ def log_of(logs):
     return asked
 
 
-def served(tree, prefix, app_dir, fn, more=(), tls=True, settings="",
+# A file that sets nothing is refused, so one that changes nothing says so.
+AS_IT_IS = "h1_idle_ms 15000\n"
+
+
+def served(tree, prefix, app_dir, fn, more=(), tls=True, settings=AS_IT_IS,
            tls_from=None, options=()):
     """Runs @p fn(site) with @p settings in the example's file of them, and
     returns the log's requests."""
@@ -330,8 +334,7 @@ def signals(tree, prefix, app_dir):
     """SIGHUP reads the settings again, for connections made after it, or for
     none when the file is no good; SIGTERM has /ready say so while the example
     goes on serving, and then has it exit 0."""
-    # Two examples: the one signal is all that `timeout`, which the example
-    # runs under, passes on of a kind.
+    # Each its own example, so that what a signal did is all there is to count.
     def reload(site, text):
         with open(os.path.join(site.logs, "settings"), "w") as f:
             f.write(text)

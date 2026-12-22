@@ -15,7 +15,9 @@ harness that is killed, crashes or stops early leaves it running. So each one
 gets two things:
 
   a lifetime bound INSIDE it: `--init`, and its command run under coreutils
-  `timeout --signal=KILL`, which holds even when the harness is SIGKILLed;
+  `timeout --signal=KILL`, which holds even when the harness is SIGKILLed.
+  `--foreground` has it pass a signal on once: without it the command gets it
+  from `timeout` and again as one of its process group;
 
   removal by name on exit, on an exception, on SIGTERM and on SIGINT, of the
   names this process registered and no others.
@@ -72,7 +74,7 @@ def new_name(engine, prefix="ghsrv-oracle"):
 
 def bound(seconds):
     """What goes between the image and its command: the lifetime bound."""
-    return ["timeout", "--signal=KILL", str(int(seconds))]
+    return ["timeout", "--foreground", "--signal=KILL", str(int(seconds))]
 
 
 def command(engine, image, inner, seconds, opts=(), name=None):
@@ -206,7 +208,7 @@ def control(engine, child_argv):
 # split so that an entry's own text is not a second occurrence.
 PLANTS = {
     "container-unbounded": (
-        '    return ["timeout", ' '"--signal=KILL", str(int(seconds))]',
+        '    return ["timeout", ' '"--foreground", "--signal=KILL", str(int(seconds))]',
         '    return []',
         "bounded"),
     "container-signal-unhandled": (

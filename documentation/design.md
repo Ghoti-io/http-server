@@ -2401,13 +2401,15 @@ request and none of what the client sent, and it must exit 0.
 
 A container belongs to the engine, not to the harness that asked for it, so a
 harness that is killed or crashes would leave its containers running. Each one
-therefore runs with `--init`, its command under `timeout --signal=KILL` (a
-bound far past any use of it), and `tools/oracle/lifetime.py` removes by name
-the ones a harness registered when it exits, fails or gets SIGTERM or SIGINT. A
-stop signal still reaches the example through `--init` and `timeout`, which the
-stop cases require. `make test` checks, without an engine, that the plants of
-both safeguards apply and that no harness starts a container another way;
-`make check-container-lifetime` kills a harness holding a container each of
+therefore runs with `--init`, its command under
+`timeout --foreground --signal=KILL` (a bound far past any use of it), and
+`tools/oracle/lifetime.py` removes by name the ones a harness registered when it
+exits, fails or gets SIGTERM or SIGINT. A signal still reaches the example
+through `--init` and `timeout`, which the stop cases require, and once: without
+`--foreground` it is sent to the command and again to its process group, and a
+SIGHUP was at times two reloads. `make test` checks, without an engine, that the
+plants of both safeguards apply and that no harness starts a container another
+way; `make check-container-lifetime` kills a harness holding a container each of
 those ways, requires the container to go, and removes each safeguard in turn
 to see that control fail.
 

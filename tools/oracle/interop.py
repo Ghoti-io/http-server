@@ -501,7 +501,7 @@ WINDOW_UNHEARD = [("    h->settings_seen = 1;\n    restate_all(h);",
                    "    h->settings_seen = 1;")]
 
 # The example's reload, not made; and a listener's allowance, not set.
-RELOAD_NOTHING = ("ghsrv_server_reload_tls(server, listener, &tls.opt.settings)",
+RELOAD_NOTHING = ("opt_reload_tls(&tls.opt, server, listener)",
                   "GHSRV_OK")
 NO_ALLOWANCE = ("    if (max_early != 0) {\n      b->config.max_early_data",
                 "    if (max_early != 0 && 0) {\n      b->config.max_early_data")
@@ -599,7 +599,7 @@ PLANTS = [
        "  if (h->rd == H1_READ_HEAD && now >= add_sat(h->head_start, t->h1_head_ms / 4)) {")]),
     # The example stopping with no drain: the download under way is cut off.
     ("interop-stop-without-drain", "examples/echo_server.c", "stop-sigterm-busy",
-     [("  (void)ghsrv_server_stop(server, 5000);",
+     [("  (void)ghsrv_server_stop(server, opt_stop_ms(5000));",
        "  (void)ghsrv_server_stop(server, 0);")]),
     ("interop-curl-certificate-unchecked", "src/authority/authority.c",
      "curl-tls-421",
@@ -804,7 +804,8 @@ PLANTS = [
     # A reload that is refused.
     ("interop-early-reload-refused", "examples/echo_server.c",
      "s_client-early",
-     [("(server, listener, &tls.opt.settings)", "(server, listener, NULL)")]),
+     [("opt_reload_tls(&tls.opt, server, listener)",
+       "ghsrv_server_reload_tls(server, listener, NULL)")]),
     # A request held for the handshake, handed over when the connection fails.
     ("interop-early-held-run-on-failure", "src/session/session.c",
      "replay-damaged",
