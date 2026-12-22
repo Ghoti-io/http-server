@@ -2990,9 +2990,9 @@ plant endpoint-outside-budget src/server/listener.c testTls \
 
 plant tls-record-outside-budget src/driver/driver.c testTls \
   'TlsListen.TlsMemoryIsTheBudgets @ tls-record-in-budget' \
-    '  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &d->tls);' \
+    '  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &record);' \
     '  GHSRV_Result r = ghsrv_tls_record_create(
-      conn, ghsrv_allocator_default(), &d->tls);'
+      conn, ghsrv_allocator_default(), &record);'
 
 # A hook's protocol preferred to HTTP's.
 plant hooks-preferred src/server/listener.c testTls \
@@ -6746,7 +6746,7 @@ plant pha-record-stale src/session/pha.c testPha \
 
 plant pha-pipelined-old-identity src/driver/driver.c testPha \
   'Pha.ARequestPipelinedBehindIsJudgedUnderTheNewIdentity @ pha-pipelined-old-identity' \
-    '    d->tls = fresh;
+    '    hold_tls(d, fresh);
   }' \
     '  }'
 
@@ -6986,8 +6986,8 @@ plant fetch-oom-nothing-held-loop src/server/revocation.c testRevocation_server 
 plant pha-record-leaked src/driver/driver.c testPha \
   'Pha.MemoryRefusedAtEveryPointOfAQuestionLeavesNothingHeld @ pha-oom-nothing-held' \
     '    ghsrv_tls_record_chain(fresh, d->tls);
-    d->tls = fresh;' \
-    '    d->tls = fresh;'
+    hold_tls(d, fresh);' \
+    '    hold_tls(d, fresh);'
 
 # S7b review: the default bound on what is held behind a question reaches the session.
 plant pha-default-bound-wired src/core/settings.c testPha \
@@ -7402,7 +7402,7 @@ plant early-held-100 src/session/session.c testEarly_session \
     '    count(s->config.early_deferred);
     return;' \
     '    count(s->config.early_deferred);
-    (void)ghsrv_engine_consume(s->engine, now(s), exchange, 0);
+    (void)ghsrv_engine_consume(s->engine, now(s), ev->exchange, 0);
     return;'
 
 # A request refused too early is not counted.
@@ -7415,8 +7415,8 @@ plant early-425-uncounted src/session/session.c testEarly_session \
 # A request refused too early is left in place.
 plant early-425-not-answered src/session/session.c testEarly_session \
   'EarlySession.ARefusedResourceIsAnswered425 @ early-held-425' \
-    '    if (s->engine->ops->too_early(s->engine, now(s), exchange) != GHSRV_OK) {' \
-    '    if (s->engine->ops->out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {'
+    '  if (s->engine->ops->too_early(s->engine, now(s), exchange) != GHSRV_OK) {' \
+    '  if (s->engine->ops->out_of_memory(s->engine, now(s), exchange) != GHSRV_OK) {'
 
 # Nothing forwarded is refused without a window.
 plant early-held-forwarded src/session/session.c testEarly_session \
@@ -8118,7 +8118,8 @@ plant early-425-many src/engine/h2.c testEarly_session \
 plant early-oom-outcome src/session/session.c testEarly_session \
   'EarlySession.EveryAllocationFailingEndsInAKnownWay @ early-oom-outcome' \
     '    // memory, as the engine tells it when the engine itself is.
-    out_of_memory(s, NULL, ev->exchange);
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,
+        answer_out_of_memory);
 ' \
     '    // memory, as the engine tells it when the engine itself is.
 '
@@ -8548,12 +8549,12 @@ plant early-driver-oom-record src/driver/driver.c testEarly_driver \
     return;
   }
   ghsrv_tls_record_chain(fresh, d->tls);
-  d->tls = fresh;
+  hold_tls(d, fresh);
   apply_stop(d);' \
     '  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &fresh);
   if (r == GHSRV_OK) {
     ghsrv_tls_record_chain(fresh, d->tls);
-    d->tls = fresh;
+    hold_tls(d, fresh);
   }
   apply_stop(d);'
 
@@ -9887,6 +9888,251 @@ plant balance-revocation src/server/revocation.c testRevocation_server \
   'RevocationServer @ balance-revocation' \
     '          ghsrv_counts_add(&rev->counts->revocation_asked, 1);' ''
 
+# ---- What the application is told of each request --------------------------------
+
+# Something of the client's own that is not on the list: here the first field's
+# value, in the place of the label.
+plant report-field-value src/observe/observe.c testReports \
+  'Reports @ report-label' \
+    '  f.label = label;' \
+    '  memcpy(label, r->head.fields[0].value, r->head.fields[0].value_len);
+  label[r->head.fields[0].value_len] = 0;
+  f.label = label;'
+plant report-query src/observe/observe.c testReports \
+  'Reports.EveryFieldIsItsOwnFact @ report-query' \
+    "  while (n < head->target_len && head->target[n] != '?' &&
+      head->target[n] != '#') {" \
+    '  while (n < head->target_len) {'
+plant report-fragment src/observe/observe.c testReports \
+  'Reports.APathIsTheTargetUpToItsQuery @ report-path' \
+    "head->target[n] != '?' &&
+      head->target[n] != '#') {" \
+    "head->target[n] != '?') {"
+plant report-unzeroed src/observe/observe.c testReports \
+  'Reports.NoOctetIsLeftFromBefore @ report-zeroed' \
+    '  memset(out, 0, sizeof *out);
+  out->size = sizeof *out;
+  out->request_id' \
+    '  out->size = sizeof *out;
+  out->request_id'
+plant report-address-whole src/observe/observe.c testReports \
+  'Reports.NoOctetIsLeftFromBefore @ report-address-gaps' \
+    '  memcpy(out->bytes, from->bytes, sizeof out->bytes);' \
+    '  memcpy(out, from, sizeof *out);
+  out->size = sizeof *out;'
+plant report-path-over src/observe/observe.c testReports \
+  'Reports.APathIsTheTargetUpToItsQuery @ report-path-cut' \
+    '  out->path_truncated = n > GHSRV_REPORT_PATH_MAX;' \
+    '  out->path_truncated = n >= GHSRV_REPORT_PATH_MAX;'
+plant report-path-always src/observe/observe.c testReports \
+  'Reports.APathIsTheTargetUpToItsQuery @ report-path-unasked' \
+    '  if (conn->to->config.include_path) {' '  {'
+plant report-connect-path src/observe/observe.c testReports \
+  'Reports.APathIsTheTargetUpToItsQuery @ report-path' \
+    " ||
+      out->method == GHSRV_METHOD_CONNECT) {" ') {'
+plant report-method-prefix src/observe/observe.c testReports \
+  'Reports.MethodsAndVersionsAreOfAFixedSet @ report-method' \
+    '    if (strlen(known[i].name) == head->method_len &&' \
+    '    if (strlen(known[i].name) >= head->method_len &&'
+plant report-version-10 src/observe/observe.c testReports \
+  'Reports.MethodsAndVersionsAreOfAFixedSet @ report-version' \
+    '  return minor == 0 ? GHSRV_VERSION_HTTP10 : GHSRV_VERSION_HTTP11;' \
+    '  return minor == 1 ? GHSRV_VERSION_HTTP10 : GHSRV_VERSION_HTTP11;'
+plant report-listener-cut src/observe/observe.c testReports \
+  'Reports.ALongListenerNameIsCut @ report-listener' \
+    'n > GHSRV_REPORT_LISTENER_MAX ? GHSRV_REPORT_LISTENER_MAX : n);' \
+    'n > GHSRV_REPORT_LISTENER_MAX ? GHSRV_REPORT_LISTENER_MAX - 1 : n);'
+plant report-port-made-up src/observe/observe.c testReports \
+  'Reports.EveryFieldIsItsOwnFact @ report-no-port' \
+    '    if (!f->client_has_port) {' '    if (0) {'
+
+# Given on the stack of a fiber.
+plant report-inline-on-fiber src/observe/observe.c testReports \
+  'Reports.OnAFiberTheyAreGivenByTheLoop @ report-on-a-fiber' \
+    '  if (gcu_fiber_current() == NULL) {
+    drain(c);' \
+    '  if (1) {
+    drain(c);'
+plant report-posted-once src/observe/observe.c testReports \
+  'Reports.OnAFiberTheyAreGivenByTheLoop @ report-posted-again' \
+    '  c->posted = 0;
+  drain(c);' \
+    '  drain(c);'
+plant report-reentrant src/observe/observe.c testReports \
+  'Reports.AHookIsNotEnteredFromAHook @ report-reentered' \
+    '  if (c->first == NULL || c->delivering) {' '  if (c->first == NULL) {'
+plant report-server-not-held src/observe/observe.c testReports \
+  'Reports.AnEndedConnectionsReportsHoldTheServer @ report-holds-server' \
+    '    (void)gcu_atomic_size_fetch_add(&c->to->posted, 1);' ''
+plant report-destroy-early src/server/server.c testReports \
+  'Reports.AServerWaitsForItsReports @ report-destroy-waits' \
+    '  requests += gcu_atomic_size_load(&server->observer.posted);' ''
+# A loop that is going takes the reports with it, ungiven.
+plant report-loop-gone src/observe/observe.c testReports \
+  'Reports.ALoopThatIsDestroyedGivesWhatItHad @ report-loop-destroyed' \
+    '  (void)op;
+  GHSRV_ObservedConn * c = (GHSRV_ObservedConn *)user_data;' \
+    '  GHSRV_ObservedConn * c = (GHSRV_ObservedConn *)user_data;
+  if (op->result.status != GCU_LOOP_OK) {
+    while (c->first != NULL) {
+      done_with(c, pop(c));
+    }
+  }'
+plant report-record-leaked src/observe/observe.c testReports \
+  'Reports @ report-record-freed' \
+    '    gcu_allocator_free(c->allocator, node);' '    (void)c;'
+plant report-drop-silent src/observe/observe.c testReports \
+  'Reports.WhatCannotBePostedIsCountedDropped @ report-drop-counted' \
+    '  while ((node = pop(c)) != NULL) {
+    dropped(c);' \
+    '  while ((node = pop(c)) != NULL) {'
+plant report-oom-silent src/observe/observe.c testReports \
+  'Reports.ARefusalWithNoMemoryIsCountedDropped @ report-oom-counted' \
+    '  if (filled == NULL) {
+    dropped(c);' \
+    '  if (filled == NULL) {'
+plant report-uncounted src/observe/observe.c testReports \
+  'Reports @ report-counted' \
+    '    ghsrv_counts_add(&c->to->counts->hook_calls[GHSRV_HOOK_REQUEST], 1);' ''
+
+# Given twice, never, and only once the application lets go of the request.
+plant report-twice src/session/session.c testReports \
+  'Reports @ report-per-request' \
+    '    ghsrv_observed_ended(s->config.observed, r);' \
+    '    ghsrv_observed_ended(s->config.observed, r);
+    ghsrv_observed_deliver(s->config.observed);
+    ghsrv_observed_ended(s->config.observed, r);'
+plant report-same-number src/observe/observe.c testReports \
+  'Reports @ report-once' \
+    '  return gcu_atomic_fetch_add_u64(last, 1) + 1;' \
+    '  return gcu_atomic_load_relaxed_u64(last) + 1;'
+plant report-never src/session/session.c testReports \
+  'Reports @ report-per-request' \
+    '    ghsrv_observed_ended(s->config.observed, r);' \
+    '    if (!r->cancelled) {
+      ghsrv_observed_ended(s->config.observed, r);
+    }'
+plant report-number-lost src/observe/observe.c testReports \
+  'Reports @ report-for-each' \
+    '  facts->id = next(&c->to->requests);' \
+    '  (void)next(&c->to->requests);
+  facts->id = next(&c->to->requests);'
+plant report-at-release src/driver/driver.c testReports \
+  'Reports.ARequestsTimesAndContent @ report-at-end' \
+    '    ghsrv_observed_deliver(d->observed);' ''
+plant report-late-cancel src/session/session.c testReports \
+  'Reports.ACanceledRequestIsReportedWhileItIsHeld @ report-at-cancel' \
+    '  delivered(s, r);
+  finish(s, r);' \
+    '  delivered(s, r);'
+
+# Each fact from its own place.
+plant report-first-byte-late src/session/session.c testReports \
+  'Reports.ARequestsTimesAndContent @ report-first-byte' \
+    '  r->status = status;
+  r->headed_ms = s->config.now_ms(s->config.clock_user);' \
+    '  r->status = status;
+  r->headed_ms = r->began_ms + (s == NULL);'
+plant report-duration-zero src/session/session.c testReports \
+  'Reports.ARequestsTimesAndContent @ report-duration' \
+    '  r->began_ms = s->config.now_ms(s->config.clock_user);' \
+    '  r->began_ms = s->config.now_ms(s->config.clock_user) - 1;'
+plant report-request-bytes src/session/session.c testReports \
+  'Reports.ARequestsTimesAndContent @ report-request-bytes' \
+    '  r->request_bytes += ev->len;' '  r->request_bytes = ev->len;'
+plant report-response-bytes src/session/session.c testReports \
+  'Reports.ARequestsTimesAndContent @ report-response-bytes' \
+    '      r->response_bytes += took;' '      r->response_bytes = took;'
+plant report-head-bytes src/session/session.c testReports \
+  'Reports.AResponseWithoutContentCountsNone @ report-head-bytes' \
+    '    if (!bodiless(r)) {' '    if (1) {'
+plant report-own-first-byte src/session/session.c testReports \
+  'Reports.AHandlerThatFailedIsReportedWithWhatWasSent @ report-own-first-byte' \
+    '      r->headed_ms = r->ended_ms;' ''
+plant report-first-byte-unsent src/observe/observe.c testReports \
+  'Reports.ACanceledRequestIsReportedWhileItIsHeld @ report-no-first-byte' \
+    '  f.first_byte_ms = r->status != 0 ? r->headed_ms - r->began_ms : 0;' \
+    '  f.first_byte_ms = r->headed_ms - r->began_ms;'
+plant report-refusal-silent src/session/session.c testReports \
+  'Reports.ARequestTheLibraryRefusedHasAReport @ report-refused' \
+    '    ghsrv_engine_set_refused(s->engine, on_refused, s);' ''
+plant report-refusal-cause src/session/session.c testReports \
+  'Reports.ARequestTheLibraryRefusedHasAReport @ report-refused-cause' \
+    '  f.refusal = cause;' '  f.refusal = cause != 0 ? GHSRV_REFUSE_MALFORMED : 0;'
+plant report-refusal-status src/session/session.c testReports \
+  'Reports.ARequestTheLibraryRefusedHasAReport @ report-refused-status' \
+    '    report->status = (uint16_t)s->engine->answered;' ''
+plant report-head-timeout src/session/session.c testReports \
+  'Reports.AHeadThatTookTooLongHasAReport @ report-head-timeout' \
+    '    report->timeout = r->timeout;' ''
+plant report-memory-cause src/session/session.c testReports \
+  'Reports.ARequestThatCouldNotBeMadeIsReported @ report-out-of-memory' \
+    '    // memory, as the engine tells it when the engine itself is.
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,' \
+    '    // memory, as the engine tells it when the engine itself is.
+    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, GHSRV_EARLY_NONE,'
+plant report-resumed src/driver/driver.c testReports \
+  'Reports.WhatTheConnectionSays @ report-resumed' \
+    '          ghsrv_tls_record_info(record)->client_chain.resumed;' '          0;'
+plant report-tls-version src/observe/observe.c testReports \
+  'Reports.WhatTheConnectionSays @ report-tls-version' \
+    '    out->tls_version = tls->version;' '    out->tls_version = tls->suite;'
+plant report-connection-number src/observe/observe.c testReports \
+  'Reports.WhatTheConnectionSays @ report-connection-id' \
+    '  c->id = next(&observer->connections);' '  c->id = 1;'
+plant report-peer-swapped src/observe/observe.c testReports \
+  'Reports.WhatTheConnectionSays @ report-client' \
+    '    f.client = r->has_addresses ? &r->peer : NULL;' \
+    '    f.client = r->has_addresses ? &r->local : NULL;'
+plant report-client-is-the-proxy src/observe/observe.c testProxy \
+  'Proxy.AReportCarriesTheClientTheProxyNamed @ report-named-client' \
+    '    f.client = r->client_has_address ? &r->client : NULL;' \
+    '    f.client = r->client_has_address ? &r->peer : NULL;'
+plant report-client-guessed src/observe/observe.c testProxy \
+  'Proxy.AReportCarriesTheClientTheProxyNamed @ report-client-unknown' \
+    '    f.client = r->client_has_address ? &r->client : NULL;' \
+    '    f.client = &r->client;'
+plant report-https-is-tls src/observe/observe.c testProxy \
+  'Proxy.AReportCarriesTheClientTheProxyNamed @ report-https' \
+    '  f.https = r->scheme != NULL && strcmp(r->scheme, "https") == 0;' \
+    '  f.https = f.tls != NULL;'
+plant report-refused-proxy src/session/session.c testProxy \
+  'Proxy.AReportCarriesTheClientTheProxyNamed @ report-refused-client' \
+    '  if (s->has_addresses && !s->config.from_proxy) {' \
+    '  if (s->has_addresses) {'
+plant report-held-as-canceled src/observe/observe.c testEarly_session \
+  'EarlySession.AHandshakeThatFailsDispatchesNothingHeld @ report-held-outcome' \
+    '    f.outcome = GHSRV_REQUEST_ENGINE_ANSWERED;' ''
+plant report-too-early src/session/session.c testEarly_session \
+  'EarlySession.ARefusedResourceIsAnswered425 @ report-too-early' \
+    '    refuse_reported(s, ev, GHSRV_REFUSE_TOO_EARLY, early.mark,
+        answer_too_early);' \
+    '    refuse_reported(s, ev, 0, early.mark, answer_too_early);'
+plant report-early-lost src/observe/observe.c testEarly_session \
+  'EarlySession.ARefusedResourceIsAnswered425 @ report-early' \
+    '  f.early = r->early;' ''
+plant report-tunnel-as-content src/session/session.c testEarly_session \
+  'EarlySession.AHeldTunnelKeepsWhatItsStreamCarried @ report-held-tunnel' \
+    "      r->request_bytes -= ev.len; // the WebSocket's, and not content" ''
+plant report-ws-bytes src/session/session.c testCounts_session \
+  'CountsSession @ report-ws-bytes' \
+    '  if (r->ws != NULL && ghsrv_sessws_on_body(s, r, ev)) {' \
+    '  r->request_bytes += r->ws != NULL ? ev->len : 0;
+  if (r->ws != NULL && ghsrv_sessws_on_body(s, r, ev)) {'
+plant report-cancel-lost src/observe/observe.c testCounts_session \
+  'CountsSession @ report-cancel' \
+    '  f.cancel = r->end.cancel;' ''
+plant report-timeout-lost src/observe/observe.c testCounts_session \
+  'CountsSession @ report-timeout' \
+    '  f.timeout = r->end.timeout;' ''
+plant report-refusal-lost src/observe/observe.c testCounts_session \
+  'CountsSession @ report-refusal' \
+    '  f.refusal = r->end.refusal;' ''
+plant report-status-lost src/observe/observe.c testCounts_session \
+  'CountsSession @ report-status' \
+    '  f.status = r->status;' ''
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued
@@ -9900,14 +10146,15 @@ run_queued
 # the verdict, so that a failing one printed its red line and the script still
 # exited 0; "no red line in the log" and "the exit status" are two different
 # readings, and this block exists so that the second is the gate.
-# A tag in the tests of the counters, the revocation fetcher, post-handshake
-# authentication and early data must have a plant: a tag is a promise that the test is seen to
-# fail, and one nobody planted is a test never seen to. (The tests older than
+# A tag in the tests of the counters, the reports, the revocation fetcher,
+# post-handshake authentication and early data must have a plant: a tag is a
+# promise that the test is seen to fail, and one nobody planted is a test never seen to. (The tests older than
 # these keep tags too, some without a plant; they are not read here.)
 untagged=''
 for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
     tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp \
-    tests/unit/test_count*.cpp tests/counts.h; do
+    tests/unit/test_count*.cpp tests/unit/test_report*.cpp tests/counts.h \
+    tests/reports.h; do
   [ -f "$f" ] || continue
   for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
     grep -q " @ $tag'" "$0" || untagged="$untagged $f:$tag"

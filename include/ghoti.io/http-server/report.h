@@ -1,0 +1,171 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file report.h
+ *
+ * What a server tells the application of each request: one report, when the
+ * library is done with it.
+ *
+ * **Nothing in a report is the client's text**, with one exception that is
+ * asked for. A report is numbers, enumerations, flags and binary addresses;
+ * its strings are the application's own (the listener's name and the request's
+ * label). It holds no pointer, no field value, no authority, no server name
+ * and no query. The path, up to its query, is given only when
+ * GHSRV_ObserveConfig::include_path asks for it, because what a path says is
+ * the application's to judge: it can carry a password-reset token as easily as
+ * a page's name. A path is the client's octets as they arrived: escape it
+ * before writing it anywhere a line break or a quote means something.
+ *
+ * **When a hook runs.** On the thread of the connection's loop, with none of
+ * the connection's work half done, once for each report. It is never run on
+ * the stack of a fiber of the application's: a connection that ends inside a
+ * call made on one is reported from the loop, a moment later. Until every
+ * report that waits so has been given, the server is not destroyed.
+ *
+ * **What a hook may do.** Anything but block, which stalls every connection
+ * of its loop, or destroy the server. It may make request calls, read the
+ * server's counts and stop the server.
+ */
+
+#ifndef GHOTI_IO_GHSRV_REPORT_H
+#define GHOTI_IO_GHSRV_REPORT_H
+
+#include <ghoti.io/http-server/macros.h>
+
+#include <ghoti.io/http-server/observe.h>
+#include <ghoti.io/http-server/request.h>
+
+#include <ghoti.io/cutil/socket.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** @brief The most bytes of a listener's name a report carries; a longer one
+ *         is cut. */
+#define GHSRV_REPORT_LISTENER_MAX 63
+
+/** @brief The most bytes of a path a report carries. */
+#define GHSRV_REPORT_PATH_MAX 255
+
+/** @brief The HTTP version of a request. */
+typedef enum GHSRV_HttpVersion {
+  GHSRV_VERSION_UNKNOWN = 0, ///< No well-formed head was read.
+  GHSRV_VERSION_HTTP10,      ///< HTTP/1.0.
+  GHSRV_VERSION_HTTP11,      ///< HTTP/1.1.
+  GHSRV_VERSION_HTTP2        ///< HTTP/2.
+} GHSRV_HttpVersion;
+
+/** @brief A request's method, as one of a fixed set. */
+typedef enum GHSRV_MethodKind {
+  GHSRV_METHOD_UNKNOWN = 0, ///< No well-formed head was read.
+  GHSRV_METHOD_GET,         ///< The methods of RFC 9110 section 9.3,
+  GHSRV_METHOD_HEAD,
+  GHSRV_METHOD_POST,
+  GHSRV_METHOD_PUT,
+  GHSRV_METHOD_DELETE,
+  GHSRV_METHOD_CONNECT,
+  GHSRV_METHOD_OPTIONS,
+  GHSRV_METHOD_TRACE,
+  GHSRV_METHOD_PATCH,       ///< and of RFC 5789.
+  GHSRV_METHOD_OTHER        ///< Any other; which is not said.
+} GHSRV_MethodKind;
+
+/**
+ * @brief One request, when the library is done with it.
+ *
+ * There is one for each request the application was handed, when its response
+ * has ended or it has been canceled, whether or not the application has
+ * released it yet; and one for each request the library answered or refused
+ * itself, whose `outcome` is ::GHSRV_REQUEST_ENGINE_ANSWERED.
+ */
+typedef struct GHSRV_RequestReport {
+  size_t size; ///< sizeof(GHSRV_RequestReport), as the library has it.
+  /** Numbers given in order, from 1, over the whole server. */
+  uint64_t request_id;
+  uint64_t connection_id;
+  /** Octets of content the client sent that were taken, and of the
+   *  response's content that were given to the connection: no head, no
+   *  framing, and nothing of a WebSocket's. A response the library writes
+   *  itself counts none. */
+  uint64_t request_bytes;
+  uint64_t response_bytes;
+  /** From the head's arrival to the end, and to the final response head (0
+   *  when there was none). Of a request the library answered itself, 0. */
+  uint64_t duration_ms;
+  uint64_t first_byte_ms;
+  GHSRV_HttpVersion version;
+  GHSRV_MethodKind method;
+  GHSRV_RequestOutcome outcome;
+  GHSRV_CancelCause cancel;   ///< What canceled it, if anything did.
+  GHSRV_TimeoutKind timeout;  ///< The timeout that did, or 0.
+  GHSRV_RefusalCause refusal; ///< The refusal that ended it, or 0.
+  /** The final status sent, the library's own among them; 0 for none. */
+  uint16_t status;
+  /** The TLS version and cipher suite, as on the wire; 0 in the clear. */
+  uint16_t tls_version;
+  uint16_t tls_suite;
+  GTLS_ClientAuthStatus client_auth; ///< Client authentication's outcome.
+  GHSRV_EarlyMark early;             ///< How it stood to early data.
+  bool tls;     ///< The connection is TLS.
+  bool resumed; ///< And its handshake resumed a session.
+  bool https;   ///< The client's scheme: a listed proxy's word, or `tls`.
+  /** The client's address is known: `client`. It is not when a proxy named the
+   *  client by something else, or named none, nor for a request refused before
+   *  what a listed proxy says of it was read. */
+  bool has_client;
+  bool has_path;       ///< `path` is given.
+  bool path_truncated; ///< And is not all of it.
+  GHSRV_ClientSource client_source; ///< Who says so.
+  /** Its port is 0 when a proxy gave none. */
+  GCU_Socket_Address client;
+  /** The listener's name, NUL-terminated. */
+  char listener[GHSRV_REPORT_LISTENER_MAX + 1];
+  /** The label the application gave it (::ghsrv_request_set_label), "" for
+   *  none. */
+  char label[GHSRV_LABEL_MAX + 1];
+  /** The path of the target as it arrived, not decoded, up to its query, and
+   *  NUL-terminated; "" unless asked for, for a target that is no path (`*`),
+   *  and for CONNECT. */
+  char path[GHSRV_REPORT_PATH_MAX + 1];
+} GHSRV_RequestReport;
+
+/** @brief Given each request's report, valid during the call. */
+typedef void (*GHSRV_RequestReportFn)(
+    void * user_data, const GHSRV_RequestReport * report);
+
+/** @brief What the application asks to be told. All zero: nothing. */
+typedef struct GHSRV_ObserveConfig {
+  GHSRV_RequestReportFn on_request; ///< Each request's end; may be NULL.
+  void * user_data;                 ///< Given to it.
+  /** Give each request's path, less its query, in its report. */
+  bool include_path;
+} GHSRV_ObserveConfig;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GHSRV_REPORT_H

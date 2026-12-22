@@ -78,6 +78,7 @@
 #include "../driver/tls_info.h"
 #include "../engine/engine_internal.h"
 #include "../observe/counts_internal.h"
+#include "../observe/observe_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
 
@@ -233,7 +234,7 @@ static void note_lost(GHSRV_Session * s, GHSRV_Request * r) {
   note_cancel(r, cause, timeout, 0);
 }
 
-// The request has ended: counted, once.
+// Counted under what ended it.
 static void count_end(GHSRV_Session * s, GHSRV_Request * r) {
   if (r->ws_opened) {
     // Its own Close says how that ended.
@@ -252,6 +253,30 @@ static void count_end(GHSRV_Session * s, GHSRV_Request * r) {
   s->stats.requests_ended[r->end.outcome]++;
 }
 
+// The request has ended, whoever still holds it: counted and reported, once.
+static void finish(GHSRV_Session * s, GHSRV_Request * r) {
+  if (r->ended) {
+    return;
+  }
+  r->ended = 1;
+  count_end(s, r);
+  if (s->config.observed != NULL) {
+    r->ended_ms = s->config.now_ms(s->config.clock_user);
+    if (!r->head_sent) {
+      // A status all the same is the library's own, sent as it ended.
+      r->headed_ms = r->ended_ms;
+    }
+    ghsrv_observed_ended(s->config.observed, r);
+  }
+}
+
+// The final response head has gone.
+static void headed(GHSRV_Session * s, GHSRV_Request * r, unsigned status) {
+  r->head_sent = 1;
+  r->status = status;
+  r->headed_ms = s->config.now_ms(s->config.clock_user);
+}
+
 // The library is done with the request: its response ended, or it was
 // canceled. Its waiting calls are told, and the library's reference goes.
 static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
@@ -260,7 +285,7 @@ static void let_go(GHSRV_Session * s, GHSRV_Request * r) {
   }
   ghsrv_sess_pha_gone(s, r);
   unlink_request(s, r);
-  count_end(s, r);
+  finish(s, r);
   r->response_ended = 1;
   fail_waiting(r, r->cancelled ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID);
   const int held = r->held;
@@ -299,6 +324,7 @@ static void cancel_and_keep(GHSRV_Session * s, GHSRV_Request * r) {
   ghsrv_sess_pha_gone(s, r);
   drop_unread(s, r);
   delivered(s, r);
+  finish(s, r);
   fail_waiting(r, GHSRV_ERR_CANCELLED);
 }
 
@@ -394,6 +420,68 @@ static void out_of_memory(GHSRV_Session * s, GHSRV_Request * r,
 
 // ---- Events ----------------------------------------------------------------
 
+// The report of a request the application is never given: what is known of
+// it, but for the status. NULL when there is none to fill.
+static GHSRV_RequestReport * refused(GHSRV_Session * s,
+    const GHSRV_RequestHead * head, unsigned major, unsigned minor,
+    GHSRV_RefusalCause cause, GHSRV_EarlyMark early) {
+  if (s->config.observed == NULL) {
+    return NULL;
+  }
+  GHSRV_RequestFacts f;
+  memset(&f, 0, sizeof f);
+  f.head = head;
+  f.major = major;
+  f.minor = minor;
+  f.outcome = GHSRV_REQUEST_ENGINE_ANSWERED;
+  f.refusal = cause;
+  f.early = early;
+  f.tls = s->config.observed->tls;
+  f.https = s->config.secure;
+  if (s->has_addresses && !s->config.from_proxy) {
+    f.client = &s->peer;
+    f.client_has_port = 1;
+  }
+  return ghsrv_observed_refused(s->config.observed, &f);
+}
+
+// The engine's word of one it ended before the session heard of it. Inside
+// the engine's call: only copied.
+static void on_refused(void * user, const GHSRV_RefusedRequest * r) {
+  GHSRV_RequestReport * report = refused((GHSRV_Session *)user, r->head,
+      r->head != NULL ? r->major : 0, r->minor, r->cause, GHSRV_EARLY_NONE);
+  if (report != NULL) {
+    report->timeout = r->timeout;
+    report->cancel = r->timeout != 0 ? GHSRV_CANCEL_TIMEOUT : 0;
+    report->status = r->status;
+  }
+}
+
+// One the session refuses, by @p how, which the engine has reported.
+static void refuse_reported(GHSRV_Session * s, const GHSRV_EngineEvent * ev,
+    GHSRV_RefusalCause cause, GHSRV_EarlyMark early,
+    void (*how)(GHSRV_Session * s, uint64_t exchange)) {
+  // Filled first: the engine lets go of the head as it refuses it.
+  GHSRV_RequestReport * report =
+      refused(s, ev->request, s->engine->ops->major,
+          s->engine->ops->request_minor(s->engine), cause, early);
+  s->engine->answered = 0;
+  how(s, ev->exchange);
+  if (report != NULL) {
+    report->status = (uint16_t)s->engine->answered;
+  }
+}
+
+static void answer_out_of_memory(GHSRV_Session * s, uint64_t exchange) {
+  out_of_memory(s, NULL, exchange);
+}
+
+static void answer_too_early(GHSRV_Session * s, uint64_t exchange) {
+  if (s->engine->ops->too_early(s->engine, now(s), exchange) != GHSRV_OK) {
+    (void)ghsrv_engine_fail(s->engine, now(s), exchange);
+  }
+}
+
 // A head refused for want of room: 503 and close, or REFUSED_STREAM.
 static void refuse_over_budget(GHSRV_Session * s, uint64_t exchange) {
   if (s->engine->ops->over_budget(s->engine, now(s), exchange) != GHSRV_OK) {
@@ -459,17 +547,20 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   // A server whose budget is pressed starts no new exchange: the memory left
   // goes to those under way, whose finishing frees it.
   if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {
-    refuse_over_budget(s, ev->exchange);
+    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, GHSRV_EARLY_NONE,
+        refuse_over_budget);
     return;
   }
   // Nor a WebSocket while the application holds as many tunnels as it may
   // have exchanges.
   if (ghsrv_sessws_wants(s, ev->request) && ghsrv_sessws_full(s)) {
-    refuse_over_budget(s, ev->exchange);
+    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, GHSRV_EARLY_NONE,
+        refuse_over_budget);
     return;
   }
   if (!live_reserve(s)) {
-    out_of_memory(s, NULL, ev->exchange);
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,
+        answer_out_of_memory);
     return;
   }
   const unsigned major = s->engine->ops->major;
@@ -479,7 +570,8 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
           ev->request, major, minor, &r) != GHSRV_OK) {
     // No request to hand over: the client is told the server is short of
     // memory, as the engine tells it when the engine itself is.
-    out_of_memory(s, NULL, ev->exchange);
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,
+        answer_out_of_memory);
     return;
   }
   // The head's scheme is the effective one; CONNECT's has none, and takes
@@ -494,16 +586,15 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   }
   if (s->config.prepare != NULL &&
       !s->config.prepare(s->config.prepare_user, r)) {
-    const uint64_t refused = ev->exchange;
     ghsrv_request_library_release(r);
     ghsrv_request_release(r);
-    out_of_memory(s, NULL, refused);
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,
+        answer_out_of_memory);
     return;
   }
   // Every refusal the engine and the budget make has been made: only now is
   // the application asked about a request that arrived early (RFC 8470
   // section 3).
-  const uint64_t exchange = ev->exchange;
   const GHSRV_EarlyDecision early = ghsrv_early_policy(&r->head,
       s->engine->head_early, !s->early_window, s->config.early_classify,
       s->config.early_user);
@@ -511,9 +602,8 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     ghsrv_request_library_release(r);
     ghsrv_request_release(r);
     count(s->config.early_refused);
-    if (s->engine->ops->too_early(s->engine, now(s), exchange) != GHSRV_OK) {
-      (void)ghsrv_engine_fail(s->engine, now(s), exchange);
-    }
+    refuse_reported(s, ev, GHSRV_REFUSE_TOO_EARLY, early.mark,
+        answer_too_early);
     return;
   }
   r->early = early.mark;
@@ -523,6 +613,8 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     (void)gcu_atomic_size_fetch_add(r->live_count, 1);
   }
   r->counts = s->config.counts;
+  r->id = ghsrv_observed_request_id(s->config.observed);
+  r->began_ms = s->config.now_ms(s->config.clock_user);
   r->unseen = &s->unseen;
   live_add(s, r);
   if (r->held) {
@@ -581,6 +673,8 @@ static void release_held(GHSRV_Session * s, GHSRV_Request * r) {
     if (!taken && r != NULL) {
       r->body_len = ev.len;
       to_deliver(s, r);
+    } else if (r != NULL) {
+      r->request_bytes -= ev.len; // the WebSocket's, and not content
     }
   }
   if (r != NULL && !r->cancelled && r->ws != NULL && ended) {
@@ -606,6 +700,7 @@ static void on_body(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   }
   memcpy(r->body + r->body_len, ev->data, ev->len);
   r->body_len += ev->len;
+  r->request_bytes += ev->len;
   to_deliver(s, r);
 }
 
@@ -780,6 +875,13 @@ static void read_events(GHSRV_Session * s) {
 
 // ---- Writes ---------------------------------------------------------------------
 
+// A response whose content is not sent, whatever it was given (RFC 9110
+// sections 9.3.2 and 6.4.1).
+static int bodiless(const GHSRV_Request * r) {
+  return r->status == 204 || r->status == 304 ||
+      (r->head.method_len == 4 && memcmp(r->head.method, "HEAD", 4) == 0);
+}
+
 // Gives the engine the head of the request's queue, one call's worth, and
 // completes it once it is all taken. Non-zero when anything moved; *@p more
 // is non-zero when the next may go at once.
@@ -798,6 +900,9 @@ static int write_step(GHSRV_Session * s, GHSRV_Request * r, int * more) {
     result = ghsrv_engine_send_body(s->engine, now(s), r->exchange,
         c->data + c->taken, c->len - c->taken, c->end, &took);
     c->taken += took;
+    if (!bodiless(r)) {
+      r->response_bytes += took;
+    }
     moved = took > 0;
     done = result != GHSRV_OK || c->taken == c->len;
   }
@@ -1084,8 +1189,7 @@ static GHSRV_Result perform(
       const int final_head = c->head.status >= 200;
       const int ends = c->end && final_head;
       if (final_head) {
-        r->head_sent = 1;
-        r->status = c->head.status;
+        headed(s, r, c->head.status);
       }
       ghsrv_call_complete(c, GHSRV_OK);
       if (ends) {
@@ -1230,6 +1334,9 @@ GHSRV_Result ghsrv_session_create(
   ghsrv_engine_set_hsts(s->engine, config->hsts);
   ghsrv_engine_set_head_check(
       s->engine, config->head_check, config->head_check_user);
+  if (config->observed != NULL) {
+    ghsrv_engine_set_refused(s->engine, on_refused, s);
+  }
   s->unread_max = s->engine->ops->unread_bound(s->engine);
   if (config->peer != NULL && config->local != NULL) {
     s->has_addresses = 1;
@@ -1548,6 +1655,10 @@ void ghsrv_sess_note(GHSRV_Request * r, GHSRV_RequestOutcome outcome) {
 void ghsrv_sess_note_cancel(GHSRV_Request * r, GHSRV_CancelCause cause,
     GHSRV_TimeoutKind timeout, GHSRV_RefusalCause refusal) {
   note_cancel(r, cause, timeout, refusal);
+}
+
+void ghsrv_sess_headed(GHSRV_Session * s, GHSRV_Request * r, unsigned status) {
+  headed(s, r, status);
 }
 
 void ghsrv_sess_let_go(GHSRV_Session * s, GHSRV_Request * r) {

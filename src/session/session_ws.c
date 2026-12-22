@@ -411,18 +411,18 @@ static void refuse(GHSRV_WsConn * wc, unsigned status, const GHSRV_Field * field
             fields, count, 0)
       : ghsrv_h1_ws_answer(
             s->engine, ghsrv_sess_now(s), r->exchange, status, fields, count, 0);
+  unsigned sent = status;
   if (res != GHSRV_OK) {
     // Not answerable (memory, or the exchange is gone): the failure the
     // engine itself answers.
     s->engine->answered = 0;
     (void)ghsrv_engine_fail(s->engine, ghsrv_sess_now(s), r->exchange);
     ghsrv_sess_note(r, GHSRV_REQUEST_OUT_OF_MEMORY);
-    r->status = s->engine->answered;
+    sent = s->engine->answered;
   } else {
     ghsrv_sess_note(r, GHSRV_REQUEST_COMPLETE);
-    r->status = status;
   }
-  r->head_sent = 1;
+  ghsrv_sess_headed(s, r, sent);
   if (wc->accept != NULL) {
     GHSRV_Call * c = wc->accept;
     wc->accept = NULL;
@@ -687,8 +687,7 @@ static void progress(GHSRV_WsConn * wc) {
     // the WebSocket's.
     s->ws_upgraded = ghsrv_h1_is_upgraded(s->engine);
   }
-  r->head_sent = 1;
-  r->status = wc->h2 ? 200 : 101;
+  ghsrv_sess_headed(s, r, wc->h2 ? 200 : 101);
   GHSRV_Call * c = wc->accept;
   wc->accept = NULL;
   ghsrv_call_report_accept(c, GHSRV_OK, wc->h2 ? 200 : 101);

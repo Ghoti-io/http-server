@@ -476,7 +476,7 @@ TEST(Counters, EveryNumberHasOneName) {
       c.requests_ended[0], c.requests_ended[GHSRV_REQUEST_ENGINE_ANSWERED],
       c.refusals[0], c.responses[0], c.responses[1], c.timeouts[0],
       c.websockets_ended[0], c.revocation_ended[0], c.reloads[0],
-      c.reloads_refused[0], st.net.ends[GNIO_END_OPEN]};
+      c.reloads_refused[0], c.hook_calls[0], st.net.ends[GNIO_END_OPEN]};
   for (uint64_t word : words) {
     EXPECT_EQ(seen.count(word), nameless.count(word) == 0 ? 1u : 0u)
         << "the number at byte " << (word - 1) * sizeof word
@@ -885,7 +885,7 @@ TEST(Counters, WhatHappenedOnTheConnectionsIsWhatIsCounted) {
           {"refusals.malformed", 1}, {"responses.3xx", 2},
           {"responses.4xx", 3}, {"responses.5xx", 1},
           {"h2_goaways_received.enhance_your_calm", 1},
-          {"h2_goaways_sent.no_error", 1}}))
+          {"h2_goaways_sent.no_error", 1}, {"hook_calls.request", 6}}))
       << "[check: count-whole-account]";
 }
 
@@ -1128,7 +1128,7 @@ TEST(Counters, NothingAPeerSendsNamesACount) {
   EXPECT_EQ(after,
       (Readings{{"connections_by_protocol.http1", 1},
           {"requests_dispatched", kEach}, {"requests_ended.complete", kEach},
-          {"responses.2xx", kEach}}))
+          {"responses.2xx", kEach}, {"hook_calls.request", kEach}}))
       << "[check: count-not-by-peer]";
 }
 

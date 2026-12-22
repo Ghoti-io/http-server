@@ -174,7 +174,13 @@ typedef struct GHSRV_WatchRecord {
   int removed;     ///< Posted, then removed: not to be called.
 } GHSRV_WatchRecord;
 
-/** @brief A request. */
+/** @brief A place in a connection's queue of reports (observe/observe.c): in a
+ *         request, or ahead of a report already filled. */
+typedef struct GHSRV_ReportNode {
+  struct GHSRV_ReportNode * next;
+  GHSRV_Request * request; ///< Referenced; NULL for a report that follows.
+} GHSRV_ReportNode;
+
 /** How a request ended, as it is counted and reported. */
 typedef struct GHSRV_RequestEnd {
   GHSRV_RequestOutcome outcome; ///< 0 until it has.
@@ -183,6 +189,7 @@ typedef struct GHSRV_RequestEnd {
   GHSRV_RefusalCause refusal;   ///< The refusal that canceled it.
 } GHSRV_RequestEnd;
 
+/** @brief A request. */
 struct GHSRV_Request {
   /** The reference word; see the file's description. */
   GCU_Atomic_Size refs;
@@ -261,6 +268,16 @@ struct GHSRV_Request {
   int head_sent;             ///< A final response head was sent.
   unsigned status;           ///< The final response's; 0 while there is none.
   GHSRV_RequestEnd end;      ///< The first thing that ended it.
+  int ended;                 ///< Counted and reported as ended.
+  GHSRV_ReportNode report;   ///< Its place among the reports that are due.
+  uint64_t id;               ///< Its number in reports; 0 when none is given.
+  uint64_t request_bytes;    ///< Content taken from the client.
+  uint64_t response_bytes;   ///< Content the engine took for the client.
+  // On the session's clock: the head's arrival, the final response head, and
+  // the end.
+  uint64_t began_ms;
+  uint64_t headed_ms;
+  uint64_t ended_ms;
   int dispatched;            ///< Handed to the application.
   int ws_opened;             ///< Answered with a WebSocket.
   int response_ended;        ///< Ended, failed or aborted.

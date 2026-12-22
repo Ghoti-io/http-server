@@ -10,6 +10,7 @@
 
 #include "h2_rig.h"
 #include "tls_loopback.h"
+#include "ws_sock.h"
 
 #include <atomic>
 #include <thread>
@@ -204,6 +205,50 @@ TEST(Proxy, APortNamedAndAnUnknownClient) {
       "forwarded|unknown|-|http|a.example");
 }
 
+// The report of a request carries the client a listed proxy named, and not
+// the proxy; and of one refused before that was read, nobody.
+TEST(Proxy, AReportCarriesTheClientTheProxyNamed) {
+  Proxied p;
+  p.config.trust.gateway = true;
+  p.Start();
+  GCU_Socket_Address named;
+  ASSERT_EQ(gcu_socket_address_parse(&named, "192.0.2.9", 0), GCU_SOCKET_OK);
+  const struct {
+    const char * request;
+    bool known, https;
+    unsigned port;
+    GHSRV_ClientSource source;
+  } rows[] = {
+      {"Forwarded: for=192.0.2.9;proto=https\r\n", true, true, 0,
+          GHSRV_CLIENT_FORWARDED},
+      {"Forwarded: for=\"192.0.2.9:4711\"\r\n", true, false, 4711,
+          GHSRV_CLIENT_FORWARDED},
+      {"Forwarded: for=unknown\r\n", false, false, 0,
+          GHSRV_CLIENT_FORWARDED},
+  };
+  size_t n = 0;
+  for (const auto & row : rows) {
+    SCOPED_TRACE(row.request);
+    (void)Ask(p, Get(row.request));
+    n++;
+    ASSERT_TRUE(wssock::WaitFor([&] { return p.srv.reports.Count() == n; }));
+    const GHSRV_RequestReport r = p.srv.reports.Reports()[n - 1];
+    EXPECT_EQ(r.has_client, row.known) << "[check: report-client-unknown]";
+    EXPECT_EQ(r.client_source, row.source);
+    EXPECT_EQ(r.https, row.https) << "[check: report-https]";
+    EXPECT_FALSE(r.tls);
+    if (row.known) {
+      EXPECT_EQ(std::memcmp(r.client.bytes, named.bytes, 4), 0)
+          << "[check: report-named-client]";
+      EXPECT_EQ(r.client.port, row.port);
+    }
+  }
+  EXPECT_NE(Ask(p, "GET / HTTP/1.1\r\n\r\n").find("400"), std::string::npos);
+  ASSERT_TRUE(wssock::WaitFor([&] { return p.srv.reports.Count() == n + 1; }));
+  EXPECT_FALSE(p.srv.reports.Reports()[n].has_client)
+      << "[check: report-refused-client]";
+}
+
 // HSTS behind a TLS-terminating gateway: on what was https there, and never
 // on what was not, whatever the application sends.
 TEST(Proxy, HstsBehindAGatewayFollowsTheEffectiveScheme) {
@@ -358,6 +403,7 @@ TEST(Proxy, AnIpv6PrefixOverItsBitsIsRefused) {
 // prefix lists it all the same.
 TEST(Proxy, AnIpv4MappedPeerIsListed) {
   Proxied p;
+  p.srv.observe = false; // The server is made here, not by its rig.
   p.config.net.dual_stack = true;
   GHSRV_Server * server = nullptr;
   ASSERT_EQ(ghsrv_server_create(&p.srv.config, &server), GHSRV_OK);

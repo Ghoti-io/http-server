@@ -245,6 +245,8 @@ STAT(counts.reloads_refused[GHSRV_RELOAD_SETTINGS],
 STAT(counts.reloads_refused[GHSRV_RELOAD_TLS], "reloads_refused.tls", COUNTER)
 STAT(counts.reloads_refused[GHSRV_RELOAD_TICKET_KEY],
     "reloads_refused.ticket_key", COUNTER)
+STAT(counts.hook_calls[GHSRV_HOOK_REQUEST], "hook_calls.request", COUNTER)
+STAT(counts.reports_dropped, "reports_dropped", COUNTER)
 
 // This library.
 STAT(internal_errors, "internal_errors", COUNTER)

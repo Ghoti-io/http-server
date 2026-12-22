@@ -35,6 +35,7 @@
 #include "../../src/session/session_internal.h"
 #include "../counting_allocator.h"
 #include "../h2_rig.h"
+#include "../reports.h"
 
 #include <functional>
 #include <string>
@@ -77,6 +78,8 @@ struct Rig {
   std::string out;
   h2rig::Reader reader;
   GHSRV_EngineKind kind;
+  GHSRV_ServerCounts counted{};
+  reports::Observed observed;
 
   explicit Rig(GHSRV_EngineKind k = GHSRV_ENGINE_HTTP1) : kind(k) {
     ghsrv_limits_default(&limits);
@@ -140,6 +143,9 @@ struct Rig {
     c.pha_user = this;
     c.now_ms = [](void * u) { return static_cast<Rig *>(u)->now; };
     c.clock_user = this;
+    observed.Open(loop, &counted, nullptr, true);
+    c.observed = observed.conn;
+    c.counts = &counted;
     ASSERT_EQ(ghsrv_session_create(&c, &s), GHSRV_OK);
     if (window) {
       ghsrv_session_early_window(s);
@@ -154,6 +160,8 @@ struct Rig {
   void Destroy() {
     ghsrv_session_destroy(s);
     s = nullptr;
+    observed.Close();
+    observed.seen.ExpectMatches(counted);
     Spin();
     for (GHSRV_Request * r : got) {
       ghsrv_request_release(r);
@@ -171,7 +179,23 @@ struct Rig {
     return std::string(h->target, h->target_len);
   }
 
+  // What the reports say of the request for @p path, which has one.
+  GHSRV_RequestReport Report(const std::string & path) {
+    observed.Deliver();
+    GHSRV_RequestReport found{};
+    int n = 0;
+    for (const GHSRV_RequestReport & r : observed.seen.Reports()) {
+      if (path == r.path) {
+        found = r;
+        n++;
+      }
+    }
+    EXPECT_EQ(n, 1) << "reports of " << path;
+    return found;
+  }
+
   void Spin() {
+    observed.Deliver();
     for (int i = 0; i < 100 && gcu_loop_pending(loop) > 0; i++) {
       gcu_loop_run_once(loop, 0);
     }
@@ -314,6 +338,12 @@ TEST(EarlySession, AHandshakeThatFailsDispatchesNothingHeld) {
   r.Early(Request("/pay"));
   r.Destroy();
   EXPECT_TRUE(r.paths.empty()) << "[check: early-held-failed]";
+  // It is reported as one the application never had.
+  const GHSRV_RequestReport p = r.Report("/pay");
+  EXPECT_EQ(p.outcome, GHSRV_REQUEST_ENGINE_ANSWERED)
+      << "[check: report-held-outcome]";
+  EXPECT_NE(p.cancel, 0);
+  EXPECT_EQ(p.early, GHSRV_EARLY_DEFERRED);
   EXPECT_EQ(Count(r.live), 0u);
   EXPECT_EQ(r.memory.in_use.load(), 0u) << "[check: early-held-leak]";
 }
@@ -327,6 +357,10 @@ TEST(EarlySession, HeldStreamsAreReleasedInArrivalOrder) {
       H2Get(7, "/b"));
   EXPECT_EQ(r.paths, (std::vector<std::string>{"/safe"}));
   r.In(Rst(3, 8));
+  const GHSRV_RequestReport gone = r.Report("/gone");
+  EXPECT_EQ(gone.outcome, GHSRV_REQUEST_ENGINE_ANSWERED);
+  EXPECT_EQ(gone.cancel, GHSRV_CANCEL_PEER_RESET);
+  EXPECT_EQ(gone.request_id, 2u);
   r.Done();
   EXPECT_EQ(r.paths, (std::vector<std::string>{"/safe", "/a", "/b"}))
       << "[check: early-held-order]";
@@ -380,6 +414,13 @@ TEST(EarlySession, ARefusedResourceIsAnswered425) {
   // The connection goes on to the next.
   EXPECT_EQ(r.paths, (std::vector<std::string>{"/safe"}));
   EXPECT_EQ(Count(r.live), 1u);
+  const GHSRV_RequestReport p = r.Report("/refuse");
+  EXPECT_EQ(p.refusal, GHSRV_REFUSE_TOO_EARLY)
+      << "[check: report-too-early]";
+  EXPECT_EQ(p.status, 425);
+  r.Finish(r.got[0]);
+  EXPECT_EQ(r.Report("/safe").early, GHSRV_EARLY_BEFORE_HANDSHAKE)
+      << "[check: report-early]";
   r.Destroy();
   EXPECT_EQ(r.memory.in_use.load(), 0u);
 }
@@ -717,6 +758,12 @@ TEST(EarlySession, AHeldTunnelKeepsWhatItsStreamCarried) {
   }
   EXPECT_EQ(sent, std::string("\x8a\x00\x8a\x00", 4))
       << "[check: early-held-tunnel-open]";
+  // None of which was the request's content.
+  r.Destroy();
+  ASSERT_EQ(r.observed.seen.Count(), 1u);
+  EXPECT_EQ(r.observed.seen.Reports()[0].outcome, GHSRV_REQUEST_WEBSOCKET);
+  EXPECT_EQ(r.observed.seen.Reports()[0].request_bytes, 0u)
+      << "[check: report-held-tunnel]";
 }
 
 // The bound on tunnels is asked again when a held one is released: others may

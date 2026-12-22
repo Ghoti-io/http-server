@@ -17,6 +17,7 @@
 
 #include "../src/driver/driver_internal.h"
 #include "counts.h"
+#include "reports.h"
 
 #include <ghoti.io/net/script.h>
 
@@ -77,6 +78,10 @@ struct Rig {
   GCU_Atomic_Size ws_open;
   GCU_Atomic_Size ws_accepted;
   GHSRV_ServerCounts counted{};
+  bool observe = true;       // whether the reports are asked for
+  bool include_path = false; // and with the path
+  reports::Collector reports;
+  GHSRV_Observer observer;
   int ended = 0;
   uint64_t drain_at = 0;
   bool pressed = false; // what the hook reports for the memory budget
@@ -137,6 +142,11 @@ struct Rig {
     c.hooks.requests_live = &live;
     c.hooks.internal_errors = &internal;
     c.hooks.counts = &counted;
+    if (observe) {
+      const GHSRV_ObserveConfig asked = reports.Config(include_path);
+      ghsrv_observer_init(&observer, &asked, &counted);
+      c.hooks.observer = &observer;
+    }
     c.hooks.ws_open = &ws_open;
     c.hooks.ws_accepted = &ws_accepted;
     c.ws_upgrade = websocket.upgrade;
@@ -237,6 +247,9 @@ struct Rig {
     Spin();
     EXPECT_EQ(gcu_atomic_size_load(&live), 0u);
     counts::ExpectBalanced(counted, gcu_atomic_size_load(&ws_accepted));
+    if (observe) {
+      reports.ExpectMatches(counted);
+    }
     gnio_script_destroy(script);
     if (loop != nullptr) {
       gcu_loop_destroy(loop);

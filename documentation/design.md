@@ -2380,6 +2380,8 @@ lower case, and always in one order.
 | `fiber_deadlines` | A fiber call that returned `GHSRV_FIBER_DEADLINE` | One whose outcome came in time |
 | `reloads.*` | A change to the running server applied, by `GHSRV_ReloadKind` | One refused |
 | `reloads_refused.*` | A change refused, whatever for | One applied |
+| `hook_calls.*` | A call of an observation hook, by `GHSRV_HookKind` | A server that asked for none; what was dropped |
+| `reports_dropped` | A report that could not be given: no memory for it, or a loop that took no more work | One given late, from the loop |
 | `internal_errors` | An invariant of this library found broken | Anything a peer or an application does |
 | `net.*` | The connection layer's own numbers (`GNIO_ServerStats`), which it defines | Anything decided above it |
 

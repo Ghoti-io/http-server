@@ -254,6 +254,7 @@ struct FiberServer {
     }, loop);
     EXPECT_EQ(gcu_loop_post(loop, &stop_op), GCU_LOOP_OK);
     thread.join();
+    srv.ExpectReported();
     size_t open = 0;
     EXPECT_EQ(counts::Destroy(srv.server, &open), GHSRV_OK)
         << open << " still held";

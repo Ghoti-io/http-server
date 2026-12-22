@@ -78,6 +78,7 @@
 #include <ghoti.io/net/server.h>
 
 #include "../forwarded/forwarded_internal.h"
+#include "../observe/observe_internal.h"
 #include "../session/session_internal.h"
 #include "tls_info.h"
 
@@ -119,6 +120,8 @@ typedef struct GHSRV_DriverHooks {
   /** TLS connections whose offer of early data was accepted, and was not. */
   GCU_Atomic_Size * early_accepted;
   GCU_Atomic_Size * early_rejected;
+  /** What the application asked to be told, and the numbers given out. */
+  GHSRV_Observer * observer;
 } GHSRV_DriverHooks;
 
 /** @brief How a driver is made. */
@@ -167,6 +170,7 @@ typedef struct GHSRV_Driver {
   GHSRV_ForwardedScratch scratch;
   /** A connection a protocol hook has: its handler and context. */
   GHSRV_ServedProtocol served; ///< What it was first given to.
+  GHSRV_ObservedConn * observed; ///< For its reports; NULL when none is asked for.
   int is_hook;
   GNIO_ConnHandler hook;
   void * hook_ctx;

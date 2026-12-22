@@ -159,6 +159,15 @@ typedef struct GHSRV_SessionConfig {
    *  `internal_errors` is the engine's, and may be NULL alone. NULL: none. */
   GHSRV_ServerCounts * counts;
   GCU_Atomic_Size * internal_errors;
+  /**
+   * Where the reports of its requests go (observe/observe_internal.h); NULL
+   * for none. The session puts them there; the driver gives them to the
+   * application, on `wake` as after its own calls. It outlives the session.
+   */
+  struct GHSRV_ObservedConn * observed;
+  /** The peer is a proxy, and not the client of a request it says nothing
+   *  readable of. */
+  int from_proxy;
 } GHSRV_SessionConfig;
 
 /** @brief What a session has counted since it was made. */

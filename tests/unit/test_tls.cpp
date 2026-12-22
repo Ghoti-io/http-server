@@ -2094,6 +2094,7 @@ TEST(TlsAlpn, AnH2OnlyListenerIsNotReloadedOntoSettingsItCannotServe) {
 // A socket adopted with the default protocols is served as a listened one is.
 TEST(TlsAlpn, AnAdoptedListenerLeavesH2OutWhereItCannotBeCarried) {
   loopback::Server srv;
+  srv.observe = false; // The server is made here, not by its rig.
   ASSERT_EQ(ghsrv_server_create(&srv.config, &srv.server), GHSRV_OK);
   ASSERT_EQ(ghsrv_server_run_threads(srv.server, 1), GHSRV_OK);
   loopback::Fd fd = socket(AF_INET, SOCK_STREAM, 0);

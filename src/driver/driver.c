@@ -115,6 +115,8 @@ static void served(GHSRV_Driver * d, GHSRV_ServedProtocol protocol) {
 static void driver_free(GHSRV_Driver * d) {
   void (*ended)(void *) = d->config.hooks.ended;
   void * user = d->config.hooks.user;
+  // Its last reports, while the connection still counts as the server's.
+  ghsrv_observed_close(d->observed);
   ghsrv_tls_record_release(d->tls);
   ghsrv_forwarded_scratch_free(d->allocator, &d->scratch);
   gcu_allocator_free(d->allocator, d);
@@ -127,10 +129,16 @@ static void enter(GHSRV_Driver * d) {
   d->depth++;
 }
 
-// Leaves a driver call; the outermost, once the connection has ended, ends
-// the session and frees the driver. Nothing may touch @p d after this.
+// Leaves a driver call. The outermost gives the application the reports that
+// have fallen due, and, once the connection has ended, ends the session and
+// frees the driver. Nothing may touch @p d after this: a hook's calls may have
+// ended it.
 static void leave(GHSRV_Driver * d) {
-  if (--d->depth > 0 || !d->ended) {
+  if (--d->depth > 0) {
+    return;
+  }
+  if (!d->ended) {
+    ghsrv_observed_deliver(d->observed);
     return;
   }
   GHSRV_Session * s = d->session;
@@ -536,6 +544,8 @@ static int start_session(
   sc.ws_accepted = d->config.hooks.ws_accepted;
   sc.counts = d->config.hooks.counts;
   sc.internal_errors = d->config.hooks.internal_errors;
+  sc.observed = d->observed;
+  sc.from_proxy = d->from_proxy;
   sc.early_classify = d->config.early_classify;
   sc.early_user = d->config.early_user;
   sc.early_deferred = d->config.hooks.early_deferred;
@@ -581,10 +591,25 @@ static int start_session(
   return !d->ended;
 }
 
+// Takes the caller's reference to what the connection's TLS is now.
+static void hold_tls(GHSRV_Driver * d, GHSRV_TlsRecord * record) {
+  if (d->observed != NULL) {
+    if (d->tls == NULL) {
+      // The first record is the handshake's; one made after a later
+      // authentication no longer says how the connection began.
+      d->observed->resumed =
+          ghsrv_tls_record_info(record)->client_chain.resumed;
+    }
+    d->observed->tls = record;
+  }
+  d->tls = record;
+}
+
 // Reads a TLS connection's facts for its requests: the record, and the
 // certificate the authority of each is checked against.
 static int read_tls(GHSRV_Driver * d, GNIO_Conn * conn) {
-  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &d->tls);
+  GHSRV_TlsRecord * record = NULL;
+  GHSRV_Result r = ghsrv_tls_record_create(conn, d->allocator, &record);
   if (r != GHSRV_OK) {
     if (r != GHSRV_ERR_OOM) {
       internal_error(d);
@@ -593,6 +618,7 @@ static int read_tls(GHSRV_Driver * d, GNIO_Conn * conn) {
                       r == GHSRV_ERR_OOM ? GNIO_END_OOM : GNIO_END_LOCAL));
     return 0;
   }
+  hold_tls(d, record);
   const unsigned char * der = NULL;
   size_t len = 0;
   if (gnio_conn_tls_local_certificate(conn, &der, &len) != GTLS_OK ||
@@ -739,7 +765,7 @@ static void end_early_window(GHSRV_Driver * d, GNIO_Conn * conn) {
     return;
   }
   ghsrv_tls_record_chain(fresh, d->tls);
-  d->tls = fresh;
+  hold_tls(d, fresh);
   apply_stop(d);
   ghsrv_session_handshake_done(d->session, fresh);
   flush(d);
@@ -1067,7 +1093,7 @@ static void on_tls_client_auth(
       return;
     }
     ghsrv_tls_record_chain(fresh, d->tls);
-    d->tls = fresh;
+    hold_tls(d, fresh);
   }
   ghsrv_session_pha_done(d->session, status, fresh);
   flush(d);
@@ -1121,6 +1147,13 @@ GHSRV_Result ghsrv_driver_create(const GHSRV_DriverConfig * config,
     d->from_proxy = l != NULL &&
         gnio_prefix_match(
             l->trust.proxies, l->trust.proxy_count, &d->info.socket_peer);
+  }
+  if (config->hooks.observer != NULL &&
+      ghsrv_observed_open(config->hooks.observer, a, config->loop,
+          config->info != NULL ? config->info->listener_name : NULL,
+          &d->observed) != GHSRV_OK) {
+    gcu_allocator_free(a, d);
+    return GHSRV_ERR_OOM;
   }
   GNIO_ConnHandler h;
   memset(&h, 0, sizeof h);

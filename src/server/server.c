@@ -30,6 +30,7 @@
 
 #include "../driver/driver_internal.h"
 #include "../observe/counts_internal.h"
+#include "../observe/observe_internal.h"
 #include "listener.h"
 #include "revocation.h"
 
@@ -61,6 +62,7 @@ struct GHSRV_Server {
   GCU_Atomic_Size internal_errors; ///< This library's own errors.
   /** The rest of what is counted; each number is added to atomically. */
   GHSRV_ServerCounts counts;
+  GHSRV_Observer observer;         ///< What is reported, fixed at creation.
   /** What the application says of early requests; fixed at creation. */
   GHSRV_EarlyClassifier early_classify;
   void * early_user;
@@ -329,6 +331,7 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   c.hooks.requests_live = &s->requests;
   c.hooks.internal_errors = &s->internal_errors;
   c.hooks.counts = &s->counts;
+  c.hooks.observer = &s->observer;
   c.hooks.ws_open = &s->ws_open;
   c.hooks.ws_accepted = &s->ws_accepted;
   c.hooks.pressed = pressed;
@@ -415,6 +418,7 @@ GHSRV_Result ghsrv_server_create(
   gcu_atomic_size_init(&s->internal_errors, 0);
   gcu_atomic_size_init(&s->ws_open, 0);
   gcu_atomic_size_init(&s->ws_accepted, 0);
+  ghsrv_observer_init(&s->observer, NULL, &s->counts);
   s->early_classify = config->early_classify;
   s->early_user = config->early_user;
   GCU_Atomic_Size * const early[] = {&s->early_accepted, &s->early_rejected,
@@ -485,6 +489,15 @@ GHSRV_Result ghsrv_server_revocation_resolver(GHSRV_Server * server,
   server->revocation = made;
   // The params keep no pointer past this call: the config is copied.
   return GHSRV_OK;
+}
+
+void ghsrv_server_observe(
+    GHSRV_Server * server, const GHSRV_ObserveConfig * config) {
+  ghsrv_observer_init(&server->observer, config, &server->counts);
+}
+
+GHSRV_Observer * ghsrv_server_observer(GHSRV_Server * server) {
+  return &server->observer;
 }
 
 GHSRV_Revocation * ghsrv_server_revocation(GHSRV_Server * server) {
@@ -799,6 +812,8 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
 static size_t held(GHSRV_Server * server) {
   size_t requests = gcu_atomic_size_load(&server->requests);
   size_t net_held = gnio_server_outstanding(server->net);
+  // Reports still to give are, too, and count as themselves.
+  requests += gcu_atomic_size_load(&server->observer.posted);
   // A TLS endpoint is the budget's memory too; a closed listener's is released
   // by on_closed, before `net` stops counting the listener.
   // A request's memory is the budget's, and `net` reports budget memory it

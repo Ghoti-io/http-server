@@ -32,6 +32,7 @@
 #include <ghoti.io/http-server/http-server.h>
 
 #include "counts.h"
+#include "reports.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -323,6 +324,9 @@ struct Server {
   std::function<void(GHSRV_Request *)> on_request;
   bool stopped = false;
   int threads = 1; // the server's own threads, each with a loop
+  bool observe = true;       // whether the reports are asked for
+  bool include_path = false; // and with the path
+  reports::Collector reports;
   // Runs between the server's creation and its threads, for a test that
   // sets up what only a made server can be given.
   std::function<void(GHSRV_Server *)> after_create;
@@ -349,6 +353,10 @@ struct Server {
   void Start(const GHSRV_ListenerConfig * listener_config = nullptr) {
     config.websocket = websocket.upgrade != nullptr ? &websocket : nullptr;
     ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
+    if (observe) {
+      const GHSRV_ObserveConfig asked = reports.Config(include_path);
+      ghsrv_server_observe(server, &asked);
+    }
     if (after_create) {
       after_create(server);
     }
@@ -384,6 +392,14 @@ struct Server {
     }
   }
 
+  // Of a server with no connection left: its reports and its counts agree.
+  void ExpectReported() {
+    const GHSRV_ServerStats st = Stats();
+    if (observe && st.connections == 0) {
+      reports.ExpectMatches(st.counts);
+    }
+  }
+
   ~Server() {
     if (server == nullptr) {
       return;
@@ -397,6 +413,7 @@ struct Server {
     for (GHSRV_Request * r : left) {
       ghsrv_request_release(r);
     }
+    ExpectReported();
     size_t outstanding = 0;
     EXPECT_EQ(counts::Destroy(server, &outstanding), GHSRV_OK)
         << outstanding << " still held";

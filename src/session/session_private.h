@@ -51,6 +51,8 @@ GHSRV_Request * ghsrv_sess_find(GHSRV_Session * s, uint64_t exchange);
 void ghsrv_sess_note(GHSRV_Request * r, GHSRV_RequestOutcome outcome);
 void ghsrv_sess_note_cancel(GHSRV_Request * r, GHSRV_CancelCause cause,
     GHSRV_TimeoutKind timeout, GHSRV_RefusalCause refusal);
+/** The final response head has gone, with this status. */
+void ghsrv_sess_headed(GHSRV_Session * s, GHSRV_Request * r, unsigned status);
 /** The library is done with the request: its calls told, its reference let go. */
 void ghsrv_sess_let_go(GHSRV_Session * s, GHSRV_Request * r);
 /** The request's post-handshake authentication call (session/pha.c). */

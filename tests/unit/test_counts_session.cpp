@@ -29,6 +29,7 @@
 #include "../counting_allocator.h"
 #include "../counts.h"
 #include "../h2_rig.h"
+#include "../reports.h"
 #include "../ws_rig.h"
 
 #include <ghoti.io/cutil/loop.h>
@@ -70,6 +71,7 @@ struct Rig {
   GCU_Atomic_Size internal;
   GCU_Atomic_Size ws_open;
   GCU_Atomic_Size ws_accepted;
+  reports::Observed observed;
 
   explicit Rig(GHSRV_EngineKind k = GHSRV_ENGINE_HTTP1) : kind(k) {
     ghsrv_limits_default(&limits);
@@ -104,6 +106,8 @@ struct Rig {
     c.internal_errors = &internal;
     c.ws_open = &ws_open;
     c.ws_accepted = &ws_accepted;
+    observed.Open(loop, &counted);
+    c.observed = observed.conn;
     ASSERT_EQ(ghsrv_session_create(&c, &s), GHSRV_OK);
     if (kind == GHSRV_ENGINE_HTTP2) {
       In(h2rig::Preface() + h2rig::SettingsAck());
@@ -112,6 +116,7 @@ struct Rig {
   }
   ~Rig() {
     ghsrv_session_destroy(s);
+    observed.Close();
     Spin();
     for (GHSRV_Request * r : got) {
       if (r != nullptr) {
@@ -121,8 +126,10 @@ struct Rig {
     Spin();
     gcu_loop_destroy(loop);
     counts::ExpectBalanced(counted, gcu_atomic_size_load(&ws_accepted));
+    observed.seen.ExpectMatches(counted);
   }
   void Spin() {
+    observed.Deliver();
     for (int i = 0; i < 100 && gcu_loop_pending(loop) > 0; i++) {
       gcu_loop_run_once(loop, 0);
     }
@@ -213,8 +220,26 @@ Ended HowEnded(const GHSRV_Request * r) {
       r->status};
 }
 
-// Exactly one request was handed over, and it ended so.
+// Exactly one request was handed over, and it ended so, and is reported so.
 void ExpectOne(Rig & rig, const Ended & want, const std::string & what) {
+  rig.observed.Deliver();
+  int reported = 0;
+  for (const GHSRV_RequestReport & r : rig.observed.seen.Reports()) {
+    if (r.outcome == GHSRV_REQUEST_ENGINE_ANSWERED) {
+      continue;
+    }
+    reported++;
+    EXPECT_EQ(r.outcome, want.outcome) << what;
+    EXPECT_EQ(r.cancel, want.cancel) << what << " [check: report-cancel]";
+    EXPECT_EQ(r.timeout, want.timeout) << what << " [check: report-timeout]";
+    EXPECT_EQ(r.refusal, want.refusal) << what << " [check: report-refusal]";
+    EXPECT_EQ(r.status, want.status) << what << " [check: report-status]";
+    if (want.outcome == GHSRV_REQUEST_WEBSOCKET) {
+      EXPECT_EQ(r.request_bytes, 0u) << what << " [check: report-ws-bytes]";
+      EXPECT_EQ(r.response_bytes, 0u) << what;
+    }
+  }
+  EXPECT_EQ(reported, 1) << what;
   const GHSRV_SessionStats st = rig.Stats();
   EXPECT_EQ(st.requests_dispatched, 1u) << what;
   for (int i = 0; i < GHSRV_REQUEST_OUTCOME_COUNT; i++) {
@@ -358,7 +383,8 @@ TEST(CountsSession, EachCancellationSaysWhatItWas) {
     const Ended want{GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_PEER_RESET, kNoT,
         kNoR, 0};
     ExpectEnded(r.got[0], want, "reset");
-    EXPECT_EQ(r.Stats().requests_ended[GHSRV_REQUEST_CANCELED], 0u);
+    // Ended when it was reset, whenever the application lets go of it.
+    EXPECT_EQ(r.Stats().requests_ended[GHSRV_REQUEST_CANCELED], 1u);
     r.Release(0);
     ExpectOne(r, want, "reset");
   }
@@ -382,7 +408,7 @@ TEST(CountsSession, EachCancellationSaysWhatItWas) {
     ASSERT_EQ(Respond(r.got[0], 200, 0), GHSRV_OK);
     ASSERT_EQ(ghsrv_session_input_end(r.s), GHSRV_OK);
     const Ended want{GHSRV_REQUEST_CANCELED, GHSRV_CANCEL_CONNECTION_LOST,
-        kNoT, kNoR, 200};
+        kNoT, GHSRV_REFUSE_MALFORMED, 200}; // Its content was cut short.
     const Ended e = HowEnded(r.got[0]);
     EXPECT_EQ(e.outcome, want.outcome);
     EXPECT_EQ(e.cancel, want.cancel);
@@ -727,7 +753,8 @@ TEST(CountsSession, AWebSocketsRequestHasOneOutcome) {
       r.Open();
       r.Release(0);
       r.Out();
-      ExpectOne(r, {GHSRV_REQUEST_WEBSOCKET, GHSRV_CANCEL_NONE, kNoT, kNoR, 0},
+      ExpectOne(r, {GHSRV_REQUEST_WEBSOCKET, GHSRV_CANCEL_NONE, kNoT, kNoR,
+                       r.two() ? 200u : 101u},
           what);
       r.Frame(wsrig::close_frame(1011));
       ExpectWs(r, GHSRV_WS_END_INTERNAL, what);

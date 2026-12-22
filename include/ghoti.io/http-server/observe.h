@@ -262,6 +262,14 @@ typedef enum GHSRV_ReloadKind {
 /** @brief Room for an array indexed by ::GHSRV_ReloadKind. */
 #define GHSRV_RELOAD_COUNT (GHSRV_RELOAD_TICKET_KEY + 1)
 
+/** @brief Which of the application's hooks was called (report.h). */
+typedef enum GHSRV_HookKind {
+  GHSRV_HOOK_REQUEST = 1 ///< GHSRV_ObserveConfig::on_request.
+} GHSRV_HookKind;
+
+/** @brief Room for an array indexed by ::GHSRV_HookKind. */
+#define GHSRV_HOOK_COUNT (GHSRV_HOOK_REQUEST + 1)
+
 /** @brief How the question of one certificate's revocation ended, where the
  *         server had to fetch the answer. */
 typedef enum GHSRV_RevocationEnd {
@@ -295,7 +303,8 @@ typedef struct GHSRV_EngineStats {
   uint64_t responses[GHSRV_STATUS_CLASS_COUNT];
   /** Timeouts that fired, whatever came of them, by ::GHSRV_TimeoutKind. */
   uint64_t timeouts[GHSRV_TIMEOUT_COUNT];
-  /** HTTP/2: RST_STREAM and GOAWAY frames each way, by error code. */
+  /** HTTP/2: RST_STREAM and GOAWAY frames each way, by error code; of the
+   *  resets received, those that ended a stream. */
   uint64_t h2_resets_sent[GHSRV_H2_CODE_COUNT];
   uint64_t h2_resets_received[GHSRV_H2_CODE_COUNT];
   uint64_t h2_goaways_sent[GHSRV_H2_CODE_COUNT];
@@ -361,6 +370,10 @@ typedef struct GHSRV_ServerCounts {
   /** Changes applied, and changes refused, by ::GHSRV_ReloadKind. */
   uint64_t reloads[GHSRV_RELOAD_COUNT];
   uint64_t reloads_refused[GHSRV_RELOAD_COUNT];
+  /** Reports given to the application, by ::GHSRV_HookKind, and reports that
+   *  could not be: there was no memory, or the loop was ending. */
+  uint64_t hook_calls[GHSRV_HOOK_COUNT];
+  uint64_t reports_dropped;
 } GHSRV_ServerCounts;
 
 #ifdef __cplusplus
