@@ -28,7 +28,7 @@
  *     echo_server [--address A] [--port P] [--threads N] [--size N]
  *                 [--max-per-address N] [--write-stall-ms N] [--idle-ms N]
  *                 [--cert FILE --key FILE [--name NAME]...]...
- *                 [--client-ca FILE] [--hsts] [--proxy]
+ *                 [--client-ca FILE] [--hsts] [--nist] [--proxy]
  *                 [--trusted-proxy ADDRESS/BITS]...
  *                 [--forwarded forwarded|x-forwarded] [--gateway]
  *                 [--authority-port N]... [--ws-origin ORIGIN]
@@ -70,7 +70,8 @@
  * connections after, `--revocation-allow-host` (repeatable) limits a fetch to
  * the hosts named, and `--revocation-allow-class` (repeatable) lets one go to
  * loopback, private or link-local addresses, which it never does otherwise.
- * `--hsts` adds `Strict-Transport-Security`. `--trusted-proxy` lists a proxy
+ * `--hsts` adds `Strict-Transport-Security`. `--nist` offers the suites and
+ * groups of NIST SP 800-52 Rev. 2 alone. `--trusted-proxy` lists a proxy
  * (repeatable); `--forwarded` says which fields its requests are believed
  * through (`x-forwarded` reads X-Forwarded-For, -Proto and -Host), and
  * `--gateway` that it terminates TLS for this server. `--proxy` requires the

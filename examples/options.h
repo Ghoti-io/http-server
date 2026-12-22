@@ -85,6 +85,7 @@ typedef struct OptListen {
   uint64_t port;
   uint64_t threads;
   bool hsts;
+  bool nist;            ///< The NIST SP 800-52 Rev. 2 suites and groups.
   bool proxy_protocol;
   bool gateway;
   GNIO_AddressPrefix proxies[OPT_PROXIES_MAX];
@@ -104,7 +105,8 @@ typedef struct OptListen {
 /** The usage text of these options. */
 #define OPT_USAGE                                                             \
   "[--address A] [--port P] [--threads N] "                                   \
-  "[--cert FILE --key FILE [--name NAME]...]... [--hsts] [--proxy] "          \
+  "[--cert FILE --key FILE [--name NAME]...]... [--hsts] [--nist] "           \
+  "[--proxy] "                                                                \
   "[--trusted-proxy ADDRESS/BITS]... [--forwarded forwarded|x-forwarded] "    \
   "[--gateway] [--authority-port N]... "
 
@@ -138,6 +140,7 @@ static inline int opt_prefix(const char * text, GNIO_AddressPrefix * out) {
 static inline int opt_take(
     OptListen * o, const char * flag, const char * value) {
   bool * set = strcmp(flag, "--hsts") == 0 ? &o->hsts
+      : strcmp(flag, "--nist") == 0        ? &o->nist
       : strcmp(flag, "--proxy") == 0       ? &o->proxy_protocol
       : strcmp(flag, "--gateway") == 0     ? &o->gateway
                                            : NULL;
@@ -331,6 +334,9 @@ static inline int opt_load_tls(OptListen * o) {
   o->config.identities = o->identities;
   o->config.identity_count = o->id_count;
   o->config.versions = GTLS_VERSION_TLS12 | GTLS_VERSION_TLS13;
+  if (o->nist) {
+    gnio_tls_nist_preset(&o->config);
+  }
   // A name no identity has is refused once any identity has names.
   o->settings.strict_server_name = GNIO_SNI_STRICT_AUTO;
   o->settings.config = &o->config;

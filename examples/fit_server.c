@@ -34,7 +34,8 @@
  *  - `--threads N`: how many loops, each on a thread.
  *  - `--cert FILE --key FILE`, repeatable: TLS with this PEM chain and key;
  *    `--name NAME`, repeatable after them, the server names it answers to.
- *  - `--hsts`: send `Strict-Transport-Security`.
+ *  - `--hsts`: send `Strict-Transport-Security`. `--nist`: offer the suites
+ *    and groups of NIST SP 800-52 Rev. 2 alone.
  *  - `--trusted-proxy ADDRESS/BITS`, repeatable: a proxy that is believed
  *    about the client, through the fields `--forwarded` names; `--gateway`
  *    when it ends TLS for this server. `--proxy` requires the PROXY protocol
