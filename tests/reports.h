@@ -50,6 +50,105 @@
 
 namespace reports {
 
+inline void Address(GCU_Socket_Address * n, const GCU_Socket_Address & a) {
+  n->size = a.size;
+  n->family = a.family;
+  n->port = a.port;
+  std::memcpy(n->bytes, a.bytes, a.family == GCU_SOCKET_IPV4 ? 4 : 16);
+  n->scope_id = a.scope_id;
+}
+/** The report with every octet that is no field's set to 0: what lies between
+ *  the fields, and after the end of each name. A report is the same. */
+inline GHSRV_RequestReport Named(const GHSRV_RequestReport & r) {
+  GHSRV_RequestReport n;
+  std::memset(&n, 0, sizeof n);
+  n.size = r.size;
+  n.request_id = r.request_id;
+  n.connection_id = r.connection_id;
+  n.request_bytes = r.request_bytes;
+  n.response_bytes = r.response_bytes;
+  n.duration_ms = r.duration_ms;
+  n.first_byte_ms = r.first_byte_ms;
+  n.version = r.version;
+  n.method = r.method;
+  n.outcome = r.outcome;
+  n.cancel = r.cancel;
+  n.timeout = r.timeout;
+  n.refusal = r.refusal;
+  n.status = r.status;
+  n.tls_version = r.tls_version;
+  n.tls_suite = r.tls_suite;
+  n.client_auth = r.client_auth;
+  n.early = r.early;
+  n.tls = r.tls;
+  n.resumed = r.resumed;
+  n.https = r.https;
+  n.has_client = r.has_client;
+  n.has_path = r.has_path;
+  n.path_truncated = r.path_truncated;
+  n.client_source = r.client_source;
+  Address(&n.client, r.client);
+  std::memcpy(n.listener, r.listener, strnlen(r.listener, sizeof r.listener - 1));
+  std::memcpy(n.label, r.label, strnlen(r.label, sizeof r.label - 1));
+  std::memcpy(n.path, r.path, strnlen(r.path, sizeof r.path - 1));
+  return n;
+}
+inline GHSRV_ConnectionReport Named(const GHSRV_ConnectionReport & r) {
+  GHSRV_ConnectionReport n;
+  std::memset(&n, 0, sizeof n);
+  n.size = r.size;
+  n.connection_id = r.connection_id;
+  n.requests = r.requests;
+  n.bytes_in = r.bytes_in;
+  n.bytes_out = r.bytes_out;
+  n.duration_ms = r.duration_ms;
+  n.protocol = r.protocol;
+  n.reason = r.reason;
+  n.timer = r.timer;
+  n.cause = r.cause;
+  n.timeout = r.timeout;
+  n.limit = r.limit;
+  n.refusal = r.refusal;
+  n.h2_code = r.h2_code;
+  n.tls_failure = r.tls_failure;
+  n.tls_alert = r.tls_alert;
+  n.client_auth = r.client_auth;
+  n.status = r.status;
+  n.tls_version = r.tls_version;
+  n.tls_suite = r.tls_suite;
+  n.timed_out = r.timed_out;
+  n.tls = r.tls;
+  n.resumed = r.resumed;
+  n.upgraded = r.upgraded;
+  n.has_addresses = r.has_addresses;
+  Address(&n.peer, r.peer);
+  Address(&n.local, r.local);
+  std::memcpy(n.listener, r.listener, strnlen(r.listener, sizeof r.listener - 1));
+  return n;
+}
+inline GHSRV_Event Named(const GHSRV_Event & r) {
+  GHSRV_Event n;
+  std::memset(&n, 0, sizeof n);
+  n.size = r.size;
+  n.kind = r.kind;
+  n.os_error = r.os_error;
+  n.delay_ms = r.delay_ms;
+  n.drain_ms = r.drain_ms;
+  n.connections = r.connections;
+  n.requests = r.requests;
+  n.count = r.count;
+  n.reload = r.reload;
+  n.result = r.result;
+  n.place = r.place;
+  n.applied = r.applied;
+  std::memcpy(n.listener, r.listener, strnlen(r.listener, sizeof r.listener - 1));
+  return n;
+}
+template <class T> bool OnlyNamed(const T & r) {
+  const T n = Named(r);
+  return std::memcmp(&n, &r, sizeof r) == 0;
+}
+
 struct Collector {
   std::mutex lock;
   std::vector<GHSRV_RequestReport> all;
@@ -87,6 +186,7 @@ struct Collector {
   void Add(const GHSRV_RequestReport & r) {
     {
       std::lock_guard<std::mutex> g(lock);
+      EXPECT_TRUE(OnlyNamed(r)) << "[check: report-only-named]";
       all.push_back(r);
       given++;
       EXPECT_EQ(r.size, sizeof r);
@@ -117,6 +217,7 @@ struct Collector {
       EXPECT_EQ(r.size, sizeof r);
       EXPECT_TRUE(closed.insert(r.connection_id).second)
           << "a connection reported twice [check: report-connection-once]";
+      EXPECT_TRUE(OnlyNamed(r)) << "[check: report-connection-only-named]";
       connections.push_back(r);
       const auto it = requests_of.find(r.connection_id);
       requests_reported += it == requests_of.end() ? 0 : it->second;
@@ -134,6 +235,7 @@ struct Collector {
       EXPECT_EQ(e.size, sizeof e);
       EXPECT_GE(e.kind, GHSRV_EVENT_LISTENER_FAILED);
       EXPECT_LE(e.kind, GHSRV_EVENT_INTERNAL_ERROR);
+      EXPECT_TRUE(OnlyNamed(e)) << "[check: report-event-only-named]";
       events.push_back(e);
       event_threads.push_back(std::this_thread::get_id());
     }

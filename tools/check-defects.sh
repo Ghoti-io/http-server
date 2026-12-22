@@ -10437,6 +10437,127 @@ plant event-only-hook-unasked src/observe/observe.c testEvents \
     '          observer->config.on_connection != NULL ||
           observer->config.on_event != NULL);' \
     '          observer->config.on_connection != NULL);'
+
+# ---- What a peer sends ------------------------------------------------------------
+
+# Each place a peer can put an octet, into a report that has room for it.
+plant obs-authority src/observe/observe.c testSentinels \
+  'Sentinels.InTheClearBehindAProxy @ sentinel-label' \
+    '  out->client_source = f->client_source;' \
+    '  out->client_source = f->client_source;
+  if (f->head != NULL && f->head->authority_len == 24) {
+    memcpy(out->label + 30, f->head->authority, 24);
+  }'
+plant obs-sni src/observe/observe.c testSentinels \
+  'Sentinels.OverTls @ sentinel-label' \
+    '    out->client_auth = tls->client_auth;' \
+    '    out->client_auth = tls->client_auth;
+    if (tls->server_name_len > 30) {
+      memcpy(out->label + 30, tls->server_name, 30);
+    }'
+plant obs-cert-name src/observe/observe.c testSentinels \
+  'Sentinels.OverTls @ sentinel-path' \
+    '    out->client_auth = tls->client_auth;' \
+    '    out->client_auth = tls->client_auth;
+    if (tls->client_chain.count > 0 && tls->client_chain.der_len[0] > 200) {
+      memcpy(out->path + 1, tls->client_chain.der[0], 200);
+    }'
+plant obs-method-string src/observe/observe.c testSentinels \
+  'Sentinels.InTheClearBehindAProxy @ sentinel-label' \
+    '  out->method = method_kind(f->head);' \
+    '  out->method = method_kind(f->head);
+  if (f->head != NULL && f->head->method_len == 24) {
+    memcpy(out->label + 30, f->head->method, 24);
+  }'
+plant obs-label-from-path src/observe/observe.c testSentinels \
+  'Sentinels.InTheClearBehindAProxy @ sentinel-label' \
+    '  if (f->label != NULL) {' \
+    '  if (f->head != NULL && f->head->target_len > 60) {
+    memcpy(out->label, f->head->target, 60);
+  } else if (f->label != NULL) {'
+plant obs-early-octets src/observe/observe.c testSentinels \
+  'Sentinels.InEarlyData @ sentinel-label' \
+    '  out->early = f->early;' \
+    '  out->early = f->early;
+  if (f->early != GHSRV_EARLY_NONE && f->head->field_count > 0) {
+    const GHSRV_Field * last = &f->head->fields[f->head->field_count - 1];
+    memcpy(out->label + 30, last->value, last->value_len > 24 ? 24 : last->value_len);
+  }'
+plant obs-field-value src/observe/observe.c testSentinels \
+  'Sentinels.OverTls @ sentinel-path' \
+    '  out->early = f->early;' \
+    '  out->early = f->early;
+  if (f->head != NULL && f->head->field_count > 5) {
+    memcpy(out->path + 1, f->head->fields[4].value,
+        f->head->fields[4].value_len > 24 ? 24 : f->head->fields[4].value_len);
+  }'
+plant obs-path-default-on src/observe/observe.c testSentinels \
+  'Sentinels.InTheClearBehindAProxy @ sentinel-path' \
+    '  if (conn->to->config.include_path) {' '  {'
+plant obs-query src/observe/observe.c testSentinels \
+  'Sentinels.InTheClearBehindAProxy @ sentinel-path' \
+    "  while (n < head->target_len && head->target[n] != '?' &&" \
+    "  while (n < head->target_len &&"
+# Somewhere that is no field at all.
+plant obs-in-a-number src/observe/observe.c testSentinels \
+  'Sentinels.InTheClearBehindAProxy @ sentinel-request' \
+    '  out->request_bytes = f->request_bytes;' \
+    '  if (f->head != NULL && f->head->target_len > 16) {
+    memcpy(&out->request_bytes, f->head->target + 4, 8);
+  }'
+plant obs-connection-sni src/driver/driver.c testSentinels \
+  'Sentinels.OverTls @ sentinel-connection' \
+    '  f->bytes_out = gnio_conn_bytes_out(conn);' \
+    '  f->bytes_out = gnio_conn_bytes_out(conn);
+  const GHSRV_TlsInfo * info = ghsrv_tls_record_info(d->tls);
+  char * name = d->observed->listener;
+  if (info != NULL && info->server_name_len > 24 && strlen(name) < 39) {
+    memcpy(name + strlen(name), info->server_name, 24);
+  }'
+# An octet that is no field's.
+plant obs-event-stack src/observe/observe.c testEvents \
+  'Events @ report-event-only-named' \
+    '  memset(out, 0, sizeof *out);
+  out->size = sizeof *out;
+  out->kind = f->kind;' \
+    '  memset(out, 0, sizeof *out);
+  out->listener[GHSRV_REPORT_LISTENER_MAX] = 1;
+  out->size = sizeof *out;
+  out->kind = f->kind;'
+plant obs-request-tail src/observe/observe.c testReports \
+  'Reports @ report-only-named' \
+    '  out->request_id = f->id;' \
+    '  out->listener[GHSRV_REPORT_LISTENER_MAX] = 1;
+  out->request_id = f->id;'
+plant obs-connection-tail src/observe/observe.c testReports \
+  'Reports @ report-connection-only-named' \
+    '  out->requests = conn->requests;' \
+    '  out->listener[GHSRV_REPORT_LISTENER_MAX] = 1;
+  out->requests = conn->requests;'
+# A number for each method a peer thinks of.
+plant series-from-peer src/observe/observe.c testSentinels \
+  'Sentinels.NothingAPeerNamesMakesACounter @ sentinel-series' \
+    '  out->method = method_kind(f->head);' \
+    '  out->method = method_kind(f->head);
+  if (f->head != NULL) {
+    ghsrv_counts_add(
+        &conn->to->counts->refusals[1 + f->head->method_len % 4], 1);
+  }'
+# What an earlier request left behind, in an event.
+plant obs-event-from-a-request src/observe/observe.c testSentinels \
+  'Sentinels.InTheClearBehindAProxy @ sentinel-event' \
+    '  out->method = method_kind(f->head);' \
+    '  out->method = method_kind(f->head);
+  if (f->head != NULL && f->head->target_len > 60) {
+    memcpy(leaked, f->head->target, 60);
+  }' \
+    '// The target up to its query, when it is a path.' \
+    'static char leaked[GHSRV_REPORT_LISTENER_MAX + 1];
+' \
+    '  if (f->listener != NULL) {' \
+    '  if (f->listener == NULL) {
+    memcpy(out->listener, leaked, sizeof leaked);
+  } else {'
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued
@@ -10458,7 +10579,7 @@ untagged=''
 for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
     tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp \
     tests/unit/test_count*.cpp tests/unit/test_report*.cpp tests/counts.h \
-    tests/unit/test_event*.cpp \
+    tests/unit/test_event*.cpp tests/unit/test_sentinel*.cpp \
     tests/reports.h; do
   [ -f "$f" ] || continue
   for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
