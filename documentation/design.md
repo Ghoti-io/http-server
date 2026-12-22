@@ -2477,8 +2477,17 @@ lower case, and always in one order.
 
 <!-- /counters -->
 
-`make check-counters` refuses a number with no exact test of its events, no
-control, or no row here.
+`make check-counters` refuses a number that no test names as one it drives and
+one it has a control for, or that has no row here. It reads the tests' text: a
+name in a comment does not count, but what a test does with the number is the
+test's own. An engine's and a session's numbers are driven by real octets in
+the tests `CountsEngine` and `CountsSession`; one more test gives each of them a
+made-up value and finds it under its name. Of the HTTP/2 error codes, every one
+a peer can send is read from a real RST_STREAM and a real GOAWAY. Of those this
+end sends, the ones its own errors, limits, timeouts and stops lead to are
+driven; the slots of codes it never sends (`connect_error`,
+`inadequate_security`, and most in the direction they are not used in) are
+moved by the made-up values alone.
 
 ## Reports and events
 
@@ -2587,9 +2596,20 @@ the server's counts are atomic; the hooks are set before the server exists and
 never change. The application's functions are called without any of this
 library's locks held.
 
-**Names.** `ghsrv_request_outcome_name` and its siblings give a fixed, lower-case
-name for each value, the same words `ghsrv_stats_visit` uses, so a log and a
-metric can be joined.
+**Names.** Each enumeration of a report or an event has a function that gives a
+fixed, lower-case name for each value, the same words `ghsrv_stats_visit` uses,
+so a log and a metric can be joined: `ghsrv_request_outcome_name`,
+`ghsrv_cancel_cause_name`, `ghsrv_refusal_cause_name`,
+`ghsrv_timeout_kind_name`, `ghsrv_connection_cause_name`,
+`ghsrv_served_protocol_name`, `ghsrv_reload_kind_name`,
+`ghsrv_event_kind_name`, `ghsrv_internal_error_place_name`,
+`ghsrv_http_version_name`, `ghsrv_method_kind_name` and
+`ghsrv_limit_kind_name`.
+
+**The request's number.** `ghsrv_request_id` gives the application the number a
+request's report will carry, so that its own records of the request can be
+joined to the report. It is 0 on a server asked for no report, which numbers
+none.
 
 ## Early data
 

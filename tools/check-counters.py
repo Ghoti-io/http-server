@@ -15,7 +15,9 @@ markers "<!-- counters -->" and "<!-- /counters -->", whose first cell names it
 under `net.` are the connection layer's, which tests that they are exact: they
 need a row, and their names are held by a test of the table they come from.
 
-A test or a row that names no number of the server's fails too.
+A test or a row that names no number of the server's fails too. A name in a
+comment is no test. What this cannot see is what a test does with the number:
+that is the tests' own word, and documentation/design.md says what drives each.
 
 Usage: check-counters.py [root]
 """
@@ -34,10 +36,19 @@ if not names:
 if len(set(names)) != len(names):
     problems.append("a name is listed twice")
 
+
+def without_comments(text):
+    """@p text with its comments blank, and its strings as they were."""
+    return re.sub(
+        r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'|//[^\n]*|/\*.*?\*/',
+        lambda m: " " if m.group(0).startswith(("//", "/*")) else m.group(0),
+        text, flags=re.S)
+
+
 marks = {"CASE": set(), "READS": set(), "CONTROL": set()}
 for path in sorted((root / "tests/unit").glob("*.cpp")):
     for kind, name in re.findall(
-            r'\bCOUNTER_(CASE|READS|CONTROL)\(\s*"([^"]+)"', path.read_text()):
+            r'\bCOUNTER_(CASE|READS|CONTROL)\(\s*"([^"]+)"', without_comments(path.read_text())):
         marks[kind].add(name)
         if name not in names:
             problems.append("%s: COUNTER_%s names %s, which is not counted"

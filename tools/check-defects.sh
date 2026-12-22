@@ -9724,6 +9724,11 @@ plant counter-no-test src/observe/counters.def check-counters \
     'STAT(counts.responses[2], "responses.2xx", COUNTER)' \
     'STAT(counts.responses[1], "responses.1xx", COUNTER)
 STAT(counts.responses[2], "responses.2xx", COUNTER)'
+plant counter-in-a-comment tests/unit/test_counters.cpp check-counters \
+  'refusals.internal: no test drives an exact number of it' \
+    '    {COUNTER_CASE("refusals.internal"),' \
+    '    // COUNTER_CASE("refusals.internal")
+    {"refusals.internal",'
 plant counter-no-control documentation/design.md check-counters \
   'design.md: the row of fiber_deadlines has no control' \
     ' | One whose outcome came in time |' ' | |'
