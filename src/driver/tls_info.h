@@ -27,8 +27,8 @@
  * one reference is the driver's, and one is each request's.
  */
 
-#ifndef GHOTI_IO_GHSRV_TLS_INFO_H
-#define GHOTI_IO_GHSRV_TLS_INFO_H
+#ifndef GHOTI_IO_GHSRV_SRC_DRIVER_TLS_INFO_H
+#define GHOTI_IO_GHSRV_SRC_DRIVER_TLS_INFO_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -77,4 +77,4 @@ const GHSRV_TlsInfo * ghsrv_tls_record_info(const GHSRV_TlsRecord * record);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_TLS_INFO_H
+#endif // GHOTI_IO_GHSRV_SRC_DRIVER_TLS_INFO_H

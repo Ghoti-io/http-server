@@ -28,8 +28,8 @@
  * gives the rules.
  */
 
-#ifndef GHOTI_IO_GHSRV_AUTHORITY_INTERNAL_H
-#define GHOTI_IO_GHSRV_AUTHORITY_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_AUTHORITY_AUTHORITY_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_AUTHORITY_AUTHORITY_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -100,4 +100,4 @@ int ghsrv_origin_same(const char * origin, size_t origin_len, int https,
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_AUTHORITY_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_AUTHORITY_AUTHORITY_INTERNAL_H

@@ -27,8 +27,8 @@
  * Internal to the library.
  */
 
-#ifndef GHOTI_IO_GHSRV_EARLY_GATE_H
-#define GHOTI_IO_GHSRV_EARLY_GATE_H
+#ifndef GHOTI_IO_GHSRV_SRC_EARLY_GATE_H
+#define GHOTI_IO_GHSRV_SRC_EARLY_GATE_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -73,4 +73,4 @@ int ghsrv_early_gate(void * gate, const GTLS_EarlyOffer * offer);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_EARLY_GATE_H
+#endif // GHOTI_IO_GHSRV_SRC_EARLY_GATE_H

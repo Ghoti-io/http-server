@@ -60,8 +60,8 @@
  * touched after that.
  */
 
-#ifndef GHOTI_IO_GHSRV_DRIVER_INTERNAL_H
-#define GHOTI_IO_GHSRV_DRIVER_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_DRIVER_DRIVER_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_DRIVER_DRIVER_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 #include <ghoti.io/http-server/websocket.h>
@@ -235,4 +235,4 @@ void ghsrv_driver_discard(GHSRV_Driver * driver);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_DRIVER_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_DRIVER_DRIVER_INTERNAL_H

@@ -31,8 +31,8 @@
  * most that may be untold.
  */
 
-#ifndef GHOTI_IO_GHSRV_SERVER_EVENTS_H
-#define GHOTI_IO_GHSRV_SERVER_EVENTS_H
+#ifndef GHOTI_IO_GHSRV_SRC_SERVER_EVENTS_H
+#define GHOTI_IO_GHSRV_SRC_SERVER_EVENTS_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -104,4 +104,4 @@ void ghsrv_events_destroy(GHSRV_EventQueue * queue);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_SERVER_EVENTS_H
+#endif // GHOTI_IO_GHSRV_SRC_SERVER_EVENTS_H

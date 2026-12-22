@@ -27,8 +27,8 @@
  * the authority. Written once, so that the two versions cannot differ.
  */
 
-#ifndef GHOTI_IO_GHSRV_POLICY_INTERNAL_H
-#define GHOTI_IO_GHSRV_POLICY_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_ENGINE_POLICY_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_ENGINE_POLICY_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -146,4 +146,4 @@ int ghsrv_policy_one_length(const GHSRV_Field * fields, size_t count);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_POLICY_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_ENGINE_POLICY_INTERNAL_H

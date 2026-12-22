@@ -39,8 +39,8 @@
  * | | yes | | DEFER or REFUSE | 425 |
  */
 
-#ifndef GHOTI_IO_GHSRV_EARLY_POLICY_H
-#define GHOTI_IO_GHSRV_EARLY_POLICY_H
+#ifndef GHOTI_IO_GHSRV_SRC_EARLY_POLICY_H
+#define GHOTI_IO_GHSRV_SRC_EARLY_POLICY_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -77,4 +77,4 @@ GHSRV_EarlyDecision ghsrv_early_policy(const GHSRV_RequestHead * head,
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_EARLY_POLICY_H
+#endif // GHOTI_IO_GHSRV_SRC_EARLY_POLICY_H

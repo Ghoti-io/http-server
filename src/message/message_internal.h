@@ -42,8 +42,8 @@
  * 8.1 and 8.7.
  */
 
-#ifndef GHOTI_IO_GHSRV_MESSAGE_INTERNAL_H
-#define GHOTI_IO_GHSRV_MESSAGE_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_MESSAGE_MESSAGE_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_MESSAGE_MESSAGE_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -390,4 +390,4 @@ GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_MESSAGE_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_MESSAGE_MESSAGE_INTERNAL_H

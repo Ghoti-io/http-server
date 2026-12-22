@@ -26,8 +26,8 @@
  * anything outside src/session/.
  */
 
-#ifndef GHOTI_IO_GHSRV_SESSION_PRIVATE_H
-#define GHOTI_IO_GHSRV_SESSION_PRIVATE_H
+#ifndef GHOTI_IO_GHSRV_SRC_SESSION_SESSION_PRIVATE_H
+#define GHOTI_IO_GHSRV_SRC_SESSION_SESSION_PRIVATE_H
 
 #include <string.h>
 
@@ -200,4 +200,4 @@ void ghsrv_sessws_destroy(GHSRV_Session * s);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_SESSION_PRIVATE_H
+#endif // GHOTI_IO_GHSRV_SRC_SESSION_SESSION_PRIVATE_H

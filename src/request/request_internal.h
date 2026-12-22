@@ -46,8 +46,8 @@
  * there.
  */
 
-#ifndef GHOTI_IO_GHSRV_REQUEST_INTERNAL_H
-#define GHOTI_IO_GHSRV_REQUEST_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_REQUEST_REQUEST_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_REQUEST_REQUEST_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -476,4 +476,4 @@ void ghsrv_call_deliver_read(GHSRV_Call * call, GHSRV_Result result,
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_REQUEST_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_REQUEST_REQUEST_INTERNAL_H

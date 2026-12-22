@@ -53,8 +53,8 @@
  *   resolves to; the optional allow callback sees the parsed host and port.
  */
 
-#ifndef GHOTI_IO_GHSRV_FETCH_H
-#define GHOTI_IO_GHSRV_FETCH_H
+#ifndef GHOTI_IO_GHSRV_SRC_FETCH_FETCH_H
+#define GHOTI_IO_GHSRV_SRC_FETCH_FETCH_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -264,4 +264,4 @@ GHSRV_FetchStats ghsrv_fetch_stats(const GHSRV_Fetch * fetch);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_FETCH_H
+#endif // GHOTI_IO_GHSRV_SRC_FETCH_FETCH_H

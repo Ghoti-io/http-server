@@ -40,8 +40,8 @@
  * address that was checked.
  */
 
-#ifndef GHOTI_IO_GHSRV_SERVER_REVOCATION_H
-#define GHOTI_IO_GHSRV_SERVER_REVOCATION_H
+#ifndef GHOTI_IO_GHSRV_SRC_SERVER_REVOCATION_H
+#define GHOTI_IO_GHSRV_SRC_SERVER_REVOCATION_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -164,4 +164,4 @@ GHSRV_Result ghsrv_revocation_resolver(const GHSRV_Allocator * allocator,
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_SERVER_REVOCATION_H
+#endif // GHOTI_IO_GHSRV_SRC_SERVER_REVOCATION_H

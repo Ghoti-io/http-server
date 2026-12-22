@@ -30,8 +30,8 @@
  * 9110 section 7.8 (an `Upgrade` in a request below HTTP/1.1 is ignored).
  */
 
-#ifndef GHOTI_IO_GHSRV_WS_MESSAGE_INTERNAL_H
-#define GHOTI_IO_GHSRV_WS_MESSAGE_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_MESSAGE_WS_MESSAGE_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_MESSAGE_WS_MESSAGE_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -159,4 +159,4 @@ void ghsrv_message_ws_handshake_release(GHSRV_WsHandshake * handshake);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_WS_MESSAGE_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_MESSAGE_WS_MESSAGE_INTERNAL_H

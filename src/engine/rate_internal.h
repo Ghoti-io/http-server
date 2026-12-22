@@ -32,8 +32,8 @@
  * what time it is.
  */
 
-#ifndef GHOTI_IO_GHSRV_RATE_INTERNAL_H
-#define GHOTI_IO_GHSRV_RATE_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_ENGINE_RATE_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_ENGINE_RATE_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -98,4 +98,4 @@ uint64_t ghsrv_rate_window_end(const GHSRV_Rate * r, uint32_t window_ms);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_RATE_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_ENGINE_RATE_INTERNAL_H

@@ -31,8 +31,8 @@
  * walk and why each rule is what it is.
  */
 
-#ifndef GHOTI_IO_GHSRV_FORWARDED_INTERNAL_H
-#define GHOTI_IO_GHSRV_FORWARDED_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_FORWARDED_FORWARDED_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_FORWARDED_FORWARDED_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -118,4 +118,4 @@ void ghsrv_forwarded_scratch_free(
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_FORWARDED_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_FORWARDED_FORWARDED_INTERNAL_H

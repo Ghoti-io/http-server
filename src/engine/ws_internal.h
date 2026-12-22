@@ -50,8 +50,8 @@
  * References: RFC 6455 sections 5.4, 5.5 and 7; RFC 7692.
  */
 
-#ifndef GHOTI_IO_GHSRV_WS_INTERNAL_H
-#define GHOTI_IO_GHSRV_WS_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_ENGINE_WS_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_ENGINE_WS_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -317,4 +317,4 @@ int ghsrv_ws_in_frame(const GHSRV_Ws * ws);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_WS_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_ENGINE_WS_INTERNAL_H

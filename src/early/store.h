@@ -44,8 +44,8 @@
  * appendix F.5 on a restarted server).
  */
 
-#ifndef GHOTI_IO_GHSRV_EARLY_STORE_H
-#define GHOTI_IO_GHSRV_EARLY_STORE_H
+#ifndef GHOTI_IO_GHSRV_SRC_EARLY_STORE_H
+#define GHOTI_IO_GHSRV_SRC_EARLY_STORE_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -114,4 +114,4 @@ size_t ghsrv_early_store_entries(GHSRV_EarlyStore * store);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_EARLY_STORE_H
+#endif // GHOTI_IO_GHSRV_SRC_EARLY_STORE_H

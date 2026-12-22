@@ -31,8 +31,8 @@
  * that would run it.
  */
 
-#ifndef GHOTI_IO_GHSRV_ENGINE_INTERNAL_H
-#define GHOTI_IO_GHSRV_ENGINE_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_ENGINE_ENGINE_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_ENGINE_ENGINE_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -547,4 +547,4 @@ GHSRV_Result ghsrv_engine_create_ws(GHSRV_Role role, GHSRV_EngineKind kind,
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_ENGINE_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_ENGINE_ENGINE_INTERNAL_H

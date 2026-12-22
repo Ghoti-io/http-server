@@ -25,8 +25,8 @@
  * Pure: no sockets and no TLS.
  */
 
-#ifndef GHOTI_IO_GHSRV_DISPATCH_H
-#define GHOTI_IO_GHSRV_DISPATCH_H
+#ifndef GHOTI_IO_GHSRV_SRC_SERVER_DISPATCH_H
+#define GHOTI_IO_GHSRV_SRC_SERVER_DISPATCH_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -70,4 +70,4 @@ GHSRV_Dispatch ghsrv_dispatch_choose(const unsigned char * alpn,
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_DISPATCH_H
+#endif // GHOTI_IO_GHSRV_SRC_SERVER_DISPATCH_H

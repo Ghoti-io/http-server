@@ -30,8 +30,8 @@
  * event reaches the server once however often that is done.
  */
 
-#ifndef GHOTI_IO_GHSRV_COUNTS_INTERNAL_H
-#define GHOTI_IO_GHSRV_COUNTS_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_OBSERVE_COUNTS_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_OBSERVE_COUNTS_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -76,4 +76,4 @@ void ghsrv_counts_visit(
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_COUNTS_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_OBSERVE_COUNTS_INTERNAL_H

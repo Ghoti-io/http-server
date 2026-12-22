@@ -31,8 +31,8 @@
  * destroyed, so that the closed listener is still known by its pointer.
  */
 
-#ifndef GHOTI_IO_GHSRV_LISTENER_H
-#define GHOTI_IO_GHSRV_LISTENER_H
+#ifndef GHOTI_IO_GHSRV_SRC_SERVER_LISTENER_H
+#define GHOTI_IO_GHSRV_SRC_SERVER_LISTENER_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -149,4 +149,4 @@ void ghsrv_listener_free(GHSRV_ListenerRecord * record);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_LISTENER_H
+#endif // GHOTI_IO_GHSRV_SRC_SERVER_LISTENER_H

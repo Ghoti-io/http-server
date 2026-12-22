@@ -39,8 +39,8 @@
  * connection and destroy the session there.
  */
 
-#ifndef GHOTI_IO_GHSRV_SESSION_INTERNAL_H
-#define GHOTI_IO_GHSRV_SESSION_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_SESSION_SESSION_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_SESSION_SESSION_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -385,4 +385,4 @@ void ghsrv_session_want_content(
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_SESSION_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_SESSION_SESSION_INTERNAL_H

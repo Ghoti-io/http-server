@@ -27,8 +27,8 @@
  * `tls` and `certificate` judge.
  */
 
-#ifndef GHOTI_IO_GHSRV_FETCH_INTERNAL_H
-#define GHOTI_IO_GHSRV_FETCH_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_FETCH_FETCH_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_FETCH_FETCH_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -201,4 +201,4 @@ void ghsrv_fetch_request_free(const GHSRV_Allocator * allocator, char * storage)
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_FETCH_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_FETCH_FETCH_INTERNAL_H

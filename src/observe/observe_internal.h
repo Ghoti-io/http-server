@@ -36,8 +36,8 @@
  * Everything runs on the connection's loop thread.
  */
 
-#ifndef GHOTI_IO_GHSRV_OBSERVE_INTERNAL_H
-#define GHOTI_IO_GHSRV_OBSERVE_INTERNAL_H
+#ifndef GHOTI_IO_GHSRV_SRC_OBSERVE_OBSERVE_INTERNAL_H
+#define GHOTI_IO_GHSRV_SRC_OBSERVE_OBSERVE_INTERNAL_H
 
 #include <ghoti.io/http-server/macros.h>
 
@@ -258,4 +258,4 @@ void ghsrv_observed_test_refuse_posts(size_t n);
 }
 #endif
 
-#endif // GHOTI_IO_GHSRV_OBSERVE_INTERNAL_H
+#endif // GHOTI_IO_GHSRV_SRC_OBSERVE_OBSERVE_INTERNAL_H
