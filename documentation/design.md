@@ -1,8 +1,8 @@
 # HTTP Server: design
 
 **Status:** in progress. HTTP/1.1, HTTP/2 and WebSocket over both are built,
-in the clear and over TLS. *What exists* says what is implemented and what is only
-declared, and the rest of this document describes what is planned.
+in the clear and over TLS. *What exists* lists what is implemented; the text says so where something
+is only declared.
 
 ## Purpose
 
@@ -163,13 +163,16 @@ build.
   `ghsrv_allocator_default`.
 - `GHSRV_Limits` and `GHSRV_Timeouts`, with `ghsrv_limits_default`,
   `ghsrv_limits_validate`, `ghsrv_timeouts_default` and
-  `ghsrv_timeouts_validate` (*Limits and timeouts* below).
+  `ghsrv_timeouts_validate`, and the calls that walk, read and set their
+  fields by name (*Limits and timeouts* below).
 - The engine interface, `engine.h`: `GHSRV_Engine` with its role
   (`GHSRV_Role`) and protocol (`GHSRV_EngineKind`), bytes in and out, the time
   and one deadline, the close state, the application's calls, the events and
   what they carry, and every check the protocols share (*The engines* below).
   The HTTP/1.1 and HTTP/2 servers are built behind it (*The HTTP/1.1 server
-  engine*, *The HTTP/2 server engine*).
+  engine*, *The HTTP/2 server engine*), and an HTTP/1.1 client that carries one
+  exchange (*The revocation fetcher*). An HTTP/2 client is declared and not
+  built.
 - The shared message layer, internal to the library: `Expect`, the content
   rule, the fields the library owns, `Date`, the content-length count, and the
   refusal and timeout outcomes (*The shared message layer*
@@ -185,6 +188,12 @@ build.
   `ghsrv_request_scheme`, `ghsrv_request_peer_address`,
   `ghsrv_request_local_address`, `ghsrv_request_client` and
   `ghsrv_request_tls`.
+- Asking a client for a certificate after the handshake,
+  `ghsrv_request_request_client_auth` (*Post-handshake authentication* below).
+- Revocation checking of client certificates with a fetcher for OCSP responses
+  and CRLs: `GHSRV_RevocationFetch` in the server's configuration turns it on,
+  and `revocation.h` holds the policy of where it may connect (*The revocation
+  fetcher* below). The fetcher itself is internal.
 - TLS listeners, ALPN dispatch and protocol hooks, the authority check, the
   forwarding fields and HSTS (*Serving on sockets*).
 - Early data: the replay store, the classification of early requests, 425, the
@@ -193,12 +202,14 @@ build.
   `GHSRV_ServerStats` (*Early data* below).
 - The server, `server.h`: `GHSRV_Server` with `ghsrv_server_config_default`,
   `_create`, `_attach_loop`, `_run_threads`, `_join`, `_listen`,
-  `_adopt_listener`, `_reload_tls`, `_rotate_ticket_key`, `_stop`, `_destroy`,
-  `_stats` and `_net`, with `GHSRV_ListenerConfig`; and, internal
+  `_adopt_listener`, `_reload_tls`, `_rotate_ticket_key`, `_reload_settings`,
+  `_settings`, `_stop`, `_destroy`, `_stats` and `_net`; `GHSRV_ListenerConfig`
+  with `ghsrv_listener_config_default` and `ghsrv_listener_config_problem`;
+  `ghsrv_stats_visit`; and, internal
   to the library, the connection driver that serves the connection layer
   over each `net` connection (*Serving on sockets* below).
 - Request fibers (`fiber.h`), the cancel watch and the label (*The request
-  object*); settings by name and reloading (*Limits and timeouts*).
+  object*).
 - What a server tells of itself: the counters and their names (*Counters*),
   and the hooks that report each request, each connection and each event, with
   a name for every value they give (`report.h`, *Reports and events*).
@@ -206,18 +217,23 @@ build.
   fit example*).
 - The echo example, `examples/echo.h` and `examples/echo_server.c` (*The
   echo example* below), which the loopback tests serve.
-- `make check-interop` and `make interop-plants`, independent clients,
-  servers in front and conformance suites against the two examples
+- `make check-interop`, `make interop-plants` and `make interop-peers`:
+  independent clients, servers in front and conformance suites against the two
+  examples
   (*Interoperability* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
-- Unit tests of all of the above; four fuzz harnesses: `fuzz_forwarded.cpp`,
+- Unit tests of all of the above; seven fuzz harnesses: `fuzz_forwarded.cpp`,
   which drives the forwarding fields' walk; `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, by member, by name
   and through a reload, NULL settings, and engine creation in every role and protocol and at every creation time, the
   edges of the time range included; `fuzz_h1_engine.cpp`, which drives the
-  HTTP/1.1 engine (*The HTTP/1.1 server engine*), and `fuzz_h2_engine.cpp`,
-  which drives the HTTP/2 engine; and the gates `make test`
-  runs. The harness decodes every multi-byte field from fixed-width
+  HTTP/1.1 engine (*The HTTP/1.1 server engine*); `fuzz_h2_engine.cpp`,
+  which drives the HTTP/2 engine; `fuzz_ws_engine.cpp`, which drives the
+  WebSocket engine; `fuzz_fetch.cpp`, which drives the revocation fetcher's URL
+  reader, its requests, the client engine and the fetcher's core; and
+  `fuzz_early.cpp`, which drives a session in its early window and the
+  anti-replay store; and the gates `make test`
+  runs. Each harness decodes every multi-byte field from fixed-width
   little-endian bytes, so a seed means the same input on a 32-bit or
   big-endian host as on the one that wrote it. `make fuzz-replay`, one of
   those gates, builds each harness with the ordinary compiler and feeds it
@@ -263,7 +279,8 @@ values; a connection keeps the values it started with.
 **No field is zero.** There is no "unlimited", no "never" and no value that
 means "the default": a zero would make one number say two things, and a wait
 that never ends is the shape every slow-client attack has. `_validate()`
-refuses a zero in any field, and two orderings that could never work (below).
+refuses a zero in any field, and the values and orderings that could never
+work (below).
 
 **Every field is set, and every field is checked.** `_default()` and
 `_validate()`'s zero check are generated from one list of each struct's
@@ -301,7 +318,7 @@ caller.
 structs for its own connection, except two that only mean something across
 connections: `revocation_max_bytes_in_flight` and
 `revocation_max_fetches_per_loop`. The server object enforces those across
-its connections when it is built. `revocation_fetch_ms` runs inside the
+its connections. `revocation_fetch_ms` runs inside the
 connection layer's TLS handshake timeout, which is the connection layer's
 setting, so creating a server, and reloading one, refuses a
 `revocation_fetch_ms` longer than the handshake time in force (a handshake
@@ -361,7 +378,7 @@ them from there and gets no fields for them here.
 ### Timeouts
 
 When one fires, the outcome is the one in the last column; every row is a test
-and a planted defect, added when its protocol is built.
+and a planted defect.
 
 | Field | Default | Bounds | When it fires | Why this number |
 | --- | --- | --- | --- | --- |
@@ -402,14 +419,14 @@ in 64 bits, where 32-bit fields cannot overflow.
 | `ws_max_message_bytes` | 1 MiB | one WebSocket message after reassembly and decompression, exact (over it: Close 1009); held whole before delivery unless the application asks for parts, in which case it bounds the work one message may cost and not the memory | 1 MiB holds any ordinary text or JSON message. An uncapped message would be an uncapped bill of CPU and bandwidth for one connection, so streaming keeps the cap: a deployment that takes large uploads raises it and reads in parts |
 | `ws_max_frame_payload` | 1 MiB | one WebSocket frame's payload, refused at its header before any of it is read (over it: Close 1009) | equal to the message cap by default; the codec refuses a frame cap above the message cap, since a frame is never larger than its message. A compressed frame is allowed the extension's own overhead, one sixty-fourth and 16 octets, before it is refused |
 | `ws_max_upgrade_body_bytes` | 4 KiB | the content of an HTTP/1.1 request asking to upgrade to WebSocket, read in full before the 101 (over it: 413 and close) | the opening handshake is a GET (RFC 6455 section 4.1), content in a GET has no defined meaning (RFC 9110 section 9.3.1), and the handshake puts nothing in it; the bound exists only so that a client that sends a few bytes anyway is still answered, and 4 KiB is ample for that while holding almost nothing per connection |
-| `ws_stream_chunk_bytes` | 64 KiB | the most octets one read delivers when a message is read in parts; text parts end on a code point | not above `ws_max_frame_payload` and at least 4, a code point's longest form. Memory held for receiving is then one part plus at most three octets, not one message |
+| `ws_stream_chunk_bytes` | 64 KiB | the most octets one read delivers when a message is read in parts; text parts end on a code point | at least 4, a code point's longest form. A part is cut from one frame, so a value above `ws_max_frame_payload` is allowed and has no more effect than one equal to it. Memory held for receiving is then one part plus at most three octets, not one message |
 | `ws_max_fragments` | 1,024 | frames in one WebSocket message (the 1,025th: Close 1009) | the cheapest way to make a server do work is a long stream of tiny frames (RFC 6455 section 10.4); 1,024 frames is far more than a sender that splits a message into frames of useful size ever makes |
 | `ws_max_control_per_interval` | 128 | Ping, Pong and Close frames from the peer in ten seconds (the 129th: Close 1008) | an honest peer pings every half minute and a flood is the usual attack; the count is renewed only by the engine's clock |
 | `ws_max_expansion_ratio` | 1,032 | output octets per input octet of one permessage-deflate message, with a slack of 256 octets (over it: Close 1009) | 1,032 is the compressed format's own ceiling (a 258-octet match in two bits), so no valid stream is refused; a lower value refuses a decompression bomb sooner |
 | `h2_max_stream_buffered_bytes` | 256 KiB | an HTTP/2 stream's request content buffered and not yet read by its handler; a hard cap from the client's acknowledgment of the SETTINGS, because the engine advertises a `SETTINGS_INITIAL_WINDOW_SIZE` no larger than it, so a peer within flow control cannot pass it; until then the protocol's 65,535 applies (RFC 9113 sections 6.5.3, 6.9.2), so a cap under it is overrun at most to that, once | connection-level flow-control credit is returned as bytes are buffered, so one unread body cannot stall the other streams; 256 KiB is about four times the protocol's initial window of 65,535 bytes. Any size is a valid window (RFC 9113 section 6.9.2), so the only floor is that no cap is zero |
 | `h2_max_connection_buffered_bytes` | 4 MiB | HTTP/2 request content buffered for all of a connection's streams and not yet read; at it, connection-level credit is held back until the total falls, so the connection window bounds what arrives past it | sixteen streams filled to their own cap; not below `h2_max_stream_buffered_bytes`, nor 65,535, the window a connection starts with (RFC 9113 section 6.9.2) |
 | `pha_max_buffered_bytes` | 64 KiB | plaintext buffered behind an HTTP/1.1 request waiting for post-handshake authentication; past it reading stops until the answer, and more than this arriving closes the connection | four TLS records of the largest size (16 KiB of plaintext each). It narrows RFC 8446 section 4.6.2, under which a client may send any amount of data before it answers: an answer behind more than the bound is never read, and the client is closed at `pha_answer_ms`. A route that takes uploads asks on a request of its own, before the upload, and not on the request that carries it |
-| `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards (RFC 9112 section 9.6) | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read. So a client still uploading more than this after a refusal is closed while it sends, and may see a reset before it reads the refusal; that is the price of the bound, and the first real-socket gate measures what such a client sees |
+| `linger_max_discard_bytes` | 64 KiB | what the staged close reads and discards (RFC 9112 section 9.6) | enough to take in a client's request still in flight; an unread body larger than that is cheaper to cut off than to read. So a client still uploading more than this after a refusal is closed while it sends, and may see a reset before it reads the refusal; that is the price of the bound |
 | `h1_max_unread_body_bytes` | 64 KiB | HTTP/1.1 request content reported to the application and not yet taken; past it the engine stops reading until some is taken, and its body timers wait | the HTTP/1.1 counterpart of `h2_max_stream_buffered_bytes`, which flow control can lower and HTTP/1.1 cannot, so it is a quarter of that: four 16 KiB reads, enough to keep a reader that keeps up from waiting on the socket. The connection layer holds that content in two buffers, the view a read delivered and what arrived after it; the content in both together is within the bound, and each buffer is grown to at most the bound, so their memory is at most twice it. Bounding the memory itself by the bound would mean freeing and allocating a buffer at every read |
 | `h1_max_drain_bytes` | 64 KiB | request content left unread when its response ends, which the engine reads and discards to keep the connection (RFC 9112 section 9.3); more than this, or chunked content of unknown length, and the connection closes after the response instead | equal to the staged close's discard bound, the other place the server reads to throw away; past it a new connection costs less than reading |
 | `output_max_bytes` | 64 KiB | response bytes waiting for the peer; content past it is taken only as the peer reads | four 16 KiB writes in flight keep a fast peer's link busy, and a slow peer holds no more than this per connection. Heads the engine writes itself go in 256 bytes it keeps for them, so a refusal is always answered |
@@ -423,11 +440,11 @@ in 64 bits, where 32-bit fields cannot overflow.
 streams a connection can name, RFC 9113 section 5.1.1);
 `h2_max_connection_buffered_bytes` not below `h2_max_stream_buffered_bytes`
 nor 65,535; `ws_max_frame_payload` not above
-`ws_max_message_bytes`; `ws_stream_chunk_bytes` at least 4 and not above
-`ws_max_frame_payload`; `ws_max_fragments` and `ws_max_control_per_interval`
+`ws_max_message_bytes`; `ws_stream_chunk_bytes` at least 4; `output_max_bytes` at
+most a quarter of the largest `size_t`; `ws_max_fragments` and `ws_max_control_per_interval`
 at most 2^32-1 (the codec counts them in 32 bits); and
 `revocation_max_crl_bytes` not above `revocation_max_bytes_in_flight` (a CRL
-larger than everything allowed in flight could never be held); and
+larger than everything allowed in flight could never be held);
 `revocation_max_response_head_bytes` from 1 KiB to 64 KiB; and
 `early_store_max_entries` at most 2^24.
 
@@ -529,14 +546,13 @@ protocol is asked, so none can leave one out:
   ordinary method.
 
 **The role is part of the interface.** An engine is made as a server or as a
-client and nothing in it assumes the connection was accepted. The server comes
-first, but a client needs the same engines: this library's own revocation
-fetcher sends a request on the HTTP/1.1 engine, and the HTTP client runtime
-will need both protocols. Where the RFCs' rules are the same in both
+client and nothing in it assumes the connection was accepted, because a client needs the
+same interface: this library's own revocation fetcher sends its requests
+through an HTTP/1.1 client engine, and an HTTP client runtime needs both
+protocols. Where the RFCs' rules are the same in both
 directions they are written once and shared, so a client role does not get a
 second, less tested copy; and because the role is chosen, never defaulted, a
-piece of code that quietly assumes it is serving is a test failure now rather
-than a bug found when the client role arrives. To make that hold:
+piece of code that quietly assumes it is serving is a test failure. To make that hold:
 
 - the role is an argument of `ghsrv_engine_create`, with no default; zero is
   not a role, so a zeroed variable cannot select one;
@@ -546,10 +562,10 @@ than a bug found when the client role arrives. To make that hold:
   so no protocol can leave the check out, and keep no time when they do;
 - each protocol reads the role from the engine.
 
-**Tested before any protocol exists.** The shared layer hands each call to a
+**The shared layer is tested apart from the protocols.** The shared layer hands each call to a
 protocol's table of entry points. The tests make engines with a recording
 table of their own (an internal entry point, not exported), so every line that
-hands a call on runs now: each entry receives its arguments unchanged and its
+hands a call on is run by itself: each entry receives its arguments unchanged and its
 answer comes back unchanged; every entry, the protocol's start included, sees
 the role the engine was made with; the role-restricted entries are never
 reached in the other role; and a start that fails leaves nothing allocated.
@@ -559,19 +575,20 @@ create that takes a time past `GHSRV_TIME_MAX`; field arrays not looked inside;
 101 allowed over HTTP/2; HTTP/2 exchanges not capped at 31 bits; a dispatch
 that changes an argument; a failed start that leaks the engine. A protocol's
 own role assumptions are inside its engine, where this table cannot see them,
-so each engine owes role plants of its own when it is built: HTTP/1.1,
-HTTP/2, and the WebSocket and client paths that use them.
+so each engine has role plants of its own.
 
 **What is built.** Every call is declared, with its arguments, its checks and
-its results, and the HTTP/1.1 and HTTP/2 servers each fill in a table of entry
-points. The client role is not built yet: `ghsrv_engine_create` succeeds for it
-and reports the protocol and role, such an engine has no
-output, no deadline and no wish to read, and every call that would run a
-protocol checks its arguments, role and time, keeps the time, and returns
-`GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. The HTTP/1.1 client is
-built with the revocation fetcher, its one user here; building it earlier
-would be code with no caller to keep it honest. A role plant checks that the
-HTTP/1.1 client is not quietly given the server's table.
+its results. Three tables of entry points are filled in: the HTTP/1.1 server,
+the HTTP/2 server and the HTTP/1.1 client. The client is written for its one
+user here, the revocation fetcher, and does what that needs and no more: one
+exchange on a connection, no trailer section sent (`GHSRV_ERR_UNSUPPORTED`) and
+no deadlines of its own (*The revocation fetcher* describes it).
+`ghsrv_engine_create` makes one for any caller. The HTTP/2 client is not
+built: creating one succeeds and reports the protocol and role, such an engine
+has no output, no deadline and no wish to read, and every call that would run
+the protocol checks its arguments, role and time, keeps the time, and returns
+`GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. A role plant checks that
+the HTTP/1.1 client is not quietly given the server's table.
 
 **The close state.** `ghsrv_engine_close_state` says how far the connection is
 through ending, which is what a driver acts on: `OPEN`; `WRITE_DONE` (once
@@ -584,8 +601,9 @@ time, which is what `Date` is written from; an engine never told it writes no
 `Date`, as RFC 9110 section 6.6.1 allows a server without a clock.
 `ghsrv_engine_internal_errors` counts the times the engine's own invariant
 failed, which the tests and the fuzz harness require to stay zero.
-`ghsrv_engine_fail` is the call for a handler that failed: 500 and close
-before the head, a cut-off response after it.
+`ghsrv_engine_fail` is the call for a handler that failed: before the head it
+is answered 500, after which HTTP/1.1 closes the connection and HTTP/2 ends that
+stream alone; after the head the response is cut off.
 
 ### The HTTP/1.1 server engine
 
@@ -690,7 +708,8 @@ the reasons:
   authentication fields; `Age`, `Cache-Control`, `Expires`, `Pragma`,
   `Date`, `Location`, `Retry-After` and `Vary`; `Content-Type`,
   `Content-Encoding`, `Content-Language`, `Content-Location` and
-  `Content-Range`; and `Set-Cookie` (RFC 6265 section 4.1), besides the
+  `Content-Range`; `Set-Cookie` (RFC 6265 section 4.1); and `Strict-Transport-Security`,
+  besides the
   framing fields refused everywhere. A 1xx to an HTTP/1.0 request is
   dropped, since that client cannot read one (RFC 9110 section 15.2), and the call succeeds. The application
   cannot send 100 or 101: the engine sends 100, and 101 is sent only for an
@@ -912,7 +931,9 @@ ended as complete; content past it is refused to the caller. A head over the
 client's `SETTINGS_MAX_HEADER_LIST_SIZE` resets that stream `INTERNAL_ERROR`
 and cancels the exchange. A response that ends before its request has is
 followed by `RST_STREAM NO_ERROR` (RFC 9113 section 8.1). `abort` resets with
-`CANCEL` and `fail` with `INTERNAL_ERROR`, neither counted against the client.
+`CANCEL`. `fail` answers 500 on the stream when no response head was given, and
+resets with `INTERNAL_ERROR` when one was. Neither is counted against the
+client.
 
 **What a frame costs.** A call looks at the exchanges it names and at those
 whose clock or wait has come due, whatever number is open. What the engine has
@@ -1006,7 +1027,7 @@ connection ends `ENHANCE_YOUR_CALM`.
 | --- | --- | --- |
 | more than `h2_max_dispatched_streams` exchanges before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | no, but bounded (*Refusals*, above) |
 | the memory budget pressed, or a drain, before any handler has seen the request | `RST_STREAM REFUSED_STREAM` | no, but bounded (*Refusals*, above) |
-| a request the engine answers itself (400, 413, 417, 421) | the response, then `RST_STREAM NO_ERROR` if the request is not complete | yes |
+| a request the engine answers itself (400, 413, 417, 421, or 501 for an extended CONNECT to a protocol it does not serve) | the response, then `RST_STREAM NO_ERROR` if the request is not complete | yes |
 | a malformed request | `RST_STREAM PROTOCOL_ERROR` | yes |
 | a request's header section over the codec's limits | 431, then `RST_STREAM NO_ERROR` if the request is not complete | yes |
 | a trailer section over the codec's limits | `RST_STREAM ENHANCE_YOUR_CALM` | yes |
@@ -1014,11 +1035,12 @@ connection ends `ENHANCE_YOUR_CALM`.
 | content stalled or too slow; a response a client's window holds too long | `RST_STREAM CANCEL` | yes |
 | the application ends the response before the request is over | `RST_STREAM NO_ERROR` | no |
 | the application aborts | `RST_STREAM CANCEL` | no |
-| the application fails, or gives content short of its declared length, or a head over the client's limit | `RST_STREAM INTERNAL_ERROR` | no |
+| the application fails before it gives a response head | 500, then `RST_STREAM NO_ERROR` if the request is not complete | no |
+| the application fails after its response head, or gives content short of its declared length, or a head over the client's limit | `RST_STREAM INTERNAL_ERROR` | no |
 | a header block not finished in time; a connection that takes nothing for too long | `GOAWAY ENHANCE_YOUR_CALM` | |
 | no preface or first `SETTINGS` in time; a renegotiation | `GOAWAY PROTOCOL_ERROR` | |
 | no acknowledgement of this end's `SETTINGS` in time | `GOAWAY SETTINGS_TIMEOUT` | |
-| no open stream for `h2_idle_ms`; a stop | two `GOAWAY NO_ERROR` (below) | |
+| no open stream for `h2_idle_ms`; a stop | two `GOAWAY NO_ERROR` (above) | |
 
 **What HTTP/2 does not do here**, each for a reason:
 
@@ -1310,7 +1332,7 @@ version and drift in the other:
 | The framing fields are the library's: `Content-Length`, `Transfer-Encoding` and their HTTP/2 equivalents, and `Date`; `Server` is never added | `ghsrv_message_check_fields` | | |
 | `Date` as an IMF-fixdate (RFC 9110, 5.6.7 and 6.6.1), whose year has four digits, so a time outside years 1 to 9999 is refused | `ghsrv_message_date` | | |
 | Content sent is checked against the length the head declared, under the content rule: framed content must meet the length exactly; a head with no content (HEAD, 304) may declare the length of content it does not carry, so its end is never a shortfall and any content after it is refused; a tunnel declares none. A mismatch aborts the exchange so the peer sees an incomplete message, never a complete wrong one | `ghsrv_message_length_start`, `_add`, `_end` | no terminating chunk, or the length unmet | RST_STREAM |
-| A refused request gets the status for its cause (400 malformed, 505 version, 501 transfer coding or method, 414 target, 431 fields or trailers, 413 content, 400 chunk line, 503 out of memory, 500 internal), unless its response has started; and two causes that arise only before dispatch, over the memory budget and draining, are 503 and close in HTTP/1.1 and `REFUSED_STREAM` in HTTP/2, which RFC 9113 section 8.7 allows only for a stream no handler has seen (so the exchange state says whether it was dispatched). A client engine asked to start an exchange in either state returns `GHSRV_ERR_REFUSED` | `ghsrv_message_refusal_outcome` | status and close | status where RFC 9113 allows one, then a reset; `REFUSED_STREAM` before dispatch |
+| A refused request gets the status for its cause (400 malformed, 505 version, 501 transfer coding or method, 414 target, 431 fields or trailers, 413 content, 400 chunk line, 417 expectation, 421 authority not served, 501 an extended CONNECT's protocol, 503 out of memory, 500 internal), unless its response has started; and two causes that arise only before dispatch, over the memory budget and draining, are 503 and close in HTTP/1.1 and `REFUSED_STREAM` in HTTP/2, which RFC 9113 section 8.7 allows only for a stream no handler has seen (so the exchange state says whether it was dispatched). The 425 for early data is not in this table (*Early data*) | `ghsrv_message_refusal_outcome` | status and close | status where RFC 9113 allows one, then a reset; `REFUSED_STREAM` before dispatch |
 | An application that releases a request, or fails an exchange, with no response head given (RFC 9110, 15.6.1) | `ghsrv_engine_fail` | 500 and close | 500 on the stream, then `RST_STREAM NO_ERROR` if the request is not complete |
 | What each timeout does when it fires (*Limits and timeouts*); the timeout kinds are tied to the fields of `GHSRV_Timeouts` by a test whose table must grow with the struct | `ghsrv_message_timeout_outcome` | | |
 
@@ -1321,10 +1343,11 @@ The layer is internal: it is the engines' shared code, not a promise to an
 application, which sees its effects through the engines. Every rule that does
 not depend on the version is built for both versions and both roles: `Expect`,
 the content rule, the fields the library owns, the date and the content-length
-count. The two outcome tables, a refusal's and a timeout's, are built for the
+count. The two outcome tables, a refusal's and a timeout's, are for the
 HTTP/1.1 server and the HTTP/2 server; for the client role they return
-`GHSRV_ERR_UNSUPPORTED` and write nothing until the engine that first needs
-them is built, which a unit test requires for every cause and timeout.
+`GHSRV_ERR_UNSUPPORTED` and write nothing, which a unit test requires for every
+cause and timeout. The HTTP/1.1 client engine does not use them: it refuses
+nothing with a status and keeps no clock.
 
 How each rule reads its RFC, where the text leaves a choice:
 
@@ -1356,8 +1379,7 @@ How each rule reads its RFC, where the text leaves a choice:
 ## The request object
 
 A request reaches the application as a `GHSRV_Request` (`request.h`), and its
-lifetime is fixed before the code that creates one exists, because
-everything that serves one depends on it:
+lifetime follows these rules:
 
 - **Reference counted.** The handler is given the request holding one
   reference and is done with it when it calls `ghsrv_request_release`;
@@ -1478,12 +1500,11 @@ everything that serves one depends on it:
   reference or hand-off is outstanding, and the refusal reports how many;
   stopping the server is never refused.
 
-What exists now is the object, its reference count (tested from many threads
-at once, and at the top of the count), its head and every call that acts on
-it, over the HTTP/1.1 engine. The connection layer that makes requests
+The reference count is tested from many threads at once, and at the top of the
+count. The connection layer that makes requests
 (`src/session/`) is internal: it takes a connection's bytes and time, runs
 the engine, hands each request to a handler, and carries the calls into the
-engine. It stays internal: what an application uses is the server
+engine. What an application uses is the server
 (*Serving on sockets*), which makes one for each connection its listeners
 accept, and whose destruction the references hold. Its tests drive it with
 bytes and a real event loop,
@@ -1791,7 +1812,7 @@ declines new work while draining.
 ### Listeners
 
 `ghsrv_server_listen` and `_adopt_listener` take a `GHSRV_ListenerConfig`
-(`ghsrv_listener_config_default`; NULL means its defaults, cleartext HTTP/1.1).
+(`ghsrv_listener_config_default`; NULL means its defaults, HTTP/1.1 and HTTP/2 in the clear).
 It holds `net`'s `GNIO_ListenerConfig` for the address, the backlog and the
 PROXY protocol, the set of protocols, the TLS settings, protocol hooks, the
 proxies believed, the ports a request may name, and HSTS. The server copies
@@ -1809,10 +1830,12 @@ refused, and listening refuses the same ones:
 | --- | --- |
 | no protocol, or an unknown one | there would be nothing to serve |
 | `net`'s `on_accept`, `on_closed`, `ctx`, `tls` or `forwarding_proxies` set | the server sets them |
-| an ALPN list in the TLS settings or the context config | the list is built from the protocols and hooks, so that it cannot offer what nothing serves |
+| an ALPN list, or a list of protocols for TLS 1.3 alone, in the TLS settings or the context config | the list is built from the protocols and hooks, so that it cannot offer what nothing serves |
 | `early_data.enabled` on a cleartext listener, without ticket keys, with `ticket_count` 0, without TLS 1.3, or with `max_bytes` 0 or past the TLS limit; or `max_early_data` or `anti_replay` set in the TLS settings | no ticket of such a listener could carry early data, and the server sets those two itself from `early_data` |
+| a revocation fetcher in the TLS settings | the server supplies its own, when `revocation_fetch` turns it on |
 | `h2` alone, with TLS 1.2 and not TLS 1.3, and without `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, without secp256r1, or with no RSA key | RFC 9113 section 9.2.2: the listener could serve nothing. With HTTP/1.1 or a hook beside it, or with TLS 1.3 allowed, it is not refused (below) |
-| a hook without TLS, or named `h2`, `h2c`, `http/1.1`, `http/1.0`, empty, over 255 bytes or twice | a hook is chosen by ALPN alone |
+| a hook without TLS, with no `accept` callback, or named `h2`, `h2c`, `http/1.1`, `http/1.0`, empty, over 255 bytes or twice | a hook is chosen by ALPN alone, and `accept` is what it is for |
+| an unknown forwarding syntax or field, `X-Forwarded-*` believed with no field of it named, or its fields named for another syntax | the setting does not say what is believed |
 | proxies listed and believed about nothing, forwarding or a gateway with no proxy listed, a prefix that is none | each says something the listener would not do |
 | `authority_ports` without TLS, or naming 0 | ports are checked over TLS only |
 | HSTS on a cleartext listener with no trusted gateway | a policy may only travel over a secure transport (RFC 6797 section 7.2) |
@@ -2015,13 +2038,19 @@ never reported ended unless its framing said so.
 `examples/echo.h` is a handler that answers every request with its own
 content, and a `GET` of `/whoami` with what the server knows of the request
 (scheme, authority, client, peer, TLS version, suite, ALPN protocol, server
-name, client certificate, and how many cookies came). Five more targets give a client something
+name, client certificate, and how many cookies came). More targets give a client something
 particular to test: `/large/N` (N bytes of the pattern), `/digest` (the
 content's length and FNV-1a digest), `/trailers` (the content echoed, then a
 trailer section with the same two and the request's own `x-` trailers),
 `/slow/N` (answered after N milliseconds from another thread, at most four
-seconds) and `/own-name` (as `/whoami` when the request is for the server name
-the TLS connection was opened with, and 421 when it is for another). `examples/echo_server.c` a program that serves
+seconds), `/own-name` (as `/whoami` when the request is for the server name
+the TLS connection was opened with, and 421 when it is for another), `/misdirected` (how many requests `/own-name`
+answered 421), `/count` (how many requests the handler has been given), `/pha` (asks for a
+client certificate after the handshake, then answers as `/whoami` does) and
+`/early/safe`, `/early/unsafe`, `/early/refuse`, `/early/state` and
+`/early/count` (how a request that came as early data was treated). The
+WebSocket routes, under `/ws/`, are in `examples/echo_ws.h`.
+`examples/echo_server.c` is a program that serves
 it (`--address`, `--port`, `--threads`, `--size`, `--max-per-address`,
 `--write-stall-ms`, `--idle-ms`; it prints `listening on <address>:<port>`,
 and stops, drains for five seconds and destroys its server on SIGINT or
@@ -2031,11 +2060,16 @@ name to the last, and a name no identity has is then refused); `--client-ca`
 asks for a client certificate; `--nist` offers the suites and groups of NIST
 SP 800-52 Rev. 2 alone; `--hsts`, `--proxy` (the PROXY header),
 `--trusted-proxy`, `--forwarded`, `--gateway` and `--authority-port` set the
-matching fields of the listener. The tests link
+matching fields of the listener. `--pha` and `--pha-mode` offer post-handshake
+authentication; the `--revocation-` options turn on and limit the fetching of
+OCSP responses and CRLs; `--early-bytes`, `--early-store-max`, `--early-window`
+and `--ticket-key` set early data; `--ws-origin`, `--ws-raised` and `--no-ws`
+set WebSocket; and `--log-closes` prints how each WebSocket ended. SIGHUP reads
+the certificate files again. The tests link
 the same handler. The example and the loopback tests have been built and
-run on Linux only: the console handler and the stop event on Windows'
-branch of `echo_server.c`, and the Winsock branch of the tests (`WSAPoll`,
-its reset errors, `SD_SEND`), have never been compiled, and each carries a
+run on Linux only: the console handler and the stop event on the Windows
+branch of `examples/options.h`, and the Winsock branch of the tests (`WSAPoll`,
+its reset errors, `SD_SEND`), have never been run on Windows, and each carries a
 `TODO(windows)` marker saying so.
 
 - The content is read with `ghsrv_request_read` and written back with
@@ -2212,14 +2246,17 @@ slowhttptest, which holds connections open as long as a server allows;
 testssl.sh, which probes what a TLS server offers; and haproxy, a proxy in
 front of one; and, over HTTP/2, curl, `nghttp` and `h2load` (nghttp2's
 clients), a client built on Go's `golang.org/x/net/http2`, Python's `h2`,
-h2spec, and two browsers, Chromium and Firefox ESR, driven headless.
+h2spec, and two browsers, Chromium and Firefox ESR, driven headless; over WebSocket,
+the Autobahn test suite, Python's `websockets`, Go's `gorilla/websocket` and the
+browsers; and, for revocation, `openssl ocsp` and `openssl ca` as the responder
+and the issuer.
 Each is an oracle by its behavior only. curl, slowhttptest,
 testssl.sh, haproxy and nghttp2's clients run in an image built from
 `tools/oracle/containers/peers/Containerfile`, the Go client, `h2` and h2spec
 in one built from `tools/oracle/containers/h2peers/Containerfile`, the browsers
 in one built from `tools/oracle/containers/browsers/Containerfile` (`make
 interop-build` builds all three); the two
-command-line TLS clients run in the images `libs/certificate` and `libs/tls`
+command-line TLS clients run in the images the certificate and tls libraries
 build for their own oracles (`make oracle-build` in the former, `make
 oracle-build-gnutls` in the latter). The example runs in the build image, all
 of them on the host's network. The target needs a container engine, so
@@ -2429,7 +2466,7 @@ names that passes, so that the file cannot outlive what it records.
 | h2spec case | Modes | Why it fails here |
 | --- | --- | --- |
 | `http2/3.5`, invalid connection preface | cleartext | a listener in the clear takes HTTP/1.1 too, so what does not begin with the preface is an HTTP/1.1 request |
-| `http2/5.3.1`, HEADERS that depends on itself | both | RFC 9113 section 5.3.2 removes RFC 7540 priority signaling |
+| `http2/5.3.1`, HEADERS that depends on itself | both | RFC 9113 section 5.3.2 deprecates RFC 7540 priority signaling |
 | `http2/5.3.1`, PRIORITY that depends on itself | both | the same |
 
 **WebSocket.** The pinned Autobahn|Testsuite `fuzzingclient` runs its 517
@@ -3110,59 +3147,6 @@ default, a name that resolves to anything but a public address is refused,
 and so is a literal. The cloud metadata class is never reached by allowing
 another.
 
-**Post-handshake authentication** (RFC 8446 section 4.6.2) lets a route ask a
-client for a certificate after the handshake, so that only the routes that
-need one trouble the client for it. The listener offers it with
-`post_handshake_auth` in its TLS context, and a handler asks with
-`ghsrv_request_request_client_auth(request, mode, completion)`, in the mode
-`GTLS_CLIENT_AUTH_REQUEST` (an answer with no certificate is declined and the
-request goes on) or `GTLS_CLIENT_AUTH_REQUIRE` (it ends the connection). The
-call is refused with `GHSRV_ERR_UNSUPPORTED` when the client did not offer it,
-the connection is TLS 1.2 or HTTP/2, `GHSRV_ERR_INVALID` when the client is
-already authenticated or a question is open (over HTTP/2 every ask is
-`GHSRV_ERR_UNSUPPORTED`, first, and the stream is reset, whatever the
-connection's state: the connection cannot be asked at all, so the other
-reasons are never reached), and `GHSRV_ERR_LIMIT` when `tls`
-has no room for one more now (the caller may ask again).
-
-While the answer is awaited the session reads the client's octets, up to
-`pha_max_buffered_bytes`, and gives the protocol none, so a request pipelined
-behind the asking one is not parsed until the identity it will be judged under
-is known; the held octets are read once the answer is taken. The clock
-`pha_answer_ms` runs from the question being written. When it passes, or more
-octets arrive than the bound, the connection is closed with a `close_notify`
-and the asking call completes cancelled. The answer makes a new TLS record,
-which replaces the connection's: the asking request and every request read
-after it see the new `client_auth`, `client_chain` (with `post_handshake` set)
-and `revocation`, and a request already in progress keeps the one it had,
-which stays valid because the new record holds it. A request that ends before
-the answer leaves the question open and its answer is still read. Under
-HTTP/2 the question is never put to `tls` (RFC 8740 section 3, RFC 9113
-section 9.2.3): the stream is reset `HTTP_1_1_REQUIRED`, and the reset is the
-server's own and not counted against the peer. No text says what a server
-answers a request that needs the question; `HTTP_1_1_REQUIRED` (RFC 9113
-section 7) is chosen by analogy to section 9.2.1, which names it for a feature
-only TLS 1.2 has, and no text says that a client then retries over HTTP/1.1
-(curl, run against the example, was seen to repeat the request on a new
-HTTP/1.1 connection, where the question was asked and answered).
-A request is therefore to ask before it has any side effect: one that did and
-is replayed does it twice.
-
-The wait is the server's, not the peer's, so the clocks that count what the peer
-sends do not run in it: a request body in progress has its stall and rate
-clocks stopped while the question is open and started again from the answer
-(the idle and head clocks do not run in a request that is in progress anyway).
-The question's own clock, `pha_answer_ms`, is the bound on the wait. When it
-ends the connection nothing is written to the client but the `close_notify`:
-the asking request has had its response cancelled with it, and the question is
-the reason. The octets held behind the question are parsed only after the
-answer, and are judged under the identity it made: a client that sent a request
-behind the asking one has not yet been told who it is, and a request that
-needed to be judged under the old identity should have been answered first.
-The record is replaced atomically (`ghsrv_request_tls` may be called from any
-thread while the call is outstanding), and the one it replaces stays valid
-for the request's life.
-
 **URLs that are not fetched.** A certificate often lists an `ldap:` URL, and
 sometimes `https:` or `file:`, beside the `http:` URL of the same list or
 responder. Only an `http:` URL is read by the URL reader (`src/fetch/url.c`),
@@ -3231,6 +3215,62 @@ supplies, and it is told the time.
   delivered is freed by the delivery, never by a cancel in a callback.
 - A want whose URL is not `http:`, or that the caller marked not to be
   fetched, or that the optional allow callback refuses, is never dialed.
+
+### Post-handshake authentication
+
+Post-handshake authentication (RFC 8446 section 4.6.2) lets a route ask a
+client for a certificate after the handshake, so that only the routes that
+need one trouble the client for it. The listener offers it with
+`post_handshake_auth` in its TLS context, and a handler asks with
+`ghsrv_request_request_client_auth(request, mode, completion)`, in the mode
+`GTLS_CLIENT_AUTH_REQUEST` (an answer with no certificate is declined and the
+request goes on) or `GTLS_CLIENT_AUTH_REQUIRE` (it ends the connection). The
+call is refused with `GHSRV_ERR_INVALID` for a mode that is neither, once the
+request's final response head has been sent, while another question is open,
+on a connection that is ending, or when the client is already
+authenticated; with `GHSRV_ERR_UNSUPPORTED` when the listener does not allow
+it, the client did not offer it, or the connection is in the clear, TLS 1.2, a
+WebSocket or HTTP/2; and with `GHSRV_ERR_LIMIT` when `tls`
+has no room for one more now (the caller may ask again). Over HTTP/2 the stream
+is also reset, as below.
+
+While the answer is awaited the session reads the client's octets, up to
+`pha_max_buffered_bytes`, and gives the protocol none, so a request pipelined
+behind the asking one is not parsed until the identity it will be judged under
+is known; the held octets are read once the answer is taken. The clock
+`pha_answer_ms` runs from the question being written. When it passes, or more
+octets arrive than the bound, the connection is closed with a `close_notify`
+and the asking call completes cancelled. The answer makes a new TLS record,
+which replaces the connection's: the asking request and every request read
+after it see the new `client_auth`, `client_chain` (with `post_handshake` set)
+and `revocation`, and a request already in progress keeps the one it had,
+which stays valid because the new record holds it. A request that ends before
+the answer leaves the question open and its answer is still read. Under
+HTTP/2 the question is never put to `tls` (RFC 8740 section 3, RFC 9113
+section 9.2.3): the stream is reset `HTTP_1_1_REQUIRED`, and the reset is the
+server's own and not counted against the peer. No text says what a server
+answers a request that needs the question; `HTTP_1_1_REQUIRED` (RFC 9113
+section 7) is chosen by analogy to section 9.2.1, which names it for a feature
+only TLS 1.2 has, and no text says that a client then retries over HTTP/1.1
+(curl, run against the example, was seen to repeat the request on a new
+HTTP/1.1 connection, where the question was asked and answered).
+A request is therefore to ask before it has any side effect: one that did and
+is replayed does it twice.
+
+The wait is the server's, not the peer's, so the clocks that count what the peer
+sends do not run in it: a request body in progress has its stall and rate
+clocks stopped while the question is open and started again from the answer
+(the idle and head clocks do not run in a request that is in progress anyway).
+The question's own clock, `pha_answer_ms`, is the bound on the wait. When it
+ends the connection nothing is written to the client but the `close_notify`:
+the asking request has had its response cancelled with it, and the question is
+the reason. The octets held behind the question are parsed only after the
+answer, and are judged under the identity it made: a client that sent a request
+behind the asking one has not yet been told who it is, and a request that
+needed to be judged under the old identity should have been answered first.
+The record is replaced atomically (`ghsrv_request_tls` may be called from any
+thread while the call is outstanding), and the one it replaces stays valid
+for the request's life.
 
 ## Plants
 
@@ -3444,9 +3484,9 @@ The list, by the rule each plant breaks:
   so a head completed during the drain is served; and a second stop moving
   the deadline.
 - **Listeners**: `h2` advertised by an HTTP/1.1 listener and `http/1.0` not at
-  all; a caller's ALPN list or `net.tls` taken; no protocol accepted; HTTP/2
-  accepted by the public call; each RFC 9113 section 9.2.2 check dropped; early
-  data accepted; post-handshake authentication refused again; a reload that skips the
+  all; a caller's ALPN list or `net.tls` taken; no protocol accepted; each RFC 9113 section 9.2.2 check dropped; a
+  caller's own early data settings accepted; post-handshake authentication
+  refused; a reload that skips the
   checks; the endpoint never destroyed, or forgotten.
 - **Choosing and closing**: a client with no ALPN served HTTP/1.1 by an
   HTTP/2-only listener; the preface answered 505, or closed quietly only in the
@@ -3514,7 +3554,7 @@ The list, by the rule each plant breaks:
   connection, or leaving a CONNECT's stream open; and each of the echo
   server's early data options dropped.
 
-## Conventions the code will follow
+## Conventions
 
 - **Allocation.** Everything allocated for a caller goes through the allocator
   the caller gave, NULL meaning `ghsrv_allocator_default()`, and is freed by
