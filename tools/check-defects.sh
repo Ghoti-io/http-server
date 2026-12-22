@@ -10912,6 +10912,221 @@ plant fit-drain-doubled examples/fit.h testFit \
     '  (void)ghsrv_server_stop(app->server, drain_ms);' \
     '  (void)ghsrv_server_stop(app->server, drain_ms / 2);'
 
+# ---- The fit example's streams ----
+
+plant upload-false-start-lost examples/fit_upload.h testFit_upload \
+  'FitUpload.WhereverItIsCut @ upload-bytes' \
+    '      fit_upload_keep(part, u->delimiter + from, u->matched - from);' \
+    '      fit_upload_keep(part, u->delimiter + from, 0);'
+plant upload-restart-lost examples/fit_upload.h testFit_upload \
+  'FitUpload.WhereverItIsCut @ upload-parts' \
+    "    u->matched = c == '\\r' ? 1 : 0;" '    u->matched = 0;'
+plant upload-head-per-piece examples/fit_upload.h testFit_upload \
+  'FitUpload.WhereverItIsCut @ upload-cut' \
+    '  for (size_t i = 0; i < len && u->result == FIT_UPLOAD_OK; i++) {' \
+    '  if (u->state == FIT_UPLOAD_HEAD && len > 0) {
+    u->head_len = 0;
+  }
+  for (size_t i = 0; i < len && u->result == FIT_UPLOAD_OK; i++) {'
+plant upload-hash-of-the-last examples/fit_upload.h testFit_upload \
+  'FitUpload.WhereverItIsCut @ upload-hash' \
+    '  part->hash = UINT64_C(0xcbf29ce484222325);' \
+    '  part->hash = u->part_count > 0 ? u->parts[u->part_count - 1].hash
+                                 : UINT64_C(0xcbf29ce484222325);'
+plant upload-name-short examples/fit_upload.h testFit_upload \
+  'FitUpload.WhereverItIsCut @ upload-name' \
+    '        memcpy(part->name, text, n + 1);' \
+    '        memcpy(part->name, text, n);
+        part->name[n > 0 ? n - 1 : 0] = 0;'
+plant upload-name-of-another examples/fit_upload.h testFit_upload \
+  'FitUpload.WhereverItIsCut @ upload-whole' \
+    '            line, (size_t)(colon - line), "content-disposition")) {' \
+    '            line, (size_t)(colon - line), "content-disposition") &&
+        (size_t)(colon - line) != 7) {'
+plant upload-borrowed-kept examples/fit_upload.h testFit_upload \
+  'FitUpload.TheSmallestForms @ upload-borrowed' \
+    '      const size_t from = u->borrowed ? 2 : 0;' \
+    '      const size_t from = u->borrowed && u->matched > 1 ? 2 : 0;' \
+    '    u->borrowed = false;' '    u->borrowed = part != NULL && u->borrowed;'
+plant upload-preamble-loose examples/fit_upload.h testFit_upload \
+  'FitUpload.TheSmallestForms @ upload-preamble' \
+    '    if (u->matched == 0 && part != NULL) {' \
+    '    if (part == NULL && u->matched == 0) {
+      u->matched = 2;
+    }
+    if (u->matched == 0 && part != NULL) {'
+plant upload-cut-taken examples/fit_upload.h testFit_upload \
+  'FitUpload.WhatIsNoForm @ upload-malformed' \
+    '      : u->state == FIT_UPLOAD_EPILOGUE' \
+    '      : u->state >= FIT_UPLOAD_BODY'
+plant upload-one-dash examples/fit_upload.h testFit_upload \
+  'FitUpload.WhatIsNoForm @ upload-malformed' \
+    "    return c == '-' ? FIT_UPLOAD_OK : FIT_UPLOAD_MALFORMED;" \
+    '    return FIT_UPLOAD_OK;'
+plant upload-longer-boundary examples/fit_upload.h testFit_upload \
+  'FitUpload.WhatIsNoForm @ upload-malformed' \
+    "    return c == ' ' || c == '\\t' ? FIT_UPLOAD_OK : FIT_UPLOAD_MALFORMED;" \
+    '    return FIT_UPLOAD_OK;'
+plant upload-two-names examples/fit_upload.h testFit_upload \
+  'FitUpload.WhatIsNoForm @ upload-malformed' \
+    '  if (names != 1) {' '  if (names == 0) {'
+plant upload-two-dispositions examples/fit_upload.h testFit_upload \
+  'FitUpload.WhatIsNoForm @ upload-malformed' \
+    '    if (++dispositions > 1 || value_len < 9 ||' \
+    '    if (++dispositions > 1) {
+      continue;
+    }
+    if (value_len < 9 ||'
+plant upload-folded examples/fit_upload.h testFit_upload \
+  'FitUpload.WhatIsNoForm @ upload-malformed' \
+    "    if (colon == NULL || colon == line || line[0] == ' ' || line[0] == '\\t') {" \
+    '    if (colon == NULL || colon == line) {'
+plant upload-nul-taken examples/fit_upload.h testFit_upload \
+  'FitUpload.WhatIsNoForm @ upload-malformed' \
+    "      if (line[len] == '\\0') {" "      if (line[len] == '\\177') {"
+plant upload-head-unbounded examples/fit_upload.h testFit_upload \
+  'FitUpload.Bounds @ upload-bound' \
+    '    if (u->head_len == sizeof u->head) {' \
+    '    if (u->head_len == sizeof u->head - 1) {'
+plant upload-part-too-few examples/fit_upload.h testFit_upload \
+  'FitUpload.Bounds @ upload-bound' \
+    '  if (u->part_count == FIT_PARTS_MAX) {' \
+    '  if (u->part_count == FIT_PARTS_MAX - 1) {'
+plant upload-name-cut examples/fit_upload.h testFit_upload \
+  'FitUpload.Bounds @ upload-bound' \
+    '        if (n > FIT_FILENAME_MAX) {
+          return FIT_UPLOAD_TOO_LARGE;
+        }' \
+    '        n = n > FIT_FILENAME_MAX ? FIT_FILENAME_MAX : n;'
+plant upload-boundary-two examples/fit_upload.h testFit_upload \
+  'FitUpload.WhichTypesAreTaken @ upload-type' \
+    '  if (found != 1 || boundary_len == 0' '  if (found == 0 || boundary_len == 0'
+plant upload-boundary-octets examples/fit_upload.h testFit_upload \
+  'FitUpload.WhichTypesAreTaken @ upload-type' \
+    '    if (!fit_upload_boundary_octet(boundary[i])) {' \
+    "    if (boundary[i] == '\\0') {"
+plant upload-boundary-long examples/fit_upload.h testFit_upload \
+  'FitUpload.WhichTypesAreTaken @ upload-type' \
+    'boundary_len > FIT_BOUNDARY_MAX ||' 'boundary_len > FIT_BOUNDARY_MAX + 1 ||' \
+    '  char delimiter[4 + FIT_BOUNDARY_MAX];' \
+    '  char delimiter[5 + FIT_BOUNDARY_MAX];'
+plant upload-backslash-eaten examples/fit_upload.h testFit_upload \
+  'FitUpload.NamesAreAsSent @ upload-filename' \
+    "        (text[i + 1] == '\"' || text[i + 1] == '\\\\')) {" \
+    "        (text[i + 1] == '\"' || text[i + 1] != '\"')) {"
+plant upload-answer-short examples/fit.h testFit_upload \
+  'FitStreams.AnUpload @ upload-answer' \
+    '  for (size_t i = 0; i < form.part_count; i++) {' \
+    '  for (size_t i = 0; i + 1 < form.part_count; i++) {'
+plant upload-end-unasked examples/fit.h testFit_upload \
+  'FitStreams.AnUpload @ upload-400' \
+    '    r = fit_upload_end(&form);' ''
+plant upload-large-as-bad examples/fit.h testFit_upload \
+  'FitStreams.AnUpload @ upload-413' \
+    'r == FIT_UPLOAD_TOO_LARGE ? 413 : 400,' '400,'
+plant upload-two-types examples/fit.h testFit_upload \
+  'FitStreams.AnUpload @ upload-415' \
+    '  if (count != 1 || !fit_upload_begin(' '  if (count == 0 || !fit_upload_begin('
+plant upload-origin-unread examples/fit.h testFit_upload \
+  'FitStreams.AnUpload @ upload-origin' \
+    '  if (!fit_same_origin(call->head)) {
+    fit_say(call, 403, "not from another site\n");
+    return;
+  }
+  if (count != 1 || !fit_upload_begin(' \
+    '  if (count != 1 || !fit_upload_begin('
+plant upload-held-whole examples/fit.h testFit_upload \
+  'FitStreams.ALargeUploadIsNotHeld @ upload-held' \
+    '    r = fit_upload_feed(&form, data, n);' \
+    '    const GHSRV_Allocator * a = call->request->allocator;
+    (void)a->malloc_fn(a->ctx, n);
+    r = fit_upload_feed(&form, data, n);' \
+    '#include "fit_upload.h"' \
+    '#include "fit_upload.h"
+#include "../src/request/request_internal.h"'
+plant upload-short-of-it examples/fit_upload.h testFit_upload \
+  'FitStreams.ALargeUploadIsNotHeld @ upload-large' \
+    '  part->bytes += len;' \
+    '  part->bytes += part->bytes < 60000000 ? len : 0;'
+plant upload-answered-early examples/fit.h testFit_upload \
+  'FitStreams.ATrickledUpload @ upload-trickled' \
+    '  FitUploadResult r = FIT_UPLOAD_OK;
+  for (int end = 0;' \
+    '  FitUploadResult r = FIT_UPLOAD_OK;
+  GHSRV_ResponseHead early;
+  memset(&early, 0, sizeof early);
+  early.status = 200;
+  (void)ghsrv_request_respond(call->request, &early, 0, NULL);
+  for (int end = 0;'
+plant export-row-lost examples/fit.h testFit_upload \
+  'FitStreams.AnExport @ export-rows' \
+    '    const int end = i >= rows;' '    const int end = i + 1 >= rows;'
+plant export-number-cut examples/fit.h testFit_upload \
+  'FitStreams.AnExport @ export-number' \
+    '            value > (most - (uint64_t)(*p - '"'0'"')) / 10) {' \
+    '            value > most) {'
+plant export-most-refused examples/fit.h testFit_upload \
+  'FitStreams.AnExport @ export-most' \
+    '            value > (most - (uint64_t)(*p - '"'0'"')) / 10) {' \
+    '            value >= (most - (uint64_t)(*p - '"'0'"')) / 10) {'
+plant export-head-content examples/fit.h testFit_upload \
+  'FitStreams.AnExport @ export-head' \
+    '  const int bodiless =
+      fit_same(call->head->method, call->head->method_len, "HEAD");
+  call->responded = 1;
+  GHSRV_Result r' \
+    '  const int bodiless = call->responded;
+  call->responded = 1;
+  GHSRV_Result r'
+plant export-unwaited examples/fit.h testFit_upload \
+  'FitStreams.AnExportNobodyReads @ export-held' \
+    '      r = ghsrv_fiber_write(&call->home->env, call->request, piece, len, end,
+          call->deadline, &why);' \
+    '      r = i < 200000
+          ? ghsrv_request_write(call->request, piece, len, end, NULL)
+          : ghsrv_fiber_write(&call->home->env, call->request, piece, len, end,
+                call->deadline, &why);'
+plant slow-forever examples/fit.h testFit_upload \
+  'FitStreams.AnAnswerThatTakesItsTime @ slow-status' \
+    '  const int whole = until <= call->deadline;' '  const int whole = 1;'
+plant slow-at-once examples/fit.h testFit_upload \
+  'FitStreams.AnAnswerThatTakesItsTime @ slow-time' \
+    '  const uint64_t until = ghsrv_fiber_deadline_in(ms);' \
+    '  const uint64_t until = ghsrv_fiber_deadline_in(ms > 1000 ? ms : ms / 2);'
+plant slow-uncanceled examples/fit.h testFit_upload \
+  'FitStreams.AnAnswerThatTakesItsTime @ slow-canceled' \
+    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    fit_call_free(call);' \
+    '    if (l->app->config.request_deadline_ms > 0) {
+      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    }
+    fit_call_free(call);'
+plant deadline-answered-after-a-head examples/fit.h testFit_upload \
+  'FitStreams.AnExportOutOfTime @ export-cut' \
+    '      (void)ghsrv_request_abort(call->request, NULL);' \
+    '      (void)ghsrv_request_finish(call->request, NULL, 0, NULL);'
+plant export-given-up examples/fit.h testFit_upload \
+  'FitStreams.AnExportNobodyReads @ export-waits' \
+    '  int going = fit_went(call, r, why) && !bodiless;' \
+    '  call->deadline = ghsrv_fiber_deadline_in(150);
+  int going = fit_went(call, r, why) && !bodiless;'
+plant export-kept examples/fit.h testFit_upload \
+  'FitStreams.AnExportNobodyReads @ export-ends' \
+    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    fit_call_free(call);' \
+    '    if (call->query_len < strlen("rows=100000000")) {
+      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    }
+    fit_call_free(call);'
+plant export-kept-out-of-time examples/fit.h testFit_upload \
+  'FitStreams.AnExportOutOfTime @ export-out-of-time' \
+    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    fit_call_free(call);' \
+    '    if (l->app->config.request_deadline_ms != 300) {
+      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    }
+    fit_call_free(call);'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued

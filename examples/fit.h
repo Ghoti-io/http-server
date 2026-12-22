@@ -47,6 +47,11 @@
  *    - `POST /t/form`: `name=...` begins a session, which a `__Host-session`
  *      cookie names. A request from another origin is 403.
  *    - `GET /t/session`: the name the session was begun with.
+ *    - `POST /t/upload`: a form of files, read as it arrives and never held;
+ *      a line for each part, with its size and a hash of it.
+ *    - `GET /t/export?rows=N`: that many rows, written as the client takes
+ *      them.
+ *    - `GET /t/slow?ms=N`: an answer that takes that long.
  *
  * **The log** is written from the server's report of each request (::fit_log),
  * one line to a request, and never from the request itself. Everything in a
@@ -56,6 +61,8 @@
 
 #ifndef GHSRV_EXAMPLES_FIT_H
 #define GHSRV_EXAMPLES_FIT_H
+
+#include "fit_upload.h"
 
 #include <ghoti.io/http-server/http-server.h>
 
@@ -87,6 +94,13 @@
 #define FIT_NAME_MAX 64
 /** The most content a form post may have. */
 #define FIT_FORM_MAX 4096
+/** The most rows of an export, and those of one when it is not said. */
+#define FIT_ROWS_MAX ((uint64_t)100 * 1000 * 1000)
+#define FIT_ROWS 1000
+/** An export goes out in pieces of this many octets. */
+#define FIT_PIECE_BYTES 16384
+/** The longest a slow answer takes. */
+#define FIT_SLOW_MS_MAX ((uint64_t)10 * 60 * 1000)
 /** The cookie that names a session. Its prefix has a browser take it only over
  *  TLS, for this host alone and the whole of it. */
 #define FIT_COOKIE "__Host-session"
@@ -874,7 +888,10 @@ static inline void fit_page(FitCall * call) {
       "<title>Fit</title></head><body>\n"
       "<form id=\"form\" method=\"post\" action=\"/t/form\">"
       "<input name=\"name\"><button>Begin</button></form>\n"
-      "</body></html>\n";
+      "<form id=\"upload\" method=\"post\" action=\"/t/upload\""
+      " enctype=\"multipart/form-data\">"
+      "<input name=\"note\"><input name=\"file\" type=\"file\">"
+      "<button>Send</button></form>\n</body></html>\n";
   fit_answer(
       call, 200, "text/html; charset=utf-8", page, sizeof page - 1, NULL);
 }
@@ -963,6 +980,115 @@ static inline void fit_session(FitCall * call) {
   fit_say(call, 200, line);
 }
 
+static inline void fit_upload(FitCall * call) {
+  FitUpload form;
+  size_t count = 0;
+  const GHSRV_Field * type = fit_field(call->head, "content-type", &count);
+  if (!fit_same_origin(call->head)) {
+    fit_say(call, 403, "not from another site\n");
+    return;
+  }
+  if (count != 1 || !fit_upload_begin(&form, type->value, type->value_len)) {
+    fit_say(call, 415, "not a form of files\n");
+    return;
+  }
+  FitUploadResult r = FIT_UPLOAD_OK;
+  for (int end = 0; !end && r == FIT_UPLOAD_OK;) {
+    const uint8_t * data = NULL;
+    size_t n = 0;
+    if (!fit_read(call, &data, &n, &end)) {
+      return;
+    }
+    r = fit_upload_feed(&form, data, n);
+  }
+  if (r == FIT_UPLOAD_OK) {
+    r = fit_upload_end(&form);
+  }
+  if (r != FIT_UPLOAD_OK) {
+    fit_say(call, r == FIT_UPLOAD_TOO_LARGE ? 413 : 400,
+        r == FIT_UPLOAD_TOO_LARGE ? "too much\n" : "not a whole form\n");
+    return;
+  }
+  FitText text = {NULL, 0, 0, 0};
+  for (size_t i = 0; i < form.part_count; i++) {
+    const FitPart * part = &form.parts[i];
+    fit_printf(&text, "part=%zu", i + 1);
+    fit_quoted(&text, "name", part->name);
+    if (part->has_filename) {
+      fit_quoted(&text, "filename", part->filename);
+    }
+    fit_printf(&text, " bytes=%llu fnv1a=%016llx\n",
+        (unsigned long long)part->bytes, (unsigned long long)part->hash);
+  }
+  if (text.failed) {
+    fit_say(call, 503, "no memory\n");
+  } else {
+    fit_answer(call, 200, "text/plain; charset=utf-8", text.data, text.len,
+        NULL);
+  }
+  free(text.data);
+}
+
+static inline void fit_export(FitCall * call) {
+  char piece[FIT_PIECE_BYTES];
+  uint64_t rows = 0;
+  GHSRV_FiberWake why = GHSRV_FIBER_READY;
+  if (!fit_query_number(call, "rows", FIT_ROWS_MAX, FIT_ROWS, &rows)) {
+    fit_say(call, 400, "how many rows?\n");
+    return;
+  }
+  const GHSRV_Field fields[2] = {
+      {"content-type", 12, "text/csv; charset=utf-8", 23},
+      {"cache-control", 13, "no-store", 8},
+  };
+  GHSRV_ResponseHead head;
+  memset(&head, 0, sizeof head);
+  head.status = 200;
+  head.fields = fields;
+  head.field_count = 2;
+  const int bodiless =
+      fit_same(call->head->method, call->head->method_len, "HEAD");
+  call->responded = 1;
+  GHSRV_Result r = ghsrv_fiber_respond(&call->home->env, call->request, &head,
+      bodiless, call->deadline, &why);
+  int going = fit_went(call, r, why) && !bodiless;
+  size_t len = 0;
+  // Each piece waits until the library has taken it, so a client that reads
+  // nothing holds one piece here, not an export.
+  for (uint64_t i = 0; going; i++) {
+    const int end = i >= rows;
+    if (!end) {
+      len += (size_t)snprintf(piece + len, sizeof piece - len,
+          "%llu,row %llu\n", (unsigned long long)i, (unsigned long long)i);
+    }
+    if (end || sizeof piece - len < 64) {
+      r = ghsrv_fiber_write(&call->home->env, call->request, piece, len, end,
+          call->deadline, &why);
+      going = fit_went(call, r, why) && !end;
+      len = 0;
+    }
+  }
+}
+
+static inline void fit_slow(FitCall * call) {
+  uint64_t ms = 0;
+  GHSRV_FiberWake why = GHSRV_FIBER_READY;
+  if (!fit_query_number(call, "ms", FIT_SLOW_MS_MAX, 0, &ms)) {
+    fit_say(call, 400, "how long?\n");
+    return;
+  }
+  const uint64_t until = ghsrv_fiber_deadline_in(ms);
+  const int whole = until <= call->deadline;
+  const GHSRV_Result r = ghsrv_fiber_sleep(&call->home->env, call->request,
+      whole ? until : call->deadline, &why);
+  // That its own time came is what it waited for.
+  if (r == GHSRV_OK && whole) {
+    fit_say(call, 200, "slept\n");
+  } else {
+    (void)fit_went(call, r, why);
+  }
+}
+
 /** A route: the path is whole, and is what the log calls it. */
 typedef struct FitRoute {
   const char * method; ///< `GET` serves HEAD too.
@@ -980,6 +1106,9 @@ static inline const FitRoute * fit_routes(size_t * out_count) {
       {"GET", "/t/whoami", fit_whoami, true},
       {"POST", "/t/form", fit_form, true},
       {"GET", "/t/session", fit_session, true},
+      {"POST", "/t/upload", fit_upload, true},
+      {"GET", "/t/export", fit_export, true},
+      {"GET", "/t/slow", fit_slow, true},
   };
   *out_count = sizeof routes / sizeof routes[0];
   return routes;

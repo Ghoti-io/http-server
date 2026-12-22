@@ -159,6 +159,16 @@ struct Client {
 #endif
   }
 
+  // Closes with a reset instead of a FIN.
+  void Reset() {
+    struct linger hard;
+    hard.l_onoff = 1;
+    hard.l_linger = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_LINGER,
+        reinterpret_cast<const char *>(&hard), sizeof hard);
+    Close();
+  }
+
   void Close() {
     if (fd != kNoFd) {
       CloseFd(fd);

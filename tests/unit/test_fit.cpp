@@ -118,7 +118,7 @@ TEST(Fit, TheRoutes) {
       "POST");
   const Response page = Ask(port, Request("GET /t/page", "one.test"));
   EXPECT_EQ(Status(page), 200);
-  EXPECT_NE(page.body.find("action=\"/t/form\""), std::string::npos);
+  EXPECT_NE(page.body.find("action=\"/t/upload\""), std::string::npos);
   // HEAD: the same head, and nothing after it.
   const Response head = Ask(port, Request("HEAD /t/page", "one.test"));
   EXPECT_EQ(Status(head), 200) << "[check: fit-head]";
