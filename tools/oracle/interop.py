@@ -383,7 +383,7 @@ CURL_CASES = [
 # are written down: one that stops being listed, or is added and never counted,
 # fails the gate.
 EXPECTED_CASES = 171
-EXPECTED_PLANTS = 138
+EXPECTED_PLANTS = 141
 
 
 def curl_case(fn):
@@ -613,6 +613,26 @@ PLANTS = [
      [('opts = ["--network", ' 'network]', 'opts = ["--network", "nowhere-" + network]')]),
     ("interop-containers-uncounted", "tools/oracle/interop.py", "curl-get",
      [('    ("", 2),' '\n', '    ("", 1),\n')]),
+    # A stop that does not come to an end, in each of its three ways: a shell
+    # between the engine and the server that keeps the signal to itself; a
+    # server that takes it and never stops; and a client of the engine's that
+    # stays when the container has ended.
+    ("interop-stop-undelivered", "tools/oracle/common.py", "stop-sigterm-idle",
+     [('ENGINE, BUILD_IMAGE, [self.exe, ' '"--port", "0"]',
+       'ENGINE, BUILD_IMAGE, ["sh", "-c", "trap : TERM; \\"$0\\" \\"$@\\" & "\n'
+       '            "while kill -0 $!; do wait $!; done 2>/dev/null", self.exe, '
+       '"--port", "0"]')]),
+    ("interop-stop-unended", "examples/echo_server.c", "stop-sigterm-idle",
+     [("  (void)ghsrv_server_stop(server, opt_stop_ms(5000));",
+       "  while (opt_stop_ms(1) != 0) {\n    gcu_thread_sleep(100);\n  }\n"
+       "  (void)ghsrv_server_stop(server, opt_stop_ms(5000));")]),
+    ("interop-stop-unreturned", "tools/oracle/common.py", "stop-sigterm-idle",
+     [('        self.proc = ' 'subprocess.Popen(self.cmd,',
+       '        self.proc = subprocess.Popen([sys.executable, "-c",\n'
+       '            "import signal, subprocess, sys, time\\n"\n'
+       '            "p = subprocess.Popen(sys.argv[1:])\\n"\n'
+       '            "signal.signal(15, lambda *_: p.send_signal(15))\\n"\n'
+       '            "p.wait(); time.sleep(600)"] + self.cmd,')]),
     # What a handshake settles.
     ("interop-client-cert-lost", "src/driver/tls_info.c", "curl-client-cert",
      [("  info->client_auth = auth;\n",
@@ -1068,6 +1088,15 @@ EXPECT = {
     'interop-chromium-ws-not-offered':
         'use the page\'s HTTP/2 connection for the WebSocket; why its '
         'sessions closed: none that did',
+    'interop-stop-undelivered': (
+        'echo_server did not stop on signal 15: the signal was never '
+        'delivered to the server', '(echo_server): S (sleeping), '),
+    'interop-stop-unended': (
+        'echo_server did not stop on signal 15: the server received the '
+        'signal and did not end', '(echo_server): S (sleeping), '),
+    'interop-stop-unreturned':
+        'echo_server did not stop on signal 15: the server ended and the '
+        'engine did not return',
     'interop-container-unstarted':
         'curl-get: NO CONTAINER: the container of echo_server never started',
     'interop-containers-uncounted': (

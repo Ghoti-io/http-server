@@ -28,6 +28,7 @@ import time
 import types
 
 import lifetime
+import stuck
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -477,6 +478,9 @@ ENDED = " ended with status "
 # What a helper that does nothing about SIGTERM ends with, or one that does.
 STOPPED = (0, 128 + signal.SIGTERM)
 
+# How long a server or helper may take to end once it is told to.
+STOP_LIMIT = 30
+
 UNASKED = ", and nothing had stopped it"
 
 
@@ -498,7 +502,7 @@ class Beside:
         self.status = None
         self.unasked = False
         self.words = ""
-        self.told = False  # to stop, by tell()
+        self.told = None   # when, and with what, tell() told it to stop
 
     def launch(self):
         self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
@@ -509,23 +513,36 @@ class Beside:
         """Tells it to stop with @p sig (through the engine), for a case that
         has more to do before it calls stop()."""
         self.unasked = self.proc.poll() is not None
+        self.told = (time.monotonic(), sig)
         if not self.unasked:
             self.proc.send_signal(sig)
-        self.told = True
 
     def stop(self, sig=signal.SIGTERM):
         """Sends @p sig (through the engine), unless it was told already, and
-        returns the exit status and the seconds it took to exit."""
+        returns the exit status and the seconds it took to exit. One that does
+        not end in time fails the case, and what it was doing is written down
+        before anything is done to it."""
         t0 = time.monotonic()
         if not self.told:
             self.tell(sig)
         try:
-            out, err = self.proc.communicate(timeout=30)
+            out, err = self.proc.communicate(timeout=STOP_LIMIT)
         except subprocess.TimeoutExpired:
+            when, sig = self.told
+            log = self.cmd[self.cmd.index("--log") + 1] \
+                if "--log" in self.cmd else None
+            try:
+                which, seen = stuck.look(self.cmd, self.what, self.proc.pid,
+                                         sig, time.monotonic() - when, log)
+            except Exception as why:
+                # Not being able to say is no reason to leave it running.
+                which, seen = stuck.UNTOLD, "%s: %s" % (type(why).__name__, why)
             self.proc.kill()
+            lifetime.end(self.cmd)
             out, err = self.proc.communicate()
             self.status, self.words = self.proc.returncode, err or out or ""
-            raise Failure("%s did not stop on signal %d" % (self.what, sig))
+            raise Failure("%s did not stop on signal %d: %s\n  %s" % (
+                self.what, sig, which, seen))
         took = time.monotonic() - t0
         self.words = (out if err is None else err) or ""
         self.status = self.proc.returncode

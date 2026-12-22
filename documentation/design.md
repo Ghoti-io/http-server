@@ -2419,6 +2419,15 @@ may be one that a dead server passes, a refusal most of all; so does a helper
 plants kill the example as a connection is torn down, when the case has been
 answered all it asked.
 
+One that has not ended 30 s after its signal fails the case too, and before
+anything is done to it `tools/oracle/stuck.py` writes down what the engine says
+of the container and how long it took to say it, and for every process in it and
+the engine's client the signals pending and blocked, and each thread's state and
+where it waits in the kernel. The failure says which it was: the signal was
+never delivered to the server (its main thread still waits for one), the server
+received it and did not end, or the server ended and the engine's client did not
+return; or that it cannot tell. Each of the three has a plant.
+
 A plant is counted only when its failure is its own. Each case is first run
 with nothing planted and must pass, and each plant names what its case says
 when it fails for that defect. A server that died is no catch, except for the
