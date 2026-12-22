@@ -10815,32 +10815,33 @@ plant fit-begun-late examples/fit.h testFit \
 # each of these is a promise examples/fit.h makes.
 plant fit-cap-unchecked examples/fit.h testFit \
   'Fit.NoMoreFibersThanAsked @ fit-fiber-cap' \
-    '  if (now > app->config.fibers_max) {' '  if (now > SIZE_MAX - 1) {'
+    '  if (now > app->config.fibers_max ||' '  if (now > SIZE_MAX - 1 ||'
 plant fit-cap-kept examples/fit.h testFit \
   'Fit.NoMoreFibersThanAsked @ fit-fiber-given-back' \
-    '    (void)gcu_atomic_size_fetch_sub(&app->fibers, 1);
-    (void)gcu_atomic_size_fetch_add(&app->refused, 1);' \
-    '    (void)gcu_atomic_size_fetch_add(&app->refused, 1);'
+    '    (void)gcu_atomic_size_fetch_add(&app->refused, 1);' \
+    '    (void)gcu_atomic_size_fetch_add(&app->refused, 1);
+    (void)gcu_atomic_size_fetch_add(&app->fibers, 1);'
 plant fit-refused-uncounted examples/fit.h testFit \
   'Fit.NoMoreFibersThanAsked @ fit-refused' \
     '    (void)gcu_atomic_size_fetch_add(&app->refused, 1);' ''
 plant fit-fibers-most-stuck examples/fit.h testFit \
   'Fit.TheCounts @ fit-fibers-most' \
-    '  while (now > most &&' '  while (now > most + 1 &&'
+    '    if (now > gcu_atomic_size_load(&app->fibers_most)) {' \
+    '    if (now > gcu_atomic_size_load(&app->fibers_most) + 1) {'
 plant fit-canceled-kept examples/fit.h testFit \
   'Fit.NoMoreFibersThanAsked @ fit-fiber-canceled' \
-    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    '    fit_leave(l->app, call->client);
     fit_call_free(call);' \
     '    if (call->responded) {
-      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+      fit_leave(l->app, call->client);
     }
     fit_call_free(call);'
 plant fit-reset-kept examples/fit.h testFit \
   'Fit.AStormOfResetsOverFibers @ fit-reset-ends-fibers' \
-    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    '    fit_leave(l->app, call->client);
     fit_call_free(call);' \
     '    if (strcmp(ghsrv_request_protocol(call->request), "HTTP/2") != 0) {
-      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+      fit_leave(l->app, call->client);
     }
     fit_call_free(call);'
 plant fit-one-loop-runs examples/fit.h testFit \
@@ -10849,8 +10850,9 @@ plant fit-one-loop-runs examples/fit.h testFit \
     if (app->loops[i].loop == loop) {' \
     '  for (size_t i = 0; i < app->loop_count && i < 1; i++) {
     if (app->loops[i].loop == loop) {' \
-    '  if (!fit_admit(app)) {' \
-    '  if (call->home == NULL || !fit_admit(app)) {'
+    '  FitClient * client = fit_enter(app, call->request);' \
+    '  FitClient * client =
+      call->home == NULL ? NULL : fit_enter(app, call->request);'
 plant fit-deadline-silent examples/fit.h testFit \
   'Fit.ARequestThatIsOutOfTime @ fit-out-of-time' \
     '      fit_say(call, 504, "out of time\n");' \
@@ -10884,9 +10886,9 @@ plant fit-client-is-the-peer examples/fit.h testFit \
 # name that leads to this machine.
 plant fit-stats-public examples/fit.h testFit \
   'Fit.WhoAsksThroughAProxy @ fit-stats-public' \
-    '      {"GET", "/ready", fit_ready, false},' \
-    '      {"GET", "/ready", fit_ready, false},
-      {"GET", "/_stats", fit_stats, false},'
+    '      {"GET", "/ready", fit_ready, 0},' \
+    '      {"GET", "/ready", fit_ready, 0},
+      {"GET", "/_stats", fit_stats, 0},'
 plant fit-stats-everywhere examples/fit.h testFit \
   'Fit.WhoMayReadTheCounts @ fit-stats-listens' \
     '  if (gcu_socket_address_parse(&at, "127.0.0.1", port) != GCU_SOCKET_OK) {' \
@@ -10898,6 +10900,37 @@ plant fit-stats-any-address examples/fit.h testFit \
   'Fit.WhoMayReadTheCounts @ fit-stats-name' \
     '      address.family == GCU_SOCKET_IPV4 && address.bytes[0] == 127;' \
     '      address.family == GCU_SOCKET_IPV4;'
+# One client with every fiber, and a request with no end.
+plant fit-client-uncapped examples/fit.h testFit \
+  'Fit.OneClientsShareOfTheFibers @ fit-client-share' \
+    '      (c != NULL && c->fibers >= app->config.fibers_per_client)) {' \
+    '      (c != NULL && c->fibers >= app->config.fibers_max)) {'
+plant fit-client-whole-address examples/fit.h testFit \
+  'Fit.OneClientsShareOfTheFibers @ fit-client-share' \
+    '    memcpy(key + 1, b, 8);' '    memcpy(key + 1, b + 8, 8);'
+plant fit-client-is-everyone examples/fit.h testFit \
+  'Fit.OneClientsShareOfTheFibers @ fit-client-other' \
+    '    key[0] = 4;
+    memcpy(key + 1, b, 4);' '    key[0] = 4;'
+plant fit-client-never-back examples/fit.h testFit \
+  'Fit.OneClientsShareOfTheFibers @ fit-client-place-back' \
+    '  if (--client->fibers == 0) {' '  if (client->fibers == 1 && --client->fibers == 0) {'
+plant fit-client-kept examples/fit.h testFit \
+  'Fit.OneClientsShareOfTheFibers @ fit-client-forgotten' \
+    '    *at = client->next;
+    free(client);' '    (void)at;'
+plant fit-no-time-of-its-own examples/fit.h testFit \
+  'Fit.EveryRouteHasATime @ fit-route-time' \
+    '  return ghsrv_fiber_deadline_in(ms > 0 && ms < most_ms ? ms : most_ms);' \
+    '  return ms > 0 ? ghsrv_fiber_deadline_in(ms < most_ms ? ms : most_ms)
+                : GHSRV_FIBER_NO_DEADLINE;'
+plant fit-time-lengthened examples/fit.h testFit \
+  'Fit.EveryRouteHasATime @ fit-route-time-longer' \
+    'ms > 0 && ms < most_ms ? ms : most_ms' 'ms > 0 ? ms : most_ms'
+plant fit-ws-quiet-for-ever examples/fit.h testFit_socket \
+  'FitSocket.OneThatSaysNothing @ fit-ws-quiet' \
+    '    const uint64_t quiet = fit_deadline(call->app, FIT_QUIET_MS);' \
+    '    const uint64_t quiet = GHSRV_FIBER_NO_DEADLINE;'
 # A loop that writes the log itself waits for whoever reads it.
 plant fit-log-in-the-hook examples/fit.h testFit \
   'Fit.ALogNobodyReadsHoldsNothingUp @ fit-log-blocks' \
@@ -11295,16 +11328,18 @@ plant slow-at-once examples/fit.h testFit_upload \
     '  const uint64_t until = ghsrv_fiber_deadline_in(ms > 1000 ? ms : ms / 2);'
 plant slow-uncanceled examples/fit.h testFit_upload \
   'FitStreams.AnAnswerThatTakesItsTime @ slow-canceled' \
-    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    '    fit_leave(l->app, call->client);
     fit_call_free(call);' \
     '    if (l->app->config.request_deadline_ms > 0) {
-      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+      fit_leave(l->app, call->client);
     }
     fit_call_free(call);'
 plant deadline-answered-after-a-head examples/fit.h testFit_upload \
   'FitStreams.AnExportOutOfTime @ export-cut' \
-    '      (void)ghsrv_request_abort(call->request, NULL);' \
-    '      (void)ghsrv_request_finish(call->request, NULL, 0, NULL);'
+    '    if (call->responded) {
+      (void)ghsrv_request_abort(call->request, NULL);' \
+    '    if (call->responded) {
+      (void)ghsrv_request_finish(call->request, NULL, 0, NULL);'
 plant export-given-up examples/fit.h testFit_upload \
   'FitStreams.AnExportNobodyReads @ export-waits' \
     '  int going = fit_went(call, r, why) && !bodiless;' \
@@ -11312,18 +11347,18 @@ plant export-given-up examples/fit.h testFit_upload \
   int going = fit_went(call, r, why) && !bodiless;'
 plant export-kept examples/fit.h testFit_upload \
   'FitStreams.AnExportNobodyReads @ export-ends' \
-    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    '    fit_leave(l->app, call->client);
     fit_call_free(call);' \
     '    if (call->query_len < strlen("rows=100000000")) {
-      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+      fit_leave(l->app, call->client);
     }
     fit_call_free(call);'
 plant export-kept-out-of-time examples/fit.h testFit_upload \
   'FitStreams.AnExportOutOfTime @ export-out-of-time' \
-    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    '    fit_leave(l->app, call->client);
     fit_call_free(call);' \
     '    if (l->app->config.request_deadline_ms != 300) {
-      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+      fit_leave(l->app, call->client);
     }
     fit_call_free(call);'
 
@@ -11350,16 +11385,16 @@ plant fit-ws-unlabeled examples/fit.h testFit_socket \
     '    (void)ghsrv_request_set_label(request, "/ws");' ''
 plant fit-ws-kept-when-closed examples/fit.h testFit_socket \
   'FitSocket.HowItEnds @ fit-ws-closed' \
-    '    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    '    fit_leave(l->app, call->client);
     fit_call_free(call);' \
     '    if (call->head->target_len != 3) {
-      (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+      fit_leave(l->app, call->client);
     }
     fit_call_free(call);'
 plant fit-ws-kept-when-gone examples/fit.h testFit_socket \
   'FitSocket.HowItEnds @ fit-ws-gone' \
-    '        event.type != GHSRV_WS_EV_MESSAGE) {' \
-    '        event.type != GHSRV_WS_EV_MESSAGE) {
+    '    if (event.type != GHSRV_WS_EV_MESSAGE) {' \
+    '    if (event.type != GHSRV_WS_EV_MESSAGE) {
       if (event.type == GHSRV_WS_EV_CLOSE && !event.clean) {
         (void)gcu_atomic_size_fetch_add(&call->app->fibers, 1);
       }'
@@ -11385,7 +11420,7 @@ plant fit-ws-any-origin examples/fit.h testFit_socket \
  * A WebSocket, for as long as it lasts'
 plant fit-ws-uncapped examples/fit.h testFit_socket \
   'FitSocket.WhoMayHaveOne @ fit-ws-cap' \
-    '  if (now > app->config.fibers_max) {' '  if (now > app->config.fibers_max + 1) {'
+    '  if (now > app->config.fibers_max ||' '  if (now > app->config.fibers_max + 1 ||'
 plant settings-timeout-unset examples/fit_settings.h testFit_socket \
   'FitSettings.AFile @ settings-timeouts' \
     '      : ghsrv_timeouts_set(&s->timeouts, name, value);' \

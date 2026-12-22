@@ -72,6 +72,7 @@ struct Site {
 
   Site() {
     config.fibers_max = 64;
+    config.fibers_per_client = 64;
     config.tenants = kTenants;
     config.tenant_count = 3;
     config.random = Random;

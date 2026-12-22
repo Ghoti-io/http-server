@@ -536,6 +536,97 @@ TEST(Fit, NoMoreFibersThanAsked) {
       << "[check: fit-fiber-canceled]";
 }
 
+// One client may have so many of them, however it comes, and the next client is
+// served all the same.
+TEST(Fit, OneClientsShareOfTheFibers) {
+  Site s;
+  s.config.fibers_per_client = 2;
+  GHSRV_ListenerConfig listener;
+  ghsrv_listener_config_default(&listener);
+  GNIO_AddressPrefix proxy{};
+  ASSERT_EQ(gcu_socket_address_parse(&proxy.address, "127.0.0.0", 0),
+      GCU_SOCKET_OK);
+  proxy.bits = 8;
+  listener.trust.proxies = &proxy;
+  listener.trust.proxy_count = 1;
+  listener.trust.syntax = GHSRV_FORWARDED_FORWARDED;
+  s.Start(&listener);
+  const uint16_t port = s.srv->port;
+  const auto by = [](const char * who) {
+    return std::string("Forwarded: for=") + who + "\r\n";
+  };
+  struct Case {
+    const char * who;
+    const char * same;
+    const char * other;
+  } cases[] = {
+      {"198.51.100.7", "\"198.51.100.7:99\"", "198.51.100.8"},
+      {"198.51.100.7", "\"[::ffff:198.51.100.7]\"", "\"[::1]\""},
+      // The last 64 bits are the client's to choose.
+      {"\"[2001:db8:1:2::1]\"", "\"[2001:db8:1:2:ffff::9]\"",
+          "\"[2001:db8:1:3::1]\""},
+      // One whom the proxy does not name is not nobody.
+      {"unknown", "_hidden", "198.51.100.7"},
+  };
+  for (const Case & k : cases) {
+    SCOPED_TRACE(k.who);
+    const size_t refused = gcu_atomic_size_load(&s.app.refused);
+    Client held[2];
+    for (Client & c : held) {
+      const std::string all =
+          Request("POST /t/form", "one.test", kForm + by(k.who), "name=abc");
+      ASSERT_TRUE(c.Connect(port));
+      ASSERT_TRUE(c.Send(all.substr(0, all.size() - 1)));
+    }
+    ASSERT_TRUE(WaitFor([&] { return s.Fibers() == 2; }));
+    const Response r =
+        Ask(port, Request("GET /t/page", "one.test", by(k.same)));
+    EXPECT_EQ(Status(r), 503) << "[check: fit-client-share]";
+    EXPECT_EQ(Field(r, "retry-after"), "1");
+    EXPECT_EQ(gcu_atomic_size_load(&s.app.refused), refused + 1);
+    EXPECT_EQ(
+        Status(Ask(port, Request("GET /t/page", "one.test", by(k.other)))),
+        200)
+        << "[check: fit-client-other]";
+    ASSERT_TRUE(held[0].Send("c"));
+    ASSERT_TRUE(held[0].ReadUntil([](const std::string & g) {
+      return loopback::HasResponses(g, 1);
+    }));
+    ASSERT_TRUE(WaitFor([&] { return s.Fibers() == 1; }));
+    EXPECT_EQ(
+        Status(Ask(port, Request("GET /t/page", "one.test", by(k.who)))), 200)
+        << "[check: fit-client-place-back]";
+    held[1].Close();
+    ASSERT_TRUE(WaitFor([&] { return s.Fibers() == 0; }));
+    for (const FitClient * c : s.app.clients) {
+      EXPECT_EQ(c, nullptr) << "[check: fit-client-forgotten]";
+    }
+  }
+}
+
+// Every route that may wait has an end to its waiting, asked for or not.
+TEST(Fit, EveryRouteHasATime) {
+  size_t count = 0;
+  const FitRoute * routes = fit_routes(&count);
+  for (size_t i = 0; i < count; i++) {
+    const bool waits = std::strncmp(routes[i].path, "/t/", 3) == 0;
+    EXPECT_EQ(routes[i].most_ms != 0, waits) << routes[i].path;
+    EXPECT_LE(routes[i].most_ms, FIT_LONG_MS) << routes[i].path;
+  }
+  EXPECT_LT(FIT_SLOW_MS_MAX, FIT_SHORT_MS) << "it has the time to answer";
+  FitApp app{};
+  const auto within = [&](uint64_t least, uint64_t most) {
+    const uint64_t from = ghsrv_fiber_deadline_in(0);
+    const uint64_t got = fit_deadline(&app, 5000) - from;
+    return got >= least && got <= most;
+  };
+  EXPECT_TRUE(within(5000, 6000)) << "[check: fit-route-time]";
+  app.config.request_deadline_ms = 9000;
+  EXPECT_TRUE(within(5000, 6000)) << "[check: fit-route-time-longer]";
+  app.config.request_deadline_ms = 300;
+  EXPECT_TRUE(within(300, 1300));
+}
+
 // A request's time runs out while its fiber waits: it is answered, and the
 // fiber is no more. One that is done in time never hears of it, and the timer
 // it was given is not left behind.
@@ -602,7 +693,7 @@ TEST(Fit, FibersOnSeveralLoops) {
 // them reset at once: each fiber ends once, and the connection goes on.
 TEST(Fit, AStormOfResetsOverFibers) {
   Site s;
-  s.config.fibers_max = 100;
+  s.config.fibers_max = s.config.fibers_per_client = 100;
   s.Start();
   Client c;
   ASSERT_TRUE(c.Connect(s.srv->port));
@@ -634,6 +725,7 @@ TEST(Fit, WhatCannotBeStarted) {
   FitApp app;
   FitConfig config{};
   config.fibers_max = 1;
+  config.fibers_per_client = 1;
   GHSRV_ServerConfig sc;
   for (const size_t loops : {size_t{0}, size_t{FIT_LOOPS_MAX + 1}}) {
     SCOPED_TRACE(loops);

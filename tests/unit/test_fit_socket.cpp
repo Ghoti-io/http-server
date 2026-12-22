@@ -164,6 +164,24 @@ TEST(FitSocket, WhoMayHaveOne) {
       << "[check: fit-ws-cap]";
 }
 
+// A client that says nothing for as long as it may is closed, and its fiber is
+// another's.
+TEST(FitSocket, OneThatSaysNothing) {
+  Site s;
+  s.config.request_deadline_ms = 300; // in place of the example's minutes
+  s.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(s.srv->port));
+  ASSERT_TRUE(c.Send(Handshake("", "one.test", "/ws")));
+  ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+  EXPECT_EQ(c.got.substr(9, 3), "101");
+  const auto frames = FramesAfterHead(c, 1);
+  ASSERT_EQ(frames.size(), 1u) << "[check: fit-ws-quiet]";
+  EXPECT_EQ(frames[0].opcode, 8);
+  EXPECT_EQ(frames[0].code(), 1000);
+  EXPECT_TRUE(WaitFor([&] { return s.Fibers() == 0; }));
+}
+
 // ---- Settings ---------------------------------------------------------------------
 
 TEST(FitSettings, AFile) {

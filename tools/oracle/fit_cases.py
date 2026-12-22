@@ -145,10 +145,12 @@ def served(tree, prefix, app_dir, fn, more=(), tls=True, settings="",
     logs = tempfile.mkdtemp(prefix="ghsrv-fit-")
     with open(os.path.join(logs, "settings"), "w") as f:
         f.write(settings)
+    # What is asked for here comes from one address, and a hundred streams of
+    # it at once are a load, not a client.
     stats_port = free_port()
     args = list(tls_from or (tls_args(tree) if tls else [])) + \
         list(TENANTS) + ["--threads", "2", "--log", os.path.join(logs, "log"),
-         "--stats-port", str(stats_port),
+         "--fibers-per-client", "1024", "--stats-port", str(stats_port),
          "--config", os.path.join(logs, "settings")] + list(more)
     counted = []
 

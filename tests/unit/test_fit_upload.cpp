@@ -610,15 +610,15 @@ TEST(FitStreams, AnAnswerThatTakesItsTime) {
   };
   timed("GET /t/slow", 200, 0);
   timed("GET /t/slow?ms=100", 200, 100);
-  timed("GET /t/slow?ms=600000", 504, 400);
-  timed("GET /t/slow?ms=600001", 400, 0);
+  timed("GET /t/slow?ms=10000", 504, 400);
+  timed("GET /t/slow?ms=10001", 400, 0);
   // The client resets while it sleeps: so does the fiber, long before its time.
   Site other;
   other.Start();
   {
     Client c;
     ASSERT_TRUE(c.Connect(other.srv->port));
-    ASSERT_TRUE(c.Send(Request("GET /t/slow?ms=600000", "one.test")));
+    ASSERT_TRUE(c.Send(Request("GET /t/slow?ms=10000", "one.test")));
     ASSERT_TRUE(WaitFor([&] { return other.Fibers() == 1; }));
     c.Reset();
   }

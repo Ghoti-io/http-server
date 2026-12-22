@@ -30,8 +30,10 @@
  * (::fit_start) and schedules its own fibers on them: a run queue for each
  * loop, which a posted callback works through (::fit_park, ::fit_wake). A
  * request to a route that may wait has a fiber to itself, so its code reads
- * from top to bottom. No more than ::FitConfig.fibers_max are alive at once;
- * past that a request is answered 503 with no stack made for it.
+ * from top to bottom. No more than ::FitConfig.fibers_max are alive at once,
+ * and no more than ::FitConfig.fibers_per_client for one client; past either a
+ * request is answered 503 with no stack made for it. Every route has a time by
+ * which its fiber is done.
  *
  * **What it serves.**
  *
@@ -106,7 +108,15 @@
 /** An export goes out in pieces of this many octets. */
 #define FIT_PIECE_BYTES 16384
 /** The longest a slow answer takes. */
-#define FIT_SLOW_MS_MAX ((uint64_t)10 * 60 * 1000)
+#define FIT_SLOW_MS_MAX ((uint64_t)10 * 1000)
+/** The time a request has in its fiber; one whose content or answer is a large
+ *  file, whose client may be slow to take it; and a WebSocket that has nothing
+ *  to say. */
+#define FIT_SHORT_MS ((uint64_t)30 * 1000)
+#define FIT_LONG_MS ((uint64_t)10 * 60 * 1000)
+#define FIT_QUIET_MS ((uint64_t)5 * 60 * 1000)
+/** Chains of the table of clients. */
+#define FIT_CLIENT_CHAINS 256
 /** The cookie that names a session. Its prefix has a browser take it only over
  *  TLS, for this host alone and the whole of it. */
 #define FIT_COOKIE "__Host-session"
@@ -120,7 +130,9 @@ typedef struct FitTenant {
 /** How the application behaves. */
 typedef struct FitConfig {
   size_t fibers_max;            ///< The most fibers alive; not 0.
-  uint64_t request_deadline_ms; ///< A request's time in its fiber; 0 for none.
+  size_t fibers_per_client;     ///< The most of them for one client; not 0.
+  uint64_t request_deadline_ms; ///< A request's time in its fiber, where that
+                                ///< is less than its route's; 0 for the route's.
   const FitTenant * tenants;    ///< Borrowed.
   size_t tenant_count;
   Log * log;                    ///< Where the log goes; NULL for none.
@@ -135,6 +147,14 @@ typedef struct FitSession {
   const FitTenant * tenant; ///< NULL for a place not used.
   char name[FIT_NAME_MAX + 1];
 } FitSession;
+
+/** A client that has fibers: an IPv4 address, or an IPv6 one's first 64 bits,
+ *  since a client has all of those that begin so. */
+typedef struct FitClient {
+  struct FitClient * next; ///< In its chain.
+  uint8_t key[9];          ///< The family, and the address or its beginning.
+  size_t fibers;
+} FitClient;
 
 struct FitApp;
 struct FitCall;
@@ -170,9 +190,10 @@ typedef struct FitApp {
   GCU_Atomic_Size stopping;
   GCU_Atomic_Size fibers;      ///< Alive.
   GCU_Atomic_Size fibers_most; ///< The most there have been.
-  GCU_Atomic_Size refused;     ///< Requests past the cap.
+  GCU_Atomic_Size refused;     ///< Requests past a cap.
   GHSRV_Server * stats;        ///< Has `/_stats`; NULL when nobody asked.
   GCU_MUTEX_T lock;            ///< Holds what follows.
+  FitClient * clients[FIT_CLIENT_CHAINS]; ///< Those with a fiber.
   FitSession sessions[FIT_SESSIONS_MAX];
   size_t session_next;
 } FitApp;
@@ -191,6 +212,7 @@ typedef struct FitCall {
   GCU_Fiber * fiber;
   struct FitCall * next;          ///< In the run queue.
   int queued;
+  FitClient * client;             ///< Whose fiber it is.
   uint64_t deadline;              ///< For the whole of it.
   int responded;                  ///< A final head was given.
 } FitCall;
@@ -447,6 +469,92 @@ static inline void fit_wake_call(FitCall * call) {
   }
 }
 
+/** Whose request it is. Clients that a proxy does not tell apart are one, as
+ *  are all of a proxy that is not listed. */
+static inline void fit_client_key(
+    const GHSRV_Request * request, uint8_t key[9]) {
+  static const uint8_t mapped[12] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  GHSRV_ClientInfo client;
+  memset(key, 0, 9);
+  if (ghsrv_request_client(request, &client) != GHSRV_OK ||
+      !client.has_address) {
+    return;
+  }
+  const uint8_t * b = client.address.bytes;
+  if (client.address.family == GCU_SOCKET_IPV4) {
+    key[0] = 4;
+    memcpy(key + 1, b, 4);
+  } else if (memcmp(b, mapped, sizeof mapped) == 0) {
+    key[0] = 4;
+    memcpy(key + 1, b + 12, 4);
+  } else {
+    key[0] = 6;
+    memcpy(key + 1, b, 8);
+  }
+}
+
+static inline FitClient ** fit_chain(FitApp * app, const uint8_t key[9]) {
+  size_t n = 0;
+  for (size_t i = 0; i < 9; i++) {
+    n = n * 31 + key[i];
+  }
+  return &app->clients[n % FIT_CLIENT_CHAINS];
+}
+
+/** Takes a place among the fibers, and among those of the request's client;
+ *  NULL when either is full, or without memory. */
+static inline FitClient * fit_enter(
+    FitApp * app, const GHSRV_Request * request) {
+  uint8_t key[9];
+  fit_client_key(request, key);
+  (void)GCU_MUTEX_LOCK(app->lock);
+  FitClient ** chain = fit_chain(app, key);
+  FitClient * c = *chain;
+  while (c != NULL && memcmp(c->key, key, sizeof key) != 0) {
+    c = c->next;
+  }
+  const size_t now = gcu_atomic_size_load(&app->fibers) + 1;
+  if (now > app->config.fibers_max ||
+      (c != NULL && c->fibers >= app->config.fibers_per_client)) {
+    c = NULL;
+  } else if (c == NULL) {
+    c = (FitClient *)calloc(1, sizeof *c);
+    if (c != NULL) {
+      memcpy(c->key, key, sizeof key);
+      c->next = *chain;
+      *chain = c;
+    }
+  }
+  if (c != NULL) {
+    c->fibers++;
+    // Changed under the lock alone, and read without it.
+    gcu_atomic_size_store(&app->fibers, now);
+    if (now > gcu_atomic_size_load(&app->fibers_most)) {
+      gcu_atomic_size_store(&app->fibers_most, now);
+    }
+  } else {
+    (void)gcu_atomic_size_fetch_add(&app->refused, 1);
+  }
+  (void)GCU_MUTEX_UNLOCK(app->lock);
+  return c;
+}
+
+/** Gives the place back. */
+static inline void fit_leave(FitApp * app, FitClient * client) {
+  (void)GCU_MUTEX_LOCK(app->lock);
+  if (--client->fibers == 0) {
+    FitClient ** at = fit_chain(app, client->key);
+    while (*at != client) {
+      at = &(*at)->next;
+    }
+    *at = client->next;
+    free(client);
+  }
+  (void)gcu_atomic_size_fetch_sub(&app->fibers, 1);
+  (void)GCU_MUTEX_UNLOCK(app->lock);
+}
+
 static inline void fit_call_free(FitCall * call) {
   ghsrv_request_release(call->request);
   free(call);
@@ -461,7 +569,7 @@ static inline void fit_resume(FitCall * call) {
   if (gcu_fiber_is_finished(call->fiber)) {
     (void)gcu_fiber_destroy(call->fiber);
     l->fibers--;
-    (void)gcu_atomic_size_fetch_sub(&l->app->fibers, 1);
+    fit_leave(l->app, call->client);
     fit_call_free(call);
   }
 }
@@ -584,6 +692,13 @@ static inline int fit_went(
     return 0;
   }
   return 1;
+}
+
+/** When what may take @p most_ms is out of time, as the configuration has
+ *  it. */
+static inline uint64_t fit_deadline(const FitApp * app, uint64_t most_ms) {
+  const uint64_t ms = app->config.request_deadline_ms;
+  return ghsrv_fiber_deadline_in(ms > 0 && ms < most_ms ? ms : most_ms);
 }
 
 /** The next of the request's content; 0 when there will be no more to do. */
@@ -1103,8 +1218,9 @@ static inline void fit_slow(FitCall * call) {
 
 /**
  * A WebSocket, for as long as it lasts: what has it end is a message, a close
- * from the other side, the library's clocks, or the server's stop. A read that
- * is no message is the end, and nothing is sent after it.
+ * from the other side, a client that says nothing for ::FIT_QUIET_MS, the
+ * library's clocks, or the server's stop. A read that is no message is the end,
+ * and nothing is sent after it.
  */
 static inline void fit_socket(FitCall * call) {
   const GHSRV_FiberEnv * env = &call->home->env;
@@ -1117,9 +1233,16 @@ static inline void fit_socket(FitCall * call) {
   }
   for (;;) {
     GHSRV_WsEvent event;
-    if (ghsrv_fiber_ws_read(env, call->request, GHSRV_FIBER_NO_DEADLINE,
-            &event, &why) != GHSRV_OK ||
-        event.type != GHSRV_WS_EV_MESSAGE) {
+    const uint64_t quiet = fit_deadline(call->app, FIT_QUIET_MS);
+    if (ghsrv_fiber_ws_read(env, call->request, quiet, &event, &why) !=
+        GHSRV_OK) {
+      return;
+    }
+    if (why == GHSRV_FIBER_DEADLINE) {
+      (void)ghsrv_ws_close(call->request, 1000, "quiet", 5, NULL);
+      return;
+    }
+    if (event.type != GHSRV_WS_EV_MESSAGE) {
       return;
     }
     if (!event.binary && fit_same((const char *)event.data, event.len, "bye")) {
@@ -1129,7 +1252,11 @@ static inline void fit_socket(FitCall * call) {
     } else {
       // The data is the read's, and is good until the next one.
       (void)ghsrv_fiber_ws_send(env, call->request, event.binary, event.data,
-          event.len, !event.more, GHSRV_FIBER_NO_DEADLINE, &why);
+          event.len, !event.more, fit_deadline(call->app, FIT_SHORT_MS), &why);
+      if (why == GHSRV_FIBER_DEADLINE) {
+        (void)ghsrv_request_abort(call->request, NULL); // It reads nothing.
+        return;
+      }
     }
   }
 }
@@ -1139,20 +1266,20 @@ typedef struct FitRoute {
   const char * method; ///< `GET` serves HEAD too.
   const char * path;
   void (*run)(FitCall * call);
-  bool fiber;          ///< It may wait.
+  uint64_t most_ms;    ///< It may wait, in a fiber, for so long; 0 if not.
 } FitRoute;
 
 static inline const FitRoute * fit_routes(size_t * out_count) {
   static const FitRoute routes[] = {
-      {"GET", "/alive", fit_alive, false},
-      {"GET", "/ready", fit_ready, false},
-      {"GET", "/t/page", fit_page, true},
-      {"GET", "/t/whoami", fit_whoami, true},
-      {"POST", "/t/form", fit_form, true},
-      {"GET", "/t/session", fit_session, true},
-      {"POST", "/t/upload", fit_upload, true},
-      {"GET", "/t/export", fit_export, true},
-      {"GET", "/t/slow", fit_slow, true},
+      {"GET", "/alive", fit_alive, 0},
+      {"GET", "/ready", fit_ready, 0},
+      {"GET", "/t/page", fit_page, FIT_SHORT_MS},
+      {"GET", "/t/whoami", fit_whoami, FIT_SHORT_MS},
+      {"POST", "/t/form", fit_form, FIT_SHORT_MS},
+      {"GET", "/t/session", fit_session, FIT_SHORT_MS},
+      {"POST", "/t/upload", fit_upload, FIT_LONG_MS},
+      {"GET", "/t/export", fit_export, FIT_LONG_MS},
+      {"GET", "/t/slow", fit_slow, FIT_SHORT_MS},
   };
   *out_count = sizeof routes / sizeof routes[0];
   return routes;
@@ -1169,34 +1296,19 @@ static inline FitLoop * fit_loop_of(FitApp * app, const GCU_Loop * loop) {
   return NULL;
 }
 
-/** Takes a place among the fibers; 0 when there is none. */
-static inline int fit_admit(FitApp * app) {
-  const size_t now = gcu_atomic_size_fetch_add(&app->fibers, 1) + 1;
-  if (now > app->config.fibers_max) {
-    (void)gcu_atomic_size_fetch_sub(&app->fibers, 1);
-    (void)gcu_atomic_size_fetch_add(&app->refused, 1);
-    return 0;
-  }
-  size_t most = gcu_atomic_size_load(&app->fibers_most);
-  while (now > most &&
-      !gcu_atomic_size_compare_exchange(&app->fibers_most, &most, now)) {
-  }
-  return 1;
-}
-
-/** Gives @p call, which is copied, a fiber to run on; 0 when there is none to
- *  be had. The fiber has the request from then on. */
-static inline int fit_go(const FitCall * call) {
+/** Gives @p call, which is copied, a fiber to run on for @p most_ms; 0 when
+ *  there is none to be had. The fiber has the request from then on. */
+static inline int fit_go(const FitCall * call, uint64_t most_ms) {
   FitApp * app = call->app;
-  if (!fit_admit(app)) {
+  FitClient * client = fit_enter(app, call->request);
+  if (client == NULL) {
     return 0;
   }
   FitCall * own = (FitCall *)malloc(sizeof *own);
   if (own != NULL) {
     *own = *call;
-    own->deadline = app->config.request_deadline_ms > 0
-        ? ghsrv_fiber_deadline_in(app->config.request_deadline_ms)
-        : GHSRV_FIBER_NO_DEADLINE;
+    own->client = client;
+    own->deadline = fit_deadline(app, most_ms);
     if (gcu_fiber_create(&own->fiber, fit_fiber, own, FIT_STACK_BYTES, NULL) ==
         GCU_FIBER_OK) {
       own->home->fibers++;
@@ -1208,7 +1320,7 @@ static inline int fit_go(const FitCall * call) {
     }
     free(own);
   }
-  (void)gcu_atomic_size_fetch_sub(&app->fibers, 1);
+  fit_leave(app, client);
   return 0;
 }
 
@@ -1274,11 +1386,11 @@ static inline void fit_handler(GHSRV_Request * request, void * user_data) {
         strcmp(other->method, "GET") == 0 ? 9 : strlen(other->method)};
     fit_answer(&call, 405, "text/plain; charset=utf-8", "not that\n", 9,
         &allow);
-  } else if (!route->fiber) {
+  } else if (route->most_ms == 0) {
     route->run(&call);
   } else {
     call.run = route->run;
-    if (fit_go(&call)) {
+    if (fit_go(&call, route->most_ms)) {
       return;
     }
     fit_busy(&call);
@@ -1299,7 +1411,7 @@ static inline void fit_upgrade(GHSRV_Request * request, void * user_data) {
           "/ws")) {
     (void)ghsrv_request_set_label(request, "/ws");
     call.run = fit_socket;
-    if (fit_go(&call)) {
+    if (fit_go(&call, FIT_SHORT_MS)) {
       return;
     }
     fit_busy(&call);

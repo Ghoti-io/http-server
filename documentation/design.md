@@ -2089,7 +2089,7 @@ it as it is. It is not a framework to build on.
 
 | What a framework needs | Where the example does it | What it uses |
 | --- | --- | --- |
-| Handlers as straight-line code | a fiber for each request to a route that may wait, a run queue for each loop, a cap past which a request is answered 503 with no stack made | `ghsrv_fiber_*`, `ghsrv_server_attach_loop` |
+| Handlers as straight-line code | a fiber for each request to a route that may wait, a run queue for each loop, a cap for all and one for each client past which a request is answered 503 with no stack made, and a time for each route | `ghsrv_fiber_*`, `ghsrv_server_attach_loop` |
 | Stop work nobody waits for | `/t/slow` and `/t/export` end when the client leaves or the request's time is up | cancellation, `ghsrv_fiber_sleep` |
 | Uploads that are not held | `POST /t/upload`, a strict reader of `multipart/form-data` that holds one part's head and a partial delimiter | `ghsrv_fiber_read`, flow control |
 | Downloads that are not held | `GET /t/export`, written as the client takes it | `ghsrv_fiber_write` |
@@ -2122,6 +2122,13 @@ started by `--stats-port`; and since a page whose name is made to lead to
 loopback address. A request does not say which listener it came by, and with a
 PROXY header its local address is the proxy's word, so a second listener on the
 same server would not do.
+
+**One client's share.** A fiber is held for as long as a client likes to take, so
+a cap for all alone would let one client use it up with nothing further to send.
+Each client address, or the first 64 bits of an IPv6 one, has at most
+`--fibers-per-client`; a route has at most 30 seconds, an upload or export 10
+minutes, and a WebSocket that says nothing 5 minutes. Behind a proxy that is not
+listed everyone is one client.
 
 **Files read again.** A certificate file is taken only when every block in it
 decodes, each certificate parses, and there are no more than are supported; all
@@ -3196,8 +3203,8 @@ The list, by the rule each plant breaks:
   counted down, over the cap, or never woken; a boundary found wherever it is
   not or missed where it is cut; an upload or an export held; a cookie's
   attributes; a log line that is two; a settings file half taken; a stop that
-  leaves something behind; the counts on the public listener or for any name; a
-  log written by a loop, or short with no word of it.
+  leaves something behind; the counts on the public listener or for any name; one
+  client with every fiber; a log written by a loop, or short with no word of it.
 - **What the example programs read**: a number with a sign or past its type, a
   chain that is cut, damaged or too long served in part, half of a reload.
 - **WebSocket**: each rule of the handshake, the `Origin` comparison, the two

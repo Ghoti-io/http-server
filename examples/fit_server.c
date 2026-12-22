@@ -43,9 +43,11 @@
  *    instead of the one it connected to.
  *  - `--tenant HOST=ID`, repeatable: a site and the name it is reached by.
  *  - `--fibers-max N`: requests that may wait at once (1024); the next is
- *    answered 503.
- *  - `--request-deadline-ms N`: the time a request has in its fiber; no bound
- *    unless given.
+ *    answered 503. `--fibers-per-client N`: and how many of them one client may
+ *    have (64). A proxy that is not a listed `--trusted-proxy` is one client,
+ *    with everyone behind it.
+ *  - `--request-deadline-ms N`: the time a request has in its fiber, where the
+ *    route's own (fit.h) is longer.
  *  - `--stats-port P`: serve `/_stats` at http://127.0.0.1:P, and nowhere else;
  *    0 for a port the system picks. It says `stats on ADDRESS`. Without this
  *    the counts are not served.
@@ -130,7 +132,7 @@ static int end(const FitConfig * fit, Log * say, int status) {
 static int usage(const char * program) {
   fprintf(stderr,
       "usage: %s " OPT_USAGE
-      "[--tenant HOST=ID]... [--fibers-max N] "
+      "[--tenant HOST=ID]... [--fibers-max N] [--fibers-per-client N] "
       "[--request-deadline-ms N] [--stats-port P] [--log FILE] [--log-path] "
       "[--config FILE] [--unready-ms N] [--drain-ms N]\n",
       program);
@@ -146,6 +148,7 @@ int main(int argc, char ** argv) {
   const char * settings_file = NULL;
   FitSettings settings;
   uint64_t fibers_max = 1024;
+  uint64_t fibers_per_client = 64;
   uint64_t stats_port = 0;
   bool stats = false;
   uint64_t unready_ms = 0;
@@ -184,6 +187,9 @@ int main(int argc, char ** argv) {
     } else if (strcmp(a, "--fibers-max") == 0) {
       ok = ok && opt_number(v, &fibers_max) && fibers_max > 0 &&
           fibers_max <= SIZE_MAX;
+    } else if (strcmp(a, "--fibers-per-client") == 0) {
+      ok = ok && opt_number(v, &fibers_per_client) && fibers_per_client > 0 &&
+          fibers_per_client <= SIZE_MAX;
     } else if (strcmp(a, "--stats-port") == 0) {
       ok = ok && opt_number(v, &stats_port) && stats_port <= 65535;
       stats = ok;
@@ -206,6 +212,7 @@ int main(int argc, char ** argv) {
     i += 2;
   }
   fit.fibers_max = (size_t)fibers_max;
+  fit.fibers_per_client = (size_t)fibers_per_client;
   fit_settings_default(&settings);
   if (settings_file != NULL && !read_settings(NULL, settings_file, &settings)) {
     return 2;
