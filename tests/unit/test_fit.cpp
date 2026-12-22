@@ -109,6 +109,7 @@ TEST(Fit, TheRoutes) {
       {"DELETE /t/page", "nobody.test", 404, "no such site\n"},
       {"GET /t/whoami", "one.test.nobody.test", 404, "no such site\n"},
       {"GET /t/whoami", "one.tes", 404, "no such site\n"},
+      {"GET /_stats", "127.0.0.1", 404, "no such page\n"},
       {"GET /t/nothing", "one.test", 404, "no such page\n"},
   };
   for (const Case & k : cases) {
@@ -156,16 +157,14 @@ TEST(Fit, WhoAsksThroughAProxy) {
             ? "tenant=first scheme=http client=198.51.100.7:0 source=forwarded\n"
             : "tenant=first scheme=http client=127.0.0.1:0 source=direct\n")
         << "[check: fit-client]";
-    // What is for this machine is not for whoever a proxy here speaks for,
-    // nor for one it does not name.
-    EXPECT_EQ(
-        Status(Ask(s.srv->port, Request("GET /_stats", "x", by))),
-        listed ? 403 : 200)
-        << "[check: fit-stats-local]";
-    EXPECT_EQ(Status(Ask(s.srv->port,
-                  Request("GET /_stats", "x", "Forwarded: for=unknown\r\n"))),
-        listed ? 403 : 200)
-        << "[check: fit-stats-unknown]";
+    // What is for this machine is not here, whoever asks and whoever is said
+    // to: a proxy that somebody forgot to list has nothing to publish.
+    for (const char * host : {"x", "one.test", "127.0.0.1", "localhost"}) {
+      EXPECT_EQ(Status(Ask(s.srv->port, Request("GET /_stats", host))), 404)
+          << host << "[check: fit-stats-public]";
+      EXPECT_EQ(Status(Ask(s.srv->port, Request("GET /_stats", host, by))), 404)
+          << host;
+    }
   }
 }
 
@@ -244,37 +243,42 @@ TEST(Fit, AReloadUnderAParkedFiber) {
       << "a certificate for the site is still given";
 }
 
-TEST(Fit, WhichAddressesAreThisMachine) {
-  // Through the PROXY header, which can say any address.
+// By a server of their own, to who asks for this machine by a name that is
+// nobody else's.
+TEST(Fit, WhoMayReadTheCounts) {
   Site s;
-  GHSRV_ListenerConfig listener;
-  ghsrv_listener_config_default(&listener);
-  GNIO_AddressPrefix source{};
-  ASSERT_EQ(gcu_socket_address_parse(&source.address, "127.0.0.0", 0),
-      GCU_SOCKET_OK);
-  source.bits = 8;
-  listener.net.proxy_protocol = true;
-  listener.net.proxy_sources = &source;
-  listener.net.proxy_source_count = 1;
-  s.Start(&listener);
+  s.Start();
+  const uint16_t port = s.StatsPort();
+  EXPECT_EQ(s.stats_at.family, GCU_SOCKET_IPV4);
+  EXPECT_EQ(s.stats_at.bytes[0], 127) << "[check: fit-stats-listens]";
   struct Case {
-    const char * family;
-    const char * address;
+    const char * line;
+    const char * host;
     int status;
   } cases[] = {
-      {"TCP4", "127.0.0.1", 200}, {"TCP4", "127.9.9.9", 200},
-      {"TCP4", "126.0.0.1", 403}, {"TCP4", "10.0.0.127", 403},
-      {"TCP6", "::1", 200}, {"TCP6", "::2", 403},
-      {"TCP6", "::ffff:127.0.0.1", 200}, {"TCP6", "::ffff:10.0.0.1", 403},
-      {"TCP6", "2001:db8::7f00:1", 403},
+      {"GET /_stats", "127.0.0.1", 200}, {"GET /_stats", "127.0.0.1:99", 200},
+      {"GET /_stats", "127.9.9.9", 200}, {"GET /_stats", "[::1]:99", 200},
+      {"GET /_stats", "localhost", 200}, {"GET /_stats", "LocalHost:1", 200},
+      {"HEAD /_stats", "localhost", 200},
+      // A name that was pointed at this machine, by whoever has it.
+      {"GET /_stats", "rebind.example", 403},
+      {"GET /_stats", "one.test", 403},
+      {"GET /_stats", "localhost.example", 403},
+      {"GET /_stats", "127.0.0.1.example", 403},
+      {"GET /_stats", "10.0.0.127", 403}, {"GET /_stats", "[::2]", 403},
+      {"GET /_stats", "[::ffff:127.0.0.1]", 403},
+      {"POST /_stats", "localhost", 405}, {"GET /_stats?x", "localhost", 404},
+      {"GET /", "localhost", 404}, {"GET /t/page", "one.test", 403},
   };
   for (const Case & k : cases) {
-    SCOPED_TRACE(k.address);
-    const Response r = Ask(s.srv->port,
-        std::string("PROXY ") + k.family + " " + k.address + " " + k.address +
-            " 5000 80\r\n" + Request("GET /_stats", "x"));
-    EXPECT_EQ(Status(r), k.status) << "[check: fit-stats-address]";
+    SCOPED_TRACE(std::string(k.line) + " of " + k.host);
+    EXPECT_EQ(Status(Ask(port, Request(k.line, k.host))), k.status)
+        << "[check: fit-stats-name]";
   }
+  // It names nobody, as HTTP/1.0 may: not this machine, and no tenant.
+  EXPECT_EQ(Status(Ask(port, "GET /_stats HTTP/1.0\r\n\r\n")), 403);
+  EXPECT_EQ(
+      Status(Ask(s.srv->port, "GET /t/whoami HTTP/1.0\r\n\r\n")), 404);
 }
 
 // Every count of the server's by its name, and the application's own.
@@ -286,7 +290,7 @@ TEST(Fit, TheCounts) {
   ASSERT_TRUE(WaitFor(
       [&] { return s.Fibers() == 0 && s.srv->Stats().connections == 0; }));
   const std::string all =
-      "\n" + Ask(s.srv->port, Request("GET /_stats", "x")).body;
+      "\n" + Ask(s.StatsPort(), Request("GET /_stats", "localhost")).body;
   struct Seen {
     const std::string & all;
     size_t count;

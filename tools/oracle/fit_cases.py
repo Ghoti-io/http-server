@@ -44,9 +44,6 @@ from tls_cases import (CLIENT, LOCAL, Haproxy, curl, fixtures, peer,
 SECRET = "SENTINEL"
 QUERY = "?q=" + SECRET + "-query"
 COOKIE = ("-H", "Cookie: a=" + SECRET + "-cookie")
-# Where the counts are asked for from: a loopback address no peer uses and no
-# listener lists as a proxy.
-ASKER = "127.0.0.3"
 TENANTS = ("--tenant", NAME + "=first", "--tenant", "a.toy.test=second",
            "--tenant", LOCAL + "=third")
 
@@ -69,21 +66,23 @@ class Site:
     """The example as a case sees it: its port, a directory for the peers
     (`work`), one the example's container has too (`logs`), and its counts."""
 
-    def __init__(self, server, work, logs, tree, tls):
+    def __init__(self, server, work, logs, tree, tls, stats_port):
         self.server, self.work, self.logs = server, work, logs
-        self.port = server.port
+        self.port, self.stats_port = server.port, stats_port
         self.tree, self.tls = tree, tls
 
-    def ask(self, path):
-        """GET @p path on a connection of its own: (status, content)."""
-        with socket.create_connection((LOCAL, self.port), 20,
-                                      (ASKER, 0)) as s:
-            if self.tls:
+    def ask(self, path, stats=False):
+        """GET @p path, of the site or of its counts, on a connection of its
+        own: (status, content)."""
+        port = self.stats_port if stats else self.port
+        with socket.create_connection((LOCAL, port), 20) as s:
+            if self.tls and not stats:
                 context = ssl.create_default_context(
                     cafile=os.path.join(fixtures(self.tree), "root.pem"))
                 s = context.wrap_socket(s, server_hostname=NAME)
             s.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close"
-                       "\r\n\r\n" % (path, NAME, self.port)).encode())
+                       "\r\n\r\n" % (path, LOCAL if stats else NAME,
+                                   port)).encode())
             got = b""
             while True:
                 data = s.recv(65536)
@@ -95,32 +94,31 @@ class Site:
         return int(head.split(b" ")[1]), body.decode()
 
     def stats(self):
-        code, text = self.ask("/_stats")
+        code, text = self.ask("/_stats", stats=True)
         if code != 200:
             raise Failure("/_stats: %d" % code)
         return {k: int(v) for k, v in
                 (line.split(" ") for line in text.splitlines())}
 
     def settled(self, seconds=20):
-        """The counts, once no fiber is alive and no request but the one that
-        asks for them."""
+        """The counts, once no fiber is alive and no request."""
         deadline = time.monotonic() + seconds
         while True:
             said = self.stats()
-            if (said["fit.fibers"], said["requests"]) == (0, 1):
+            if (said["fit.fibers"], said["requests"]) == (0, 0):
                 break
             if time.monotonic() > deadline:
                 raise Failure("%d fibers and %d requests were left"
-                              % (said["fit.fibers"], said["requests"] - 1))
+                              % (said["fit.fibers"], said["requests"]))
             time.sleep(0.05)
         ended = sum(v for k, v in said.items()
                     if k.startswith("requests_ended."))
-        # The one that asks may not be among those dispatched yet: a
-        # connection's counts are the server's once a call into it returns.
-        if said["requests_dispatched"] - ended not in (0, 1):
-            raise Failure("%d requests were dispatched, %d ended and 1 live"
+        if said["requests_dispatched"] != ended:
+            raise Failure("%d requests were dispatched and %d ended"
                           % (said["requests_dispatched"], ended))
-        said["begun"] = ended + 1
+        if said["fit.log_dropped"] != 0:
+            raise Failure("the log lost %d lines" % said["fit.log_dropped"])
+        said["begun"] = ended
         return said
 
 
@@ -147,13 +145,17 @@ def served(tree, prefix, app_dir, fn, more=(), tls=True, settings="",
     logs = tempfile.mkdtemp(prefix="ghsrv-fit-")
     with open(os.path.join(logs, "settings"), "w") as f:
         f.write(settings)
+    stats_port = free_port()
     args = list(tls_from or (tls_args(tree) if tls else [])) + \
         list(TENANTS) + ["--threads", "2", "--log", os.path.join(logs, "log"),
+         "--stats-port", str(stats_port),
          "--config", os.path.join(logs, "settings")] + list(more)
     counted = []
 
     def run(server, work):
-        site = Site(server, work, logs, tree, tls)
+        site = Site(server, work, logs, tree, tls, stats_port)
+        with open(os.path.join(work, "stats_port"), "w") as f:
+            f.write(str(stats_port))  # for fit_client.py
         fn(site)
         if server.proc.poll() is None:
             counted.append(site.settled()["begun"])

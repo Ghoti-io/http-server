@@ -68,6 +68,7 @@ struct Site {
   size_t loops = 1;
   bool made = false;
   bool stopped = false;
+  GCU_Socket_Address stats_at{};
 
   Site() {
     config.fibers_max = 64;
@@ -118,8 +119,17 @@ struct Site {
     if (made && !stopped) {
       stopped = true;
       fit_stop(&app, drain_ms);
+      fit_stats_stop(&app);
       srv->stopped = true;
     }
+  }
+
+  // Where the counts are served from now on.
+  uint16_t StatsPort() {
+    if (app.stats == nullptr) {
+      EXPECT_EQ(fit_stats_start(&app, 0, &stats_at), GHSRV_OK);
+    }
+    return stats_at.port;
   }
 
   // What has been logged, once nothing is still to write.

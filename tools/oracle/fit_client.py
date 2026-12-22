@@ -18,6 +18,8 @@ frame by frame, with the client of h2_client.py.
 Exits 0, or says why not and exits 1."""
 
 import sys
+import time
+import urllib.request
 
 import h2.errors
 import h2.settings
@@ -28,26 +30,26 @@ BOUNDARY = "interop"
 UPLOAD = (("content-type", "multipart/form-data; boundary=" + BOUNDARY),)
 
 
-def stats(c):
-    """The example's counts, asked for over @p c."""
-    sid = c.request("/_stats")
-    c.until(lambda: c.over(sid), "the counts")
-    check("/_stats", c.streams[sid].status, "200")
-    return {k: int(v) for k, v in
-            (line.split(" ") for line in
-             bytes(c.streams[sid].body).decode().splitlines())}
+def stats():
+    """The example's counts, from the port that fit_cases.py left here."""
+    with open("stats_port") as f:
+        url = "http://127.0.0.1:%s/_stats" % f.read()
+    with urllib.request.urlopen(url, timeout=20) as r:
+        return {k: int(v) for k, v in
+                (line.split(" ") for line in r.read().decode().splitlines())}
 
 
-def fibers(c, want, what):
+def fibers(want, what):
     """Asks until @p want fibers are alive."""
     seen = []
 
     def there():
-        seen.append(stats(c)["fit.fibers"])
+        seen.append(stats()["fit.fibers"])
         return seen[-1] == want
     for _ in range(2000):
         if there():
             return
+        time.sleep(0.005)
     check(what, seen[-1], want)
 
 
@@ -57,9 +59,7 @@ def resets(port, cafile):
     sleep far longer than this runs. Each fiber ends, and the connection goes
     on."""
     c = Client(port, cafile, window=16384)
-    # What this takes no credit back for is never more than one stream's
-    # window, which leaves the connection's for the counts.
-    fibers(c, 0, "fibers before any")
+    fibers(0, "fibers before any")
     for what in ("read", "write", "sleep"):
         if what == "read":
             sid = c.request("/t/upload", method="POST", end=False,
@@ -74,12 +74,18 @@ def resets(port, cafile):
             c.until(lambda: len(c.streams[sid].body) >= 12288,
                     "most of a window")
         else:
-            sid = c.request("/t/slow?ms=600000")
-        fibers(c, 1, "the fiber of a " + what)
+            sid = c.request("/t/slow?ms=10000")
+        fibers(1, "the fiber of a " + what)
         c.conn.reset_stream(sid, h2.errors.ErrorCodes.CANCEL)
         c.flush()
-        fibers(c, 0, "fibers after a reset in a " + what)
-    said = stats(c)
+        fibers(0, "fibers after a reset in a " + what)
+    said = stats()
+    for _ in range(400):
+        # A count is the server's once a call into its connection returns.
+        if said["requests_ended.canceled"] == 3:
+            break
+        time.sleep(0.005)
+        said = stats()
     check("resets counted", said["h2_resets_received.cancel"], 3)
     check("canceled requests", said["requests_ended.canceled"], 3)
     check("GOAWAY", c.terminated, None)

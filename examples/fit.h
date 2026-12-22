@@ -38,7 +38,9 @@
  *  - `/alive`, `/ready`: for whoever watches the server; no tenant needed.
  *    `/ready` is 503 from the moment a stop is asked for.
  *  - `/_stats`: every count of the server's and the framework's own, one to a
- *    line, to clients on the loopback address only.
+ *    line. It is not among these routes: a second server has it, on a loopback
+ *    address and a port of its own (::fit_stats_start), so that no proxy
+ *    forgotten in the configuration can publish it.
  *  - `/t/...`: for a tenant, which the request's authority names
  *    (::FitConfig.tenants); a name no tenant has is 404.
  *    - `GET /t/page`: a page with the forms below on it.
@@ -169,6 +171,7 @@ typedef struct FitApp {
   GCU_Atomic_Size fibers;      ///< Alive.
   GCU_Atomic_Size fibers_most; ///< The most there have been.
   GCU_Atomic_Size refused;     ///< Requests past the cap.
+  GHSRV_Server * stats;        ///< Has `/_stats`; NULL when nobody asked.
   GCU_MUTEX_T lock;            ///< Holds what follows.
   FitSession sessions[FIT_SESSIONS_MAX];
   size_t session_next;
@@ -618,23 +621,24 @@ static inline const FitTenant * fit_tenant(
   return NULL;
 }
 
-/** Whether the client is on this machine, whoever says who the client is. */
-static inline int fit_is_local(const GHSRV_Request * request) {
-  static const uint8_t mapped[12] = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-  static const uint8_t six[16] = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-  GHSRV_ClientInfo client;
-  if (ghsrv_request_client(request, &client) != GHSRV_OK ||
-      !client.has_address) {
+/** Whether an authority names this machine by its loopback address or as
+ *  `localhost`. Any other name that leads here is another's: a page of a site
+ *  whose name was pointed at this machine asks by it. */
+static inline int fit_is_loopback(const char * authority, size_t len) {
+  const size_t host = fit_host_len(authority, len);
+  char text[64];
+  GCU_Socket_Address address;
+  if (fit_same_letters(authority, host, "localhost") ||
+      fit_same(authority, host, "[::1]")) {
+    return 1;
+  }
+  if (host == 0 || host >= sizeof text) {
     return 0;
   }
-  const uint8_t * b = client.address.bytes;
-  if (client.address.family == GCU_SOCKET_IPV4) {
-    return b[0] == 127;
-  }
-  return memcmp(b, six, sizeof six) == 0 ||
-      (memcmp(b, mapped, sizeof mapped) == 0 && b[12] == 127);
+  memcpy(text, authority, host);
+  text[host] = '\0';
+  return gcu_socket_address_parse(&address, text, 0) == GCU_SOCKET_OK &&
+      address.family == GCU_SOCKET_IPV4 && address.bytes[0] == 127;
 }
 
 /**
@@ -870,10 +874,6 @@ static inline void fit_stat(void * user_data, const char * name,
 
 static inline void fit_stats(FitCall * call) {
   FitApp * app = call->app;
-  if (!fit_is_local(call->request)) {
-    fit_say(call, 403, "not from there\n");
-    return;
-  }
   FitText text = {NULL, 0, 0, 0};
   const GHSRV_Result r = ghsrv_stats_visit(app->server, fit_stat, &text);
   fit_stat(&text, "fit.fibers", gcu_atomic_size_load(&app->fibers),
@@ -1146,7 +1146,6 @@ static inline const FitRoute * fit_routes(size_t * out_count) {
   static const FitRoute routes[] = {
       {"GET", "/alive", fit_alive, false},
       {"GET", "/ready", fit_ready, false},
-      {"GET", "/_stats", fit_stats, false},
       {"GET", "/t/page", fit_page, true},
       {"GET", "/t/whoami", fit_whoami, true},
       {"POST", "/t/form", fit_form, true},
@@ -1348,6 +1347,81 @@ static inline int fit_init(
 static inline void fit_free(FitApp * app) {
   (void)gcu_semaphore_destroy(&app->started);
   (void)GCU_MUTEX_DESTROY(app->lock);
+}
+
+/** The handler of the server that has `/_stats`, and that alone. A request
+ *  comes from this machine, since that is where it listens; the authority has
+ *  to say so too. */
+static inline void fit_stats_handler(
+    GHSRV_Request * request, void * user_data) {
+  FitCall call;
+  fit_call_init(&call, (FitApp *)user_data, request);
+  const GHSRV_RequestHead * head = call.head;
+  if (!fit_is_loopback(head->authority, head->authority_len)) {
+    fit_say(&call, 403, "not by that name\n");
+  } else if (!fit_same(head->target, head->target_len, "/_stats")) {
+    fit_say(&call, 404, "no such page\n");
+  } else if (!fit_same(head->method, head->method_len, "GET") &&
+      !fit_same(head->method, head->method_len, "HEAD")) {
+    const GHSRV_Field allow = {"allow", 5, "GET, HEAD", 9};
+    fit_answer(&call, 405, "text/plain; charset=utf-8", "not that\n", 9,
+        &allow);
+  } else {
+    fit_stats(&call);
+  }
+  ghsrv_request_release(request);
+}
+
+/**
+ * Serves `/_stats` on 127.0.0.1, at @p port or one the system picks for 0, by
+ * a server that has nothing else and shares nothing with the application's:
+ * no proxy is believed there, and what the public asks for cannot reach it.
+ * @p out_address receives where. Not ::GHSRV_OK leaves nothing behind.
+ */
+static inline GHSRV_Result fit_stats_start(
+    FitApp * app, uint16_t port, GCU_Socket_Address * out_address) {
+  GHSRV_ServerConfig config;
+  GHSRV_ListenerConfig listener;
+  GNIO_Listener * made = NULL;
+  GCU_Socket_Address at;
+  GHSRV_Server * server = NULL;
+  ghsrv_server_config_default(&config);
+  ghsrv_listener_config_default(&listener);
+  config.handler = fit_stats_handler;
+  config.handler_user = app;
+  config.net_limits.max_connections = 16;
+  if (gcu_socket_address_parse(&at, "127.0.0.1", port) != GCU_SOCKET_OK) {
+    return GHSRV_ERR_INTERNAL;
+  }
+  GHSRV_Result r = ghsrv_server_create(&config, &server);
+  if (r == GHSRV_OK) {
+    r = ghsrv_server_run_threads(server, 1);
+  }
+  if (r == GHSRV_OK) {
+    r = ghsrv_server_listen(server, &at, &listener, &made);
+  }
+  if (r == GHSRV_OK && gnio_listener_address(made, out_address) != GNIO_OK) {
+    r = GHSRV_ERR_INTERNAL;
+  }
+  if (r != GHSRV_OK && server != NULL) {
+    (void)ghsrv_server_stop(server, 0);
+    (void)ghsrv_server_join(server);
+    (void)ghsrv_server_destroy(server, NULL);
+    server = NULL;
+  }
+  app->stats = server;
+  return r;
+}
+
+/** Ends what fit_stats_start() began, if it did. Before the application's own
+ *  server is destroyed, which it reads. */
+static inline void fit_stats_stop(FitApp * app) {
+  if (app->stats != NULL) {
+    (void)ghsrv_server_stop(app->stats, 0);
+    (void)ghsrv_server_join(app->stats);
+    (void)ghsrv_server_destroy(app->stats, NULL);
+    app->stats = NULL;
+  }
 }
 
 // Ends the loop once nothing is left for it to run: its fibers are done, and

@@ -46,6 +46,9 @@
  *    answered 503.
  *  - `--request-deadline-ms N`: the time a request has in its fiber; no bound
  *    unless given.
+ *  - `--stats-port P`: serve `/_stats` at http://127.0.0.1:P, and nowhere else;
+ *    0 for a port the system picks. It says `stats on ADDRESS`. Without this
+ *    the counts are not served.
  *  - `--log FILE`: append the log there instead of writing it to standard
  *    error. `--log-path`: log each request's path, less its query. A reader
  *    that falls behind loses lines, which are counted, and holds nothing up.
@@ -128,7 +131,7 @@ static int usage(const char * program) {
   fprintf(stderr,
       "usage: %s " OPT_USAGE
       "[--tenant HOST=ID]... [--fibers-max N] "
-      "[--request-deadline-ms N] [--log FILE] [--log-path] "
+      "[--request-deadline-ms N] [--stats-port P] [--log FILE] [--log-path] "
       "[--config FILE] [--unready-ms N] [--drain-ms N]\n",
       program);
   return 2;
@@ -143,6 +146,8 @@ int main(int argc, char ** argv) {
   const char * settings_file = NULL;
   FitSettings settings;
   uint64_t fibers_max = 1024;
+  uint64_t stats_port = 0;
+  bool stats = false;
   uint64_t unready_ms = 0;
   uint64_t drain_ms = 5000;
   memset(&fit, 0, sizeof fit);
@@ -179,6 +184,9 @@ int main(int argc, char ** argv) {
     } else if (strcmp(a, "--fibers-max") == 0) {
       ok = ok && opt_number(v, &fibers_max) && fibers_max > 0 &&
           fibers_max <= SIZE_MAX;
+    } else if (strcmp(a, "--stats-port") == 0) {
+      ok = ok && opt_number(v, &stats_port) && stats_port <= 65535;
+      stats = ok;
     } else if (strcmp(a, "--request-deadline-ms") == 0) {
       ok = ok && opt_number(v, &fit.request_deadline_ms);
     } else if (strcmp(a, "--log") == 0) {
@@ -241,14 +249,26 @@ int main(int argc, char ** argv) {
   }
   GHSRV_Server * server = NULL;
   GNIO_Listener * listener = NULL;
+  GCU_Socket_Address stats_at;
   GHSRV_Result r = ghsrv_server_create(&config, &server);
   if (r == GHSRV_OK) {
     r = fit_start(&app, server, (size_t)listen.threads)
         ? GHSRV_OK
         : GHSRV_ERR_OOM;
   }
+  if (r == GHSRV_OK && stats) {
+    r = fit_stats_start(&app, (uint16_t)stats_port, &stats_at);
+  }
   if (r == GHSRV_OK) {
     r = opt_listen(&listen, server, &listener_config, &listener);
+  }
+  if (r == GHSRV_OK && stats) {
+    char text[GCU_SOCKET_ADDRESS_STRING_MAX];
+    if (gcu_socket_address_format(&stats_at, text, sizeof text) ==
+        GCU_SOCKET_OK) {
+      printf("stats on %s\n", text);
+      fflush(stdout);
+    }
   }
   int status = 0;
   if (r != GHSRV_OK) {
@@ -280,6 +300,7 @@ int main(int argc, char ** argv) {
   if (server != NULL) {
     size_t held = 0;
     fit_stop(&app, opt_stop_ms(drain_ms));
+    fit_stats_stop(&app);
     r = ghsrv_server_destroy(server, &held);
     if (r != GHSRV_OK) {
       log_say(say, "fit_server: %s (%llu held)\n", ghsrv_result_string(r),

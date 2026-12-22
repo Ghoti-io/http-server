@@ -10880,24 +10880,24 @@ plant fit-client-is-the-peer examples/fit.h testFit \
     '    GCU_Socket_Address address = client.address;' \
     '    GCU_Socket_Address address;
     (void)ghsrv_request_peer_address(call->request, &address);'
-plant fit-stats-by-the-peer examples/fit.h testFit \
-  'Fit.WhoAsksThroughAProxy @ fit-stats-local' \
-    '  const uint8_t * b = client.address.bytes;' \
-    '  (void)ghsrv_request_peer_address(request, &client.address);
-  const uint8_t * b = client.address.bytes;'
-plant fit-stats-of-no-one examples/fit.h testFit \
-  'Fit.WhoAsksThroughAProxy @ fit-stats-unknown' \
-    '      !client.has_address) {
-    return 0;' \
-    '      !client.has_address) {
-    return 1;'
-plant fit-stats-for-all examples/fit.h testFit \
-  'Fit.WhichAddressesAreThisMachine @ fit-stats-address' \
-    '    return b[0] == 127;' '    return b[0] != 0;'
-plant fit-stats-mapped examples/fit.h testFit \
-  'Fit.WhichAddressesAreThisMachine @ fit-stats-address' \
-    '      (memcmp(b, mapped, sizeof mapped) == 0 && b[12] == 127);' \
-    '      memcmp(b, mapped, sizeof mapped) == 0;'
+# The counts for whoever reaches the public listener, and for whoever has a
+# name that leads to this machine.
+plant fit-stats-public examples/fit.h testFit \
+  'Fit.WhoAsksThroughAProxy @ fit-stats-public' \
+    '      {"GET", "/ready", fit_ready, false},' \
+    '      {"GET", "/ready", fit_ready, false},
+      {"GET", "/_stats", fit_stats, false},'
+plant fit-stats-everywhere examples/fit.h testFit \
+  'Fit.WhoMayReadTheCounts @ fit-stats-listens' \
+    '  if (gcu_socket_address_parse(&at, "127.0.0.1", port) != GCU_SOCKET_OK) {' \
+    '  if (gcu_socket_address_parse(&at, "0.0.0.0", port) != GCU_SOCKET_OK) {'
+plant fit-stats-any-name examples/fit.h testFit \
+  'Fit.WhoMayReadTheCounts @ fit-stats-name' \
+    '  if (!fit_is_loopback(head->authority, head->authority_len)) {' '  if (0) {'
+plant fit-stats-any-address examples/fit.h testFit \
+  'Fit.WhoMayReadTheCounts @ fit-stats-name' \
+    '      address.family == GCU_SOCKET_IPV4 && address.bytes[0] == 127;' \
+    '      address.family == GCU_SOCKET_IPV4;'
 # A loop that writes the log itself waits for whoever reads it.
 plant fit-log-in-the-hook examples/fit.h testFit \
   'Fit.ALogNobodyReadsHoldsNothingUp @ fit-log-blocks' \

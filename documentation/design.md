@@ -2097,7 +2097,7 @@ it as it is. It is not a framework to build on.
 | Sessions and forms | a `__Host-` cookie; a form from another origin is 403; two session cookies are none | `ghsrv_request_client`, the scheme |
 | A WebSocket | `/ws`, of the same origin | `GHSRV_WsConfig`, `ghsrv_fiber_ws_*` |
 | A log | one line for each request, connection and event, every string quoted and escaped, no query and by default no path; written by a thread of its own from a bounded queue | the hooks and the names |
-| Health and metrics | `/alive`, `/ready`, and `/_stats` to the loopback address, never to a client a proxy speaks for | `ghsrv_stats_visit` |
+| Health and metrics | `/alive`, `/ready`; `/_stats` only when asked for, by a second server on a loopback address, to a request whose authority is that machine | `ghsrv_stats_visit` |
 | Settings | a file of names and numbers over the defaults, taken whole or not at all; an empty one is refused | `ghsrv_limits_set`, `ghsrv_timeouts_set` |
 | Reloading and stopping | SIGHUP reads the certificates and the settings again; SIGTERM turns `/ready` to 503, waits `--unready-ms`, then drains | `ghsrv_server_reload_tls`, `_reload_settings`, `_stop` |
 
@@ -2113,6 +2113,15 @@ and 8 MiB, which one thread writes. Past that a line is dropped, counted
 program says of its own goes the same way, so a reload or a stop does not wait
 either; at the end the last lines have two seconds, and then the process ends
 without them. `SIGPIPE` is ignored.
+
+**The counts.** `/_stats` is not among the site's routes. Told by the address
+that asks, it would be published by any proxy on the same machine that nobody
+listed. It has a server object of its own, on 127.0.0.1 and a port of its own,
+started by `--stats-port`; and since a page whose name is made to lead to
+127.0.0.1 can ask from a browser there, the authority must be `localhost` or a
+loopback address. A request does not say which listener it came by, and with a
+PROXY header its local address is the proxy's word, so a second listener on the
+same server would not do.
 
 **Files read again.** A certificate file is taken only when every block in it
 decodes, each certificate parses, and there are no more than are supported; all
@@ -3187,7 +3196,7 @@ The list, by the rule each plant breaks:
   counted down, over the cap, or never woken; a boundary found wherever it is
   not or missed where it is cut; an upload or an export held; a cookie's
   attributes; a log line that is two; a settings file half taken; a stop that
-  leaves something behind; a
+  leaves something behind; the counts on the public listener or for any name; a
   log written by a loop, or short with no word of it.
 - **What the example programs read**: a number with a sign or past its type, a
   chain that is cut, damaged or too long served in part, half of a reload.
