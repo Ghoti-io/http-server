@@ -1,0 +1,38 @@
+# The part of every Linux job that is the same: the toolchain, and this
+# library's dependencies built and installed into one prefix, in the order in
+# which they depend on each other. pkg-config is the only way this library finds
+# them, so each job builds against that prefix as any consumer would.
+name: Set up the build
+description: Install the toolchain, and build the Ghoti.io dependencies into one prefix.
+
+inputs:
+  packages:
+    description: Apt packages this job needs beyond the common set.
+    required: false
+    default: ""
+  flags:
+    description: Compiler and linker flags for the dependencies (the thread sanitizer's).
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential pkg-config libgtest-dev python3 openssl \
+          ${{ inputs.packages }}
+
+    # Unpinned on purpose: the libraries are developed together, and each is
+    # expected to build against its dependencies' tips.
+    - name: Build and install the dependencies
+      shell: bash
+      run: |
+        for library in cutil security unicode certificate tls compress http net; do
+          git clone --depth 1 "https://github.com/Ghoti-io/$library.git" "deps/$library"
+          make -C "deps/$library" -j"$(nproc)" install PREFIX="$PREFIX" LDCONF_INSTALL_PATH= \
+            EXTRA_CFLAGS="${{ inputs.flags }}" EXTRA_LDFLAGS="${{ inputs.flags }}"
+        done

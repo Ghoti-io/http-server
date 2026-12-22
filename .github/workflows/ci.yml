@@ -1,0 +1,240 @@
+# Continuous integration for ghoti.io-http-server.
+#
+# Each job runs a target the Makefile has, as the README documents it, so a
+# failure here is reproduced by the same command in a checkout.
+#
+# The library is checked out into a subdirectory, and its dependencies beside
+# it; all are installed into one prefix. The steps common to
+# the Linux jobs are in .github/actions/setup.
+#
+# Left out, because each needs more than a runner has: `make check-defects`,
+# which rebuilds the library once for each planted defect;
+# `make check-budget` and `make bench-check`, which measure containers, and the
+# interoperability runs, which need the pinned container images.
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A pull request's older run is canceled by a newer one. A push to a branch is
+# not, so that every commit keeps its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PREFIX: ${{ github.workspace }}/.local
+  PKG_CONFIG_PATH: ${{ github.workspace }}/.local/share/pkgconfig
+  # The cited texts are fetched from their publishers and checked by hash; a run
+  # does not depend on those sites, so the check says that it was left out.
+  GHSRV_SPECS_SKIP: "1"
+
+jobs:
+  # Both compilers: with -Werror, the warnings that only one of them has count.
+  test:
+    name: Build and test (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: gcc
+            cxx: g++
+          - cc: clang
+            cxx: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: http-server
+
+      # clang in both: the fuzz flags are gated by a program built with them.
+      - uses: ./http-server/.github/actions/setup
+        with:
+          packages: clang
+
+      - name: Build
+        working-directory: http-server
+        run: make -j"$(nproc)" CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} PREFIX="$PREFIX"
+
+      - name: Symbol namespace gate
+        working-directory: http-server
+        run: make check-symbols CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} PREFIX="$PREFIX"
+
+      - name: Tests and gates
+        working-directory: http-server
+        run: make test -j"$(nproc)" SKIP_GATES=check-defects CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} PREFIX="$PREFIX"
+
+      # The tests reach the library through its source tree. A consumer has only
+      # pkg-config, the installed headers and the shared library.
+      - name: Install
+        working-directory: http-server
+        run: make install CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} PREFIX="$PREFIX" LDCONF_INSTALL_PATH=
+
+      - name: A consumer can use what was installed
+        working-directory: http-server/examples
+        run: |
+          ${{ matrix.cc }} -std=c17 -o ../consumer version.c $(pkg-config --cflags --libs ghoti.io-http-server-0)
+          LD_LIBRARY_PATH="$PREFIX/lib/ghoti.io" ../consumer
+
+  sanitizers:
+    name: ASan + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: http-server
+
+      - uses: ./http-server/.github/actions/setup
+
+      - name: Tests under ASan and UBSan
+        working-directory: http-server
+        run: make test-asan -j"$(nproc)" PREFIX="$PREFIX"
+
+      - name: The gate reports what is planted for it
+        working-directory: http-server
+        run: make check-gate-plants GATE=test-asan PREFIX="$PREFIX"
+
+  # Every dependency is built with the sanitizer too: it sees no race in code it
+  # did not instrument, and test-tsan refuses to run over a library that is not.
+  thread-sanitizer:
+    name: ThreadSanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: http-server
+
+      - uses: ./http-server/.github/actions/setup
+        with:
+          flags: -fsanitize=thread
+
+      - name: Tests under ThreadSanitizer
+        working-directory: http-server
+        run: make test-tsan -j"$(nproc)" PREFIX="$PREFIX"
+
+      - name: The gate reports what is planted for it
+        working-directory: http-server
+        run: make check-gate-plants GATE=test-tsan PREFIX="$PREFIX"
+
+  valgrind:
+    name: Valgrind
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: http-server
+
+      - uses: ./http-server/.github/actions/setup
+        with:
+          packages: valgrind
+
+      - name: Tests under Valgrind
+        working-directory: http-server
+        run: make test-valgrind -j"$(nproc)" PREFIX="$PREFIX"
+
+  # Every allocation of every scripted conversation refused in turn.
+  allocation-sweep:
+    name: Allocation sweep
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: http-server
+
+      - uses: ./http-server/.github/actions/setup
+
+      - name: Refuse each allocation
+        working-directory: http-server
+        run: make check-alloc-sweep -j"$(nproc)" PREFIX="$PREFIX"
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: http-server
+
+      - uses: ./http-server/.github/actions/setup
+
+      - name: Line coverage, and every line not run
+        working-directory: http-server
+        run: make coverage -j"$(nproc)" PREFIX="$PREFIX"
+
+  # A minute for each harness: it finds a harness that no longer builds, and a
+  # fault near the corpus. A campaign is `make fuzz` with a longer FUZZ_TIME.
+  fuzz:
+    name: Fuzz smoke run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: http-server
+
+      - uses: ./http-server/.github/actions/setup
+        with:
+          packages: clang
+
+      - name: Fuzz each harness
+        working-directory: http-server
+        run: make fuzz -j"$(nproc)" FUZZ_TIME=60 PREFIX="$PREFIX"
+
+  # Windows, natively. The recipes are POSIX shell, so every step runs in the
+  # MSYS2 shell with MSYS's own make and diffutils (the flag stamps use cmp);
+  # pkgconf is MinGW's, which sees MinGW's googletest. The prefix is converted
+  # once, since github.workspace is a Windows path and make wants a POSIX one.
+  windows:
+    name: Windows (MSYS2 MINGW64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: http-server
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            make
+            diffutils
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-gtest
+            mingw-w64-x86_64-python
+
+      - name: Resolve the prefix as a POSIX path
+        run: |
+          prefix="$(cygpath -u '${{ github.workspace }}')/.local"
+          echo "PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$prefix/share/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Build and install the dependencies
+        run: |
+          for library in cutil security unicode certificate tls compress http net; do
+            git clone --depth 1 "https://github.com/Ghoti-io/$library.git" "deps/$library"
+            make -C "deps/$library" -j"$(nproc)" install PREFIX="$PREFIX"
+          done
+
+      - name: Build
+        working-directory: http-server
+        run: make -j"$(nproc)" PREFIX="$PREFIX"
+
+      - name: Examples
+        working-directory: http-server
+        run: make examples PREFIX="$PREFIX"
+
+      # The gates that judge the source tree run on Linux; here the tests do.
+      - name: Tests
+        working-directory: http-server
+        run: make test -j"$(nproc)" TEST_GATES= PREFIX="$PREFIX"
