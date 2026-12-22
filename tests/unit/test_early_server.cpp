@@ -32,6 +32,7 @@
 #include "../../examples/echo_early.h"
 #include "../h2_rig.h"
 #include "../loopback.h"
+#include "../temp_name.h"
 
 #include <atomic>
 #include <string>
@@ -202,7 +203,7 @@ TEST(EarlyServer, TheEchoOptionsAreApplied) {
 }
 
 TEST(EarlyServer, TheEchoTicketKeyFileIsReadOctetForOctet) {
-  const std::string path = ::testing::TempDir() + "ghsrv_ticket_key";
+  const std::string path = TempName("ghsrv-ticket-key");
   auto write = [&](size_t n) {
     FILE * f = std::fopen(path.c_str(), "wb");
     ASSERT_NE(f, nullptr);

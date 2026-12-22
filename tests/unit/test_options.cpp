@@ -28,7 +28,9 @@
 #include <gtest/gtest.h>
 
 #include "../../examples/options.h"
+#include "../temp_name.h"
 #include "../tls_files.h"
+#include "../tls_loopback.h"
 
 #include <chrono>
 #include <cstdio>
@@ -69,8 +71,7 @@ std::string Pem(const std::string & name, const char * label = "CERTIFICATE") {
 }
 
 struct File {
-  std::string path = testing::TempDir() + "ghsrv-options-" +
-      std::to_string(reinterpret_cast<uintptr_t>(this));
+  std::string path = TempName("ghsrv-options");
   void Has(const std::string & text) const {
     std::FILE * f = std::fopen(path.c_str(), "wb");
     ASSERT_NE(f, nullptr);
@@ -173,6 +174,9 @@ TEST(Options, AChainIsTheWholeFile) {
   EXPECT_EQ(n, 2u) << "[check: chain-whole]";
   EXPECT_EQ(read(leaf + Pem("toy.pkcs8", "PRIVATE KEY") + next, &n), "");
   EXPECT_EQ(n, 2u) << "a key in it is no certificate";
+  std::string damaged = leaf + next;
+  damaged[leaf.size() + next.size() / 2] = '!';
+  EXPECT_NE(read(damaged, &n), "") << "[check: chain-damaged]";
   // Cut anywhere within the second certificate. Only the octets of its line
   // break can go, and the first five are not yet the beginning of a block.
   for (size_t cut = leaf.size() + 5; cut < leaf.size() + next.size() - 1;
@@ -180,9 +184,6 @@ TEST(Options, AChainIsTheWholeFile) {
     ASSERT_NE(read((leaf + next).substr(0, cut), &n), "")
         << cut << "[check: chain-cut]";
   }
-  std::string damaged = leaf + next;
-  damaged[leaf.size() + next.size() / 2] = '!';
-  EXPECT_NE(read(damaged, &n), "") << "[check: chain-damaged]";
   // Good armor around what is no certificate.
   std::vector<uint8_t> der = tls_files::Load("root.der");
   der.resize(der.size() / 2);
@@ -235,6 +236,61 @@ TEST(Options, AReloadIsOfEveryFileOrNone) {
   EXPECT_EQ(Count(said, "\n"), 1u) << said;
   EXPECT_EQ(said.rfind("program: " + cert[1].path + ": ", 0), 0u)
       << said << "[check: chain-says-which]";
+}
+
+// Read again while the server runs: whoever connects from then on is given
+// what the file now holds, and a connection that is open serves on.
+TEST(Options, AReloadIsServedToWhoComesNext) {
+  File cert;
+  File key;
+  Options t;
+  cert.Has(Pem("toy.der"));
+  key.Has(Pem("toy.pkcs8", "PRIVATE KEY"));
+  ASSERT_EQ(opt_take(&t.o, "--cert", cert.path.c_str()), 2);
+  ASSERT_EQ(opt_take(&t.o, "--key", key.path.c_str()), 2);
+  ASSERT_EQ(opt_load_tls(&t.o), 1);
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  opt_listener(&t.o, &config);
+  loopback::Server s;
+  s.on_request = [](GHSRV_Request * r) {
+    GHSRV_ResponseHead h{};
+    h.status = 204;
+    EXPECT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_OK);
+    ghsrv_request_release(r);
+  };
+  s.Start(&config);
+  const std::string get = "GET / HTTP/1.1\r\nHost: toy.test:" +
+      std::to_string(s.port) + "\r\n\r\n";
+  // How many certificates the server sent, the first being the one it has.
+  const auto sent = [](const tls_loopback::Client & c) {
+    GTLS_PeerChain chain;
+    EXPECT_EQ(gtls_conn_peer_chain(c.conn, &chain), GTLS_OK);
+    const std::vector<uint8_t> leaf = tls_files::Load("toy.der");
+    EXPECT_GE(chain.count, 1u);
+    EXPECT_EQ(std::vector<uint8_t>(
+                  chain.der[0], chain.der[0] + chain.der_len[0]),
+        leaf);
+    return chain.count;
+  };
+  tls_loopback::Client before;
+  ASSERT_TRUE(before.Connect(s.port));
+  EXPECT_EQ(sent(before), 1u);
+  cert.Has(Pem("toy.der") + Pem("root.der"));
+  EXPECT_EQ(opt_reload_tls(&t.o, s.server, s.listener), GHSRV_OK);
+  tls_loopback::Client after;
+  ASSERT_TRUE(after.Connect(s.port));
+  EXPECT_EQ(sent(after), 2u) << "[check: reload-served]";
+  for (tls_loopback::Client * c : {&before, &after}) {
+    ASSERT_TRUE(c->Send(get));
+    EXPECT_TRUE(c->Until([&] {
+      return c->got.find("HTTP/1.1 204 ") == 0;
+    })) << c->got;
+  }
+  // The server borrows from the options, which go before it here.
+  before.sock.Close();
+  after.sock.Close();
+  s.StopAndJoin();
 }
 
 // ---- The log ----------------------------------------------------------------------
@@ -293,9 +349,15 @@ TEST(Options, ALogThatIsNotReadDropsLines) {
   EXPECT_EQ(log_close(p.log, 100), 0) << "[check: log-close-waits]";
   const std::string all = p.ReadAll();
   EXPECT_EQ(Count(all, "line "), lines - dropped);
-  EXPECT_EQ(all.substr(all.rfind('\n', all.size() - 2) + 1),
-      "log dropped=" + std::to_string(dropped) + "\n")
-      << "[check: log-says-dropped]";
+  // Said wherever some are missing: once here, or more often when the log's
+  // thread took a few while the rest came.
+  uint64_t told = 0;
+  const std::string says = "log dropped=";
+  for (size_t at = 0; (at = all.find(says, at)) != std::string::npos;) {
+    at += says.size();
+    told += std::strtoull(all.c_str() + at, nullptr, 10);
+  }
+  EXPECT_EQ(told, dropped) << "[check: log-says-dropped]";
 }
 
 // Large lines are bounded by what they hold.

@@ -10451,11 +10451,13 @@ plant event-posted-once src/server/events.c testEvents \
     '    if (node == NULL) {'
 plant event-in-a-hook src/server/events.c testEvents \
   'Events.ALoopThatIsDestroyedTellsOfWhatItHad @ event-reentered' \
-    '    ghsrv_report_event(facts, &q->stop.event);
-    append(q, &q->stop);
-    send(q);' \
-    '    ghsrv_report_event(facts, &q->stop.event);
-    ghsrv_observer_give(q->to, &q->stop.event);'
+    '  if (q->waiting == GHSRV_EVENTS_WAITING_MAX) {' \
+    '  if (q->posted && q->first == NULL) {
+    (void)GCU_MUTEX_UNLOCK(q->lock);
+    ghsrv_observer_give(q->to, &node->event);
+    (void)GCU_MUTEX_LOCK(q->lock);
+    node_free(q, node);
+  } else if (q->waiting == GHSRV_EVENTS_WAITING_MAX) {'
 plant event-loop-gone src/server/events.c testEvents \
   'Events.ALoopThatIsDestroyedTellsOfWhatItHad @ event-loop-destroyed' \
     '    const int again = q->first != NULL && post(q);' \
@@ -10779,7 +10781,7 @@ plant names-limit-nonsense src/observe/names.c testNames \
   return UNNAMED;' \
   '    return "ws_calm";
   }
-  return "none";'
+  return n < 0 ? "none" : UNNAMED;'
 
 plant names-nothing-is-unknown src/observe/names.c testNames \
   'Names.OfNothingAndOfNonsense @ name-none' \
@@ -11011,7 +11013,7 @@ plant reload-refused-kept examples/options.h testOptions \
     '  for (int back = 0; back < 1 && loaded == o->id_count; back++) {'
 plant settings-empty-taken examples/fit_settings.h testFit_socket \
   'FitSettings.AFileThatSetsNothing @ settings-empty' \
-    '  if (given == 0) {' '  if (0) {'
+    '  if (given == 0) {' '  if (given == SIZE_MAX) {'
 plant settings-nul-taken examples/fit_settings.h testFit_socket \
   'FitSettings.ANulIsNoPartOfOne @ settings-nul' \
     '      if (c == '"'\0'"') {
@@ -11791,6 +11793,10 @@ plant fit-cookie-any-prefix examples/fit.h testFit \
   'Fit.ASession @ fit-session' \
     '          memcmp(p, FIT_COOKIE, name_len) == 0) {' \
     '          memcmp(p + 2, &FIT_COOKIE[2], name_len - 2) == 0) {'
+plant reload-certificates-kept examples/options.h testOptions \
+  'Options.AReloadIsServedToWhoComesNext @ reload-served' \
+    '      r = ghsrv_server_reload_tls(server, listener, &o->settings);' \
+    '      r = server != NULL && listener != NULL ? GHSRV_OK : GHSRV_ERR_INVALID;'
 plant h2-internal-refusal-uncounted src/engine/h2.c testCounts_engine \
   'CountsEngine.Http2SaysWhenItFailedItself @ h2-internal-refusal' \
     '    refuse(h, id, GHSRV_REFUSE_INTERNAL, ended, https);' \

@@ -306,15 +306,17 @@ TEST(Events, ALoopThatIsDestroyedTellsOfWhatItHad) {
   OneLoop o;
   o.Attach();
   o.seen.then_event = [&](const GHSRV_Event & e) {
-    if (e.kind == GHSRV_EVENT_RELOADED) {
-      EXPECT_EQ(ghsrv_server_stop(o.server, 0), GHSRV_OK);
+    if (e.kind == GHSRV_EVENT_RELOADED && o.seen.Events().size() == 1) {
+      EXPECT_EQ(o.Reload(), GHSRV_OK);
       EXPECT_EQ(o.seen.Events().size(), 1u) << "[check: event-reentered]";
+      EXPECT_EQ(ghsrv_server_stop(o.server, 0), GHSRV_OK);
     }
   };
   EXPECT_EQ(o.Reload(), GHSRV_OK);
   o.DestroyLoop();
   EXPECT_EQ(o.Kinds(),
-      (std::vector<int>{GHSRV_EVENT_RELOADED, GHSRV_EVENT_STOP_BEGUN}))
+      (std::vector<int>{GHSRV_EVENT_RELOADED, GHSRV_EVENT_RELOADED,
+          GHSRV_EVENT_STOP_BEGUN}))
       << "[check: event-loop-destroyed]";
   EXPECT_EQ(o.Dropped(), 0u);
 }
@@ -836,8 +838,11 @@ TEST(Events, AnInternalErrorOnAnAccept) {
                 ghsrv_server_net(s.server), nullptr, nullptr, &data),
       GNIO_OK);
   loopback::Client c;
-  ASSERT_TRUE(c.Connect(s.port));
-  ASSERT_TRUE(c.ReadToEnd());
+  // The server drops what it cannot serve, and the client may hear of that
+  // before its connect is seen to have succeeded: the event says it came.
+  if (c.Connect(s.port)) {
+    EXPECT_TRUE(c.ReadToEnd());
+  }
   ASSERT_TRUE(WaitFor([&] { return s.reports.Events().size() == 1; }))
       << "[check: event-internal-accept]";
   EXPECT_EQ(Said(s.reports.Events()[0]), Expected([](GHSRV_Event & e) {
