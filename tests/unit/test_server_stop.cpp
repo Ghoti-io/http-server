@@ -183,7 +183,11 @@ TEST(ServerStop, FinishesAtTheDrainDeadlineWithAHandlerThatNeverResponds) {
   EXPECT_EQ(ghsrv_request_respond(r, &h, 1, nullptr), GHSRV_ERR_CANCELLED);
   // Destroy waits for the application's reference, and only for that.
   size_t outstanding = 0;
-  ASSERT_EQ(counts::Destroy(srv.server, &outstanding), GHSRV_ERR_REFUSED);
+  const GHSRV_Result early = counts::Destroy(srv.server, &outstanding);
+  if (early == GHSRV_OK) {
+    srv.server = nullptr; // gone, and not to be stopped again
+  }
+  ASSERT_EQ(early, GHSRV_ERR_REFUSED);
   EXPECT_EQ(outstanding, 1u);
   ghsrv_request_release(r);
 }
@@ -335,9 +339,17 @@ TEST(ServerStop, SecondStopKeepsTheEarlierDeadline) {
   ASSERT_EQ(ghsrv_server_stop(srv.server, 300), GHSRV_OK);
   ASSERT_EQ(ghsrv_server_stop(srv.server, 60000), GHSRV_OK);
   both.set_value();
-  ASSERT_EQ(ghsrv_server_join(srv.server), GHSRV_OK);
+  const long long most =
+      300 + static_cast<long long>(srv.config.timeouts.linger_ms) - 500;
+  std::future<GHSRV_Result> joined = std::async(std::launch::async,
+      [&srv] { return ghsrv_server_join(srv.server); });
+  EXPECT_EQ(joined.wait_for(std::chrono::milliseconds(most)),
+      std::future_status::ready)
+      << "[check: second-stop-keeps-the-deadline]";
+  c.Close(); // so that the join returns, whatever the deadline has become
+  ASSERT_EQ(joined.get(), GHSRV_OK);
   srv.stopped = true;
-  EXPECT_LT(MsSince(t0), 300 + static_cast<long long>(srv.config.timeouts.linger_ms) - 500);
+  EXPECT_LT(MsSince(t0), most);
   EXPECT_EQ(srv.Stats().net.stopped_at_deadline, 0u);
   ASSERT_NE(parked, nullptr);
   ghsrv_request_release(parked);

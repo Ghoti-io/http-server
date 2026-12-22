@@ -913,11 +913,13 @@ plant oom-leaks-the-request src/request/request.c testSession \
 # A cancel reported twice for one exchange.
 plant fuzz-cancel-twice src/engine/h1.c fuzz-replay \
   'a cancel delivered twice' \
-    '    h->x.cancelled = 1;
-    push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);' \
-    '    h->x.cancelled = 1;
-    push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);
-    push_event(h, GHSRV_ENGINE_EVENT_CANCELLED, h->x.id);'
+    '      ev->refusal = why.refusal;
+    }' \
+    '      ev->refusal = why.refusal;
+      if (h->pending_count < H1_PENDING_MAX) {
+        h->pending[h->pending_count++] = *ev;
+      }
+    }'
 
 # The exchange kept after a failure was answered with 500 and close, so the
 # application can still write a response after the engine said it would
@@ -1533,9 +1535,11 @@ plant linger-bounds-swapped src/driver/driver.c testDriver \
 plant session-after-end src/driver/driver.c testDriver \
   'H1Socket.NothingRunsAfterTheConnectionEnds @ session-ended-with-connection' \
     '  d->session = NULL;
-  ghsrv_session_destroy(s);' \
+  ghsrv_session_destroy(s);
+  driver_free(d, in_call);' \
     '  d->session = NULL;
-  (void)s;'
+  (void)s;
+  (void)in_call;'
 
 # The tail of a staged close left without the write rule, so a peer that
 # takes none of it holds the closing connection for ever.
@@ -1723,9 +1727,13 @@ plant stop-not-reaching-sessions src/driver/driver.c testServer_stop \
 
 # A second stop moving the drain deadline.
 plant second-stop-extends src/server/server.c testServer_stop \
-  'ServerStop.SecondStopKeepsTheEarlierDeadline' \
-    '  if (first) {' \
-    '  if (1) {'
+  'ServerStop.SecondStopKeepsTheEarlierDeadline @ second-stop-keeps-the-deadline' \
+    '    server->drain_deadline = now + (drain_ms < room ? drain_ms : room);
+    server->in_stop = 1;
+  }' \
+    '    server->in_stop = 1;
+  }
+  server->drain_deadline = now + (drain_ms < room ? drain_ms : room);'
 
 # The allocation-failure path that leaks: a driver whose session could not
 # be made never freed when its connection ends.

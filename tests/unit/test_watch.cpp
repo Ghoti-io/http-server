@@ -313,8 +313,11 @@ TEST_F(Watch, APostedWatchKeepsItsRequest) {
   CancelAll();
   ghsrv_request_release(r);
   size_t open = 0;
-  EXPECT_EQ(counts::Destroy(srv.server, &open), GHSRV_ERR_REFUSED)
-      << "[check: watch-holds-request]";
+  const GHSRV_Result early = counts::Destroy(srv.server, &open);
+  if (early == GHSRV_OK) {
+    srv.server = nullptr; // gone, and not to be stopped again
+  }
+  EXPECT_EQ(early, GHSRV_ERR_REFUSED) << "[check: watch-holds-request]";
   own.Run();
   EXPECT_EQ(t.calls.load(), 1);
 }
