@@ -2028,7 +2028,8 @@ and stops, drains for five seconds and destroys its server on SIGINT or
 SIGTERM, or a console event on Windows). With `--cert` and `--key` it serves
 TLS 1.2 and 1.3 (further pairs are further identities, `--name` gives a
 name to the last, and a name no identity has is then refused); `--client-ca`
-asks for a client certificate; `--hsts`, `--proxy` (the PROXY header),
+asks for a client certificate; `--nist` offers the suites and groups of NIST
+SP 800-52 Rev. 2 alone; `--hsts`, `--proxy` (the PROXY header),
 `--trusted-proxy`, `--forwarded`, `--gateway` and `--authority-port` set the
 matching fields of the listener. The tests link
 the same handler. The example and the loopback tests have been built and
@@ -2221,10 +2222,44 @@ interop-build` builds all three); the two
 command-line TLS clients run in the images `libs/certificate` and `libs/tls`
 build for their own oracles (`make oracle-build` in the former, `make
 oracle-build-gnutls` in the latter). The example runs in the build image, all
-of them on the host's network. Before each run the harness asks each image for
-its peer's version and fails, never skips, if it is not the one
-`tools/oracle/containers/IMAGES` pins. The target needs a container engine, so
+of them on the host's network. The target needs a container engine, so
 it is not part of `make test`.
+
+`tools/oracle/containers/IMAGES` pins every peer. They are several images and
+not one: Autobahn is its publisher's, by digest; the TLS clients' are the ones
+the TLS and certificate libraries test against; and the browsers need another
+version of one Python package than the HTTP/2 peers do. The guarantee one image
+would give is kept another way. The images built here share a base digest and an
+archive snapshot, and each carries the files it was built from. Before each
+run the harness asks each image for its peer's version, and compares those files
+with the tree's, and any drift fails the run, never skips it, with every
+one named at once. `make test` holds the manifest and the images' sources
+together without an engine (`check-interop-pins`).
+
+`tools/oracle/containers/PEERS` says of each peer what it can see and what it
+cannot, and names a defect it catches. `make interop-peers` puts all of those
+defects into one copy and requires each peer to say what its own makes it say,
+in one run; in a second copy, with one defect left out, that peer alone must
+have nothing to say.
+
+Each case, and each planted defect, is a process of its own, and
+`tools/oracle/runner.py` runs them side by side: by default one for every four
+CPUs and every 3 GiB available, at most 12 (`INTEROP_JOBS=N` says another
+number), the longest first. Containers are bounded too, over all that runs, since
+a container engine asked for many at once fails to start some: two for each task,
+a server and its peer, unless `--containers N` says otherwise. Each task says how
+many it has at once and can start no more than that, and one the engine did not
+start is reported as `NO CONTAINER`, not as the case's failure, with no second
+try. It prints a line as each task starts and ends, and each minute what is still
+running. The cases that judge seconds would be judging their neighbors, so
+they run after all the others have ended, at most four together. Every case has
+a limit; past it the case is stopped with its containers and has failed by name.
+The verdicts are counted against the names that were to run, not against what
+came back: a worker that died, a name never started and a name that ran twice
+each fail the run. `make test` runs the scheduler's own controls and plants a
+list of defects in it (`check-interop-runner`), and `make interop-plants` does
+the same through the harness itself. `make interop-all` is the cases, the plants
+and the combined run in one, with nothing run twice.
 
 curl's cases: `GET`, `HEAD` twice on one connection, a 300 kB upload with
 `Content-Length` and a 200 kB chunked upload (each echoed byte for byte, by
@@ -2275,16 +2310,39 @@ The TLS and proxy cases, over the test hierarchy of `tests/data/tls`:
 | Peer | What it requires |
 | --- | --- |
 | curl | a `GET` and a 200 kB upload over TLS 1.3 and 1.2; HTTP/1.0 and a client offering no protocol served; `Strict-Transport-Security` once; a `Host` the certificate does not cover answered 421, and one that differs only in case and a trailing dot served |
-| `openssl s_client` | ALPN `http/1.1` and `h2`; `h2c` refused with `no_application_protocol`; a client certificate reported, and its absence; `close_notify` when an idle connection is closed |
-| `gnutls-cli` | TLS 1.3 and 1.2 with the certificate verified; an unknown server name refused |
+| curl, with a certificate and without | over HTTP/1.1 and HTTP/2, each request told whose connection it came on, and the chain as it was sent |
+| `openssl s_client` | ALPN `http/1.1` and `h2`; `h2c` refused with `no_application_protocol`; a client certificate reported, and its absence; `close_notify` when an idle connection is closed; TLS 1.0 and 1.1 refused with `protocol_version`; each server name given its own certificate, an unknown one refused and none given the first; a renegotiation declined with `no_renegotiation`, and under HTTP/2 the connection ended for it |
+| `gnutls-cli` | TLS 1.3 and 1.2 with the certificate verified; an unknown server name refused; `h2` chosen when offered and `h2c` refused; a renegotiation declined |
 | testssl.sh | TLS 1.2 and 1.3 offered; no SSL 2 or 3 or TLS 1.0 or 1.1; ALPN `http/1.1` alone, since it asks over TLS 1.2, where this ECDSA identity is not offered `h2`; HSTS for a year; no HIGH or CRITICAL finding outside the list below |
 | haproxy | PROXY versions 1 and 2 into a TLS listener, the client taken from the header; `Forwarded` and `X-Forwarded-*` from a proxy that terminates TLS in front of a cleartext listener (a gateway); TLS terminated and opened again with `Forwarded`; a `Forwarded` or `X-Forwarded-For` the client sent itself not believed |
+
+Fetched revocation and post-handshake authentication are asked of peers too.
+`openssl ocsp` is the responder, behind a relay that records how it was asked
+(it does not say) and can hold an answer or repeat an earlier one; `openssl ca`
+makes the lists, which a scripted server serves well and badly:
+
+- A status is asked for by GET, and by POST where the URL would pass 255
+  octets. A good client is served and a revoked one refused, and one whose
+  status is `unknown` is refused where an answer is demanded. Two clients at
+  once are one request. With a nonce asked for, each request carries its own,
+  an answer to another nonce is refused, and one that carries none is taken
+  (RFC 5019 section 4).
+- A list served as another type is a list. One that is cut short, too long,
+  never begins, never ends its head or comes an octet at a time ends in the
+  fetch's own time, and the client is refused.
+- `openssl s_client` and `gnutls-cli` answer the question a handler asks, and
+  decline it: a request goes on without a certificate unless one is
+  demanded, a revoked certificate is refused as in a handshake, an answer
+  that never comes ends the connection in its time, and a request pipelined
+  behind the question is judged by what was answered.
 
 testssl.sh runs twice. Its own ClientHellos offer no extended master secret,
 which the server requires, so with them it reaches TLS 1.3 only and reads no
 TLS 1.2 signature algorithms (a finding accepted in that run alone); the
 second run has OpenSSL make the handshakes (`--ssl-native`), which reaches
-TLS 1.2 but cannot ask for SSL 2 or 3. The findings accepted in both, each for
+TLS 1.2 but cannot ask for SSL 2 or 3. A third asks the example under `--nist`,
+and requires the suites and groups of that preset and no others. The findings
+accepted are lines of `tools/oracle/testssl-known-differences.tsv`, each for
 its reason: the test certificates are valid for thirty years, and are signed by
 a private root with no CRL or OCSP service.
 
@@ -2303,8 +2361,16 @@ every connection still closes inside the upper one.
 A plant is counted only when its failure is its own. Each case is first run
 with nothing planted and must pass, and each plant names what its case says
 when it fails for that defect, so that a port in use or a peer's timeout is
-not taken for a catch. The check that the peer images are the pinned versions
-is itself required to fail against a pin naming another version.
+not taken for a catch. The check of the images is itself required to fail
+against pins that all name another version, naming every one, and against
+an image built from other files.
+
+What a peer reports and is not mended is a row of a list, one for each peer
+that has any (`tools/oracle/*-known-differences.tsv` and
+`ws-browser-carriers.tsv`), with its reason. A difference no row names fails,
+and so does a row whose difference has gone and one that names no case or
+finding the peer has; each list is spoiled in all of those ways by a plant.
+`make check-interop-differences`, in `make test`, reads the lists without a peer.
 
 The HTTP/2 cases run over TLS with ALPN `h2` and in the clear with prior
 knowledge. The HTTP/1.1 cases over TLS have curl ask for HTTP/1.1, since a
@@ -2332,20 +2398,24 @@ stream at a time.
 Each browser loads a page over HTTP/2 from a server whose test root it is made
 to trust, and runs the page's own script: 100 subresources, a 1 MiB upload
 checked by its digest, and a jar of 150 cookies sent back, all on one
-connection; then a second name the certificate covers, on that same
-connection; then a third whose `/own-name` answers 421 there, which the
-browser must send again on a connection of that name's own, and the server
-reports (`/misdirected`) that it did send at least one. A browser that
-cannot be made to trust the root headless fails; nothing is skipped. Chromium
-closes every connection it holds, with `ERR_NETWORK_CHANGED`, when an address
-on its host's network comes or goes, as one does when a container starts, so it
-and the example run in a network of their own: what a case says about
-connections is then about the server and the browser, not about what else the
-host was doing. The HTTP/2 case's network has only the loopback. The WebSocket
-case's is a private bridge, because with only the loopback Chromium kept the
-sockets of a page it had left open, answering Pings, and its next navigation
-waited behind them for a stream. Firefox ESR closes its connections on such a
-change too, and its profile turns the watch for changes off.
+connection; then a second name the certificate covers, on that same connection;
+then a third whose `/own-name` answers 421 there, which the browser must send
+again on a connection of that name's own, and the server reports
+(`/misdirected`) that it did send at least one. A browser that cannot be made to
+trust the root headless fails; nothing is skipped. Chromium closes every
+connection it holds, with `ERR_NETWORK_CHANGED`, when an address on its host's
+network comes or goes, as one does when a container starts, so it and the
+example run in a network of their own: what a case says about connections is
+then about the server and the browser, not about what else the host was doing.
+That network has only the loopback, so no address comes to it, and Chromium,
+which asks its maker's servers for updates whatever it is told, reaches none.
+Its back/forward cache is off: it kept the sockets of a page it had left,
+answering Pings, and its next navigation waited behind them for a stream. When
+Chromium takes HTTP/1.1 for a WebSocket whose page came over HTTP/2, the case
+fails with what its own network log gives as the reason each HTTP/2 connection
+closed: `ERR_NETWORK_CHANGED` there is the browser's network and not the server.
+Firefox ESR closes its connections on such a change too, and its profile turns
+the watch for changes off.
 
 h2spec 2.6.0 runs its `generic`, `http2` and `hpack` groups in strict mode,
 147 cases, over TLS and in the clear (the count is pinned, so that a group
@@ -2372,7 +2442,10 @@ message over a cap the server enforces by choice; one Pong for several Pings
 read at once (RFC 6455 section 5.5.3); a protocol error read together with the
 message ahead of it, which therefore is not echoed first (section 7.1.7); and
 informational cases. A listed case that passes fails the run, and so does an
-unlisted one that fails, and the number of `OK` cases is pinned per mode.
+unlisted one that fails, and the number of `OK` cases is pinned per mode. Each
+mode runs in seven parts, side by side, since group 12, compressed messages by
+the thousand, takes most of a mode's time; the last part is every case the
+others leave, and each part holds its own cases to the list.
 
 Besides it: Python's `h2` with `websockets` and a Go `x/net/http2` client open
 tunnels (RFC 8441); `websockets` and gorilla/websocket connect over HTTP/1.1;

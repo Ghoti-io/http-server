@@ -128,7 +128,8 @@ and after N milliseconds; `/own-name` answers 421 when the request is for
 another name than the connection was opened with. It serves WebSocket routes
 under `/ws/` (`examples/echo_ws.h`, written against the installed headers):
 `/ws/echo` sends each message back. With `--cert` and `--key` it serves TLS; `--client-ca`,
-`--hsts`, `--proxy`, `--trusted-proxy`, `--forwarded` and `--gateway` set the
+`--hsts`, `--nist` (the suites and groups of NIST SP 800-52 Rev. 2 alone),
+`--proxy`, `--trusted-proxy`, `--forwarded` and `--gateway` set the
 rest of a listener. `--pha` makes the `/pha`
 route ask the client for a certificate after the handshake, and
 `--revocation-fetch` lets the server fetch OCSP responses and CRLs for client
@@ -239,6 +240,8 @@ each library's `make install PREFIX=<prefix>`. Pass `PREFIX` on every make: it
 is also what gives the built programs their run path. Once installed, a program
 links with `pkg-config --cflags --libs ghoti.io-http-server-0`.
 
+After a clone, run `tools/specs/fetch.sh` once: it downloads the specifications
+that one of the gates checks, and that gate fails without them. Then
 `make test` runs the unit tests and the gates: every exported symbol carries
 the version namespace (`check-symbols`), strict-aliasing warnings are armed
 (`check-aliasing`), every compile rule records its flags (`check-stamps`), the
@@ -259,7 +262,9 @@ and curl, nghttp, h2load, a client built on Go's `golang.org/x/net/http2`,
 Python's `h2`, h2spec, Chromium and Firefox ESR over HTTP/2, each at the version
 `tools/oracle/containers/IMAGES` pins, and fails if one is another;
 `make interop-plants` requires that each planted defect fail the case written
-for it. Both need a container engine (podman, or docker through
+for it, and `make interop-peers` that every peer notice a defect of its own in
+one copy that has them all. `make interop-all` is the three in one run. They run
+several cases at once (`INTEROP_JOBS=N` says how many). All need a container engine (podman, or docker through
 `GHSRV_CONTAINER`), the peers' images (`make interop-build`) and the two TLS
 client images that `libs/certificate` and `libs/tls` build; neither is part of
 `make test`.
