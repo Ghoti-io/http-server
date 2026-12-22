@@ -44,9 +44,13 @@ ratios of the pairs (judge.py). It prints a verdict for each and exits with
 
 `plant` shows that `check` can do both: the unchanged tree against itself must
 pass, and a copy with an edit that spends processor time on each request must
-be a regression in every protocol.
+be a regression in every protocol. So must one that spends it where a fiber
+waits, by the fiber's figure and not by the callback's. And when a copy adds
+to more counters, that must cost more where the loops share them than where each
+has its own.
 
-`selftest` is the controls of the judging alone, and needs no container.
+`selftest` is the controls of the judging, and whether each edit of the copies
+still finds its place in the tree. It needs no container.
 
 The load is h2load's, from the pinned image of the interoperability peers, in
 a container of its own on processors of its own; the server's processors are
@@ -66,6 +70,9 @@ What is measured, each in the clear and over TLS 1.3 unless it says:
                              by the server, the median of slices of a tenth
                              of a second
   processor-time-per-request the server's cgroup's, over the same time
+  processor-time-per-fiber-request
+                             the same for the same response, from a fiber the
+                             handler makes for the request; in the clear only
   latency-median             at a fixed rate over 8 connections, an eighth of
                              what the server could do when the baseline was
                              made; by h2load
@@ -76,6 +83,20 @@ What is measured, each in the clear and over TLS 1.3 unless it says:
   processor-time-per-connection
   accept-thread-share        of one processor, for the thread that accepts
   other-threads-share        the same, the mean of the other loops
+  fiber-to-callback          the processor time of a request that is answered
+                             from a fiber over that of one answered from the
+                             handler. A fiber is made and freed for each
+                             request, so its stack is mapped and unmapped, and
+                             parks twice: which of the two costs how much is
+                             not told apart. Only `run` measures it and the next
+                             one; in the clear, and not judged
+  counters-shared-to-apart   the processor time of a request over that of one
+                             to a copy of this tree in which each loop adds to
+                             counters of its own: what it costs that the loops
+                             add to the same ones, and not what counting costs.
+                             It is for as many loops as the server has
+                             processors, and says nothing of what else loops
+                             share (the memory budget, net's own counters)
   memory-per-idle-connection the cgroup's memory over IDLE connections, held
                              by crowd.py after one request each
 """
@@ -95,6 +116,7 @@ import tempfile
 import time
 
 import boxed
+import budget
 import judge
 from boxed import Failure
 from judge import Unusable
@@ -110,6 +132,9 @@ CLIENTS = {"h1": 64, "h1-tls": 64, "h2": 8, "h2-tls": 8}
 # Clients of the fixed load, for every protocol: with many, h2load asks for all
 # of a thread at once, and the latency is of how they happened to line up.
 FEW = 8
+# What one server is compared by with another at once (beside()): in the clear,
+# where a request costs least and what is added to it shows most.
+PLAIN = ("h1", "h2")
 CLOSING = ("h1", "h1-tls")
 IDLE_KINDS = ("h1", "h1-tls", "h2-tls")
 IDLE = 10000
@@ -139,6 +164,13 @@ def figures():
             "us", "lower", True, LEAST, full)
         out["latency-median/" + p] = ("us", "lower", True, LEAST, fixed)
         out["latency-99th/" + p] = ("us", "lower", False, 0, fixed)
+    for p in PLAIN:
+        out["processor-time-per-fiber-request/" + p] = (
+            "us", "lower", True, LEAST, ("fiber", p))
+        out["fiber-to-callback/" + p] = (
+            "", "lower", False, 0, ("beside-fiber", p))
+        out["counters-shared-to-apart/" + p] = (
+            "", "lower", False, 0, ("beside-apart", p))
     for p in CLOSING:
         opened = ("opening", p)
         out["connections-per-second/" + p] = (
@@ -196,10 +228,12 @@ def processors(a):
 # ---- The measurements -------------------------------------------------------
 
 class Programs:
-    """A program, its libraries, and the processors it and its load have."""
+    """A program, its libraries, and the processors it and its load have.
+    @p apart: the same program with counters for each loop, where that is to be
+    compared."""
 
-    def __init__(self, program, prefix, cpus):
-        self.program, self.prefix = program, prefix
+    def __init__(self, program, prefix, cpus, apart=None):
+        self.program, self.prefix, self.apart = program, prefix, apart
         self.server_cpus, self.client_cpus = cpus
 
     def server(self):
@@ -213,24 +247,25 @@ class TooLate(Failure):
 
 class Load:
     """h2load in a container of its own, giving @p server the load @p p with
-    @p args."""
+    @p args, for @p path."""
 
-    def __init__(self, server, cpus, p, args, work=None):
+    def __init__(self, server, cpus, p, args, work=None, path="/"):
         told, self.tls = LOADS[p]
         scheme, port = (("https", server.tls_port) if self.tls
                         else ("http", server.port))
-        self.server, self.p, self.cpus = server, p, cpus
+        self.server, self.p, self.cpus, self.path = server, p, cpus, path
         self.name = boxed.lifetime.new_name(boxed.ENGINE, "ghsrv-load")
         self.cmd = boxed.lifetime.command(
             boxed.ENGINE, boxed.common.images()["nghttp2-client"],
             boxed.on(cpus)
             + ["h2load", "-t", str(min(len(cpus), CLIENTS[p]))] + told + args
-            + ["%s://%s:%d/" % (scheme, boxed.NAME, port)],
+            + ["%s://%s:%d%s" % (scheme, boxed.NAME, port, path)],
             boxed.CLIENT_LIFETIME,
             ["--network", "host", "--add-host", boxed.NAME + ":127.0.0.1"]
             + boxed.engine_args()
             + (["-v", "%s:/log:z" % work] if work else []), name=self.name)
-        self.before = server.report()["stats"]
+        said = server.report()
+        self.before, self.fibers = said["stats"], said.get("fibers", 0)
         self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True)
 
@@ -261,7 +296,8 @@ class Load:
         done = re.search(r"requests: (\d+) total, \d+ started, (\d+) done, "
                          r"(\d+) succeeded, 0 failed, 0 errored, 0 timeout",
                          out)
-        now = self.server.report()["stats"]
+        said = self.server.report()
+        now = said["stats"]
         # From the server's counts: h2load's threads write into the middle of
         # each other's lines.
         rose = {k: now[k] - self.before[k] for k in (
@@ -276,6 +312,11 @@ class Load:
                 rose["connections_by_protocol." + other]:
             raise Failure("h2load over %s exited %d, and the server counted "
                           "%s: %s" % (self.p, status, rose, (out + err)))
+        fibers = said.get("fibers", 0) - self.fibers
+        asked = now["requests_dispatched"] - self.before["requests_dispatched"]
+        if fibers != (asked if self.path == "/fiber" else 0):
+            raise Failure("%d requests for %s were given %d fibers" % (
+                asked, self.path, fibers))
         return int(done.group(1))
 
     def kill(self):
@@ -290,18 +331,19 @@ def moment(server):
     return server.report()["stats"], server.cpu_seconds(), server.threads()
 
 
-def under_load(servers, cpus, p, args, spare):
+def under_load(servers, cpus, p, args, spare, paths=("/", "/")):
     """For each of @p servers, (its slices, seconds, its moment before, its
     moment after), under h2load as fast as it goes. A slice is (requests per
     second, microseconds of processor time for each). With two, only one has its
     load at any time: they take turns of SLICE seconds, the other's h2load being
-    stopped, so that whatever else this machine does falls on both."""
+    stopped, so that whatever else this machine does falls on both. Each is
+    asked for its own of @p paths."""
     seconds = WINDOW * len(servers) + SETTLE + spare
     loads, stopped = [], set()
     try:
-        for s in servers:
+        for s, path in zip(servers, paths):
             loads.append(Load(s, cpus, p, ["-D", "%dms" % (seconds * 1000)]
-                              + args))
+                              + args, path=path))
         pids = [x.under_way() for x in loads]
         time.sleep(SETTLE)
         if len(servers) > 1:
@@ -356,6 +398,38 @@ def full(servers, cpus, p, _loads, spare):
              "processor-time-per-request/" + p: [c for _r, c in slices]}
             for slices, _spent, _before, _after in under_load(
                 servers, cpus, p, [], spare)]
+
+
+def fiber(servers, cpus, p, _loads, spare):
+    return [{"processor-time-per-fiber-request/" + p: [c for _r, c in slices]}
+            for slices, _spent, _before, _after in under_load(
+                servers, cpus, p, [], spare, ("/fiber", "/fiber"))]
+
+
+def costs(sides, p, paths, turn):
+    """The slices' processor time per request over @p p of each of the two @p
+    sides, each asked for its own of @p paths."""
+    order = [0, 1] if turn % 2 == 0 else [1, 0]
+    with sides[order[0]].server() as a, sides[order[1]].server() as b:
+        got = patiently("costs", [a, b], sides[0].client_cpus, p,
+                        [paths[k] for k in order])
+    return [got[order.index(k)] for k in (0, 1)]
+
+
+def costs_of(servers, cpus, p, paths, spare):
+    return [[c for _r, c in slices] for slices, _spent, _before, _after
+            in under_load(servers, cpus, p, [], spare, paths)]
+
+
+def beside(side, what, p, turn):
+    """One of the two ratios of two servers that are measured at once."""
+    if what == "beside-fiber":
+        plain, more = costs([side, side], p, ("/", "/fiber"), turn)
+        return {"fiber-to-callback/" + p: judge.worse("lower", plain, more)}
+    apart = Programs(side.apart, side.prefix,
+                     (side.server_cpus, side.client_cpus))
+    own, shared = costs([apart, side], p, ("/", "/"), turn)
+    return {"counters-shared-to-apart/" + p: judge.worse("lower", own, shared)}
 
 
 def fixed(servers, cpus, p, loads, _spare):
@@ -441,7 +515,8 @@ def patiently(how, servers, cpus, p, loads):
     raise Failure("the %s load over %s, three times: %s" % (how, p, last))
 
 
-HOW = {"full": full, "fixed": fixed, "opening": opening}
+HOW = {"full": full, "fixed": fixed, "opening": opening, "fiber": fiber,
+       "costs": costs_of}
 
 
 def measure(sides, groups, loads, turn=0):
@@ -451,7 +526,7 @@ def measure(sides, groups, loads, turn=0):
     order = list(range(len(sides)))
     if turn % 2:
         order.reverse()
-    timed = [g for g in groups if g[0] != "idle"]
+    timed = [g for g in groups if g[0] in HOW]
     if timed:
         started = []
         try:
@@ -465,6 +540,9 @@ def measure(sides, groups, loads, turn=0):
         finally:
             for s in started:
                 s.__exit__(*sys.exc_info())
+    for what, p in (g for g in groups if g[0].startswith("beside-")):
+        for k, side in enumerate(sides):
+            out[k].update(beside(side, what, p, turn))
     for _how, kind in (g for g in groups if g[0] == "idle"):
         # Memory does not depend on what else runs, so all at once.
         with concurrent.futures.ThreadPoolExecutor(len(sides)) as pool:
@@ -524,7 +602,7 @@ def baseline_of(side, rounds, made_of):
     samples = {name: [] for name in FIGURES}
     for n in range(rounds):
         wanted = [g for g in groups if g[0] != "idle" or n < LEAST_IDLE]
-        for name, value in measure([side], wanted, loads)[0].items():
+        for name, value in measure([side], wanted, loads, n)[0].items():
             samples[name].append(judge.middle(value))
         print("round %d of %d, %.1f minutes" % (
             n + 1, rounds, (time.monotonic() - t0) / 60), flush=True)
@@ -648,38 +726,133 @@ SLOWER = [("src/session/session.c",
            "\n    }\n    s->config.handler(" % SPIN)]
 
 
+# Where a fiber waits, which it does twice for a response.
+FIBER_SLOWER = [("src/request/fiber.c",
+                 "    GHSRV_FiberWake * out_why) {\n  while (!w->done) {",
+                 "    GHSRV_FiberWake * out_why) {\n"
+                 "  for (volatile unsigned spin = 0; spin < %d; "
+                 "spin = spin + 1) {\n  }\n  while (!w->done) {" % (2 * SPIN))]
+# A session's counts go to counters of the loop's own, and are read as the sum.
+APART = [
+    ("src/observe/counts.c", "static void fold(uint64_t * shared,",
+     """static struct Apart {
+  _Alignas(128) GHSRV_ServerCounts counts;
+} apart[64];
+static GCU_Atomic_Size taken;
+static _Thread_local GHSRV_ServerCounts * mine;
+
+static GHSRV_ServerCounts * of_this_loop(void) {
+  if (mine == NULL) {
+    mine = &apart[gcu_atomic_size_fetch_add(&taken, 1) % 64].counts;
+  }
+  return mine;
+}
+
+static void fold(uint64_t * shared,"""),
+    ("src/observe/counts.c", "  FOLD(refusals, engine.refusals);",
+     "  counts = of_this_loop();\n  FOLD(refusals, engine.refusals);"),
+    ("src/observe/counts.c", "    const uint64_t n =\n        gcu_atomic_load",
+     "    uint64_t n = 0;\n    for (size_t i = 0; i < 64; i++) {\n"
+     "      n += gcu_atomic_load_relaxed_u64((const uint64_t *)(const void *)("
+     "\n          (const char *)&apart[i].counts + at));\n    }\n"
+     "    n +=\n        gcu_atomic_load")]
+# Many more lines of memory that the loops take from each other, or, in the copy
+# with counters of each loop's own, that nobody takes. To add again to a line
+# that was just added to would cost next to nothing in either. So many, because
+# over HTTP/2 a loop adds to the counters once for many requests.
+OFTEN = [("src/observe/counts.c", "  *folded = *now;\n",
+          """  for (size_t at = 0; at < 96 * sizeof *counts; at += 64) {
+    (void)gcu_atomic_fetch_add_u64((uint64_t *)(void *)(
+        (char *)counts + at % (sizeof *counts & ~(size_t)63)), 0);
+  }
+  *folded = *now;
+""")]
+COPIES = {"same": [], "slower": SLOWER, "fiber": FIBER_SLOWER,
+          "often": OFTEN, "often-apart": OFTEN + APART, "apart": APART}
+
+
+def copies(a, cpus, scratch, names):
+    """{name: Programs} of copies of this tree with the edits of each."""
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        built = pool.map(lambda name: boxed.build_copy(
+            boxed.TREE, a.prefix, os.path.join(scratch, name), COPIES[name]),
+            names)
+        return {name: Programs(program, a.prefix, cpus)
+                for name, program in zip(names, built)}
+
+
+def contended(shared, apart):
+    """{figure: verdict} of @p shared against @p apart, over PLAIN."""
+    names = {"counters-shared-to-apart/" + p: ("lower", LEAST) for p in PLAIN}
+
+    def pairs(wanted, turn):
+        return {n: tuple(costs([apart, shared], n.split("/")[1], ("/", "/"),
+                               turn)) for n in wanted}
+
+    ratios, found = judge.settle(pairs, names, 2 * LEAST)
+    for n in names:
+        print("  %-40s %6.3f  %.3f to %.3f  %s, %d pairs" % (
+            (n, statistics.median(ratios[n])) + judge.interval(ratios[n])
+            + (found[n], len(ratios[n]))), flush=True)
+    return found
+
+
 def plant(a, cpus):
+    wrong = []
+
+    def expect(found, prefix, verdict):
+        """Every figure of @p found whose name begins so has to be that."""
+        got = {n: v for n, v in found.items() if n.startswith(prefix)}
+        wrong.extend("%s: %s, and not %s" % (n, v, verdict)
+                     for n, v in got.items() if v != verdict)
+        if not got:
+            wrong.append("%s: not measured" % prefix)
+
+    callback, on_fiber = ("processor-time-per-request/",
+                          "processor-time-per-fiber-request/")
     with tempfile.TemporaryDirectory(prefix="ghsrv-bench-plant-") as scratch:
-        slow, same = (
-            Programs(boxed.build_copy(
-                boxed.TREE, a.prefix, os.path.join(scratch, name), edits),
-                a.prefix, cpus)
-            for name, edits in (("slower", SLOWER), ("same", ())))
         mine = Programs(a.program, a.prefix, cpus)
         loads = read_baseline(a.baseline)["loads"] if a.baseline else \
             calibrate(mine)
+        made = copies(a, cpus, scratch,
+                      ("same", "slower", "fiber", "often", "often-apart"))
         print("the unchanged tree against itself", flush=True)
-        good = judge.status(list(compare(
-            mine, same, loads, a.minutes, samples=a.samples).values()))
+        expect(compare(mine, made["same"], loads, a.minutes,
+                       samples=a.samples), "", judge.PASS)
         print("a copy that spends time on each request", flush=True)
-        found = compare(mine, slow, loads, a.minutes, lambda n: n.startswith(
-            "processor-time-per-request/"))
-    ok = True
-    if good != 0:
-        print("plant: the unchanged tree did not pass (%d)" % good)
-        ok = False
-    for name, verdict in found.items():
-        if verdict != judge.REGRESSION:
-            print("plant: NOT CAUGHT by %s: %s" % (name, verdict))
-            ok = False
-    if ok:
-        print("plant: the unchanged tree passes, and the slower copy is a "
-              "regression in every protocol")
-    return 0 if ok else 1
+        expect(compare(mine, made["slower"], loads, a.minutes,
+                       lambda n: n.startswith(callback)),
+               callback, judge.REGRESSION)
+        print("a copy that spends time where a fiber waits", flush=True)
+        found = compare(mine, made["fiber"], loads, a.minutes, lambda n: (
+            n.startswith((callback, on_fiber)) and n.split("/")[1] in PLAIN))
+        expect(found, on_fiber, judge.REGRESSION)
+        expect(found, callback, judge.PASS)
+        print("more counters added to, shared against apart", flush=True)
+        expect(contended(made["often"], made["often-apart"]),
+               "counters-shared-to-apart/", judge.REGRESSION)
+    for line in wrong:
+        print("plant: %s" % line)
+    if not wrong:
+        print("plant: the unchanged tree passes, and what was made to cost "
+              "more is seen to")
+    return 1 if wrong else 0
+
+
+def anchors():
+    """{edit of a copy: whether its place is in this tree exactly once}."""
+    out = {}
+    for name, edits in dict(COPIES, uncounted=budget.UNCOUNTED).items():
+        for path, old, _new in edits:
+            with open(os.path.join(boxed.TREE, path)) as f:
+                found = f.read().count(old)
+            key = "the copy %r finds its place in %s" % (name, path)
+            out[key] = found == 1 and out.get(key, True)
+    return out
 
 
 def selftest():
-    held = judge.controls()
+    held = dict(judge.controls(), **anchors())
     for name, ok in held.items():
         print("  %s  %s" % ("ok  " if ok else "FAIL", name))
     return 0 if held and all(held.values()) else 1
@@ -713,8 +886,11 @@ def main():
         return check(a, cpus)
     if a.mode == "plant":
         return plant(a, cpus)
-    made = baseline_of(Programs(a.program, a.prefix, cpus), a.rounds,
-                       commits(a.commits))
+    made_of = commits(a.commits)
+    with tempfile.TemporaryDirectory(prefix="ghsrv-bench-run-") as scratch:
+        apart = copies(a, cpus, scratch, ("apart",))["apart"].program
+        made = baseline_of(Programs(a.program, a.prefix, cpus, apart),
+                           a.rounds, made_of)
     judge.usable(made, FIGURES)
     with open(a.out, "w") as f:
         json.dump(made, f, indent=1)

@@ -3378,25 +3378,33 @@ processor time per request at full load, median and 99th percentile latency at
 a fixed rate, new connections per second with the accepting thread's share of a
 processor, and memory for each of 10,000 idle connections, over HTTP/1.1 and
 HTTP/2, in the clear and over TLS 1.3 where each applies, with the host, the
-compiler and the commit of every library. `make bench-check` does not compare
-with those numbers, which say as much of the machine and the day as of the
-program. It runs a program built from the baseline's commits beside the new
-one. Under full load the two take turns of a tenth of a second; at the fixed
-rate they run at once. Server and load are on different processors, and each
-thread is held to one. Each pair of measurements gives a ratio, and the median
-of the ratios has a 99 percent bootstrap interval. A figure is a regression
-when the whole interval is above 1.10, a pass when all of it is at or below,
-and undecided otherwise; pairs are added until every figure is settled or time
-is up. Undecided is no pass and has an exit status of its own.
+compiler and the commit of every library. In the clear it also measures the
+processor time of a request that is answered from a fiber made for it, and
+records two ratios: that request to one answered from the handler, and a request
+to this library to one to a copy of it in which each loop adds to counters of its
+own, which is what it costs that the loops share the counters.
+
+`make bench-check` does not compare with the baseline's numbers, which say as
+much of the machine and the day as of the program. It runs a program built from
+the baseline's commits beside the new one. Under full load the two take turns
+of a tenth of a second; at the fixed rate they run at once. Server and load are
+on different processors, and each thread is held to one. Each pair of
+measurements gives a ratio, and the median of the ratios has a 99 percent
+bootstrap interval. A figure is a regression when the whole interval is above
+1.10, a pass when all of it is at or below, and undecided otherwise; pairs are
+added until every figure is settled or time is up. Undecided is no pass and has
+an exit status of its own.
 
 What it cannot see: a slowdown under 10 percent, or several small ones, each
-under it, unless the baseline is kept; the 99th percentile and the figures for
-new connections, which are recorded and not judged; anything but a small fixed
-response, so not large bodies, uploads or an application's own work; a network,
-since all of it is on loopback; and a cost that shows only at a rate the load
-could not reach. A slower program also shares processors with the reference at
-the fixed rate and slows it a little, so a latency ratio is slightly
-understated.
+under it, unless the baseline is kept; the 99th percentile, the figures for new
+connections and the two ratios, which are recorded and not judged; what of a
+fiber's cost is making it and what is waiting on it; how the shared counters do
+with more loops than were measured, and what else the loops share, such as the
+memory budget; anything but a small fixed response, so not large bodies, uploads
+or an application's own work; a network, since all of it is on loopback; and a
+cost that shows only at a rate the load could not reach. A slower program also
+shares processors with the reference at the fixed rate and slows it a little, so
+a latency ratio is slightly understated.
 
 ## Plants
 

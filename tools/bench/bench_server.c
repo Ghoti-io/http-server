@@ -35,28 +35,40 @@
  *    been taken into the connection's output.
  *  - `POST /hold`: asks for the content once and never again, and holds the
  *    request until it is canceled: an upload that nobody consumes.
- *  - anything else: the same 13 octets.
+ *  - `GET /fiber`: the 13 octets below, from a fiber made for the request,
+ *    which parks until each part of the response is taken. 500 where there is
+ *    no fiber to be had.
+ *  - anything else: the same 13 octets, from the handler.
  *
  * Told by SIGHUP it writes a line of JSON to standard output and goes on:
  * the budget's limit, peak, bytes in use and refusals, and every count of the
- * server by its name (::ghsrv_stats_visit). On SIGINT or SIGTERM it writes
- * the line once more, stops without a drain, and exits 0 when nothing was left
- * behind.
+ * server by its name (::ghsrv_stats_visit) and how many fibers it made. On
+ * SIGINT or SIGTERM it writes the line once more, stops without a drain, and
+ * exits 0 when nothing was left behind.
  *
  * What it holds for a request comes from the server's budget, as what the
  * library holds does. So nothing here is outside it but the certificate, the
- * key and the server's own object.
+ * key, the server's own object and the fibers, whose stacks are the system's.
  */
 
 #include "../../examples/options.h"
 
 #include "../../examples/fit_settings.h"
 
+#include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/cutil/fiber.h>
+#include <ghoti.io/http-server/fiber.h>
+
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+/** The stack of a request's fiber, as the example framework's (fit.h). */
+#define STACK ((size_t)256 * 1024)
+/** The most loops that make fibers. */
+#define LOOPS_MAX 64
 #define BLOCK 16384u
 
 static const char small[] = "Hello, bench\n";
@@ -158,10 +170,100 @@ static void hold_canceled(GHSRV_Request * request, void * user) {
   ghsrv_request_release(request);
 }
 
+/** A request on a fiber of its own. */
+typedef struct Call {
+  GHSRV_Request * request;
+  GCU_Fiber * fiber;
+  struct Home * home;
+  struct Call * next; ///< Of those that are over.
+} Call;
+
+/** A loop's fibers. Apart from the next loop's, so that they share no line. */
+typedef struct Home {
+  _Alignas(128) GNIO_FiberScheduler scheduler;
+  GHSRV_FiberEnv env;
+  Call * over;   ///< Finished, or about to; the next request frees them.
+  uint64_t made; ///< Read by report(); atomic.
+} Home;
+
+static Home homes[LOOPS_MAX];
+static GCU_Atomic_Size homes_taken;
+static _Thread_local Home * home_here;
+
+// The home of the loop whose thread this is; NULL when there is none.
+static Home * home_of(GHSRV_Request * request) {
+  if (home_here == NULL) {
+    const size_t at = gcu_atomic_size_fetch_add(&homes_taken, 1);
+    if (at >= LOOPS_MAX ||
+        gnio_fiber_scheduler_loop(ghsrv_request_loop(request),
+            &homes[at].scheduler) != GNIO_OK) {
+      return NULL;
+    }
+    homes[at].env.scheduler = &homes[at].scheduler;
+    home_here = &homes[at];
+  }
+  return home_here;
+}
+
+static void fiber_answer(void * user) {
+  Call * c = (Call *)user;
+  GHSRV_FiberWake why;
+  GHSRV_ResponseHead head;
+  memset(&head, 0, sizeof head);
+  head.status = 200;
+  head.declares_length = 1;
+  head.content_length = sizeof small - 1;
+  if (ghsrv_fiber_respond(&c->home->env, c->request, &head, 0,
+          GHSRV_FIBER_NO_DEADLINE, &why) == GHSRV_OK) {
+    (void)ghsrv_fiber_write(&c->home->env, c->request, small, sizeof small - 1,
+        1, GHSRV_FIBER_NO_DEADLINE, &why);
+  }
+  ghsrv_request_release(c->request);
+  c->next = c->home->over;
+  c->home->over = c;
+}
+
+// A fiber cannot free itself, so those that are over are freed by the next
+// request of their loop. The last few are left to the program's end.
+static void fiber_serve(GHSRV_Request * request) {
+  Home * h = home_of(request);
+  while (h != NULL && h->over != NULL &&
+      gcu_fiber_is_finished(h->over->fiber)) {
+    Call * c = h->over;
+    h->over = c->next;
+    (void)gcu_fiber_destroy(c->fiber);
+    free(c);
+  }
+  Call * c = h == NULL ? NULL : (Call *)malloc(sizeof *c);
+  if (c == NULL) {
+    ghsrv_request_release(request); // Answered 500 for it.
+    return;
+  }
+  c->request = request;
+  c->home = h;
+  if (gcu_fiber_create(&c->fiber, fiber_answer, c, STACK, NULL) !=
+      GCU_FIBER_OK) {
+    free(c);
+    ghsrv_request_release(request);
+    return;
+  }
+  (void)gcu_atomic_fetch_add_u64(&h->made, 1);
+  (void)gcu_fiber_switch_to(c->fiber);
+}
+
+static uint64_t fibers_made(void) {
+  uint64_t n = 0;
+  for (size_t i = 0; i < LOOPS_MAX; i++) {
+    n += gcu_atomic_load_relaxed_u64(&homes[i].made);
+  }
+  return n;
+}
+
 static void handler(GHSRV_Request * request, void * user) {
   (void)user;
   static const char bytes[] = "/bytes/";
   static const char hold[] = "/hold";
+  static const char fiber[] = "/fiber";
   const GHSRV_RequestHead * head = ghsrv_request_head(request);
   if (head->target_len == sizeof hold - 1 &&
       memcmp(head->target, hold, sizeof hold - 1) == 0) {
@@ -171,6 +273,11 @@ static void handler(GHSRV_Request * request, void * user) {
       return;
     }
     (void)ghsrv_request_read(request, hold_read, NULL, NULL);
+    return;
+  }
+  if (head->target_len == sizeof fiber - 1 &&
+      memcmp(head->target, fiber, sizeof fiber - 1) == 0) {
+    fiber_serve(request);
     return;
   }
   char number[24];
@@ -201,10 +308,11 @@ static void report(void) {
   int first = 1;
   printf("{\"budget\":{\"limit\":%" PRIu64 ",\"peak\":%" PRIu64
          ",\"in_use\":%" PRIu64 ",\"refused\":%" PRIu64
-         ",\"pressure_permille\":%" PRIu64 "},\"stats\":{",
+         ",\"pressure_permille\":%" PRIu64 "},\"fibers\":%" PRIu64
+         ",\"stats\":{",
       (uint64_t)gnio_budget_limit(b), (uint64_t)gnio_budget_peak(b),
       (uint64_t)gnio_budget_in_use(b), (uint64_t)gnio_budget_refused(b),
-      gnio_budget_pressure(b));
+      gnio_budget_pressure(b), fibers_made());
   (void)ghsrv_stats_visit(the_server, write_count, &first);
   printf("}}\n");
   fflush(stdout);
