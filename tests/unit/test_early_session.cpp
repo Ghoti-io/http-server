@@ -418,6 +418,7 @@ TEST(EarlySession, ARefusedResourceIsAnswered425) {
   EXPECT_EQ(p.refusal, GHSRV_REFUSE_TOO_EARLY)
       << "[check: report-too-early]";
   EXPECT_EQ(p.status, 425);
+  EXPECT_EQ(p.early, GHSRV_EARLY_NONE) << "it was never handed over";
   r.Finish(r.got[0]);
   EXPECT_EQ(r.Report("/safe").early, GHSRV_EARLY_BEFORE_HANDSHAKE)
       << "[check: report-early]";
@@ -552,6 +553,38 @@ TEST(EarlySession, ManyTooEarlyAnswersDoNotEndTheConnection) {
   EXPECT_EQ(Count(r.refused), 10000u);
   EXPECT_EQ(r.Status(19999), "425") << "[check: early-425-many]";
   EXPECT_TRUE(r.reader.Of(GHTTP_H2_GOAWAY, 0).empty());
+}
+
+// Content of a request that waits, refused its memory: the request is never
+// handed over, and its report says which refusal ended it.
+TEST(EarlySession, AWaitingRequestThatRanOutOfMemorySaysSo) {
+  int waited = 0;
+  bool failed = true;
+  long at = 0;
+  for (; failed && at < 200; at++) {
+    Rig r;
+    r.Make();
+    const std::string bytes = Upload("/pay", "abc");
+    r.memory.fail_at = static_cast<long>(r.memory.allocations.load()) + at;
+    (void)ghsrv_session_early_input(r.s, Rig::Bytes(bytes), bytes.size());
+    r.Take();
+    failed = r.memory.fail_at.load() < 0;
+    r.memory.fail_at = -1;
+    r.observed.Deliver();
+    for (const GHSRV_RequestReport & p : r.observed.seen.Reports()) {
+      if (p.early != GHSRV_EARLY_DEFERRED) {
+        continue;
+      }
+      waited++;
+      EXPECT_EQ(p.outcome, GHSRV_REQUEST_ENGINE_ANSWERED);
+      EXPECT_EQ(p.refusal, GHSRV_REFUSE_OUT_OF_MEMORY)
+          << at << " [check: report-waiting-memory]";
+      EXPECT_EQ(p.status, 503) << at;
+    }
+    r.Destroy();
+  }
+  EXPECT_LT(at, 200);
+  EXPECT_GT(waited, 0) << "none was refused while it waited";
 }
 
 // Every allocation of an early request's whole life, failed in turn: an unsafe

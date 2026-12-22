@@ -428,7 +428,7 @@ static void out_of_memory(GHSRV_Session * s, GHSRV_Request * r,
 // it, but for the status. NULL when there is none to fill.
 static GHSRV_RequestReport * refused(GHSRV_Session * s,
     const GHSRV_RequestHead * head, unsigned major, unsigned minor,
-    GHSRV_RefusalCause cause, GHSRV_EarlyMark early) {
+    GHSRV_RefusalCause cause) {
   if (s->config.observed == NULL) {
     return NULL;
   }
@@ -439,7 +439,6 @@ static GHSRV_RequestReport * refused(GHSRV_Session * s,
   f.minor = minor;
   f.outcome = GHSRV_REQUEST_ENGINE_ANSWERED;
   f.refusal = cause;
-  f.early = early;
   f.tls = s->config.observed->tls;
   f.https = s->config.secure;
   if (s->has_addresses && !s->config.from_proxy) {
@@ -453,7 +452,7 @@ static GHSRV_RequestReport * refused(GHSRV_Session * s,
 // the engine's call: only copied.
 static void on_refused(void * user, const GHSRV_RefusedRequest * r) {
   GHSRV_RequestReport * report = refused((GHSRV_Session *)user, r->head,
-      r->head != NULL ? r->major : 0, r->minor, r->cause, GHSRV_EARLY_NONE);
+      r->head != NULL ? r->major : 0, r->minor, r->cause);
   if (report != NULL) {
     report->timeout = r->timeout;
     report->cancel = r->timeout != 0 ? GHSRV_CANCEL_TIMEOUT : 0;
@@ -463,12 +462,11 @@ static void on_refused(void * user, const GHSRV_RefusedRequest * r) {
 
 // One the session refuses, by @p how, which the engine has reported.
 static void refuse_reported(GHSRV_Session * s, const GHSRV_EngineEvent * ev,
-    GHSRV_RefusalCause cause, GHSRV_EarlyMark early,
-    void (*how)(GHSRV_Session * s, uint64_t exchange)) {
+    GHSRV_RefusalCause cause, void (*how)(GHSRV_Session *, uint64_t)) {
   // Filled first: the engine lets go of the head as it refuses it.
   GHSRV_RequestReport * report =
       refused(s, ev->request, s->engine->ops->major,
-          s->engine->ops->request_minor(s->engine), cause, early);
+          s->engine->ops->request_minor(s->engine), cause);
   s->engine->answered = 0;
   how(s, ev->exchange);
   if (report != NULL) {
@@ -551,20 +549,17 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
   // A server whose budget is pressed starts no new exchange: the memory left
   // goes to those under way, whose finishing frees it.
   if (s->config.pressed != NULL && s->config.pressed(s->config.pressed_user)) {
-    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, GHSRV_EARLY_NONE,
-        refuse_over_budget);
+    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, refuse_over_budget);
     return;
   }
   // Nor a WebSocket while the application holds as many tunnels as it may
   // have exchanges.
   if (ghsrv_sessws_wants(s, ev->request) && ghsrv_sessws_full(s)) {
-    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, GHSRV_EARLY_NONE,
-        refuse_over_budget);
+    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, refuse_over_budget);
     return;
   }
   if (!live_reserve(s)) {
-    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,
-        answer_out_of_memory);
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, answer_out_of_memory);
     return;
   }
   const unsigned major = s->engine->ops->major;
@@ -574,8 +569,7 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
           ev->request, major, minor, &r) != GHSRV_OK) {
     // No request to hand over: the client is told the server is short of
     // memory, as the engine tells it when the engine itself is.
-    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,
-        answer_out_of_memory);
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, answer_out_of_memory);
     return;
   }
   // The head's scheme is the effective one; CONNECT's has none, and takes
@@ -592,8 +586,7 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
       !s->config.prepare(s->config.prepare_user, r)) {
     ghsrv_request_library_release(r);
     ghsrv_request_release(r);
-    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,
-        answer_out_of_memory);
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, answer_out_of_memory);
     return;
   }
   // Every refusal the engine and the budget make has been made: only now is
@@ -606,8 +599,7 @@ static void on_head(GHSRV_Session * s, const GHSRV_EngineEvent * ev) {
     ghsrv_request_library_release(r);
     ghsrv_request_release(r);
     count(s->config.early_refused);
-    refuse_reported(s, ev, GHSRV_REFUSE_TOO_EARLY, early.mark,
-        answer_too_early);
+    refuse_reported(s, ev, GHSRV_REFUSE_TOO_EARLY, answer_too_early);
     return;
   }
   r->early = early.mark;

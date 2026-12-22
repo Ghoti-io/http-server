@@ -279,17 +279,19 @@ static void output_may_have_started(GHSRV_Ws * ws) {
 static void codec_failed(GHSRV_Ws * ws) {
   uint16_t code = 0;
   const char * why = NULL;
-  (void)ghttp_ws_conn_error(ws->c, &code, &why);
+  const GHTTP_Result r = ghttp_ws_conn_error(ws->c, &code, &why);
   if (ws->phase < GHSRV_WS_DONE) {
     ws->phase = GHSRV_WS_DONE;
     ws->fr_on = 0;
     ws->close_timer_on = 0;
     if (carries_the_connection(ws)) {
-      if (code == GHTTP_WS_CLOSE_MESSAGE_TOO_BIG) {
+      if (r == GHTTP_ERR_OOM) {
+        ghsrv_engine_note_end(ws->carrier, GHSRV_CONNECTION_OUT_OF_MEMORY);
+      } else if (code == GHTTP_WS_CLOSE_MESSAGE_TOO_BIG) {
         ghsrv_engine_note_limit(ws->carrier, GHSRV_LIMIT_WS_SIZE);
       } else if (code == GHTTP_WS_CLOSE_POLICY_VIOLATION) {
         ghsrv_engine_note_limit(ws->carrier, GHSRV_LIMIT_WS_CALM);
-      } else if (code == 0 || code == GHTTP_WS_CLOSE_INTERNAL_ERROR) {
+      } else if (code == GHTTP_WS_CLOSE_INTERNAL_ERROR) {
         ghsrv_engine_note_end(ws->carrier, GHSRV_CONNECTION_INTERNAL);
       } else {
         ghsrv_engine_note_end(ws->carrier, GHSRV_CONNECTION_CODEC_ERROR);

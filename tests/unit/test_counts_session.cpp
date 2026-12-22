@@ -72,6 +72,7 @@ struct Rig {
   GCU_Atomic_Size ws_open;
   GCU_Atomic_Size ws_accepted;
   reports::Observed observed;
+  bool pressed = false; // the server is short of memory for new requests
 
   explicit Rig(GHSRV_EngineKind k = GHSRV_ENGINE_HTTP1) : kind(k) {
     ghsrv_limits_default(&limits);
@@ -106,6 +107,8 @@ struct Rig {
     c.internal_errors = &internal;
     c.ws_open = &ws_open;
     c.ws_accepted = &ws_accepted;
+    c.pressed = [](void * u) { return static_cast<Rig *>(u)->pressed ? 1 : 0; };
+    c.pressed_user = this;
     observed.Open(loop, &counted);
     c.observed = observed.conn;
     ASSERT_EQ(ghsrv_session_create(&c, &s), GHSRV_OK);
@@ -444,6 +447,123 @@ TEST(CountsSession, EachCancellationSaysWhatItWas) {
   }
 }
 
+// ---- Want of memory ------------------------------------------------------------------
+
+namespace {
+
+// Refuses each allocation of @p act in turn, on a session that has been given
+// one request. @p look reads what became of it, and says whether this was a
+// refusal the test is about: one must have been.
+template <class R>
+void EachRefused(GHSRV_EngineKind kind, const std::function<void(R &)> & begin,
+    const std::function<void(R &)> & act,
+    const std::function<bool(R &, long)> & look) {
+  int seen = 0;
+  long k = 0;
+  for (; k < 300; k++) {
+    R r(kind);
+    begin(r);
+    r.counting.fail_at = static_cast<long>(r.counting.allocations.load()) + k;
+    act(r);
+    const bool refused = r.counting.fail_at.load() < 0;
+    r.counting.fail_at = -1;
+    if (!refused) {
+      break;
+    }
+    seen += look(r, k);
+  }
+  EXPECT_LT(k, 300) << "it never got through";
+  EXPECT_GT(seen, 0) << "none was one this is about";
+}
+
+} // namespace
+
+// Content and trailers that find no memory before the application has
+// answered: 503, and the request's outcome says why. The trailers are kept by
+// the engine first, whose own refusal comes to the same.
+TEST(CountsSession, ARequestThatRanOutOfMemorySaysSo) {
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    int by_engine = 0;
+    EachRefused<Rig>(kind,
+        [&](Rig & r) {
+          r.Make();
+          if (kind == GHSRV_ENGINE_HTTP2) {
+            r.In(Headers(1, h2rig::Post(), false));
+          } else {
+            r.In("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: "
+                 "chunked\r\n\r\n");
+          }
+          ASSERT_EQ(r.got.size(), 1u);
+        },
+        [&](Rig & r) {
+          r.In(kind == GHSRV_ENGINE_HTTP2
+                  ? Data(1, "hello") + Headers(1, {{"x-t", "v"}})
+                  : "5\r\nhello\r\n0\r\nx-t: v\r\n\r\n");
+        },
+        [&](Rig & r, long k) {
+          const Ended e = HowEnded(r.got[0]);
+          const std::string what =
+              std::to_string(kind) + " allocation " + std::to_string(k);
+          if (e.outcome == 0) {
+            return false; // it did without
+          }
+          if (e.refusal == GHSRV_REFUSE_OUT_OF_MEMORY) {
+            by_engine++;
+            EXPECT_EQ(e.outcome, GHSRV_REQUEST_OUT_OF_MEMORY)
+                << what << " [check: memory-by-the-engine]";
+          }
+          if (e.outcome != GHSRV_REQUEST_OUT_OF_MEMORY) {
+            // The codec's: the connection went, and the request with it.
+            EXPECT_EQ(r.End().cause, GHSRV_CONNECTION_OUT_OF_MEMORY) << what;
+            return false;
+          }
+          r.observed.Deliver();
+          EXPECT_EQ(e.status, 503u) << what << " [check: memory-status]";
+          EXPECT_EQ(r.observed.seen.Reports().size(), 1u) << what;
+          return true;
+        });
+    if (kind == GHSRV_ENGINE_HTTP1) {
+      EXPECT_GT(by_engine, 0) << "no trailers were refused by the engine";
+    }
+  }
+}
+
+// ---- What a request's report is told of the others -----------------------------------------
+
+// A refusal that sends no status has none, whatever the one before it sent.
+TEST(CountsSession, ARefusalWithoutAStatusHasNone) {
+  Rig r(GHSRV_ENGINE_HTTP2);
+  r.Make();
+  r.In(Headers(1, h2rig::Get({{"expect", "a-pony"}})));
+  r.pressed = true;
+  r.In(Headers(3, h2rig::Get()));
+  r.Out();
+  r.observed.Deliver();
+  const std::vector<GHSRV_RequestReport> all = r.observed.seen.Reports();
+  ASSERT_EQ(all.size(), 2u);
+  EXPECT_EQ(all[0].refusal, GHSRV_REFUSE_EXPECTATION);
+  EXPECT_EQ(all[0].status, 417);
+  EXPECT_EQ(all[1].refusal, GHSRV_REFUSE_OVER_BUDGET);
+  EXPECT_EQ(all[1].status, 0) << "[check: report-refusal-status]";
+  EXPECT_EQ(r.Stats().engine.h2_resets_sent[GHTTP_H2_REFUSED_STREAM], 1u);
+}
+
+// What a stop cut off is what was still under way: a request its client had
+// reset before is not among it, though the application holds it yet.
+TEST(CountsSession, AStopCountsWhatItCutOff) {
+  Rig r(GHSRV_ENGINE_HTTP2);
+  r.Make();
+  r.Ask(true);
+  r.Ask(true);
+  r.In(Rst(1, GHTTP_H2_CANCEL));
+  ASSERT_EQ(ghsrv_session_shutdown(r.s, r.now + 10), GHSRV_OK);
+  r.Tick(r.now + 10);
+  EXPECT_EQ(HowEnded(r.got[0]).cancel, GHSRV_CANCEL_PEER_RESET);
+  EXPECT_EQ(HowEnded(r.got[1]).cancel, GHSRV_CANCEL_DRAIN_DEADLINE);
+  EXPECT_EQ(r.observed.observer.cut_requests, 1u)
+      << "[check: cut-requests]";
+}
+
 // ---- Post-handshake authentication -------------------------------------------------
 
 TEST(CountsSession, ThePostHandshakeWaitSaysWhatEndedIt) {
@@ -731,6 +851,134 @@ TEST(CountsSession, ATunnelsEndIsNotItsConnections) {
   ExpectWs(r, GHSRV_WS_END_ABNORMAL, "tunnel");
 }
 
+// A Ping that was due is counted on a connection that is one WebSocket's too,
+// and is not why it ended.
+TEST(CountsSession, APingThatWasDueEndsNothing) {
+  WsRig r(GHSRV_ENGINE_HTTP1);
+  r.timeouts.ws_ping_interval_ms = 1000;
+  r.Open();
+  r.Tick(r.now + 1000);
+  r.Out();
+  EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_PING], 1u);
+  EXPECT_EQ(r.End().cause, GHSRV_CONNECTION_NONE)
+      << "[check: ws-ping-is-no-cause]";
+}
+
+// A connection that carries tunnels is not one WebSocket's: it is not said to
+// have been upgraded, an abort of one tunnel does not end it, and a tunnel
+// whose stream the client leaves open after both Closes is counted for that.
+TEST(CountsSession, ATunnelIsOneStreamOfItsConnection) {
+  {
+    WsRig r(GHSRV_ENGINE_HTTP2);
+    r.Open();
+    EXPECT_EQ(ghsrv_session_is_upgraded(r.s), 0) << "[check: h2-not-upgraded]";
+    ASSERT_EQ(ghsrv_request_abort(r.got[0], nullptr), GHSRV_OK);
+    r.Out();
+    EXPECT_EQ(r.End().cause, GHSRV_CONNECTION_NONE)
+        << "[check: tunnel-abort-alone]";
+  }
+  {
+    WsRig r(GHSRV_ENGINE_HTTP1);
+    r.Open();
+    EXPECT_NE(ghsrv_session_is_upgraded(r.s), 0);
+  }
+  {
+    WsRig r(GHSRV_ENGINE_HTTP2);
+    r.Open();
+    ASSERT_EQ(ghsrv_ws_close(r.got[0], 1000, nullptr, 0, nullptr), GHSRV_OK);
+    r.Out();
+    r.Frame(wsrig::close_frame(1000));
+    r.Tick(r.now + r.timeouts.ws_close_ms - 1);
+    EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_CLOSE], 0u);
+    r.Tick(r.now + 1);
+    r.Out();
+    EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_CLOSE], 1u)
+        << "[check: ws-end-timeout]";
+    ExpectWs(r, GHSRV_WS_END_NORMAL, "tunnel left open");
+  }
+}
+
+// A client that takes nothing: the write clock ends the connection, and what
+// the WebSocket had already ended with stays what it is counted under.
+TEST(CountsSession, AWebSocketNobodyReadsRunsOutOfTime) {
+  {
+    WsRig r(GHSRV_ENGINE_HTTP1);
+    r.Open();
+    ASSERT_EQ(ghsrv_ws_send(r.got[0], false, "hello", 5, true, nullptr),
+        GHSRV_OK);
+    r.Spin();
+    for (int i = 0; i < 100 && r.End().cause == GHSRV_CONNECTION_NONE; i++) {
+      r.Tick(ghsrv_session_next_deadline(r.s));
+    }
+    EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WRITE_PROGRESS], 1u)
+        << "[check: ws-write-timeout]";
+    EXPECT_EQ(r.End().cause, GHSRV_CONNECTION_TIMEOUT);
+    EXPECT_EQ(r.End().timeout, GHSRV_TIMEOUT_WRITE_PROGRESS);
+    ExpectWs(r, GHSRV_WS_END_ABNORMAL, "nothing taken");
+  }
+  {
+    // The client's Close has been answered, and the answer is not taken.
+    WsRig r(GHSRV_ENGINE_HTTP1);
+    r.Open();
+    r.Read();
+    r.In(wsrig::close_frame(1000));
+    for (int i = 0; i < 100 && r.End().cause == GHSRV_CONNECTION_NONE; i++) {
+      r.Tick(ghsrv_session_next_deadline(r.s));
+    }
+    EXPECT_EQ(r.End().timeout, GHSRV_TIMEOUT_WRITE_PROGRESS);
+    const GHSRV_SessionStats st = r.Stats();
+    EXPECT_EQ(st.ws_ended[GHSRV_WS_END_NORMAL], 1u)
+        << "[check: ws-first-end]";
+    EXPECT_EQ(st.ws_ended[GHSRV_WS_END_ABNORMAL], 0u);
+  }
+}
+
+// Each allocation refused in turn as a message arrives. What it ends, it ends
+// for want of memory: no mistake of the client's, and none of this library's.
+TEST(CountsSession, AWebSocketThatRanOutOfMemorySaysSo) {
+  int ended = 0;
+  int unread = 0;
+  long k = 0;
+  for (; k < 200; k++) {
+    WsRig r(GHSRV_ENGINE_HTTP1);
+    r.Open();
+    r.counting.fail_at = static_cast<long>(r.counting.allocations.load()) + k;
+    const std::string b = wsrig::ping("are you there") +
+        wsrig::text(std::string(100000, 'x'));
+    const GHSRV_Result took = ghsrv_session_input(
+        r.s, reinterpret_cast<const uint8_t *>(b.data()), b.size());
+    EXPECT_TRUE(took == GHSRV_OK || took == GHSRV_ERR_OOM) << took;
+    r.Spin();
+    GHSRV_Result read = GHSRV_OK;
+    (void)ghsrv_ws_read(r.got[0],
+        [](GHSRV_Request *, GHSRV_Result result, const GHSRV_WsEvent *,
+            void * u) { *static_cast<GHSRV_Result *>(u) = result; },
+        &read, nullptr);
+    r.Spin();
+    r.Out();
+    const bool refused = r.counting.fail_at.load() < 0;
+    r.counting.fail_at = -1;
+    r.Out();
+    if (!refused) {
+      break;
+    }
+    const GHSRV_EngineEnd e = r.End();
+    if (e.cause != GHSRV_CONNECTION_NONE) {
+      ended++;
+      EXPECT_EQ(e.cause, GHSRV_CONNECTION_OUT_OF_MEMORY)
+          << "allocation " << k << " [check: ws-memory-cause]";
+    }
+    if (read == GHSRV_ERR_OOM) {
+      unread++;
+      EXPECT_EQ(e.cause, GHSRV_CONNECTION_OUT_OF_MEMORY)
+          << "allocation " << k << " [check: ws-memory-read]";
+    }
+  }
+  EXPECT_LT(k, 200);
+  EXPECT_GT(ended, 0);
+  EXPECT_GT(unread, 0);
+}
+
 // The client leaving is answered with a Close and a wait, which is the
 // WebSocket's own and not a stop's.
 TEST(CountsSession, AClientsGoawayTimesTheClosingHandshake) {
@@ -742,6 +990,91 @@ TEST(CountsSession, AClientsGoawayTimesTheClosingHandshake) {
   EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_CLOSE], 1u)
       << "[check: ws-goaway-kind]";
   EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_DRAIN], 0u);
+}
+
+// A stop that would wait longer does not make that wait its own.
+TEST(CountsSession, AStopAfterTheClientsGoawayLeavesItsWait) {
+  WsRig r(GHSRV_ENGINE_HTTP2);
+  r.Open();
+  r.In(h2rig::Goaway(0, 0));
+  r.Out();
+  ASSERT_EQ(ghsrv_session_shutdown(r.s, r.now + 10 * r.timeouts.ws_close_ms),
+      GHSRV_OK);
+  r.Out();
+  r.Tick(r.now + r.timeouts.ws_close_ms);
+  EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_WS_CLOSE], 1u)
+      << "[check: ws-goaway-then-stop]";
+  EXPECT_EQ(r.Stats().engine.timeouts[GHSRV_TIMEOUT_DRAIN], 0u);
+}
+
+// Want of memory before there is a WebSocket: a refusal of the handshake that cannot
+// be written, and octets of a tunnel that arrive before it is accepted.
+TEST(CountsSession, AHandshakeThatRanOutOfMemorySaysSo) {
+  for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {
+    EachRefused<WsRig>(kind,
+        [](WsRig & r) {
+          r.Make();
+          r.Ask("12");
+        },
+        [](WsRig & r) {
+          (void)ghsrv_ws_accept(r.got[0], nullptr,
+              [](GHSRV_Request *, GHSRV_Result, unsigned, void *) {}, nullptr,
+              nullptr);
+          r.Spin();
+        },
+        [&](WsRig & r, long k) {
+          const Ended e = HowEnded(r.got[0]);
+          const std::string what =
+              std::to_string(kind) + " allocation " + std::to_string(k);
+          const uint64_t refused = r.Stats().engine.responses[4];
+          EXPECT_EQ(e.outcome == GHSRV_REQUEST_COMPLETE, refused == 1)
+              << what << " [check: ws-refusal-memory]";
+          return e.outcome == GHSRV_REQUEST_OUT_OF_MEMORY;
+        });
+  }
+  EachRefused<WsRig>(GHSRV_ENGINE_HTTP2,
+      [](WsRig & r) {
+        r.Make();
+        r.Ask();
+      },
+      [](WsRig & r) { r.In(Data(1, wsrig::text("early"))); },
+      [](WsRig & r, long k) {
+        const Ended e = HowEnded(r.got[0]);
+        if (e.outcome != GHSRV_REQUEST_OUT_OF_MEMORY) {
+          return false;
+        }
+        EXPECT_EQ(e.status, 500u)
+            << "allocation " << k << " [check: tunnel-memory-status]";
+        return true;
+      });
+}
+
+// As many tunnels as there may be, one of them ended on both sides and its
+// Close not read by the application: the next is refused, and reported once.
+TEST(CountsSession, ATunnelPastTheirNumberIsReported) {
+  WsRig r(GHSRV_ENGINE_HTTP2);
+  r.limits.h2_max_dispatched_streams = 1;
+  r.Open();
+  r.Frame(wsrig::close_frame(1000));
+  r.In(Data(1, "", true));
+  r.Out();
+  r.In(Headers(3,
+      {{":method", "CONNECT"}, {":scheme", "http"}, {":protocol", "websocket"},
+          {":authority", "example.com"}, {":path", "/chat"},
+          {"sec-websocket-version", "13"}},
+      false));
+  r.Out();
+  r.observed.Deliver();
+  EXPECT_EQ(r.got.size(), 1u);
+  int refused = 0;
+  for (const GHSRV_RequestReport & p : r.observed.seen.Reports()) {
+    if (p.outcome == GHSRV_REQUEST_ENGINE_ANSWERED) {
+      refused++;
+      EXPECT_EQ(p.refusal, GHSRV_REFUSE_OVER_BUDGET);
+    }
+  }
+  EXPECT_EQ(refused, 1) << "[check: tunnels-full-reported]";
+  EXPECT_EQ(r.Stats().engine.refusals[GHSRV_REFUSE_OVER_BUDGET], 1u);
 }
 
 // An application that lets go of an open one, and a handshake refused.
@@ -771,6 +1104,9 @@ TEST(CountsSession, AWebSocketsRequestHasOneOutcome) {
       const Ended want{
           GHSRV_REQUEST_COMPLETE, GHSRV_CANCEL_NONE, kNoT, kNoR,
           r.two() ? 400u : 426u};
+      // On HTTP/1.1 it is the connection's last word too.
+      EXPECT_EQ(r.End().status, r.two() ? 0u : 426u)
+          << what << " [check: ws-refused-status]";
       ExpectOne(r, want, what);
       ExpectEnded(r.got[0], want, what);
       EXPECT_EQ(r.Stats().ws_opened, 0u) << what;

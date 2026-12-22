@@ -8111,8 +8111,7 @@ plant early-425-many src/engine/h2.c testEarly_session \
 plant early-oom-outcome src/session/session.c testEarly_session \
   'EarlySession.EveryAllocationFailingEndsInAKnownWay @ early-oom-outcome' \
     '    // memory, as the engine tells it when the engine itself is.
-    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,
-        answer_out_of_memory);
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, answer_out_of_memory);
 ' \
     '    // memory, as the engine tells it when the engine itself is.
 '
@@ -10092,9 +10091,9 @@ plant report-head-timeout src/session/session.c testReports \
 plant report-memory-cause src/session/session.c testReports \
   'Reports.ARequestThatCouldNotBeMadeIsReported @ report-out-of-memory' \
     '    // memory, as the engine tells it when the engine itself is.
-    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY, GHSRV_EARLY_NONE,' \
+    refuse_reported(s, ev, GHSRV_REFUSE_OUT_OF_MEMORY,' \
     '    // memory, as the engine tells it when the engine itself is.
-    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, GHSRV_EARLY_NONE,'
+    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET,'
 plant report-resumed src/driver/driver.c testReports \
   'Reports.WhatTheConnectionSays @ report-resumed' \
     '          ghsrv_tls_record_info(record)->client_chain.resumed;' '          0;'
@@ -10129,9 +10128,8 @@ plant report-held-as-canceled src/observe/observe.c testEarly_session \
     '    f.outcome = GHSRV_REQUEST_ENGINE_ANSWERED;' ''
 plant report-too-early src/session/session.c testEarly_session \
   'EarlySession.ARefusedResourceIsAnswered425 @ report-too-early' \
-    '    refuse_reported(s, ev, GHSRV_REFUSE_TOO_EARLY, early.mark,
-        answer_too_early);' \
-    '    refuse_reported(s, ev, 0, early.mark, answer_too_early);'
+    '    refuse_reported(s, ev, GHSRV_REFUSE_TOO_EARLY, answer_too_early);' \
+    '    refuse_reported(s, ev, 0, answer_too_early);'
 plant report-early-lost src/observe/observe.c testEarly_session \
   'EarlySession.ARefusedResourceIsAnswered425 @ report-early' \
     '  f.early = r->early;' ''
@@ -11461,6 +11459,111 @@ plant settings-idle-ignored examples/fit_settings.h testFit_socket \
     '      : ghsrv_timeouts_set(&s->timeouts, name, value);' \
     '      : ghsrv_timeouts_set(&s->timeouts, name, value * 1000);'
 
+plant ws-refused-status-lost src/engine/h1.c testCounts_session \
+  'CountsSession.AWebSocketsRequestHasOneOutcome @ ws-refused-status' \
+    '  ghsrv_engine_count_response(engine, status);
+  engine->end.status = (uint16_t)status;
+' \
+    '  ghsrv_engine_count_response(engine, status);
+'
+plant ws-end-timeout-uncounted src/engine/h2.c testCounts_session \
+  'CountsSession.ATunnelIsOneStreamOfItsConnection @ ws-end-timeout' \
+    '    ghsrv_engine_count_timeout(h->e, GHSRV_TIMEOUT_WS_CLOSE);
+    H2Stream * w' \
+    '    H2Stream * w'
+plant ws-ping-as-cause src/engine/ws.c testCounts_session \
+  'CountsSession.APingThatWasDueEndsNothing @ ws-ping-is-no-cause' \
+    '  if (which != GHSRV_TIMEOUT_WS_PING && carries_the_connection(ws)) {' \
+    '  if (carries_the_connection(ws)) {'
+plant ws-drain-kind-replaced src/engine/ws.c testCounts_session \
+  'CountsSession.AStopAfterTheClientsGoawayLeavesItsWait @ ws-goaway-then-stop' \
+    '    ws->drain_as = which;
+  }' \
+    '  }
+  ws->drain_as = which;'
+plant ws-last-end-counted src/engine/ws.c testCounts_session \
+  'CountsSession.AWebSocketNobodyReadsRunsOutOfTime @ ws-first-end' \
+    '  if (ws->end_code == 0) {
+    ws->end_code = code;
+  }
+' \
+    '  ws->end_code = code;
+'
+plant ws-write-timeout-uncounted src/engine/ws.c testCounts_session \
+  'CountsSession.AWebSocketNobodyReadsRunsOutOfTime @ ws-write-timeout' \
+    '      timeout_fired(ws, GHSRV_TIMEOUT_WRITE_PROGRESS);
+' \
+    ''
+plant ws-memory-unsaid src/engine/ws.c testCounts_session \
+  'CountsSession.AWebSocketThatRanOutOfMemorySaysSo @ ws-memory-read' \
+    '  if (ws->phase < GHSRV_WS_DONE && carries_the_connection(ws)) {
+    ghsrv_engine_note_end(ws->carrier, GHSRV_CONNECTION_OUT_OF_MEMORY);' \
+    '  if (ws->phase < GHSRV_WS_DONE && carries_the_connection(ws)) {
+    ;'
+plant memory-by-engine-as-canceled src/session/session.c testCounts_session \
+  'CountsSession.ARequestThatRanOutOfMemorySaysSo @ memory-by-the-engine' \
+    '  r->end.outcome = refusal == GHSRV_REFUSE_OUT_OF_MEMORY
+      ? GHSRV_REQUEST_OUT_OF_MEMORY
+      : GHSRV_REQUEST_CANCELED;' \
+    '  r->end.outcome = GHSRV_REQUEST_CANCELED;'
+plant cut-requests-always src/session/session.c testCounts_session \
+  'CountsSession.AStopCountsWhatItCutOff @ cut-requests' \
+    '    if (r->end.cancel == GHSRV_CANCEL_DRAIN_DEADLINE) {' \
+    '    if (r->end.cancel != GHSRV_CANCEL_NONE) {'
+plant refusal-status-of-the-last src/session/session.c testCounts_session \
+  'CountsSession.ARefusalWithoutAStatusHasNone @ report-refusal-status' \
+    '  s->engine->answered = 0;
+  how(s, ev->exchange);' \
+    '  how(s, ev->exchange);'
+plant memory-status-lost src/session/session.c testCounts_session \
+  'CountsSession.ARequestThatRanOutOfMemorySaysSo @ memory-status' \
+    '    if (r->status == 0) {
+      r->status = s->engine->answered;
+    }
+    cancel(s, r);' \
+    '    cancel(s, r);'
+plant h2-tunnel-as-upgrade src/session/session.c testCounts_session \
+  'CountsSession.ATunnelIsOneStreamOfItsConnection @ h2-not-upgraded' \
+    '  return s->engine->ops->major == 1 && s->stats.ws_opened > 0;' \
+    '  return s->stats.ws_opened > 0;'
+plant tunnels-full-unreported src/session/session.c testCounts_session \
+  'CountsSession.ATunnelPastTheirNumberIsReported @ tunnels-full-reported' \
+    '    refuse_reported(s, ev, GHSRV_REFUSE_OVER_BUDGET, refuse_over_budget);
+    return;
+  }
+  if (!live_reserve' \
+    '    refuse_over_budget(s, ev->exchange);
+    return;
+  }
+  if (!live_reserve'
+plant ws-refusal-memory-complete src/session/session_ws.c testCounts_session \
+  'CountsSession.AHandshakeThatRanOutOfMemorySaysSo @ ws-refusal-memory' \
+    '    ghsrv_sess_note(r, GHSRV_REQUEST_OUT_OF_MEMORY);
+    sent = s->engine->answered;' \
+    '    ghsrv_sess_note(r, GHSRV_REQUEST_COMPLETE);
+    sent = s->engine->answered;'
+plant tunnel-memory-status-lost src/session/session_ws.c testCounts_session \
+  'CountsSession.AHandshakeThatRanOutOfMemorySaysSo @ tunnel-memory-status' \
+    '        wc->r->status = s->engine->answered;
+' \
+    ''
+plant tunnel-abort-ends-connection src/session/session_ws.c testCounts_session \
+  'CountsSession.ATunnelIsOneStreamOfItsConnection @ tunnel-abort-alone' \
+    '  if (!wc->h2) {
+    ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_APPLICATION);
+  }
+  ghsrv_ws_abort' \
+    '  ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_APPLICATION);
+  ghsrv_ws_abort'
+plant ws-codec-memory-as-internal src/engine/ws.c testCounts_session \
+  'CountsSession.AWebSocketThatRanOutOfMemorySaysSo @ ws-memory-cause' \
+    '      if (r == GHTTP_ERR_OOM) {' '      if (0 && r == GHTTP_ERR_OOM) {'
+plant report-waiting-memory-lost src/observe/observe.c testEarly_session \
+  'EarlySession.AWaitingRequestThatRanOutOfMemorySaysSo @ report-waiting-memory' \
+    '      f.refusal = GHSRV_REFUSE_OUT_OF_MEMORY;
+' \
+    '      f.refusal = 0;
+'
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued
