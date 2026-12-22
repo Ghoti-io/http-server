@@ -11015,6 +11015,11 @@ plant log-octets-unbounded examples/log.h testOptions \
 plant log-lost-uncounted examples/log.h testOptions \
   'Options.ALogNobodyHasAnyMore @ log-lost' \
     '      log->dropped += lines;' ''
+# A line that says how many are missing before it, lost in its turn: those have
+# been counted.
+plant log-lost-counted-again examples/log.h testOptions \
+  'Options.ALogNobodyHasAnyMore @ log-lost-once' \
+    '      log->dropped += lines;' '      log->dropped += lines + said;'
 plant log-sigpipe-ends-it examples/options.h testOptions \
   'Options.ALogNobodyHasAnyMore @ log-sigpipe' \
     '  ignore.sa_handler = SIG_IGN;' '  ignore.sa_handler = SIG_DFL;'
@@ -11054,11 +11059,6 @@ plant chain-rest-dropped examples/options.h testOptions \
         return NULL;'
 plant chain-first-only examples/options.h testOptions \
   'Options.AChainIsTheWholeFile @ chain-whole' \
-# A line that says how many are missing before it, lost in its turn: those have
-# been counted.
-plant log-lost-counted-again examples/log.h testOptions \
-  'Options.ALogNobodyHasAnyMore @ log-lost-once' \
-    '      log->dropped += lines;' '      log->dropped += lines + said;'
     '      id->chain_count++;' '      id->chain_count += id->chain_count == 0;'
 plant chain-file-unnamed examples/options.h testOptions \
   'Options.AReloadIsOfEveryFileOrNone @ chain-says-which' \
