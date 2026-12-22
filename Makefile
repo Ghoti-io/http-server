@@ -460,7 +460,7 @@ PYTHON ?= python3
 INTEROP_PEERS := $(shell awk -F'\t' '!/^\#/ && NF >= 2 {print $$2; exit}' tools/oracle/containers/IMAGES)
 INTEROP_H2 := $(shell awk -F'\t' '$$1 == "h2" {print $$2; exit}' tools/oracle/containers/IMAGES)
 INTEROP_BROWSERS := $(shell awk -F'\t' '$$1 == "chromium" {print $$2; exit}' tools/oracle/containers/IMAGES)
-INTEROP_ARGS = --tree $(CURDIR) --app-dir $(APP_DIR) $(if $(PREFIX),--prefix $(PREFIX),--prefix /usr/local) \
+INTEROP_ARGS = --tree $(CURDIR) --build $(BUILD_TYPE) $(if $(PREFIX),--prefix $(PREFIX),--prefix /usr/local) \
 	$(if $(INTEROP_JOBS),--jobs $(INTEROP_JOBS))
 
 # The engine interop.py takes too. docker looks for no Containerfile unless told.

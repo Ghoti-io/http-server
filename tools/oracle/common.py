@@ -325,6 +325,15 @@ def prefix_mount(prefix):
     return ["-v", "%s:%s:z" % (prefix, pfx(prefix))]
 
 
+# The kind of build: the examples are made with it and run from where it puts
+# them, so that what is run is what was built just now.
+BUILD = "release"
+
+
+def app_dir():
+    return "build/linux/%s/apps" % BUILD
+
+
 # Prefixes put ahead of the main one when a plant has rebuilt a library: the
 # example finds that copy first, and it is mounted and on the library path.
 EXTRA_PREFIXES = []

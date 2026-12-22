@@ -14,14 +14,15 @@
 slowhttptest, `openssl s_client`, `gnutls-cli`, testssl.sh, haproxy, nghttp
 and h2load).
 
-    interop.py check  --tree DIR --prefix DIR [--app-dir DIR] [--only CASE]... [--repeat N]
-    interop.py plants --tree DIR --prefix DIR [--app-dir DIR] [--only PLANT]...
-    interop.py peers  --tree DIR --prefix DIR [--app-dir DIR]
-    interop.py all    --tree DIR --prefix DIR [--app-dir DIR]
+    interop.py check  --tree DIR --prefix DIR [--build KIND] [--only CASE]... [--repeat N]
+    interop.py plants --tree DIR --prefix DIR [--build KIND] [--only PLANT]...
+    interop.py peers  --tree DIR --prefix DIR [--build KIND]
+    interop.py all    --tree DIR --prefix DIR [--build KIND]
                       each with [--jobs N] [--containers N]
 
-`check` builds the tree's examples in the build image (`make examples`,
-into --app-dir, by default build/linux/release/apps), runs every case once
+`check` builds the tree's examples in the build image (`make examples`, of the
+kind --build names: release, or debug, which the libraries under --prefix then
+have to be too), runs every case once
 (--repeat N times) against it, and fails if any run of any case does.
 `plants` builds one copy of the tree and for each plant a copy of that copy
 with one defect planted by an exact textual edit, and requires that the case
@@ -1281,7 +1282,8 @@ def build_example(tree, prefix):
         mounts += ["-v", "%s:%s:z" % (extra, extra)]
     cmd = lifetime.command(
         ENGINE, BUILD_IMAGE,
-        ["make", "-j2", "examples", "PREFIX=" + common.pfx(prefix)],
+        ["make", "-j2", "examples", "BUILD=" + common.BUILD,
+         "PREFIX=" + common.pfx(prefix)],
         BUILD_LIFETIME,
         engine_args() + ["-v", "%s:%s:z" % (tree, tree)] +
         common.prefix_mount(prefix) + mounts +
@@ -1305,7 +1307,8 @@ def build_http_copy(http_tree, scratch, prefix, path, edits):
     inst = os.path.join(scratch, "http-prefix")
     os.makedirs(inst)
     cmd = lifetime.command(
-        ENGINE, BUILD_IMAGE, ["make", "-j4", "install", "PREFIX=" + inst],
+        ENGINE, BUILD_IMAGE, ["make", "-j4", "install",
+                              "BUILD=" + common.BUILD, "PREFIX=" + inst],
         BUILD_LIFETIME,
         engine_args() +
         ["-v", "%s:%s:z" % (copy, copy), "-v", "%s:%s:z" % (inst, inst)] +
@@ -1386,7 +1389,7 @@ def run_copied_case(tree, prefix, app_dir, case, path):
     r = subprocess.run(
         [sys.executable, "-B",
          os.path.join(tree, "tools", "oracle", "interop.py")] + mode +
-        ["--tree", tree, "--prefix", prefix, "--app-dir", app_dir],
+        ["--tree", tree, "--prefix", prefix, "--build", common.BUILD],
         capture_output=True, text=True, env=env)
     said = r.stdout + r.stderr
     print(said, end="", flush=True)
@@ -1521,7 +1524,7 @@ def chosen_plants(a):
 def schedule(a, tree, prefix, scratch):
     """The names that are to be run, as often as each is, and the tasks."""
     me = [sys.executable, "-B", os.path.abspath(__file__), "one",
-          "--prefix", prefix, "--app-dir", a.app_dir]
+          "--prefix", prefix, "--build", a.build]
     if a.http_tree:
         me += ["--http-tree", a.http_tree]
     names, tasks = [], []
@@ -1626,7 +1629,10 @@ def main():
                                      "one"])
     ap.add_argument("--tree", required=True)
     ap.add_argument("--prefix", required=True)
-    ap.add_argument("--app-dir", default="build/linux/release/apps")
+    ap.add_argument("--build", default="release",
+                    choices=["release", "debug"],
+                    help="the kind of build of the examples and of the "
+                         "libraries under --prefix")
     ap.add_argument("--http-tree", help="the HTTP library's tree, for the "
                     "plants that edit it")
     ap.add_argument("--only", action="append",
@@ -1657,6 +1663,8 @@ def main():
         ap.error("%s runs everything" % a.mode)
     if a.jobs < 0 or a.containers < 0:
         ap.error("--jobs and --containers are at least 1")
+    common.BUILD = a.build
+    a.app_dir = common.app_dir()
     tree = os.path.abspath(a.tree)
     prefix = os.path.abspath(a.prefix)
     a.http_tree = os.path.abspath(a.http_tree) if a.http_tree else None
