@@ -194,16 +194,23 @@ build.
   `_stats` and `_net`, with `GHSRV_ListenerConfig`; and, internal
   to the library, the connection driver that serves the connection layer
   over each `net` connection (*Serving on sockets* below).
+- Request fibers (`fiber.h`), the cancel watch and the label (*The request
+  object*); settings by name and reloading (*Limits and timeouts*).
+- What a server tells of itself: the counters and their names (*Counters*),
+  and the hooks that report each request, each connection and each event, with
+  a name for every value they give (`report.h`, *Reports and events*).
+- The application example, `examples/fit.h` and `examples/fit_server.c` (*The
+  fit example*).
 - The echo example, `examples/echo.h` and `examples/echo_server.c` (*The
   echo example* below), which the loopback tests serve.
 - `make check-interop` and `make interop-plants`, independent clients,
-  servers in front and conformance suites against the echo example
+  servers in front and conformance suites against the two examples
   (*Interoperability* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
 - Unit tests of all of the above; four fuzz harnesses: `fuzz_forwarded.cpp`,
   which drives the forwarding fields' walk; `fuzz_core.cpp`, which
-  drives the result strings, both settings at every value, NULL settings, and
-  engine creation in every role and protocol and at every creation time, the
+  drives the result strings, both settings at every value, by member, by name
+  and through a reload, NULL settings, and engine creation in every role and protocol and at every creation time, the
   edges of the time range included; `fuzz_h1_engine.cpp`, which drives the
   HTTP/1.1 engine (*The HTTP/1.1 server engine*), and `fuzz_h2_engine.cpp`,
   which drives the HTTP/2 engine; and the gates `make test`
@@ -2072,6 +2079,35 @@ options `--early-bytes`, `--early-store-max`, `--early-window` and `--ticket-key
 FILE` turn early data on and size it, and SIGHUP reloads the TLS settings as
 they are.
 
+### The fit example
+
+`examples/fit.h` is a small web framework with a site on it, and
+`examples/fit_server.c` the program around it (`make examples`). It exists to
+show that an application framework fits on the public interface: it includes
+only installed headers, and the unit tests and the interoperability cases use
+it as it is. It is not a framework to build on.
+
+| What a framework needs | Where the example does it | What it uses |
+| --- | --- | --- |
+| Handlers as straight-line code | a fiber for each request to a route that may wait, a run queue for each loop, a cap past which a request is answered 503 with no stack made | `ghsrv_fiber_*`, `ghsrv_server_attach_loop` |
+| Stop work nobody waits for | `/t/slow` and `/t/export` end when the client leaves or the request's time is up | cancellation, `ghsrv_fiber_sleep` |
+| Uploads that are not held | `POST /t/upload`, a strict reader of `multipart/form-data` that holds one part's head and a partial delimiter | `ghsrv_fiber_read`, flow control |
+| Downloads that are not held | `GET /t/export`, written as the client takes it | `ghsrv_fiber_write` |
+| Sites by name | a tenant for each authority; an unknown one is 404 | the authority, checked against the certificate |
+| Sessions and forms | a `__Host-` cookie; a form from another origin is 403; two session cookies are none | `ghsrv_request_client`, the scheme |
+| A WebSocket | `/ws`, of the same origin | `GHSRV_WsConfig`, `ghsrv_fiber_ws_*` |
+| A log | one line for each request, connection and event, every string quoted and escaped, no query and by default no path | the hooks and the names |
+| Health and metrics | `/alive`, `/ready`, and `/_stats` to the loopback address, never to a client a proxy speaks for | `ghsrv_stats_visit` |
+| Settings | a file of names and numbers over the defaults, taken whole or not at all | `ghsrv_limits_set`, `ghsrv_timeouts_set` |
+| Reloading and stopping | SIGHUP reads the certificates and the settings again; SIGTERM turns `/ready` to 503, waits `--unready-ms`, then drains | `ghsrv_server_reload_tls`, `_reload_settings`, `_stop` |
+
+A multipart delimiter's CRLF belongs to the delimiter, so an empty part may
+share it with the empty line that ends its head (RFC 2046 section 5.1.1). An
+application that runs its own loops learns that a stop is over by detaching
+them, which is refused until then.
+
+`examples/options.h` holds the listener's options, which both programs take.
+
 ### Memory pressure
 
 The budget is pressed once the bytes it holds reach its pressure share of
@@ -2128,7 +2164,8 @@ back-off is at most 1 s) and the count.
 
 ### Interoperability
 
-`make check-interop` runs independent peers against the echo example: curl,
+`make check-interop` runs independent peers against the echo example, and some
+of them against the fit example (at the end of this section): curl,
 which speaks HTTP/1.1 and HTTP/1.0 as most programs that talk to a server do;
 slowhttptest, which holds connections open as long as a server allows;
 `openssl s_client` and `gnutls-cli`, two other TLS implementations;
@@ -2219,8 +2256,9 @@ time, the body rate floor removed, the write rate floor removed, the example
 stopping with no drain, a certificate not checked against the request's
 authority, TLS 1.2 not offered, a proxy's forwarded authority not checked, no
 `close_notify` on an idle close, an unknown server name served,
-`Strict-Transport-Security` never written, and a forwarded element left of the
-listed proxies believed. The early head timer is there for the lower bound:
+`Strict-Transport-Security` never written, a forwarded element left of the
+listed proxies believed, and, in the fit example or under it, one for each of
+its cases. The early head timer is there for the lower bound:
 every connection still closes inside the upper one.
 
 A plant is counted only when its failure is its own. Each case is first run
@@ -2311,6 +2349,19 @@ handshake and the TLS close. What was observed of the peers:
 - Firefox ESR drops its WebSockets on reading a GOAWAY, which is why a stop
   writes the Closes first.
 
+Against the fit example, the same peers at the same versions: curl uploads
+forms, whole and slowly, is refused one, and abandons a download; h2load asks
+for a page and for exports, and what it counted is what the server counted;
+the Go client uploads on many streams at once, each part's hash that of its own
+octets, and cancels some; Python's `h2` resets a stream while its fiber waits
+in a read, in a write and in a sleep, plays with windows under an export, and
+is told of a stop with fibers parked; slowhttptest sends and reads slowly;
+haproxy stands in front; and the two browsers send the page's forms, are
+refused one from another origin, and use the WebSocket. After each, the
+example's own counts must settle with no fiber and no request left and with
+every request dispatched counted ended, its log must have one line for each
+request and none of what the client sent, and it must exit 0.
+
 A container belongs to the engine, not to the harness that asked for it, so a
 harness that is killed or crashes would leave its containers running. Each one
 therefore runs with `--init`, its command under `timeout --signal=KILL` (a
@@ -2389,6 +2440,85 @@ lower case, and always in one order.
 
 `make check-counters` refuses a number with no exact test of its events, no
 control, or no row here.
+
+## Reports and events
+
+`GHSRV_ServerConfig::observe` names up to three functions of the application's
+(`report.h`): one is given a report of each request when it has ended, one of
+each connection when it has ended, and one each event of the server's own. An
+access log, a trace and an alarm are written from these; the library writes no
+log.
+
+**What a report says.** A request's: its number and its connection's, the
+version, the method as one of a fixed set, the outcome, what canceled it and
+the timeout or refusal behind that, the status, the octets each way, the times
+to the first byte and to the end, the TLS version and suite, client
+authentication's outcome, the early mark, the client and who says so, the
+listener's name and the label the application gave it. A connection's: what it
+was given to, why it ended as HTTP sees it and as the transport does, the
+timeout, limit, refusal, error code or alert behind that, its octets, its age
+and how many requests it carried. Of an event, `GHSRV_EventKind` says which
+fields it sets.
+
+**What never reaches one.** No field value, authority, server name, query or
+content; no pointer. A report is what ends up in files that are kept, copied
+and read by others, so the client's text stays out of it by construction and
+not by care: numbers, enumerations, flags and binary addresses, and strings
+that are the application's. The one exception is asked for: with
+`include_path`, the path up to its query, since a path can carry a secret as
+easily as a page's name. The tests send requests whose every part holds a
+marked string and look for it in every report, every event, every counter name
+and the fit example's log.
+
+**Every request has one.** One the application was handed is reported as its
+response ends or as it is canceled, whether or not the application has let go
+of it, with the outcome that `requests_ended.*` counts. One the library refused
+or answered itself is reported too, as `GHSRV_REQUEST_ENGINE_ANSWERED`: it has
+no durations; a method and a version only when a well-formed head was read; and
+no client when a listed proxy was to name it and was not read. A connection's
+report follows the last of its requests'. A connection refused at the accept
+was never one, and is only counted.
+
+**When a hook runs.** The facts are copied where the request ends, and the hook
+is called when the outermost call into the connection returns, on its loop's
+thread. Nothing of the connection is then half done, so a hook may make request
+calls, read the counts and stop the server. It is never called on a fiber of
+the application's: a report made there is posted to the loop, and the server is
+not destroyed before it has been given. If it cannot be posted it is dropped
+and counted (`reports_dropped`).
+
+An event is told at once, on the thread that met it, so two may be told at the
+same time. A fiber's stack may be small, so an event raised by a call made on
+one is told on a stack made for it (`GHSRV_EVENT_STACK_BYTES`), or dropped and
+counted when there is no memory for that.
+
+**A hook must not block.** It runs on a loop, and that loop's connections wait
+for it, the one it tells of among them: the last of a response can still be on
+its way out behind the hook that reports it. The connections of other loops do
+not wait; but a listener accepts on one loop, and while a hook runs there no
+client is accepted from it. There is no watchdog.
+
+**What a hook costs** is its own work. Without one, a request has no record
+allocated and nothing copied; the counters are kept either way. With a hook
+that does nothing, the CPU time of a small HTTP/1.1 request, client and server
+together, could not be told from that without one: medians of 1.36 and 1.38
+microseconds, among runs from 1.1 to 2.1 (GCC 16.2, optimized, a 32-thread
+x86-64 host). A request's report is 536 bytes there.
+
+**The events** are a listener that failed, an accept that waits for resources,
+the first stop, a drain whose time ran out (told once, at the stop's end, with
+what it cut off), a reload applied or refused, and an invariant of this library
+found broken. A reload refused because the server is being destroyed has none,
+and neither has a budget being crossed: what is refused for it is counted.
+
+**Threads.** A connection's counts, record and reports are its loop's alone;
+the server's counts are atomic; the hooks are set before the server exists and
+never change. The application's functions are called without any of this
+library's locks held.
+
+**Names.** `ghsrv_request_outcome_name` and its siblings give a fixed, lower-case
+name for each value, the same words `ghsrv_stats_visit` uses, so a log and a
+metric can be joined.
 
 ## Early data
 
@@ -2991,6 +3121,20 @@ The list, by the rule each plant breaks:
   for the replay store taken and ignored; a revocation fetcher never told, of
   its limits, its byte cap or its dial's clock; and a shorter clock waiting
   behind a longer one.
+- **Counters**: each number uncounted, counted twice, or counted under another's
+  name; a fold that loses or repeats what moved; a gauge never lowered; a name
+  missing from the walk.
+- **Reports and events**: a report never made, made twice, or made after its
+  connection's; each field taken from another fact; a query kept in a path; a
+  hook run on a fiber's stack, or with the connection's work half done; a drop
+  uncounted; one hook at a time over the whole server; each event untold, told
+  twice, or about another listener; a stop that does not hold the server it
+  tells of; a client's text in a report, a log or a counter.
+- **The fit example**: a route, a tenant or an origin let through; a fiber never
+  counted down, over the cap, or never woken; a boundary found wherever it is
+  not or missed where it is cut; an upload or an export held; a cookie's
+  attributes; a log line that is two; a settings file half taken; a stop that
+  leaves something behind.
 - **WebSocket**: each rule of the handshake, the `Origin` comparison, the two
   carriers (the order of `100`, `101` and frames, who closes first, what a
   tunnel holds and for how long), the session's handle and its one final

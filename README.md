@@ -141,6 +141,17 @@ build/linux/release/apps/examples/echo_server --port 8080
 curl --data-binary @file http://127.0.0.1:8080/
 ```
 
+`examples/fit_server.c` is an application: a small framework
+(`examples/fit.h`) that runs each request on a fiber, with sites by name,
+sessions, streamed uploads and downloads, a WebSocket, a log written from the
+server's reports, counts at `/_stats`, and settings and certificates read again
+on SIGHUP.
+
+```bash
+build/linux/release/apps/examples/fit_server --port 8080 --tenant localhost=first
+curl http://localhost:8080/t/whoami
+```
+
 ## The API so far
 
 - `core.h`: `GHSRV_Result`, the result vocabulary every Ghoti.io library
@@ -154,7 +165,9 @@ curl --data-binary @file http://127.0.0.1:8080/
   and waits this library sets on top of the codec's own (the codec in `http`
   bounds a head's size and field count; the server's content cap sits below
   the codec's, so a request over it gets 413), each with a `_default()` holding
-  the values the design gives reasons for and a `_validate()`. A client's waits
+  the values the design gives reasons for, a `_validate()`, and its fields by
+  name (`ghsrv_limits_set`, `ghsrv_timeouts_set` and their siblings). A client's
+  waits
   for a response belong to the client runtime built on this library.
 - `engine.h`: the protocol engines' interface, sans-I/O (bytes in, bytes out,
   the time told with every call that can start a wait and never allowed to go
@@ -181,6 +194,17 @@ curl --data-binary @file http://127.0.0.1:8080/
   `ghsrv_request_peer_address` (the PROXY header's client, on a listener
   that takes one), `ghsrv_request_local_address`, `ghsrv_request_client` (what
   a listed proxy says of the client) and `ghsrv_request_tls`.
+  `ghsrv_request_watch_cancel` posts a function when the library cancels the
+  request, `ghsrv_request_set_label` names it for the reports, and
+  `ghsrv_request_id` is its number there.
+- `fiber.h`: the calls of `request.h` and `websocket.h` that report by a
+  completion, as calls that park the calling cutil fiber until it, each with a
+  deadline, and `ghsrv_fiber_sleep`. The application makes the fibers and
+  schedules them.
+- `observe.h` and `report.h`: what a server counts (`GHSRV_ServerCounts`), each
+  number by name with `ghsrv_stats_visit`, and `GHSRV_ObserveConfig`, the hooks
+  given a report of each request, each connection and each event. A report
+  holds nothing the client wrote unless its path is asked for.
 - `websocket.h`: WebSocket on a server. `GHSRV_WsConfig`, given in the
   server's configuration, names the function that receives each handshake, and
   optionally one that decides a cross-origin request. It accepts with
@@ -191,7 +215,8 @@ curl --data-binary @file http://127.0.0.1:8080/
 - `server.h`: `GHSRV_Server`, a `net` server whose listeners speak HTTP/1.1
   and HTTP/2, in the clear or over TLS, each configured by a `GHSRV_ListenerConfig`
   (`ghsrv_server_create`, `_listen`, `_adopt_listener`, `_reload_tls`,
-  `_rotate_ticket_key`), run on loops the
+  `_rotate_ticket_key`), its limits and timeouts changed while it runs
+  (`_reload_settings`), run on loops the
   application attaches or on threads of its own (`_attach_loop`,
   `_run_threads`, `_join`); `ghsrv_server_stop`, which drains to a deadline
   and is never refused; `ghsrv_server_destroy`, refused, with a count, while
@@ -218,7 +243,9 @@ links with `pkg-config --cflags --libs ghoti.io-http-server-0`.
 the version namespace (`check-symbols`), strict-aliasing warnings are armed
 (`check-aliasing`), every compile rule records its flags (`check-stamps`), the
 library includes and links nothing but its declared dependencies
-(`check-edges`), the examples build, and the ASan+UBSan test programs build
+(`check-edges`), every counter has a test of its exact count, a control and a
+row in the design (`check-counters`), the examples build, and the ASan+UBSan
+test programs build
 (`check-sanitizer-build`). `make test-asan` and `make test-valgrind` run the
 tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harnesses
 (it needs clang); `make test` replays each harness's committed corpus through
@@ -227,7 +254,7 @@ defects one to a copy of the tree, requiring that a test catches each
 (`check-defects`; `GHOTI_PLANT_WORKERS` sets how many run at once). `make help` lists every target.
 
 `make check-interop` runs curl, slowhttptest, `openssl s_client`,
-`gnutls-cli`, testssl.sh and haproxy against the echo example over HTTP/1.1,
+`gnutls-cli`, testssl.sh and haproxy against the examples over HTTP/1.1,
 and curl, nghttp, h2load, a client built on Go's `golang.org/x/net/http2`,
 Python's `h2`, h2spec, Chromium and Firefox ESR over HTTP/2, each at the version
 `tools/oracle/containers/IMAGES` pins, and fails if one is another;
