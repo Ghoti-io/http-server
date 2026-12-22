@@ -40,24 +40,34 @@
  * **never inside a call the application has made into this library** and never
  * on the stack of a fiber. A lock of the application's may therefore be held
  * over any call, whatever its hooks take. What a call ends or leads to is
- * told by a loop after the call has returned, a moment later; until everything
- * that waits so has been told, the server is not destroyed.
+ * told by a loop after the call has returned; until everything a loop has been
+ * given to tell has been told, the server is not destroyed.
  *
  * A request's and a connection's hook runs on that connection's loop, with none
  * of its work half done: its requests in the order they ended, and then the
  * connection. An event that a loop met (a listener's, an invariant found
  * broken) is told there and then. One that a call into the server led to (a
- * stop, a stop's end, a reload) is told by one of the server's loops, whichever
- * is free to, and those are told one at a time in the order they happened. So
+ * stop, a stop's end, a reload) is told by one loop, the first the server was
+ * given that is not being destroyed, one at a time in the order they happened.
+ * It is not passed over while it is busy: a hook or a handler that holds that
+ * loop up delays these events, although the server's other loops are free. So
  * hooks of two loops may run at the same time, and a connection another loop
- * closed may be reported before the stop that closed it.
+ * closed may be reported before the stop that closed it. What a hook itself
+ * leads to is told on a later turn of the loop, which does its other work in
+ * between.
  *
  * Before the server has a loop such events wait for one. When none is left and
  * none can come, because the server is stopping, they are dropped, and counted
- * (`reports_dropped`), as is one past the 256 that may wait. Where the
- * application destroys a loop of its own, what was still to be told there is
- * told inside that destroy, which is the last of the loop; do not hold a lock
- * over it that a hook takes.
+ * (`reports_dropped`). So is one that comes while 256 are untold, the one whose
+ * hook is running among them; a stop is told of past that. A server that never
+ * was stopped nor has a loop left is destroyed with what waits untold: it does
+ * not hold the server, and is in no count, as the counts go with the server. To
+ * have it counted, stop the server first and read them before the destroy.
+ *
+ * Where the application destroys a loop of its own, what was still to be told
+ * there is told inside that destroy, which is the last of the loop; do not hold
+ * a lock over it that a hook takes. What those hooks lead to goes to another
+ * loop, or, with none left, waits or is dropped as above.
  *
  * **What a hook may do.** Anything but block, which stalls every connection
  * of its loop, or destroy the server. It may make request calls, read the

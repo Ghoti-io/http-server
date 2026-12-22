@@ -2558,12 +2558,30 @@ connection's next; one refused as the connection closes is dropped and counted
 
 An event that a loop meets is told at once, on that loop. A stop, a stop's end
 and a reload are calls, or can be, so their events join one queue of the
-server's and one of its loops tells them, one at a time and in order
-(`gnio_server_post` finds the loop). A stop's is queued before the loops are
-asked to stop. They need a loop: before the first is attached they wait for it,
-and once the server is stopping with none left they are dropped and counted. No
-more than 256 wait, so a program that reloads in a circle ahead of a slow hook
-holds no more memory than that; past it they are dropped and counted too.
+server's and one of its loops tells them, one at a time and in order. It is
+the loop `gnio_server_post` gives, the first that is not being destroyed,
+whether it is busy or not: a hook or a handler that holds it up delays these
+events although other loops are free. Always the same loop is what keeps them in
+order without another thread's work to wait for. A stop's is queued before the
+loops are asked to stop.
+
+They need a loop: before the first is attached they wait for it, and once the
+server is stopping with none left they are dropped and counted. A server
+destroyed without a stop, with no loop, takes what waits with it: it does not
+hold the server, or one that was never given a loop could not be destroyed, and
+it is not counted, since the counts are read through the server and end with
+it. No more than 256 are untold at a time, those a loop has taken and the one
+whose hook is running included, so a program that reloads in a circle ahead of
+a slow hook holds no more memory than that; past it they are dropped and
+counted too.
+
+A loop tells in one round what waits as the round begins. What the hooks of
+that round lead to is posted again, for a later turn, so a hook that always
+leads to another event (one that retries a refused reload, say) does not keep
+the loop from its connections. When no loop takes that post, the round was the
+last: a stopping server drops and counts what is left, and another keeps it for
+the next loop. Telling it there would not end, and with it the destroy of the
+loop and `ghsrv_server_join`.
 
 A loop the application destroys completes what was posted to it as cancelled,
 inside the destroy, and the hooks run there: there is no later on that loop.

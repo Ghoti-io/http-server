@@ -615,9 +615,11 @@ GHSRV_API GHSRV_Result ghsrv_server_stop(GHSRV_Server * server,
  * @param out_outstanding Receives, when refused, how many things it still
  *        holds: listens, reloads, rotations and attaches running; or else
  *        connections, requests not yet freed (one the application
- *        holds after its connection has ended included), what is still to be
- *        told to its hooks (report.h), and what the `net` server holds
- *        (gnio_server_outstanding()). May be NULL.
+ *        holds after its connection has ended included), what one of its
+ *        loops has still to tell its hooks, and what the `net` server holds
+ *        (gnio_server_outstanding()). Events that wait for a loop the server
+ *        does not have are not among them, and are not told (report.h). May
+ *        be NULL.
  * @return ::GHSRV_OK, freed; ::GHSRV_ERR_REFUSED while it holds anything
  *         (stop it, let its loops drain, release every request, detach the
  *         loops the application attached and join the server's threads);
