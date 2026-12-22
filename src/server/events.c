@@ -83,7 +83,7 @@ static int post(GHSRV_EventQueue * q) {
 }
 
 // Has a loop give what waits, unless one is about to. Under the lock.
-static void send(GHSRV_EventQueue * q) {
+static void send_all(GHSRV_EventQueue * q) {
   if (q->posted || q->first == NULL) {
     return;
   }
@@ -166,7 +166,7 @@ void ghsrv_events_tell(GHSRV_EventQueue * q, const GHSRV_EventFacts * facts) {
   } else {
     q->waiting++;
     append(q, node);
-    send(q);
+    send_all(q);
   }
   (void)GCU_MUTEX_UNLOCK(q->lock);
 }
@@ -178,14 +178,14 @@ void ghsrv_events_tell_stop(
   if (q->to->config.on_event != NULL) {
     ghsrv_report_event(facts, &q->stop.event);
     append(q, &q->stop);
-    send(q);
+    send_all(q);
   }
   (void)GCU_MUTEX_UNLOCK(q->lock);
 }
 
 void ghsrv_events_resume(GHSRV_EventQueue * q) {
   (void)GCU_MUTEX_LOCK(q->lock);
-  send(q);
+  send_all(q);
   (void)GCU_MUTEX_UNLOCK(q->lock);
 }
 

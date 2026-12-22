@@ -428,8 +428,11 @@ static void give(GHSRV_ObservedConn * c, const GHSRV_ReportNode * node) {
     report_made(c, node->request, &report);
     config->on_request(config->user_data, &report);
   } else {
-    config->on_request(
-        config->user_data, &((const FilledReport *)node)->report);
+    // By way of void: GCC before 16 warns of a cast from a struct's first member
+    // to the struct at the level of -Wstrict-aliasing this is built with.
+    const void * whole = node;
+    const FilledReport * filled = whole;
+    config->on_request(config->user_data, &filled->report);
   }
 }
 

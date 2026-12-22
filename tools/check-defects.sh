@@ -10436,7 +10436,7 @@ plant event-inline src/server/events.c testEvents \
   'Events.NoneIsToldInsideTheCallThatLedToIt @ event-inside-a-call' \
     '    q->waiting++;
     append(q, node);
-    send(q);
+    send_all(q);
   }
   (void)GCU_MUTEX_UNLOCK(q->lock);' \
     '  }
