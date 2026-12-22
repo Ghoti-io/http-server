@@ -2491,17 +2491,36 @@ report is given or while it is, changes nothing in it, and
 `ghsrv_request_set_label` refuses, whether or not anything is observed.
 
 **When a hook runs.** The facts are fixed where the request ends, and the hook
-is called when the outermost call into the connection returns, on its loop's
-thread. Nothing of the connection is then half done, so a hook may make request
-calls, read the counts and stop the server. It is never called on a fiber of
-the application's: a report made there is posted to the loop, and the server is
-not destroyed before it has been given. If it cannot be posted it is dropped
-and counted (`reports_dropped`).
+is called on its loop's thread when the last of the loop's work on the
+connection has returned. Nothing of the connection is then half done, so a hook
+may make request calls, read the counts and stop the server.
 
-An event is told at once, on the thread that met it, so two may be told at the
-same time. A fiber's stack may be small, so an event raised by a call made on
-one is told on a stack made for it (`GHSRV_EVENT_STACK_BYTES`), or dropped and
-counted when there is no memory for that.
+A hook is never called inside a call the application has made into this
+library, nor on a fiber. An application that holds a lock over
+`ghsrv_request_respond` and takes the same lock in its access log would
+otherwise wait for itself, and only for the requests that happen to end in that
+call. So a report that falls due in one is posted to the loop, which gives it
+once the call has returned, in the same order: a connection's requests as they
+ended, then the connection. A connection given to a protocol of the
+application's own is closed by its calls to `net`, which this library does not
+see, so its report is always posted. The server is not destroyed before what is
+posted has been given. A post that is refused leaves the report for the
+connection's next; one refused as the connection closes is dropped and counted
+(`reports_dropped`).
+
+An event that a loop meets is told at once, on that loop. A stop, a stop's end
+and a reload are calls, or can be, so their events join one queue of the
+server's and one of its loops tells them, one at a time and in order
+(`gnio_server_post` finds the loop). A stop's is queued before the loops are
+asked to stop. They need a loop: before the first is attached they wait for it,
+and once the server is stopping with none left they are dropped and counted. No
+more than 256 wait, so a program that reloads in a circle ahead of a slow hook
+holds no more memory than that; past it they are dropped and counted too.
+
+A loop the application destroys completes what was posted to it as cancelled,
+inside the destroy, and the hooks run there: there is no later on that loop.
+That is the one place a hook runs under a call of the application's, and it is
+a call to the loop, not to this library.
 
 **A hook must not block.** It runs on a loop, and that loop's connections wait
 for it, the one it tells of among them: the last of a response can still be on
@@ -2519,8 +2538,10 @@ x86-64 host). A request's report is 536 bytes there.
 **The events** are a listener that failed, an accept that waits for resources,
 the first stop, a drain whose time ran out (told once, at the stop's end, with
 what it cut off), a reload applied or refused, and an invariant of this library
-found broken. A reload refused because the server is being destroyed has none,
-and neither has a budget being crossed: what is refused for it is counted.
+found broken while it serves; one found by `ghsrv_server_destroy` is that
+call's result, since no loop is left. A reload refused because the server is
+being destroyed has none, and neither has a budget being crossed: what is
+refused for it is counted.
 
 **Threads.** A connection's counts, record and reports are its loop's alone;
 the server's counts are atomic; the hooks are set before the server exists and

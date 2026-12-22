@@ -36,17 +36,28 @@
  * a page's name. A path is the client's octets as they arrived: escape it
  * before writing it anywhere a line break or a quote means something.
  *
- * **When a hook runs.** On the thread of the connection's loop, with none of
- * the connection's work half done, once for each report. It is never run on
- * the stack of a fiber of the application's: a connection that ends inside a
- * call made on one is reported from the loop, a moment later. Until every
- * report that waits so has been given, the server is not destroyed.
+ * **When a hook runs.** On a loop's thread, once for each report or event,
+ * **never inside a call the application has made into this library** and never
+ * on the stack of a fiber. A lock of the application's may therefore be held
+ * over any call, whatever its hooks take. What a call ends or leads to is
+ * told by a loop after the call has returned, a moment later; until everything
+ * that waits so has been told, the server is not destroyed.
  *
- * An event's hook runs at once, on whichever thread met it: a loop's, or the
- * caller's for a stop or a reload. So two may run at the same time. Where the
- * caller is a fiber the hook has a stack of the library's own, made for the
- * call, of ::GHSRV_EVENT_STACK_BYTES; it must return without giving control
- * away.
+ * A request's and a connection's hook runs on that connection's loop, with none
+ * of its work half done: its requests in the order they ended, and then the
+ * connection. An event that a loop met (a listener's, an invariant found
+ * broken) is told there and then. One that a call into the server led to (a
+ * stop, a stop's end, a reload) is told by one of the server's loops, whichever
+ * is free to, and those are told one at a time in the order they happened. So
+ * hooks of two loops may run at the same time, and a connection another loop
+ * closed may be reported before the stop that closed it.
+ *
+ * Before the server has a loop such events wait for one. When none is left and
+ * none can come, because the server is stopping, they are dropped, and counted
+ * (`reports_dropped`), as is one past the 256 that may wait. Where the
+ * application destroys a loop of its own, what was still to be told there is
+ * told inside that destroy, which is the last of the loop; do not hold a lock
+ * over it that a hook takes.
  *
  * **What a hook may do.** Anything but block, which stalls every connection
  * of its loop, or destroy the server. It may make request calls, read the
@@ -223,9 +234,6 @@ typedef struct GHSRV_ConnectionReport {
 /** @brief Given each connection's report, valid during the call. */
 typedef void (*GHSRV_ConnectionReportFn)(
     void * user_data, const GHSRV_ConnectionReport * report);
-
-/** @brief The stack an event's hook has when a fiber's call raised it. */
-#define GHSRV_EVENT_STACK_BYTES (256 * 1024)
 
 /** @brief Something that happened to the server, and no one connection or
  *         request. Each ::GHSRV_EventKind says which fields it sets; the rest

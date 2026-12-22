@@ -287,17 +287,6 @@ void ghsrv_report_event(const GHSRV_EventFacts * f, GHSRV_Event * out) {
 
 // ---- Events ----------------------------------------------------------------------
 
-typedef struct EventCall {
-  const GHSRV_Observer * observer;
-  GHSRV_Event event;
-} EventCall;
-
-static void call_event(void * arg) {
-  const EventCall * call = (const EventCall *)arg;
-  call->observer->config.on_event(
-      call->observer->config.user_data, &call->event);
-}
-
 // Whether a test has asked for one more refusal.
 static int refuse_one(GCU_Atomic_Size * left) {
   size_t n = gcu_atomic_size_load(left);
@@ -309,10 +298,11 @@ static int refuse_one(GCU_Atomic_Size * left) {
   return 0;
 }
 
-static GCU_Atomic_Size stacks_to_refuse;
-
-void ghsrv_observed_test_refuse_stacks(size_t n) {
-  gcu_atomic_size_store(&stacks_to_refuse, n);
+void ghsrv_observer_give(GHSRV_Observer * observer, const GHSRV_Event * event) {
+  if (observer->counts != NULL) {
+    ghsrv_counts_add(&observer->counts->hook_calls[GHSRV_HOOK_EVENT], 1);
+  }
+  observer->config.on_event(observer->config.user_data, event);
 }
 
 void ghsrv_observer_event(
@@ -320,30 +310,9 @@ void ghsrv_observer_event(
   if (observer == NULL || observer->config.on_event == NULL) {
     return;
   }
-  EventCall call;
-  memset(&call, 0, sizeof call);
-  call.observer = observer;
-  ghsrv_report_event(facts, &call.event);
-  GCU_Fiber * stack = NULL;
-  if (gcu_fiber_current() != NULL &&
-      (refuse_one(&stacks_to_refuse) ||
-          gcu_fiber_create(&stack, call_event, &call, GHSRV_EVENT_STACK_BYTES,
-              NULL) != GCU_FIBER_OK)) {
-    ghsrv_counts_add(observer->counts != NULL
-            ? &observer->counts->reports_dropped
-            : NULL,
-        1);
-    return;
-  }
-  if (observer->counts != NULL) {
-    ghsrv_counts_add(&observer->counts->hook_calls[GHSRV_HOOK_EVENT], 1);
-  }
-  if (stack == NULL) {
-    call_event(&call);
-    return;
-  }
-  (void)gcu_fiber_switch_to(stack);
-  (void)gcu_fiber_destroy(stack);
+  GHSRV_Event event;
+  ghsrv_report_event(facts, &event);
+  ghsrv_observer_give(observer, &event);
 }
 
 // ---- A connection's queue --------------------------------------------------------

@@ -248,8 +248,6 @@ const char * ghsrv_internal_error_place_name(GHSRV_InternalErrorPlace value) {
     return "connection";
   case GHSRV_PLACE_ACCEPT:
     return "accept";
-  case GHSRV_PLACE_DESTROY:
-    return "destroy";
   }
   return value == 0 ? "none" : UNNAMED;
 }

@@ -31,6 +31,7 @@
 #include "../driver/driver_internal.h"
 #include "../observe/counts_internal.h"
 #include "../observe/observe_internal.h"
+#include "events.h"
 #include "listener.h"
 #include "revocation.h"
 
@@ -63,6 +64,7 @@ struct GHSRV_Server {
   /** The rest of what is counted; each number is added to atomically. */
   GHSRV_ServerCounts counts;
   GHSRV_Observer observer;         ///< What is reported, fixed at creation.
+  GHSRV_EventQueue events;         ///< What calls into the server led to.
   /** What the application says of early requests; fixed at creation. */
   GHSRV_EarlyClassifier early_classify;
   void * early_user;
@@ -148,7 +150,7 @@ static int pressed(void * user) {
   return gnio_budget_pressed(gnio_server_budget(s->net)) ? 1 : 0;
 }
 
-// This library's own error, met outside any connection.
+// This library's own error, met outside any connection, on a loop.
 static void internal_error(GHSRV_Server * s, GHSRV_InternalErrorPlace place) {
   (void)gcu_atomic_size_fetch_add(&s->internal_errors, 1);
   GHSRV_EventFacts f;
@@ -175,14 +177,15 @@ static void on_net_event(void * ctx, const GNIO_ServerEvent * event) {
 // A stop has finished: every connection has ended, and what its deadline
 // ended of them is known.
 static void on_net_stopped(void * ctx) {
-  GHSRV_Observer * o = &((GHSRV_Server *)ctx)->observer;
+  GHSRV_Server * s = (GHSRV_Server *)ctx;
+  GHSRV_Observer * o = &s->observer;
   GHSRV_EventFacts f;
   memset(&f, 0, sizeof f);
   f.kind = GHSRV_EVENT_DRAIN_DEADLINE;
   f.connections = gcu_atomic_load_relaxed_u64(&o->cut_connections);
   f.requests = gcu_atomic_load_relaxed_u64(&o->cut_requests);
   if (f.connections > 0) {
-    ghsrv_observer_event(o, &f);
+    ghsrv_events_tell(&s->events, &f);
   }
 }
 
@@ -199,7 +202,7 @@ static GHSRV_Result reloaded(GHSRV_Server * s, GHSRV_ReloadKind kind,
   f.reload = kind;
   f.result = result;
   f.listener = listener;
-  ghsrv_observer_event(&s->observer, &f);
+  ghsrv_events_tell(&s->events, &f);
   return result;
 }
 
@@ -515,8 +518,16 @@ GHSRV_Result ghsrv_server_create(
     gcu_allocator_free(base, s);
     return from_net(r);
   }
-  GHSRV_Result made = give_net(s, &s->limits, &s->timeouts, NULL, NULL);
+  GHSRV_Result made = ghsrv_events_init(&s->events, &s->observer, s->net, base);
   if (made != GHSRV_OK) {
+    (void)gnio_server_destroy(s->net, NULL);
+    (void)GCU_MUTEX_DESTROY(s->lock);
+    gcu_allocator_free(base, s);
+    return made;
+  }
+  made = give_net(s, &s->limits, &s->timeouts, NULL, NULL);
+  if (made != GHSRV_OK) {
+    ghsrv_events_destroy(&s->events);
     (void)gnio_server_destroy(s->net, NULL);
     (void)GCU_MUTEX_DESTROY(s->lock);
     gcu_allocator_free(base, s);
@@ -533,6 +544,7 @@ GHSRV_Result ghsrv_server_create(
   s->revocation_params = rp;
   made = ghsrv_revocation_create(&rp, &s->revocation);
   if (made != GHSRV_OK) {
+    ghsrv_events_destroy(&s->events);
     (void)gnio_server_destroy(s->net, NULL);
     (void)GCU_MUTEX_DESTROY(s->lock);
     gcu_allocator_free(base, s);
@@ -571,37 +583,53 @@ GHSRV_Revocation * ghsrv_server_revocation(GHSRV_Server * server) {
   return server == NULL ? NULL : server->revocation;
 }
 
+// Loops are about to be given to the server, which this holds until
+// loops_done(): a server that is stopping takes none.
+static int loops_begun(GHSRV_Server * server) {
+  (void)GCU_MUTEX_LOCK(server->lock);
+  const int ok = !server->stopping && !server->destroying;
+  if (ok) {
+    server->calls++;
+  }
+  (void)GCU_MUTEX_UNLOCK(server->lock);
+  return ok;
+}
+
+// And what `net` said of them. Events that waited for a loop go to one.
+static GHSRV_Result loops_done(GHSRV_Server * server, GNIO_Result r) {
+  const GHSRV_Result result = r == GNIO_OK ? GHSRV_OK
+      : stopping(server)                   ? GHSRV_ERR_REFUSED
+                                           : from_net(r);
+  ghsrv_events_resume(&server->events);
+  call_done(server);
+  return result;
+}
+
 GHSRV_Result ghsrv_server_attach_loop(
     GHSRV_Server * server, GCU_Loop * loop, GNIO_Loop ** out_loop) {
   if (server == NULL || loop == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  if (stopping(server)) {
+  if (!loops_begun(server)) {
     return GHSRV_ERR_REFUSED;
   }
   GNIO_Loop * l = NULL;
-  GNIO_Result r = gnio_server_attach_loop(server->net, loop, &l);
-  if (r != GNIO_OK) {
-    return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);
-  }
-  if (out_loop != NULL) {
+  const GHSRV_Result result =
+      loops_done(server, gnio_server_attach_loop(server->net, loop, &l));
+  if (result == GHSRV_OK && out_loop != NULL) {
     *out_loop = l;
   }
-  return GHSRV_OK;
+  return result;
 }
 
 GHSRV_Result ghsrv_server_run_threads(GHSRV_Server * server, size_t count) {
   if (server == NULL || count == 0) {
     return GHSRV_ERR_INVALID;
   }
-  if (stopping(server)) {
+  if (!loops_begun(server)) {
     return GHSRV_ERR_REFUSED;
   }
-  GNIO_Result r = gnio_server_run_threads(server->net, count);
-  if (r != GNIO_OK && stopping(server)) {
-    return GHSRV_ERR_REFUSED;
-  }
-  return from_net(r);
+  return loops_done(server, gnio_server_run_threads(server->net, count));
 }
 
 GHSRV_Result ghsrv_server_join(GHSRV_Server * server) {
@@ -870,13 +898,13 @@ GHSRV_Result ghsrv_server_stop(GHSRV_Server * server, uint64_t drain_ms) {
     // `net` ignores a second stop too; the first one's deadline stands.
     return GHSRV_OK;
   }
-  // Told while the server is sure to be here: once `net` is asked to stop,
-  // another thread may see it stopped, and destroy it.
+  // Told before `net` is asked to stop, while its loops still run: it is the
+  // first thing the stop asks of the loop that tells it.
   GHSRV_EventFacts f;
   memset(&f, 0, sizeof f);
   f.kind = GHSRV_EVENT_STOP_BEGUN;
   f.drain_ms = drain_ms;
-  ghsrv_observer_event(&server->observer, &f);
+  ghsrv_events_tell_stop(&server->events, &f);
   call_done(server);
   // The sessions cancel at the drain deadline and close; `net` ends what is
   // still open (a lingering close, say) only after the linger has run. Kept
@@ -963,8 +991,7 @@ GHSRV_Result ghsrv_server_destroy(
     // `net` found a block of its budget still live after this library
     // counted none: a defect here. `net` has already freed part of itself,
     // so the server must not be destroyed again; it is left, leaked, and
-    // the defect reported.
-    internal_error(server, GHSRV_PLACE_DESTROY);
+    // the result says so: no loop is left to tell of it.
     return GHSRV_ERR_INTERNAL;
   }
   GHSRV_ListenerRecord * l = server->listeners;
@@ -975,6 +1002,7 @@ GHSRV_Result ghsrv_server_destroy(
   }
   ghsrv_early_store_destroy(server->early_store);
   ghsrv_revocation_destroy(server->revocation);
+  ghsrv_events_destroy(&server->events);
   (void)GCU_MUTEX_DESTROY(server->lock);
   gcu_allocator_free(server->base, server);
   return GHSRV_OK;

@@ -1,0 +1,184 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Server.
+ *
+ * Ghoti.io HTTP Server is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Server is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * The queue of a server's own events, emptied by one of its loops.
+ */
+
+#include <ghoti.io/http-server/macros.h>
+
+#include "events.h"
+
+#include "../observe/counts_internal.h"
+
+#include <ghoti.io/cutil/allocator.h>
+#include <ghoti.io/cutil/atomic.h>
+
+#include <string.h>
+
+GHSRV_Result ghsrv_events_init(GHSRV_EventQueue * q, GHSRV_Observer * observer,
+    GNIO_Server * net, const GHSRV_Allocator * allocator) {
+  memset(q, 0, sizeof *q);
+  q->to = observer;
+  q->net = net;
+  q->allocator = allocator;
+  q->last = &q->first;
+  return GCU_MUTEX_CREATE(q->lock) == 0 ? GHSRV_OK : GHSRV_ERR_OOM;
+}
+
+static void dropped(GHSRV_EventQueue * q) {
+  ghsrv_counts_add(
+      q->to->counts != NULL ? &q->to->counts->reports_dropped : NULL, 1);
+}
+
+static void node_free(GHSRV_EventQueue * q, GHSRV_EventNode * node) {
+  if (node != &q->stop) {
+    gcu_allocator_free(q->allocator, node);
+  }
+}
+
+// Takes all that waits. Under the lock.
+static GHSRV_EventNode * take(GHSRV_EventQueue * q) {
+  GHSRV_EventNode * all = q->first;
+  q->first = NULL;
+  q->last = &q->first;
+  q->waiting = 0;
+  return all;
+}
+
+static void on_posted(GCU_Loop_Op * op, void * user_data);
+
+// Has a loop run on_posted(). Under the lock.
+static int post(GHSRV_EventQueue * q) {
+  gcu_loop_op_init(&q->op, on_posted, q);
+  return gnio_server_post(q->net, &q->op) == GNIO_OK;
+}
+
+// Has a loop give what waits, unless one is about to. Under the lock.
+static void send(GHSRV_EventQueue * q) {
+  if (q->posted || q->first == NULL) {
+    return;
+  }
+  // Counted first: the loop may be done with it before this goes on.
+  (void)gcu_atomic_size_fetch_add(&q->to->posted, 1);
+  q->posted = 1;
+  if (post(q)) {
+    return;
+  }
+  q->posted = 0;
+  (void)gcu_atomic_size_fetch_sub(&q->to->posted, 1);
+  if (q->stopping) {
+    for (GHSRV_EventNode *node = take(q), *next; node != NULL; node = next) {
+      next = node->next;
+      dropped(q);
+      node_free(q, node);
+    }
+  }
+}
+
+// On a loop's thread, run by it or, when it is being destroyed, cancelled:
+// neither is inside a call of the application's into this library.
+static void on_posted(GCU_Loop_Op * op, void * user_data) {
+  (void)op;
+  GHSRV_EventQueue * q = (GHSRV_EventQueue *)user_data;
+  for (;;) {
+    (void)GCU_MUTEX_LOCK(q->lock);
+    GHSRV_EventNode * node = take(q);
+    if (node == NULL) {
+      q->posted = 0;
+      (void)GCU_MUTEX_UNLOCK(q->lock);
+      // Last: the server may be destroyed from here on.
+      (void)gcu_atomic_size_fetch_sub(&q->to->posted, 1);
+      return;
+    }
+    (void)GCU_MUTEX_UNLOCK(q->lock);
+    while (node != NULL) {
+      GHSRV_EventNode * next = node->next;
+      ghsrv_observer_give(q->to, &node->event);
+      node_free(q, node);
+      node = next;
+    }
+    // What a hook's own calls led to waits for the loop's next turn. When no
+    // loop takes it, this one's thread is the last there is.
+    (void)GCU_MUTEX_LOCK(q->lock);
+    const int again = q->first != NULL && post(q);
+    (void)GCU_MUTEX_UNLOCK(q->lock);
+    if (again) {
+      return;
+    }
+  }
+}
+
+// Under the lock.
+static void append(GHSRV_EventQueue * q, GHSRV_EventNode * node) {
+  node->next = NULL;
+  *q->last = node;
+  q->last = &node->next;
+}
+
+void ghsrv_events_tell(GHSRV_EventQueue * q, const GHSRV_EventFacts * facts) {
+  if (q->to->config.on_event == NULL) {
+    return;
+  }
+  GHSRV_EventNode * node = gcu_allocator_calloc(q->allocator, 1, sizeof *node);
+  if (node == NULL) {
+    dropped(q);
+    return;
+  }
+  ghsrv_report_event(facts, &node->event);
+  (void)GCU_MUTEX_LOCK(q->lock);
+  if (q->waiting == GHSRV_EVENTS_WAITING_MAX) {
+    dropped(q);
+    node_free(q, node);
+  } else {
+    q->waiting++;
+    append(q, node);
+    send(q);
+  }
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+}
+
+void ghsrv_events_tell_stop(
+    GHSRV_EventQueue * q, const GHSRV_EventFacts * facts) {
+  (void)GCU_MUTEX_LOCK(q->lock);
+  q->stopping = 1;
+  if (q->to->config.on_event != NULL) {
+    ghsrv_report_event(facts, &q->stop.event);
+    append(q, &q->stop);
+    send(q);
+  }
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+}
+
+void ghsrv_events_resume(GHSRV_EventQueue * q) {
+  (void)GCU_MUTEX_LOCK(q->lock);
+  send(q);
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+}
+
+void ghsrv_events_destroy(GHSRV_EventQueue * q) {
+  for (GHSRV_EventNode *node = take(q), *next; node != NULL; node = next) {
+    next = node->next;
+    node_free(q, node);
+  }
+  (void)GCU_MUTEX_DESTROY(q->lock);
+}

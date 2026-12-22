@@ -67,8 +67,9 @@ typedef struct GHSRV_Observer {
   GHSRV_ServerCounts * counts; ///< Where a dropped report is counted.
   uint64_t connections;        ///< The last connection's number; atomic.
   uint64_t requests;           ///< The last request's; atomic.
-  /** Connections that have ended with reports still to give; each needs the
-   *  server until it has. */
+  /** Connections that have ended with reports still to give, and the server's
+   *  own events on their way to a loop: each needs the server until it is
+   *  done. */
   GCU_Atomic_Size posted;
   /** What a stop's deadline ended, for its event; atomic. */
   uint64_t cut_connections;
@@ -221,21 +222,22 @@ void ghsrv_observed_errors(
     GHSRV_ObservedConn * conn, GHSRV_InternalErrorPlace place, uint64_t count);
 
 /**
- * @brief Tell the application of an event, now: on this stack, or, when a
- *        fiber's, on one made for it. One with no memory for the stack is
- *        counted as dropped. NULL does nothing.
+ * @brief Tell the application of an event a loop met, now. NULL does nothing.
  *
- * Called with no lock held, and with nothing half done that a stop, a reload
- * or another call into the server could change.
+ * Called on a loop's thread, with no lock held, not inside a call of the
+ * application's nor on a fiber, and with nothing half done that a stop, a
+ * reload or another call into the server could change. What a call into the
+ * server leads to goes through its queue instead (server/events.h).
  */
 void ghsrv_observer_event(
     GHSRV_Observer * observer, const GHSRV_EventFacts * facts);
 
+/** @brief Count and call the hook of an event already filled, which must have
+ *         been asked for. Where ::ghsrv_observer_event may be called. */
+void ghsrv_observer_give(GHSRV_Observer * observer, const GHSRV_Event * event);
+
 /** @brief Fill an event: the only place that does. */
 void ghsrv_report_event(const GHSRV_EventFacts * facts, GHSRV_Event * out);
-
-/** @brief For the tests: refuse the next @p n stacks of events. */
-void ghsrv_observed_test_refuse_stacks(size_t n);
 
 /** @brief Fill a connection's report: the only place that does. */
 void ghsrv_report_connection(

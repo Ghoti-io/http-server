@@ -1346,6 +1346,10 @@ TEST(Reload, AFloodOfReloadsHoldsNoMemory) {
                     &all.timeouts, &all.net_limits, &all.net_timeouts),
           GHSRV_OK);
     }
+    // Each reload's event holds a little until a loop has told of it.
+    for (int i = 0; i < 2000 && counting.in_use.load() > before; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     // At most: what the last connection held may still be on its way back.
     EXPECT_LE(counting.in_use.load(), before) << "[check: reload-memory]";
   }

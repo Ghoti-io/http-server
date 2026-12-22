@@ -1592,8 +1592,8 @@ plant driver-not-charged src/driver/driver.c testServer \
 # on.
 plant attach-loop-stubbed src/server/server.c testServer \
   'Server.AnAttachedLoopServesAndIsWaitedForByDestroy @ attached-loop-listens' \
-    '  GNIO_Result r = gnio_server_attach_loop(server->net, loop, &l);' \
-    '  GNIO_Result r = GNIO_OK;'
+    '      loops_done(server, gnio_server_attach_loop(server->net, loop, &l));' \
+    '      loops_done(server, GNIO_OK);'
 
 # Adopting a listener that does nothing, so nothing accepts on it.
 plant adopt-listener-stubbed src/server/server.c testServer \
@@ -1605,8 +1605,8 @@ plant adopt-listener-stubbed src/server/server.c testServer \
 # One server thread whatever the count asked for.
 plant run-threads-one src/server/server.c testLoopback \
   'Loopback.ManyClientsOverSeveralThreads @ clients-spread-over-loops' \
-    '  GNIO_Result r = gnio_server_run_threads(server->net, count);' \
-    '  GNIO_Result r = gnio_server_run_threads(server->net, 1);'
+    '  return loops_done(server, gnio_server_run_threads(server->net, count));' \
+    '  return loops_done(server, gnio_server_run_threads(server->net, 1));'
 
 # A pressed budget not consulted at a new head, so it is served.
 plant pressure-not-read-at-head src/session/session.c testServer \
@@ -10355,24 +10355,14 @@ plant event-stop-twice src/server/server.c testEvents \
     '    GHSRV_EventFacts f;
     memset(&f, 0, sizeof f);
     f.kind = GHSRV_EVENT_STOP_BEGUN;
-    ghsrv_observer_event(&server->observer, &f);'
-plant event-stop-unheld src/server/server.c testEvents \
-  'Events.AStopHoldsTheServerItTellsOf @ event-holds-server' \
-    '    server->calls++;
-  }
-  // Read with the stop' \
-    '  }
-  // Read with the stop' \
-    '  call_done(server);
-  // The sessions cancel at' '  // The sessions cancel at'
-# Told as each of a stopped server's connections ends, not once at the end.
+    ghsrv_events_tell(&server->events, &f);'
 plant event-deadline-twice src/server/server.c testEvents \
   'Events.AStopWhoseTimeRunsOut @ event-deadline-once' \
-    '    ghsrv_observer_event(o, &f);
+    '    ghsrv_events_tell(&s->events, &f);
   }
 }' \
-    '    ghsrv_observer_event(o, &f);
-    ghsrv_observer_event(o, &f);
+    '    ghsrv_events_tell(&s->events, &f);
+    ghsrv_events_tell(&s->events, &f);
   }
 }'
 plant event-deadline-swallowed src/server/server.c testEvents \
@@ -10409,21 +10399,72 @@ plant event-reload-unnamed src/server/server.c testEvents \
 plant event-record-unnamed src/server/listener.c testEvents \
   'Events.EachReload @ event-reload-says' \
     '      config->net.name != NULL ? config->net.name : "");' '      "");'
-plant event-on-the-fiber src/observe/observe.c testEvents \
-  'Events.OffAFibersStack @ event-off-fiber' \
-    '  if (gcu_fiber_current() != NULL &&
-      (refuse_one(' \
-    '  if (0 &&
-      (refuse_one('
-plant event-always-a-fiber src/observe/observe.c testEvents \
-  'Events.OffAFibersStack @ event-plain-stack' \
-    '  if (gcu_fiber_current() != NULL &&
-      (refuse_one(' \
-    '  if (1 &&
-      (refuse_one('
-plant event-drop-uncounted src/observe/observe.c testEvents \
-  'Events.WithNoStackIsCountedDropped @ event-dropped' \
-    '            ? &observer->counts->reports_dropped' '            ? NULL'
+# Told inside the call that led to it.
+plant event-inline src/server/events.c testEvents \
+  'Events.NoneIsToldInsideTheCallThatLedToIt @ event-inside-a-call' \
+    '    q->waiting++;
+    append(q, node);
+    send(q);
+  }
+  (void)GCU_MUTEX_UNLOCK(q->lock);' \
+    '  }
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+  ghsrv_observer_give(q->to, &node->event);
+  node_free(q, node);'
+plant event-waiting-unbounded src/server/events.c testEvents \
+  'Events.SoManyWaitAndTheStop @ event-waiting-bound' \
+    '  if (q->waiting == GHSRV_EVENTS_WAITING_MAX) {' '  if (0) {'
+plant event-waiting-for-ever src/server/events.c testEvents \
+  'Events.SoManyWaitAndTheStop @ event-waiting-again' \
+    '  q->waiting = 0;' ''
+plant event-newest-first src/server/events.c testEvents \
+  'Events.NoneIsToldInsideTheCallThatLedToIt @ event-order' \
+    '  *q->last = node;
+  q->last = &node->next;' \
+    '  node->next = q->first;
+  q->first = node;'
+plant event-not-resumed src/server/server.c testEvents \
+  'Events.TheyWaitForALoop @ event-waits-for-a-loop' \
+    '  ghsrv_events_resume(&server->events);' ''
+plant event-server-not-held src/server/events.c testEvents \
+  'Events.OneOnItsWayHoldsTheServer @ event-holds-server' \
+    '  (void)gcu_atomic_size_fetch_add(&q->to->posted, 1);
+  q->posted = 1;' '  q->posted = 1;' \
+    '      (void)gcu_atomic_size_fetch_sub(&q->to->posted, 1);
+      return;' '      return;'
+plant event-posted-once src/server/events.c testEvents \
+  'Events.OneOnItsWayHoldsTheServer @ event-posted-again' \
+    '    if (node == NULL) {
+      q->posted = 0;' \
+    '    if (node == NULL) {'
+plant event-in-a-hook src/server/events.c testEvents \
+  'Events.ALoopThatIsDestroyedTellsOfWhatItHad @ event-reentered' \
+    '    ghsrv_report_event(facts, &q->stop.event);
+    append(q, &q->stop);
+    send(q);' \
+    '    ghsrv_report_event(facts, &q->stop.event);
+    ghsrv_observer_give(q->to, &q->stop.event);'
+plant event-loop-gone src/server/events.c testEvents \
+  'Events.ALoopThatIsDestroyedTellsOfWhatItHad @ event-loop-destroyed' \
+    '    const int again = q->first != NULL && post(q);' \
+    '    const int again = q->first != NULL && (post(q) || 1);'
+plant event-no-loop-silent src/server/events.c testEvents \
+  'Events.WithNoLoopToComeTheyAreCountedDropped @ event-no-loop-dropped' \
+    '      dropped(q);
+      node_free(q, node);' '      node_free(q, node);'
+plant event-drop-uncounted src/server/events.c testEvents \
+  'Events.OneWithNoMemoryIsCountedDropped @ event-dropped' \
+    '  if (node == NULL) {
+    dropped(q);
+    return;' \
+    '  if (node == NULL) {
+    return;'
+plant event-leaked src/server/events.c testEvents \
+  'Events @ event-freed' \
+    '  if (node != &q->stop) {
+    gcu_allocator_free(q->allocator, node);
+  }' '  (void)q;
+  (void)node;'
 plant event-uncounted src/observe/observe.c testEvents \
   'Events @ report-event-counted' \
     '    ghsrv_counts_add(&observer->counts->hook_calls[GHSRV_HOOK_EVENT], 1);' ''
@@ -10461,9 +10502,6 @@ plant event-accept-error-untold src/server/server.c testEvents \
     '      internal_error(s, GHSRV_PLACE_ACCEPT);
     }' \
     '    }'
-plant event-destroy-error-untold src/server/server.c testEvents \
-  'Events.AnInternalErrorOnTheDestroy @ event-internal-destroy' \
-    '    internal_error(server, GHSRV_PLACE_DESTROY);' ''
 plant event-driver-error-untold src/driver/driver.c testDriver \
   'H1Socket.AnInternalErrorIsCounted @ event-internal-driver' \
     '  ghsrv_observed_errors(d->observed, GHSRV_PLACE_CONNECTION, 1);' ''
@@ -10692,10 +10730,10 @@ plant names-event-other-word src/observe/names.c testNames \
 
 plant names-place-other-word src/observe/names.c testNames \
   'Names.OfEveryOtherValue @ name-place' \
-  '  case GHSRV_PLACE_DESTROY:
-    return "destroy";' \
-  '  case GHSRV_PLACE_DESTROY:
-    return "accept";'
+  '  case GHSRV_PLACE_ACCEPT:
+    return "accept";' \
+  '  case GHSRV_PLACE_ACCEPT:
+    return "destroy";'
 
 plant names-version-swapped src/observe/names.c testNames \
   'Names.OfEveryOtherValue @ name-version' \

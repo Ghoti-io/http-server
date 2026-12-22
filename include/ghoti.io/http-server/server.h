@@ -604,16 +604,18 @@ GHSRV_API GHSRV_Result ghsrv_server_stop(GHSRV_Server * server,
  * A listener's TLS memory is released when it has closed and its connections
  * have ended (net's `on_closed`); `net` counts the listener until then.
  *
- * A destroy is refused while a listen, a reload or a rotation runs on
- * another thread, and one that goes ahead refuses any that would begin. No
- * call may begin after it has returned ::GHSRV_OK, as the server is gone.
+ * A destroy is refused while a listen, a reload, a rotation or an attach runs
+ * on another thread, and one that goes ahead refuses any that would begin. No
+ * call may begin after
+ * it has returned ::GHSRV_OK, as the server is gone.
  *
  * @param server The server; NULL does nothing.
  * @param out_outstanding Receives, when refused, how many things it still
- *        holds: listens, reloads and rotations running; or else connections,
- *        requests not yet freed (one the application
- *        holds after its connection has ended included), and what the `net`
- *        server holds (gnio_server_outstanding()). May be NULL.
+ *        holds: listens, reloads, rotations and attaches running; or else
+ *        connections, requests not yet freed (one the application
+ *        holds after its connection has ended included), what is still to be
+ *        told to its hooks (report.h), and what the `net` server holds
+ *        (gnio_server_outstanding()). May be NULL.
  * @return ::GHSRV_OK, freed; ::GHSRV_ERR_REFUSED while it holds anything
  *         (stop it, let its loops drain, release every request, detach the
  *         loops the application attached and join the server's threads);

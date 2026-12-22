@@ -238,6 +238,7 @@ struct Collector {
       EXPECT_TRUE(OnlyNamed(e)) << "[check: report-event-only-named]";
       events.push_back(e);
       event_threads.push_back(std::this_thread::get_id());
+      on_fiber += gcu_fiber_current() != nullptr;
     }
     if (then_event) {
       then_event(e);

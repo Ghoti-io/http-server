@@ -289,12 +289,11 @@ typedef enum GHSRV_InternalErrorPlace {
   GHSRV_PLACE_HTTP1 = 1,  ///< An HTTP/1.1 connection's engine or session.
   GHSRV_PLACE_HTTP2,      ///< An HTTP/2 connection's.
   GHSRV_PLACE_CONNECTION, ///< Between a connection and its protocol.
-  GHSRV_PLACE_ACCEPT,     ///< As a connection was accepted.
-  GHSRV_PLACE_DESTROY     ///< ::ghsrv_server_destroy; the server is lost.
+  GHSRV_PLACE_ACCEPT      ///< As a connection was accepted.
 } GHSRV_InternalErrorPlace;
 
 /** @brief Room for an array indexed by ::GHSRV_InternalErrorPlace. */
-#define GHSRV_PLACE_COUNT (GHSRV_PLACE_DESTROY + 1)
+#define GHSRV_PLACE_COUNT (GHSRV_PLACE_ACCEPT + 1)
 
 /** @brief Which of the application's hooks was called (report.h). */
 typedef enum GHSRV_HookKind {

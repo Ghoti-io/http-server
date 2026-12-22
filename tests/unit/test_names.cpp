@@ -112,7 +112,7 @@ TEST(Names, OfEveryOtherValue) {
           "drain_deadline", "reloaded", "internal_error"}))
       << "[check: name-event]";
   EXPECT_EQ(NamesOf(ghsrv_internal_error_place_name),
-      (Names{"http1", "http2", "connection", "accept", "destroy"}))
+      (Names{"http1", "http2", "connection", "accept"}))
       << "[check: name-place]";
   EXPECT_EQ(NamesOf(ghsrv_http_version_name),
       (Names{"HTTP/1.0", "HTTP/1.1", "HTTP/2"}))

@@ -25,6 +25,7 @@
  * says; that nothing else raises one; and where the hook runs.
  */
 
+#include "../counting_allocator.h"
 #include "../h2_rig.h"
 #include "../reports.h"
 #include "../script_rig.h"
@@ -195,61 +196,179 @@ TEST(Events, AskedOfNobody) {
   EXPECT_EQ(counted.hook_calls[GHSRV_HOOK_EVENT], 0u);
 }
 
-// A fiber's call gives the hook a stack of its own, with the room promised,
-// and has the event told by the time it returns.
-TEST(Events, OffAFibersStack) {
-  GHSRV_ServerCounts counted{};
+namespace {
+
+// A server with no thread of its own, and a loop of this thread's that it can
+// be given.
+struct OneLoop {
+  counting_allocator::Counting memory;
   reports::Collector seen;
-  GHSRV_Observer o;
-  const GHSRV_ObserveConfig config = seen.Config();
-  ghsrv_observer_init(&o, &config, &counted);
-  GCU_Fiber * caller = nullptr;
-  bool other = false;
-  seen.then_event = [&](const GHSRV_Event &) {
-    other = gcu_fiber_current() != caller;
-    volatile char room[GHSRV_EVENT_STACK_BYTES - 64 * 1024];
-    for (size_t i = 0; i < sizeof room; i += 1024) {
-      room[i] = 1;
+  GHSRV_ServerConfig config;
+  GHSRV_Server * server = nullptr;
+  GCU_Loop * loop = nullptr;
+  GNIO_Loop * handle = nullptr;
+
+  OneLoop() {
+    ghsrv_server_config_default(&config);
+    config.handler = [](GHSRV_Request *, void *) {};
+    config.observe = seen.Config();
+    config.allocator = &memory.allocator;
+    EXPECT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
+  }
+  void Attach() {
+    ASSERT_EQ(gcu_loop_create(&loop, nullptr), GCU_LOOP_OK);
+    ASSERT_EQ(ghsrv_server_attach_loop(server, loop, &handle), GHSRV_OK);
+  }
+  // One turn: what is posted already, and nothing posted by it.
+  void Turn() {
+    ASSERT_EQ(gcu_loop_run_once(loop, 0), GCU_LOOP_OK);
+  }
+  void DestroyLoop() {
+    ASSERT_EQ(gcu_loop_destroy(loop), GCU_LOOP_OK);
+    loop = nullptr;
+    ASSERT_EQ(gnio_server_detach_loop(handle), GNIO_OK);
+  }
+  // A reload with nothing to change: an event, by its result alone.
+  GHSRV_Result Reload(bool ok = true) {
+    GHSRV_Limits bad = config.limits;
+    bad.output_max_bytes = SIZE_MAX;
+    return ghsrv_server_reload_settings(
+        server, ok ? nullptr : &bad, nullptr, nullptr, nullptr);
+  }
+  size_t OnTheirWay() {
+    return gcu_atomic_size_load(&ghsrv_server_observer(server)->posted);
+  }
+  std::vector<int> Kinds() {
+    std::vector<int> out;
+    for (const GHSRV_Event & e : seen.Events()) {
+      out.push_back(e.kind);
     }
-  };
-  GHSRV_EventFacts f{};
-  f.kind = GHSRV_EVENT_STOP_BEGUN;
-  // On the thread's own stack: no fiber is made.
-  ghsrv_observer_event(&o, &f);
-  EXPECT_FALSE(other) << "[check: event-plain-stack]";
-  OnFiber([&] {
-    caller = gcu_fiber_current();
-    ghsrv_observer_event(&o, &f);
-    EXPECT_EQ(seen.Events().size(), 2u);
-  });
-  EXPECT_TRUE(other) << "[check: event-off-fiber]";
-  EXPECT_EQ(counted.hook_calls[GHSRV_HOOK_EVENT], 2u);
-  EXPECT_EQ(counted.reports_dropped, 0u);
+    return out;
+  }
+  uint64_t Dropped() {
+    return Read(server).at("reports_dropped");
+  }
+  ~OneLoop() {
+    if (loop != nullptr) {
+      DestroyLoop();
+    }
+    EXPECT_EQ(ghsrv_server_destroy(server, nullptr), GHSRV_OK);
+    EXPECT_EQ(memory.allocations.load(), memory.frees.load())
+        << "[check: event-freed]";
+  }
+};
+
+} // namespace
+
+// Before the server has a loop its events wait for one, in their order.
+TEST(Events, TheyWaitForALoop) {
+  OneLoop o;
+  EXPECT_EQ(o.Reload(false), GHSRV_ERR_INVALID);
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  EXPECT_EQ(o.seen.Events().size(), 0u);
+  EXPECT_EQ(o.OnTheirWay(), 0u) << "and they do not hold the server";
+  o.Attach();
+  EXPECT_EQ(o.seen.Events().size(), 0u);
+  o.Turn();
+  const std::vector<GHSRV_Event> all = o.seen.Events();
+  ASSERT_EQ(all.size(), 2u) << "[check: event-waits-for-a-loop]";
+  EXPECT_FALSE(all[0].applied);
+  EXPECT_TRUE(all[1].applied);
+  EXPECT_EQ(o.Dropped(), 0u);
 }
 
-TEST(Events, WithNoStackIsCountedDropped) {
-  GHSRV_ServerCounts counted{};
-  reports::Collector seen;
-  GHSRV_Observer o;
-  const GHSRV_ObserveConfig config = seen.Config();
-  ghsrv_observer_init(&o, &config, &counted);
-  GHSRV_EventFacts f{};
-  f.kind = GHSRV_EVENT_STOP_BEGUN;
-  OnFiber([&] {
-    ghsrv_observed_test_refuse_stacks(1);
-    ghsrv_observer_event(&o, &f);
-    ghsrv_observer_event(&o, &f);
-    ghsrv_observed_test_refuse_stacks(0);
-  });
-  EXPECT_EQ(seen.Events().size(), 1u);
-  EXPECT_EQ(counted.reports_dropped, 1u) << "[check: event-dropped]";
-  EXPECT_EQ(counted.hook_calls[GHSRV_HOOK_EVENT], 1u);
+// One that never had a loop is destroyed with them untold.
+TEST(Events, AServerDestroyedWithSomeWaiting) {
+  OneLoop o;
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+}
+
+// The server is there until the hook has returned.
+TEST(Events, OneOnItsWayHoldsTheServer) {
+  OneLoop o;
+  o.Attach();
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  EXPECT_EQ(o.OnTheirWay(), 1u) << "[check: event-holds-server]";
+  size_t during = 0;
+  o.seen.then_event = [&](const GHSRV_Event &) { during = o.OnTheirWay(); };
+  o.Turn();
+  EXPECT_EQ(during, 1u);
+  EXPECT_EQ(o.OnTheirWay(), 0u);
+  // And the next is given a turn of its own.
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  o.Turn();
+  EXPECT_EQ(o.seen.Events().size(), 2u) << "[check: event-posted-again]";
+}
+
+// A loop destroyed with events posted to it tells of them all the same, and of
+// what their hooks led to.
+TEST(Events, ALoopThatIsDestroyedTellsOfWhatItHad) {
+  OneLoop o;
+  o.Attach();
+  o.seen.then_event = [&](const GHSRV_Event & e) {
+    if (e.kind == GHSRV_EVENT_RELOADED) {
+      EXPECT_EQ(ghsrv_server_stop(o.server, 0), GHSRV_OK);
+      EXPECT_EQ(o.seen.Events().size(), 1u) << "[check: event-reentered]";
+    }
+  };
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  o.DestroyLoop();
+  EXPECT_EQ(o.Kinds(),
+      (std::vector<int>{GHSRV_EVENT_RELOADED, GHSRV_EVENT_STOP_BEGUN}))
+      << "[check: event-loop-destroyed]";
+  EXPECT_EQ(o.Dropped(), 0u);
+}
+
+// A stop of a server that has no loop, and will be given none.
+TEST(Events, WithNoLoopToComeTheyAreCountedDropped) {
+  OneLoop o;
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  EXPECT_EQ(ghsrv_server_stop(o.server, 0), GHSRV_OK);
+  EXPECT_EQ(o.Dropped(), 2u) << "[check: event-no-loop-dropped]";
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  EXPECT_EQ(o.Dropped(), 3u);
+  EXPECT_EQ(o.seen.Events().size(), 0u);
+}
+
+// Nobody runs the loop, and reloads go on: so many wait, and the stop's.
+TEST(Events, SoManyWaitAndTheStop) {
+  OneLoop o;
+  o.Attach();
+  const size_t most = 256;
+  for (size_t i = 0; i < most + 5; i++) {
+    EXPECT_EQ(o.Reload(), GHSRV_OK);
+  }
+  EXPECT_EQ(o.Dropped(), 5u) << "[check: event-waiting-bound]";
+  EXPECT_EQ(ghsrv_server_stop(o.server, 0), GHSRV_OK);
+  o.Turn();
+  EXPECT_EQ(o.seen.Events(GHSRV_EVENT_RELOADED).size(), most);
+  EXPECT_EQ(o.Kinds().back(), GHSRV_EVENT_STOP_BEGUN);
+  // Told, they make room.
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  o.Turn();
+  EXPECT_EQ(o.Dropped(), 5u) << "[check: event-waiting-again]";
+}
+
+TEST(Events, OneWithNoMemoryIsCountedDropped) {
+  OneLoop o;
+  o.Attach();
+  o.memory.fail_at = static_cast<long>(o.memory.allocations.load());
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  o.memory.fail_at = -1;
+  EXPECT_EQ(o.Dropped(), 1u) << "[check: event-dropped]";
+  // The stop's own needs none.
+  o.memory.fail_at = static_cast<long>(o.memory.allocations.load());
+  EXPECT_EQ(ghsrv_server_stop(o.server, 0), GHSRV_OK);
+  o.memory.fail_at = -1;
+  o.Turn();
+  EXPECT_EQ(o.Kinds(), (std::vector<int>{GHSRV_EVENT_STOP_BEGUN}));
+  EXPECT_EQ(o.Dropped(), 1u);
 }
 
 // ---- Stop -------------------------------------------------------------------------------
 
-// A stop is told of once, on the caller's thread, before it returns; one that
-// ends in time has nothing more to say.
+// A stop is told of once, by a loop; one that ends in time has nothing more to
+// say.
 TEST(Events, AStopThatEndsInTime) {
   loopback::Server s;
   s.on_request = [](GHSRV_Request * r) {
@@ -265,13 +384,14 @@ TEST(Events, AStopThatEndsInTime) {
   }));
   EXPECT_EQ(s.reports.Events().size(), 0u) << "traffic is no event";
   ASSERT_EQ(ghsrv_server_stop(s.server, 60000), GHSRV_OK);
+  ASSERT_TRUE(WaitFor([&] { return s.reports.Events().size() == 1; }));
   const std::vector<GHSRV_Event> begun = s.reports.Events();
   ASSERT_EQ(begun.size(), 1u);
   EXPECT_EQ(Said(begun[0]), Expected([](GHSRV_Event & e) {
     e.kind = GHSRV_EVENT_STOP_BEGUN;
     e.drain_ms = 60000;
   }));
-  EXPECT_EQ(s.reports.event_threads[0], std::this_thread::get_id());
+  EXPECT_NE(s.reports.event_threads[0], std::this_thread::get_id());
   ASSERT_EQ(ghsrv_server_stop(s.server, 5), GHSRV_OK);
   EXPECT_EQ(ghsrv_server_join(s.server), GHSRV_OK);
   s.stopped = true;
@@ -339,6 +459,36 @@ TEST(Events, AStopWhoseTimeRunsOutOnStreams) {
   }
 }
 
+// The application holds a lock over a reload and over a stop, and its hook
+// takes the same one: no event is told of inside the call that led to it.
+TEST(Events, NoneIsToldInsideTheCallThatLedToIt) {
+  loopback::Server s;
+  std::atomic<std::thread::id> caller{};
+  std::atomic<int> inside{0};
+  s.reports.then_event = [&](const GHSRV_Event &) {
+    inside += caller.load() == std::this_thread::get_id();
+  };
+  s.Start();
+  caller = std::this_thread::get_id();
+  EXPECT_EQ(ghsrv_server_reload_settings(
+                s.server, &s.config.limits, nullptr, nullptr, nullptr),
+      GHSRV_OK);
+  EXPECT_EQ(ghsrv_server_reload_tls(s.server, nullptr, nullptr),
+      GHSRV_ERR_INVALID);
+  EXPECT_EQ(ghsrv_server_stop(s.server, 0), GHSRV_OK);
+  EXPECT_EQ(ghsrv_server_join(s.server), GHSRV_OK);
+  s.stopped = true;
+  EXPECT_EQ(inside.load(), 0) << "[check: event-inside-a-call]";
+  std::vector<int> kinds;
+  for (const GHSRV_Event & e : s.reports.Events()) {
+    kinds.push_back(e.kind);
+  }
+  EXPECT_EQ(kinds,
+      (std::vector<int>{GHSRV_EVENT_RELOADED, GHSRV_EVENT_RELOADED,
+          GHSRV_EVENT_STOP_BEGUN}))
+      << "[check: event-order]";
+}
+
 // The hook of a stop may stop the server again, and may ask it anything.
 TEST(Events, AHookMayCallTheServer) {
   loopback::Server s;
@@ -352,39 +502,14 @@ TEST(Events, AHookMayCallTheServer) {
     EXPECT_EQ(ghsrv_server_destroy(s.server, &held), GHSRV_ERR_REFUSED);
     EXPECT_GT(held, 0u);
   };
-  // A reload's hook stops it: the stop has an event of its own, within.
+  // A reload's hook stops it: the stop has an event of its own, after it.
   EXPECT_EQ(ghsrv_server_reload_settings(
                 s.server, &s.config.limits, nullptr, nullptr, nullptr),
       GHSRV_OK);
-  EXPECT_EQ(calls.load(), 2);
+  ASSERT_TRUE(WaitFor([&] { return calls.load() == 2; }));
   EXPECT_EQ(ghsrv_server_join(s.server), GHSRV_OK);
   s.stopped = true;
   s.reports.then_event = nullptr;
-}
-
-// And the server it is told of is there until it returns, though nothing else
-// holds it: no loop, no listener, and no call but the stop's own.
-TEST(Events, AStopHoldsTheServerItTellsOf) {
-  reports::Collector seen;
-  GHSRV_ServerConfig config;
-  ghsrv_server_config_default(&config);
-  config.handler = [](GHSRV_Request *, void *) {};
-  config.observe = seen.Config();
-  GHSRV_Server * server = nullptr;
-  ASSERT_EQ(ghsrv_server_create(&config, &server), GHSRV_OK);
-  seen.then_event = [&](const GHSRV_Event &) {
-    size_t held = 0;
-    const GHSRV_Result r = ghsrv_server_destroy(server, &held);
-    EXPECT_EQ(r, GHSRV_ERR_REFUSED) << "[check: event-holds-server]";
-    EXPECT_EQ(held, 1u);
-    if (r == GHSRV_OK) {
-      std::fflush(stdout);
-      std::_Exit(1); // The stop would go on with a server that is gone.
-    }
-  };
-  EXPECT_EQ(ghsrv_server_stop(server, 0), GHSRV_OK);
-  EXPECT_EQ(seen.Events().size(), 1u);
-  EXPECT_EQ(ghsrv_server_destroy(server, nullptr), GHSRV_OK);
 }
 
 // ---- Reloads ------------------------------------------------------------------------------
@@ -461,8 +586,10 @@ TEST(Events, EachReload) {
     SCOPED_TRACE(row.what);
     const GHSRV_Result result = row.ask();
     EXPECT_EQ(result == GHSRV_OK, row.applied);
+    ++told;
+    ASSERT_TRUE(WaitFor([&] { return s.reports.Events().size() == told; }))
+        << "[check: event-reload]";
     const std::vector<GHSRV_Event> all = s.reports.Events();
-    ASSERT_EQ(all.size(), ++told) << "[check: event-reload]";
     EXPECT_EQ(Said(all.back()), Expected([&](GHSRV_Event & e) {
       e.kind = GHSRV_EVENT_RELOADED;
       e.reload = row.kind;
@@ -470,29 +597,22 @@ TEST(Events, EachReload) {
       e.applied = row.applied;
       std::strcpy(e.listener, row.listener);
     })) << "[check: event-reload-says]";
-    EXPECT_EQ(s.reports.event_threads.back(), std::this_thread::get_id());
+    EXPECT_NE(s.reports.event_threads.back(), std::this_thread::get_id());
   }
   COUNTER_READS("hook_calls.event", Read(s.server), told);
 }
 
-// Asked from a fiber, with a hook that needs more than the fiber has.
+// Asked from a fiber of a loop's: told by the loop, off it.
 TEST(Events, AReloadFromAFiber) {
-  loopback::Server s;
-  s.Start();
-  std::atomic<bool> own{true};
-  GCU_Fiber * caller = nullptr;
-  s.reports.then_event = [&](const GHSRV_Event &) {
-    own = gcu_fiber_current() == caller;
-  };
+  OneLoop o;
+  o.Attach();
   OnFiber([&] {
-    caller = gcu_fiber_current();
-    EXPECT_EQ(ghsrv_server_reload_settings(
-                  s.server, &s.config.limits, nullptr, nullptr, nullptr),
-        GHSRV_OK);
+    EXPECT_EQ(o.Reload(), GHSRV_OK);
+    EXPECT_EQ(o.seen.Events().size(), 0u);
   });
-  EXPECT_FALSE(own.load());
-  EXPECT_EQ(s.reports.Events(GHSRV_EVENT_RELOADED).size(), 1u);
-  s.reports.then_event = nullptr;
+  o.Turn();
+  EXPECT_EQ(o.seen.Events(GHSRV_EVENT_RELOADED).size(), 1u);
+  EXPECT_EQ(o.seen.on_fiber, 0);
 }
 
 // ---- Listeners ------------------------------------------------------------------------------
@@ -694,9 +814,10 @@ TEST(Events, AnInternalErrorOnAnAccept) {
   EXPECT_EQ(s.Stats().internal_errors, 1u);
 }
 
-// One found by the destroy: memory taken from the server's budget while it is
-// being taken apart. The server is lost, so its memory is the test's to free.
-TEST(Events, AnInternalErrorOnTheDestroy) {
+// One found by the destroy is its result, and no event: memory taken from the
+// server's budget while it is being taken apart. The server is lost, so its
+// memory is the test's to free.
+TEST(Events, AnInternalErrorOnTheDestroyIsItsResult) {
   struct Arena {
     GHSRV_Allocator allocator;
     std::set<void *> live;
@@ -745,13 +866,7 @@ TEST(Events, AnInternalErrorOnTheDestroy) {
                             }};
   ASSERT_EQ(gnio_server_reconfigure(net, nullptr, nullptr, &data), GNIO_OK);
   EXPECT_EQ(ghsrv_server_destroy(server, nullptr), GHSRV_ERR_INTERNAL);
-  const std::vector<GHSRV_Event> all = seen.Events();
-  ASSERT_EQ(all.size(), 1u) << "[check: event-internal-destroy]";
-  EXPECT_EQ(Said(all[0]), Expected([](GHSRV_Event & e) {
-    e.kind = GHSRV_EVENT_INTERNAL_ERROR;
-    e.place = GHSRV_PLACE_DESTROY;
-    e.count = 1;
-  }));
+  EXPECT_EQ(seen.Events().size(), 0u);
 }
 
 // Errors no loop was left to tell of are dropped, one for each place.
