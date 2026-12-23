@@ -59,7 +59,8 @@
  * Before the server has a loop such events wait for one. When none is left and
  * none can come, because the server is stopping, they are dropped, and counted
  * (`reports_dropped`). So is one that comes while 256 are untold, the one whose
- * hook is running among them; a stop is told of past that. A server that never
+ * hook is running among them; a stop, and the close of a listener given back,
+ * are told of past that and are not among them. A server that never
  * was stopped nor has a loop left is destroyed with what waits untold: it does
  * not hold the server, and is in no count, as the counts go with the server. To
  * have it counted, stop the server first and read them before the destroy.

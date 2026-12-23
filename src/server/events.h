@@ -28,7 +28,8 @@
  * one queue, which one of the server's loops empties in order. With no loop
  * attached the queue waits for one; once the server is stopping none will
  * come, and what no loop took is counted as dropped, as is an event past the
- * most that may be untold.
+ * most that may be untold. A listener's close is promised, so it has its memory
+ * from when the listener is made, and needs no room among the others.
  */
 
 #ifndef GHOTI_IO_GHSRV_SRC_SERVER_EVENTS_H
@@ -57,6 +58,7 @@ extern "C" {
 /** @brief An event waiting for a loop. */
 typedef struct GHSRV_EventNode {
   struct GHSRV_EventNode * next;
+  int counted; ///< One of GHSRV_EventQueue::waiting.
   GHSRV_Event event;
 } GHSRV_EventNode;
 
@@ -69,7 +71,8 @@ typedef struct GHSRV_EventQueue {
   GCU_MUTEX_T lock; ///< Guards what follows; taken before any of `net`'s.
   GHSRV_EventNode * first;
   GHSRV_EventNode ** last;
-  size_t waiting;       ///< Those with memory of their own, until told: in
+  GHSRV_EventNode * reserve; ///< One for each listener not yet closed.
+  size_t waiting;       ///< Those made as they happened, until told: in
                         ///< the queue, or taken from it by a loop.
   GHSRV_EventNode stop; ///< The stop's own, which needs no memory.
   int posted;           ///< `op` is on its way, or running.
@@ -86,6 +89,18 @@ GHSRV_Result ghsrv_events_init(GHSRV_EventQueue * queue,
 /** @brief An event has happened. One with no memory for it is counted as
  *         dropped. Any thread, with no lock held that a hook may take. */
 void ghsrv_events_tell(
+    GHSRV_EventQueue * queue, const GHSRV_EventFacts * facts);
+
+/** @brief Set memory aside for one event of ghsrv_events_tell_reserved().
+ * @return ::GHSRV_OK; ::GHSRV_ERR_OOM. */
+GHSRV_Result ghsrv_events_reserve(GHSRV_EventQueue * queue);
+
+/** @brief One that was set aside will not be needed. */
+void ghsrv_events_unreserve(GHSRV_EventQueue * queue);
+
+/** @brief ghsrv_events_tell() for an event that memory was set aside for: it is
+ *         dropped only when no loop is left to tell it. */
+void ghsrv_events_tell_reserved(
     GHSRV_EventQueue * queue, const GHSRV_EventFacts * facts);
 
 /** @brief The stop has begun: tell of it, before `net` is asked to stop, so

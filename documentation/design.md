@@ -2797,6 +2797,14 @@ whose hook is running included, so a program that reloads in a circle ahead of
 a slow hook holds no more memory than that; past it they are dropped and
 counted too.
 
+The close of a listener given back is outside that number. It is promised once
+for each listener, because the application waits for it to listen on the address
+again, and a program may close any number of them in one call. So a listener
+sets the event's memory aside when it is made (a listen can fail for want of
+it, a close cannot), and the event is bounded by the listeners there were. What
+it still needs is a loop: after a stop has begun it is told while one is left,
+and when the last has gone it is dropped and counted.
+
 A loop tells in one round what waits as the round begins. What the hooks of
 that round lead to is posted again, for a later turn, so a hook that always
 leads to another event (one that retries a refused reload, say) does not keep

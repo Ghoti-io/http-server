@@ -115,7 +115,7 @@ static void on_posted(GCU_Loop_Op * op, void * user_data) {
   (void)GCU_MUTEX_UNLOCK(q->lock);
   while (node != NULL) {
     GHSRV_EventNode * next = node->next;
-    const int counted = node != &q->stop;
+    const int counted = node->counted;
     ghsrv_observer_give(q->to, &node->event);
     node_free(q, node);
     if (counted) {
@@ -165,9 +165,53 @@ void ghsrv_events_tell(GHSRV_EventQueue * q, const GHSRV_EventFacts * facts) {
     node_free(q, node);
   } else {
     q->waiting++;
+    node->counted = 1;
     append(q, node);
     send_all(q);
   }
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+}
+
+// One of those set aside, or NULL.
+static GHSRV_EventNode * unreserve(GHSRV_EventQueue * q) {
+  (void)GCU_MUTEX_LOCK(q->lock);
+  GHSRV_EventNode * node = q->reserve;
+  if (node != NULL) {
+    q->reserve = node->next;
+  }
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+  return node;
+}
+
+GHSRV_Result ghsrv_events_reserve(GHSRV_EventQueue * q) {
+  if (q->to->config.on_event == NULL) {
+    return GHSRV_OK;
+  }
+  GHSRV_EventNode * node = gcu_allocator_calloc(q->allocator, 1, sizeof *node);
+  if (node == NULL) {
+    return GHSRV_ERR_OOM;
+  }
+  (void)GCU_MUTEX_LOCK(q->lock);
+  node->next = q->reserve;
+  q->reserve = node;
+  (void)GCU_MUTEX_UNLOCK(q->lock);
+  return GHSRV_OK;
+}
+
+void ghsrv_events_unreserve(GHSRV_EventQueue * q) {
+  gcu_allocator_free(q->allocator, unreserve(q));
+}
+
+void ghsrv_events_tell_reserved(
+    GHSRV_EventQueue * q, const GHSRV_EventFacts * facts) {
+  GHSRV_EventNode * node = unreserve(q);
+  if (node == NULL) { // nobody asked to be told
+    return;
+  }
+  ghsrv_report_event(facts, &node->event);
+  (void)GCU_MUTEX_LOCK(q->lock);
+  append(q, node);
+  send_all(q);
   (void)GCU_MUTEX_UNLOCK(q->lock);
 }
 
@@ -190,6 +234,9 @@ void ghsrv_events_resume(GHSRV_EventQueue * q) {
 }
 
 void ghsrv_events_destroy(GHSRV_EventQueue * q) {
+  while (q->reserve != NULL) {
+    ghsrv_events_unreserve(q);
+  }
   for (GHSRV_EventNode *node = take(q), *next; node != NULL; node = next) {
     next = node->next;
     node_free(q, node);

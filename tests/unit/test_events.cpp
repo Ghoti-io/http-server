@@ -236,6 +236,27 @@ struct OneLoop {
     return ghsrv_server_reload_settings(
         server, ok ? nullptr : &bad, nullptr, nullptr, nullptr);
   }
+  void Listen(size_t count, std::vector<GNIO_Listener *> * out) {
+    GCU_Socket_Address any;
+    ASSERT_EQ(
+        gcu_socket_address_loopback(&any, GCU_SOCKET_IPV4, 0), GCU_SOCKET_OK);
+    for (size_t i = 0; i < count; i++) {
+      GNIO_Listener * l = nullptr;
+      ASSERT_EQ(ghsrv_server_listen(server, &any, nullptr, &l), GHSRV_OK) << i;
+      out->push_back(l);
+    }
+  }
+  // How many closes were told of, when nothing more is on its way.
+  size_t Closes() {
+    for (int i = 0; i < 20; i++) {
+      EXPECT_EQ(gcu_loop_run_once(loop, 0), GCU_LOOP_OK);
+    }
+    size_t n = 0;
+    for (int kind : Kinds()) {
+      n += kind == GHSRV_EVENT_LISTENER_CLOSED;
+    }
+    return n;
+  }
   size_t OnTheirWay() {
     return gcu_atomic_size_load(&ghsrv_server_observer(server)->posted);
   }
@@ -262,6 +283,83 @@ struct OneLoop {
 };
 
 } // namespace
+
+// Each listener given back is told of, more than may otherwise wait among them
+// and with no memory left.
+TEST(Events, EveryListenerClosedIsToldOf) {
+  OneLoop o;
+  o.Attach();
+  std::vector<GNIO_Listener *> all;
+  ASSERT_NO_FATAL_FAILURE(o.Listen(400, &all));
+  ASSERT_EQ(o.Closes(), 0u);
+  o.memory.sticky = true;
+  o.memory.fail_at = o.memory.allocations.load();
+  for (GNIO_Listener * l : all) {
+    EXPECT_EQ(ghsrv_server_close_listener(o.server, l), GHSRV_OK);
+  }
+  EXPECT_EQ(o.Closes(), all.size()) << "[check: every-close-told]";
+  o.memory.fail_at = -1;
+  EXPECT_EQ(o.Dropped(), 0u);
+  // They took no other event's place.
+  EXPECT_EQ(o.Reload(), GHSRV_OK);
+  o.Turn();
+  EXPECT_EQ(o.Kinds().back(), GHSRV_EVENT_RELOADED);
+}
+
+// What was set aside for one that is never given back goes with the server,
+// which the rig checks.
+TEST(Events, AListenerNeverGivenBackLeavesNothing) {
+  OneLoop o;
+  o.Attach();
+  std::vector<GNIO_Listener *> all;
+  ASSERT_NO_FATAL_FAILURE(o.Listen(2, &all));
+}
+
+// The listener is refused, not its event later.
+TEST(Events, AListenNeedsTheMemoryOfItsClose) {
+  OneLoop o;
+  o.Attach();
+  std::vector<GNIO_Listener *> all;
+  ASSERT_NO_FATAL_FAILURE(o.Listen(1, &all));
+  GCU_Socket_Address any;
+  ASSERT_EQ(
+      gcu_socket_address_loopback(&any, GCU_SOCKET_IPV4, 0), GCU_SOCKET_OK);
+  int refused = 0;
+  GHSRV_Result r = GHSRV_ERR_OOM;
+  for (long i = 0; r == GHSRV_ERR_OOM && i < 100; i++) {
+    o.memory.fail_at = o.memory.allocations.load() + i;
+    GNIO_Listener * l = nullptr;
+    r = ghsrv_server_listen(o.server, &any, nullptr, &l);
+    refused += r == GHSRV_ERR_OOM;
+    if (r == GHSRV_OK) {
+      all.push_back(l);
+    }
+  }
+  o.memory.fail_at = -1;
+  EXPECT_EQ(r, GHSRV_OK);
+  EXPECT_GT(refused, 1);
+  for (GNIO_Listener * l : all) {
+    EXPECT_EQ(ghsrv_server_close_listener(o.server, l), GHSRV_OK);
+  }
+  EXPECT_EQ(o.Closes(), 2u);
+}
+
+// A stop closes the sockets; giving a listener back afterwards is told of as
+// long as there is a loop to tell it.
+TEST(Events, AListenerGivenBackAfterAStopIsToldOf) {
+  OneLoop o;
+  o.Attach();
+  std::vector<GNIO_Listener *> all;
+  ASSERT_NO_FATAL_FAILURE(o.Listen(2, &all));
+  EXPECT_EQ(ghsrv_server_stop(o.server, 0), GHSRV_OK);
+  EXPECT_EQ(o.Closes(), 0u);
+  EXPECT_EQ(ghsrv_server_close_listener(o.server, all[0]), GHSRV_OK);
+  EXPECT_EQ(o.Closes(), 1u) << "[check: close-after-a-stop-told]";
+  EXPECT_EQ(o.Dropped(), 0u);
+  ASSERT_NO_FATAL_FAILURE(o.DestroyLoop());
+  EXPECT_EQ(ghsrv_server_close_listener(o.server, all[1]), GHSRV_OK);
+  EXPECT_EQ(o.Dropped(), 1u) << "[check: close-without-a-loop-counted]";
+}
 
 // Before the server has a loop its events wait for one, in their order.
 TEST(Events, TheyWaitForALoop) {

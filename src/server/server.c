@@ -177,7 +177,7 @@ static void on_net_event(void * ctx, const GNIO_ServerEvent * event) {
   if (event->kind == GNIO_SERVER_EVENT_LISTENER_CLOSED) {
     // It may come on the thread that asked for the close, where no hook runs.
     f.kind = GHSRV_EVENT_LISTENER_CLOSED;
-    ghsrv_events_tell(&((GHSRV_Server *)ctx)->events, &f);
+    ghsrv_events_tell_reserved(&((GHSRV_Server *)ctx)->events, &f);
     return;
   }
   ghsrv_observer_event(&((GHSRV_Server *)ctx)->observer, &f);
@@ -768,6 +768,12 @@ static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
   if (result != GHSRV_OK) {
     return result;
   }
+  // The event of its close is promised, so its memory is had now.
+  result = ghsrv_events_reserve(&server->events);
+  if (result != GHSRV_OK) {
+    ghsrv_listener_free(record);
+    return result;
+  }
   record->server = server;
   GNIO_ListenerConfig lc = config->net;
   lc.on_accept = on_accept;
@@ -787,6 +793,7 @@ static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
       : gnio_server_adopt_listener(
             server->net, on->native, on->family, &lc, &listener);
   if (r != GNIO_OK) {
+    ghsrv_events_unreserve(&server->events);
     ghsrv_listener_free(record);
     return stopping(server) ? GHSRV_ERR_REFUSED : from_net(r);
   }

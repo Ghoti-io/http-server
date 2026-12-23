@@ -2806,7 +2806,7 @@ plant close-not-asked src/server/server.c testTls \
 # The close of one listener not reported.
 plant close-not-told src/server/server.c testTls \
   'TlsClose.ItsConnectionsAreServedOnAndItsAddressIsFree @ close-told' \
-    '    ghsrv_events_tell(&((GHSRV_Server *)ctx)->events, &f);
+    '    ghsrv_events_tell_reserved(&((GHSRV_Server *)ctx)->events, &f);
     return;' \
     '    return;'
 
@@ -10500,6 +10500,7 @@ plant event-waiting-for-ever src/server/events.c testEvents \
     '      q->waiting--;' ''
 plant event-taken-uncounted src/server/events.c testEvents \
   'Events.SoManyAreUntoldWithTheOnesTaken @ event-taken-bound' \
+    node->counted = 1;
     '  q->last = &q->first;
   return all;' '  q->last = &q->first;
   q->waiting = 0;
@@ -10590,6 +10591,28 @@ plant event-leaked src/server/events.c testEvents \
 plant event-uncounted src/observe/observe.c testEvents \
   'Events @ report-event-counted' \
     '    ghsrv_counts_add(&observer->counts->hook_calls[GHSRV_HOOK_EVENT], 1);' ''
+plant event-close-not-reserved src/server/server.c testEvents \
+  'Events.EveryListenerClosedIsToldOf @ every-close-told' \
+    '    ghsrv_events_tell_reserved(&((GHSRV_Server *)ctx)->events, &f);' \
+    '    ghsrv_events_tell(&((GHSRV_Server *)ctx)->events, &f);'
+plant event-close-dropped-by-a-stop src/server/events.c testEvents \
+  'Events.AListenerGivenBackAfterAStopIsToldOf @ close-after-a-stop-told' \
+    '  (void)GCU_MUTEX_LOCK(q->lock);
+  append(q, node);' \
+    '  (void)GCU_MUTEX_LOCK(q->lock);
+  append(q, node);
+  if (q->stopping) {
+    drop_waiting(q);
+  }'
+plant event-close-no-loop-silent src/server/events.c testEvents \
+  'Events.AListenerGivenBackAfterAStopIsToldOf @ close-without-a-loop-counted' \
+    '    next = node->next;
+    dropped(q);' '    next = node->next;'
+plant event-reserve-leaked src/server/events.c testEvents \
+  'Events @ event-freed' \
+    '  while (q->reserve != NULL) {
+    ghsrv_events_unreserve(q);
+  }' ''
 plant event-unzeroed src/observe/observe.c testEvents \
   'Events.EveryFieldIsItsOwnFact @ report-event-zeroed' \
     '  memset(out, 0, sizeof *out);

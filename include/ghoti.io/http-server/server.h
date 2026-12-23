@@ -609,7 +609,10 @@ GHSRV_API GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
  * The call only asks. The listener's loop closes the socket, and an event of
  * ::GHSRV_EVENT_LISTENER_CLOSED says that it has: from then on the address can
  * be listened on again. A listener that had closed already (its accepts
- * failed, or the server stopped) is reported the same way.
+ * failed, or the server stopped) is reported the same way. The event is never
+ * dropped for want of room or memory, which the listener has held since it was
+ * made; it needs a loop, so once a stopped server's last one has gone a close is
+ * only counted (`reports_dropped`), and the socket closed before that.
  *
  * - The connections it accepted are served on as if nothing had happened,
  *   keep-alive and HTTP/2 included, and so is one accepted at that moment:
