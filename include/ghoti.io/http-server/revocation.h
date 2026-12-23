@@ -55,10 +55,10 @@ typedef enum GHSRV_FetchAddrClass {
   GHSRV_ADDR_UNSPECIFIED = 1u << 0, ///< 0.0.0.0/8 and `::`.
   GHSRV_ADDR_LOOPBACK = 1u << 1,    ///< 127.0.0.0/8 and `::1`.
   GHSRV_ADDR_LINK_LOCAL = 1u << 2,  ///< 169.254.0.0/16 and fe80::/10.
-  GHSRV_ADDR_PRIVATE = 1u << 3,     ///< RFC 1918, 100.64.0.0/10, fc00::/7 and the deprecated site-local.
+  GHSRV_ADDR_PRIVATE = 1u << 3,     ///< RFC 1918, 100.64.0.0/10, fc00::/7, 64:ff9b:1::/48 and the deprecated site-local.
   GHSRV_ADDR_METADATA = 1u << 4,    ///< A cloud's metadata service (169.254.169.254 and its kin).
   GHSRV_ADDR_MULTICAST = 1u << 5,   ///< 224.0.0.0/4, the limited broadcast and ff00::/8.
-  GHSRV_ADDR_RESERVED = 1u << 6,    ///< 240.0.0.0/4, 192.0.0.0/24, 192.88.99.0/24, documentation and benchmarking ranges (including 2001:2::/48 and 3fff::/20), Teredo.
+  GHSRV_ADDR_RESERVED = 1u << 6,    ///< Every other block IANA does not call globally reachable, as ::GNIO_ADDRESS_RESERVED lists them.
   GHSRV_ADDR_ALL = 0x7fu            ///< Every class above.
 } GHSRV_FetchAddrClass;
 
