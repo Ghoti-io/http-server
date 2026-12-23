@@ -55,8 +55,8 @@ struct GHSRV_Server {
   /** The WebSocket handler, fixed at creation; all NULL for none. */
   GHSRV_WsConfig ws;
   /** The revocation fetcher; made with the server, its dialer at the first fetch. */
-  GHSRV_Revocation * revocation;
-  GHSRV_RevocationParams revocation_params;
+  GCFETCH_Fetcher * revocation;
+  GHSRV_RevocationFetch revocation_policy;
   GCU_Atomic_Size ws_open;
   GCU_Atomic_Size ws_accepted;
   GCU_Atomic_Size connections;     ///< Drivers made and not yet ended.
@@ -343,9 +343,7 @@ static GHSRV_Result reload_locked(GHSRV_Server * server,
     server->timeouts = *timeouts;
   }
   if (limits != NULL || timeouts != NULL) {
-    server->revocation_params.limits = server->limits;
-    server->revocation_params.timeouts = server->timeouts;
-    ghsrv_revocation_configure(
+    return ghsrv_revocation_configure(
         server->revocation, &server->limits, &server->timeouts);
   }
   return GHSRV_OK;
@@ -580,16 +578,9 @@ GHSRV_Result ghsrv_server_create(
     gcu_allocator_free(base, s);
     return made;
   }
-  GHSRV_RevocationParams rp;
-  memset(&rp, 0, sizeof rp);
-  rp.base = base;
-  rp.budget = gnio_server_budget(s->net);
-  rp.limits = config->limits;
-  rp.timeouts = config->timeouts;
-  rp.policy = config->revocation_fetch;
-  rp.counts = &s->counts;
-  s->revocation_params = rp;
-  made = ghsrv_revocation_create(&rp, &s->revocation);
+  s->revocation_policy = config->revocation_fetch;
+  made = ghsrv_revocation_create(base, gnio_server_budget(s->net), &s->limits,
+      &s->timeouts, &s->revocation_policy, NULL, &s->revocation);
   if (made != GHSRV_OK) {
     ghsrv_events_destroy(&s->events);
     (void)gnio_server_destroy(s->net, NULL);
@@ -602,24 +593,21 @@ GHSRV_Result ghsrv_server_create(
   return GHSRV_OK;
 }
 
-// For tests: the dialer's resolver answers from a hook, and every address it
-// answers has @p port. Only before the first listener is made.
-GHSRV_Result ghsrv_server_revocation_resolver(GHSRV_Server * server,
-    const GCU_Resolver_Config * config, uint16_t port) {
+// For tests: another resolver. Only before the first listener is made.
+GHSRV_Result ghsrv_server_revocation_resolver(
+    GHSRV_Server * server, const GNIO_Resolver * resolver) {
   if (server == NULL) {
     return GHSRV_ERR_INVALID;
   }
-  GHSRV_RevocationParams p = server->revocation_params;
-  p.resolver_config = config;
-  p.resolve_port = port;
-  GHSRV_Revocation * made = NULL;
-  GHSRV_Result r = ghsrv_revocation_create(&p, &made);
+  GCFETCH_Fetcher * made = NULL;
+  GHSRV_Result r = ghsrv_revocation_create(server->base,
+      gnio_server_budget(server->net), &server->limits, &server->timeouts,
+      &server->revocation_policy, resolver, &made);
   if (r != GHSRV_OK) {
     return r;
   }
-  ghsrv_revocation_destroy(server->revocation);
+  (void)gcfetch_destroy(server->revocation, NULL);
   server->revocation = made;
-  // The params keep no pointer past this call: the config is copied.
   return GHSRV_OK;
 }
 
@@ -627,7 +615,7 @@ GHSRV_Observer * ghsrv_server_observer(GHSRV_Server * server) {
   return &server->observer;
 }
 
-GHSRV_Revocation * ghsrv_server_revocation(GHSRV_Server * server) {
+GCFETCH_Fetcher * ghsrv_server_revocation(GHSRV_Server * server) {
   return server == NULL ? NULL : server->revocation;
 }
 
@@ -763,7 +751,7 @@ static GHSRV_Result listen_made(GHSRV_Server * server, const ListenOn * on,
   }
   GHSRV_Result result = ghsrv_listener_create(config, server->base,
       gnio_budget_allocator(gnio_server_budget(server->net)),
-      ghsrv_revocation_fetcher(server->revocation),
+      gcfetch_tls_fetcher(server->revocation),
       config->early_data.enabled ? &gate : NULL, &record);
   if (result != GHSRV_OK) {
     return result;
@@ -898,7 +886,7 @@ GHSRV_Result ghsrv_server_reload_tls(GHSRV_Server * server,
       : claim(server, listener, &r);
   if (result == GHSRV_OK) {
     result = ghsrv_listener_reload(
-        r, settings, ghsrv_revocation_fetcher(server->revocation));
+        r, settings, gcfetch_tls_fetcher(server->revocation));
   }
   // Told while the record is held, for its name.
   (void)reloaded(server, GHSRV_RELOAD_TLS, r != NULL ? r->name : NULL, result);
@@ -1085,7 +1073,7 @@ GHSRV_Result ghsrv_server_destroy(
   if (n == 0) {
     // The dialer's memory is the budget's, so it goes before the count; a
     // dial still being released is something held.
-    n = ghsrv_revocation_quiesce(server->revocation);
+    n = gcfetch_quiesce(server->revocation);
   }
   if (n == 0 && server->early_store != NULL) {
     // Its entries are the budget's memory too. Should the destroy be
@@ -1126,7 +1114,8 @@ GHSRV_Result ghsrv_server_destroy(
     l = next;
   }
   ghsrv_early_store_destroy(server->early_store);
-  ghsrv_revocation_destroy(server->revocation);
+  // It held nothing when it was quiesced, and no loop is left to give it work.
+  (void)gcfetch_destroy(server->revocation, NULL);
   ghsrv_events_destroy(&server->events);
   (void)gcu_cond_destroy(&server->stop_done);
   (void)GCU_MUTEX_DESTROY(server->lock);
@@ -1165,6 +1154,7 @@ GHSRV_Result ghsrv_server_stats(
   st.early.requests_run_early = gcu_atomic_size_load(&server->early_run);
   st.early.requests_too_early = gcu_atomic_size_load(&server->early_too_early);
   ghsrv_counts_read(&server->counts, &st.counts);
+  ghsrv_revocation_counts(server->revocation, &st.counts);
   *out = st;
   return GHSRV_OK;
 }

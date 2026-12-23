@@ -406,9 +406,10 @@ Not included:
 HTTP Server needs [CUtil](https://github.com/Ghoti-io/cutil) (threads and the event
 loop), [Net](https://github.com/Ghoti-io/net) (connections),
 [HTTP](https://github.com/Ghoti-io/http) (reading and writing messages),
-[TLS](https://github.com/Ghoti-io/tls) and
-[Certificate](https://github.com/Ghoti-io/certificate). The suite installs them
-for you. The tests also need [GoogleTest](https://github.com/google/googletest)
+[TLS](https://github.com/Ghoti-io/tls),
+[Certificate](https://github.com/Ghoti-io/certificate) and
+[Certificate Fetch](https://github.com/Ghoti-io/certificate-fetch) (asking whether a
+client's certificate was revoked). The suite installs them for you. The tests also need [GoogleTest](https://github.com/google/googletest)
 and Python 3.
 
 From the directory that holds `suite/` and `libs/`, after a local install:
@@ -459,8 +460,9 @@ make check-interop PREFIX="$PREFIX"
 ```
 
 `make interop-all` also plants bugs and checks that these programs notice them.
-Some of the bugs go into a copy of the HTTP library, so it needs that library's
-source: add `HTTP_TREE="$PWD/../http"`.
+Some of the bugs go into a copy of the HTTP library or of certificate-fetch, so it
+needs their sources: add `HTTP_TREE="$PWD/../http"` and
+`CERTIFICATE_FETCH_TREE="$PWD/../certificate-fetch"`.
 
 | Setting | What it does |
 | --- | --- |

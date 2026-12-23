@@ -22,19 +22,12 @@
  * @file
  *
  * The shared message layer: the rules RFC 9110 gives every HTTP version,
- * written once for both engines and both roles.
+ * written once for both engines.
  *
  * The HTTP/1.1 and HTTP/2 engines call these instead of each carrying its own
  * copy, so a rule cannot hold in one version and drift in the other. Each
- * rule is stated for both roles, because the same rule binds a server sending
- * a response and a client reading one: the role says which side of it the
- * caller is on.
- *
- * Every entry point is declared here with what it decides, and every rule
- * that does not depend on the version is built for both. The two outcome
- * tables (a refusal's and a timeout's) are built for the HTTP/1.1 and the
- * HTTP/2 server; for the client role they return ::GHSRV_ERR_UNSUPPORTED and
- * write nothing until the engine that first needs them is built.
+ * rule is stated for a server: of a request, the side receiving it; of a
+ * response, the side sending it.
  *
  * References: RFC 9110 sections 5.6.7 (dates), 6.4.1 and 6.6.1 (content and
  * `Date`), 8.6 (`Content-Length`), 10.1.1 (`Expect`), 15 (status codes);
@@ -210,17 +203,14 @@ typedef struct GHSRV_ExchangeState {
  * the comparison ignores ASCII case. Any `Expect` in an HTTP/1.0 request is
  * ignored.
  *
- * @param role Which side of the request the caller is: the server receiving
- *        it or the client sending it.
  * @param request The request.
  * @param at Where the exchange is.
  * @param state The exchange; GHSRV_ExchangeState::continue_sent is read.
  * @param[out] out_action What to do.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument or a role or
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument or a
  *         point outside its enum.
  */
-GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
-    const GHSRV_MessageInfo * request, GHSRV_ExpectPoint at,
+GHSRV_Result ghsrv_message_expect(const GHSRV_MessageInfo * request, GHSRV_ExpectPoint at,
     const GHSRV_ExchangeState * state, GHSRV_ExpectAction * out_action);
 
 /**
@@ -233,15 +223,12 @@ int ghsrv_message_expects_continue(const GHSRV_MessageInfo * request);
  * @brief Whether a response carries content (RFC 9110, sections 6.4.1 and
  *        9.3.6; RFC 9112, section 6.3; RFC 9113, section 8.1).
  *
- * @param role Which side of the response the caller is: the server sending it
- *        or the client reading it.
  * @param response The response, with the method it answers.
  * @param[out] out_rule The rule.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, a role outside
- *         its enum, or a status outside 100 to 599.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument or a status
+ *         outside 100 to 599.
  */
-GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
-    const GHSRV_MessageInfo * response, GHSRV_ContentRule * out_rule);
+GHSRV_Result ghsrv_message_content_rule(const GHSRV_MessageInfo * response, GHSRV_ContentRule * out_rule);
 
 /**
  * @brief Check that the fields an application gave leave the framing and the
@@ -251,20 +238,18 @@ GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
  * section 8.6, RFC 9112 section 6), decides the connection's persistence
  * (`Connection`, and the obsolete `Keep-Alive` and `Proxy-Connection`, RFC
  * 9110 section 7.6.1), performs any upgrade itself (`Upgrade`), and in
- * HTTP/2 refuses `TE` too (RFC 9113 section 8.2.2). A server writes `Date`;
- * a client writes `Host` from the authority. Every name must be a token and
+ * HTTP/2 refuses `TE` too (RFC 9113 section 8.2.2). It writes `Date`. Every name must be a token and
  * every value free of control characters other than a tab (RFC 9110 sections
  * 5.1 and 5.5), so no field can carry a line break that would end the head
  * early. Names compare ignoring ASCII case.
  *
- * @param role The side sending the message.
  * @param message The message as the application gave it.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, a role outside
- *         its enum, a field the library owns, or a name or value that is not
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, a field the
+ *         library owns, or a name or value that is not
  *         allowed.
  */
 GHSRV_Result ghsrv_message_check_fields(
-    GHSRV_Role role, const GHSRV_MessageInfo * message);
+    const GHSRV_MessageInfo * message);
 
 /**
  * @brief ::ghsrv_message_check_fields for a trailer section, which also
@@ -286,7 +271,7 @@ GHSRV_Result ghsrv_message_check_fields(
  *         field above.
  */
 GHSRV_Result ghsrv_message_check_trailers(
-    GHSRV_Role role, const GHSRV_MessageInfo * message);
+    const GHSRV_MessageInfo * message);
 
 /** The first second an IMF-fixdate can write: 0001-01-01T00:00:00Z. */
 #define GHSRV_DATE_MIN INT64_C(-62135596800)
@@ -354,7 +339,6 @@ GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
  * stream only if the request is not complete (RFC 9113 section 8.1);
  * ::GHSRV_OUTCOME_RESET_STREAM resets it without one.
  *
- * @param role The side that refused it.
  * @param kind The version's engine.
  * @param cause Why.
  * @param state Where the exchange is (a response already started means no
@@ -362,28 +346,22 @@ GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
  *        with `REFUSED_STREAM`).
  * @param[out] out_outcome What to do.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument or an enum
- *         outside its range; ::GHSRV_ERR_UNSUPPORTED for the client role,
- *         whose tables are built with its engines.
+ *         outside its range.
  */
-GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
-    GHSRV_EngineKind kind, GHSRV_RefusalCause cause,
+GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_EngineKind kind, GHSRV_RefusalCause cause,
     const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome);
 
 /**
  * @brief What happens when a timeout fires.
  *
- * @param role The side whose timeout fired.
  * @param kind The version's engine.
  * @param which The timeout.
  * @param state Where the exchange is.
  * @param[out] out_outcome What to do.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, an enum
- *         outside its range, or a timeout the version does not have;
- *         ::GHSRV_ERR_UNSUPPORTED for the client role, whose tables are built
- *         with its engines.
+ *         outside its range, or a timeout the version does not have.
  */
-GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
-    GHSRV_EngineKind kind, GHSRV_TimeoutKind which,
+GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_EngineKind kind, GHSRV_TimeoutKind which,
     const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome);
 
 #ifdef __cplusplus

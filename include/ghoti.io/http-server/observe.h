@@ -63,15 +63,13 @@ typedef enum GHSRV_RefusalCause {
    * Starting the request would take the server over its memory budget, or
    * over the requests one connection may have. HTTP/1.1: 503 and close;
    * HTTP/2: `RST_STREAM REFUSED_STREAM`. Arises only before the application
-   * has the request; a client engine's request that would start an exchange
-   * returns ::GHSRV_ERR_REFUSED.
+   * has the request.
    */
   GHSRV_REFUSE_OVER_BUDGET,
   /**
    * The server is draining and starts no new request. HTTP/1.1: 503 and
    * close; HTTP/2: `RST_STREAM REFUSED_STREAM` for a stream above the last one
-   * the GOAWAY admitted. Arises only before the application has the request; a
-   * client engine's request returns ::GHSRV_ERR_REFUSED.
+   * the GOAWAY admitted. Arises only before the application has the request.
    */
   GHSRV_REFUSE_DRAINING,
   /**

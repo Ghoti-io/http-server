@@ -35,18 +35,12 @@ Delivery Close(uint16_t code, bool clean) {
 
 }  // namespace
 
-// ---- Creation and the role -------------------------------------------------
+// ---- Creation --------------------------------------------------------------
 
-TEST(WsEngine, OnlyTheServerRoleIsBuilt) {
+TEST(WsEngine, RefusesNullArguments) {
   Rig r;
-  r.params.role = GHSRV_ROLE_CLIENT;
   r.params.limits = &r.limits;
   r.params.timeouts = &r.timeouts;
-  EXPECT_EQ(ghsrv_ws_create(&r.params, 0, &r.ws), GHSRV_ERR_UNSUPPORTED) << "[check: role-assumed]";
-  EXPECT_EQ(r.ws, nullptr);
-  r.params.role = static_cast<GHSRV_Role>(99);
-  EXPECT_EQ(ghsrv_ws_create(&r.params, 0, &r.ws), GHSRV_ERR_INVALID);
-  r.params.role = GHSRV_ROLE_SERVER;
   EXPECT_EQ(ghsrv_ws_create(nullptr, 0, &r.ws), GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_ws_create(&r.params, 0, nullptr), GHSRV_ERR_INVALID);
   r.params.limits = nullptr;

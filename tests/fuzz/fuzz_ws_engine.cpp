@@ -209,7 +209,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   }
   GHSRV_WsParams params;
   std::memset(&params, 0, sizeof params);
-  params.role = GHSRV_ROLE_SERVER;
   params.limits = &limits;
   params.timeouts = &timeouts;
   params.negotiated = neg.deflate ? &neg : nullptr;

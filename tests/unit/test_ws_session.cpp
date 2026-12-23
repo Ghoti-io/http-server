@@ -603,7 +603,7 @@ TEST(WsSession, ABudgetPressedAtTheAcceptOffersNoDeflate) {
 
 TEST(WsSession, TheEngineWritesNoSwitchForARequestThatIsNotComplete) {
   GHSRV_Engine * e = nullptr;
-  ASSERT_EQ(ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, nullptr,
+  ASSERT_EQ(ghsrv_engine_create(GHSRV_ENGINE_HTTP1, nullptr,
                 nullptr, 1000000, nullptr, &e),
       GHSRV_OK);
   std::string head = Handshake("Content-Length: 3\r\n");

@@ -124,12 +124,6 @@ GHSRV_Result ghsrv_ws_create(
   if (!p || !out || !p->limits || !p->timeouts) {
     return GHSRV_ERR_INVALID;
   }
-  if (p->role != GHSRV_ROLE_SERVER && p->role != GHSRV_ROLE_CLIENT) {
-    return GHSRV_ERR_INVALID;
-  }
-  if (p->role != GHSRV_ROLE_SERVER) {
-    return GHSRV_ERR_UNSUPPORTED;  // the client role is not provided
-  }
   const GHSRV_Limits * l = p->limits;
   size_t msg = l->ws_max_message_bytes;
   size_t frame = l->ws_max_frame_payload;

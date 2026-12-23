@@ -22,7 +22,7 @@
  * @file engine.h
  *
  * The protocol engines: HTTP/1.1 and HTTP/2 as state machines with no socket,
- * clock or thread of their own, in either role.
+ * clock or thread of their own.
  *
  * An engine is told everything. Bytes from the peer go in with
  * ::ghsrv_engine_feed and the end of them with ::ghsrv_engine_finish; bytes
@@ -45,14 +45,7 @@
  * says when the engine next needs telling: one deadline per connection,
  * whatever the protocol.
  *
- * **The role** is chosen at creation and never assumed: an engine is a server
- * (it reads requests and writes responses) or a client (it writes requests
- * and reads responses), and nothing in either assumes the connection was
- * accepted. Where the protocol rules are the same in both directions they are
- * written once, so the client role uses the engine the server role was
- * tested with. A call that only one role can make returns
- * ::GHSRV_ERR_INVALID from an engine in the other role, before anything else
- * is looked at. Zero is not a role, so a zeroed variable cannot select one.
+ * An engine is a server's: it reads requests and writes responses.
  *
  * **Exchanges.** An exchange is one request and its response. An HTTP/1.1
  * engine numbers them from 1 in the order the requests are sent or arrive;
@@ -72,20 +65,10 @@
  * cancels its own requests from starting new ones while the work for the old
  * ones still runs.
  *
- * **What is built.** HTTP/1.1 in the server role: requests read and
- * responses written as RFC 9112 and RFC 9110 have it, with its timeouts. Of
- * HTTP/2 in the server role (RFC 9113), the connection (its preface and
- * SETTINGS, the time limits on both, and its end with GOAWAY), requests and
- * responses. The
- * HTTP/1.1 client role is built for one user, the revocation fetcher: one
- * request on one connection, with the fields its caller gives (the fetcher
- * gives `Connection: close`), and its response read under the bounds in ::GHSRV_Limits; it follows no redirect,
- * keeps no connection and has no deadlines of its own. The HTTP/2 client
- * role is declared and not built: creating such an
- * engine succeeds and reports the role and protocol it was given, it has no
- * output and no deadline, and every call that would run the protocol checks
- * its arguments, its role and its time, keeps the time, and then returns
- * ::GHSRV_ERR_UNSUPPORTED, writing nothing.
+ * **What is built.** HTTP/1.1: requests read and responses written as RFC
+ * 9112 and RFC 9110 have it, with its timeouts. HTTP/2 (RFC 9113): the
+ * connection (its preface and SETTINGS, the time limits on both, and its end
+ * with GOAWAY), requests and responses.
  *
  * An engine is used from one thread at a time.
  */
@@ -107,14 +90,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/** @brief Which end of the connection an engine is. */
-typedef enum GHSRV_Role {
-  /** Reads requests and writes responses. */
-  GHSRV_ROLE_SERVER = 1,
-  /** Writes requests and reads responses. */
-  GHSRV_ROLE_CLIENT = 2
-} GHSRV_Role;
 
 /** @brief Which protocol an engine speaks. */
 typedef enum GHSRV_EngineKind {
@@ -151,8 +126,7 @@ typedef struct GHSRV_Field {
 } GHSRV_Field;
 
 /**
- * @brief A request head: the one a client engine sends, or the one a server
- *        engine reports.
+ * @brief A request head, as an engine reports it.
  *
  * Every string is bytes with a length, and an absent one has length zero.
  * Which are present follows the request's form (RFC 9110 section 7.1, RFC
@@ -164,7 +138,7 @@ typedef struct GHSRV_Field {
  * - **Extended CONNECT** (RFC 8441, HTTP/2 only): method CONNECT with a
  *   protocol, such as "websocket", and scheme, authority and target.
  *
- * At a server the scheme is the one the connection was made with when the
+ * The scheme is the one the connection was made with when the
  * request does not carry one (HTTP/1.1), and the authority is the target's
  * when the target is in absolute form and `Host` otherwise. The `Host` field
  * reported agrees with that authority: with an absolute-form target, or a
@@ -185,18 +159,9 @@ typedef struct GHSRV_RequestHead {
   size_t protocol_len;        ///< Its length in bytes.
   const GHSRV_Field * fields; ///< The fields; NULL when there are none.
   size_t field_count;         ///< How many.
-  /**
-   * A client engine's request, when @p end is zero: non-zero if its content
-   * is @p content_length bytes, which the engine writes as `Content-Length`;
-   * zero if it is of unknown length, which an HTTP/1.1 engine sends chunked.
-   * A server engine writes zero and ignores the field.
-   */
-  int declares_length;
-  uint64_t content_length;    ///< See @p declares_length.
 } GHSRV_RequestHead;
 
-/** @brief A response head: the one a server engine sends, or the one a client
- *         engine reports. */
+/** @brief A response head, for an engine to send. */
 typedef struct GHSRV_ResponseHead {
   /**
    * The status, 100 to 599. 100 to 199 is an interim response, which never
@@ -230,21 +195,19 @@ typedef enum GHSRV_EngineEventType {
    */
   GHSRV_ENGINE_EVENT_NONE = 0,
   /**
-   * The head of a message from the peer, in GHSRV_EngineEvent::request at a
-   * server and GHSRV_EngineEvent::response at a client (an interim one when
-   * its status is 100 to 199).
+   * The head of a request, in GHSRV_EngineEvent::request.
    */
   GHSRV_ENGINE_EVENT_HEAD,
-  /** Content of the peer's message, in GHSRV_EngineEvent::data. */
+  /** Content of the request, in GHSRV_EngineEvent::data. */
   GHSRV_ENGINE_EVENT_BODY,
   /**
-   * The peer's trailer section, in GHSRV_EngineEvent::fields. The message is
+   * The request's trailer section, in GHSRV_EngineEvent::fields. It is
    * complete after it; ::GHSRV_ENGINE_EVENT_END follows.
    */
   GHSRV_ENGINE_EVENT_TRAILERS,
   /**
-   * The peer's message is complete. A server's application that gives its
-   * whole response first has ended the exchange, and is told no end.
+   * The request is complete. An application that gives its whole response
+   * first has ended the exchange, and is told no end.
    */
   GHSRV_ENGINE_EVENT_END,
   /**
@@ -272,10 +235,8 @@ typedef struct GHSRV_EngineEvent {
   GHSRV_EngineEventType type; ///< What happened.
   /** The exchange, as engine.h describes; 0 for an event of the connection. */
   uint64_t exchange;
-  /** ::GHSRV_ENGINE_EVENT_HEAD at a server: the request head. */
+  /** ::GHSRV_ENGINE_EVENT_HEAD: the request head. */
   const GHSRV_RequestHead * request;
-  /** ::GHSRV_ENGINE_EVENT_HEAD at a client: the response head. */
-  const GHSRV_ResponseHead * response;
   const uint8_t * data;       ///< ::GHSRV_ENGINE_EVENT_BODY: the content.
   size_t len;                 ///< ::GHSRV_ENGINE_EVENT_BODY: its length.
   /** ::GHSRV_ENGINE_EVENT_TRAILERS: the trailer fields. */
@@ -324,7 +285,6 @@ typedef enum GHSRV_EngineCloseState {
 /**
  * @brief Make an engine for one connection.
  *
- * @param role ::GHSRV_ROLE_SERVER or ::GHSRV_ROLE_CLIENT; nothing is assumed.
  * @param kind The protocol.
  * @param limits The caps, copied; NULL means ::ghsrv_limits_default.
  * @param timeouts The timeouts, copied; NULL means ::ghsrv_timeouts_default.
@@ -335,13 +295,13 @@ typedef enum GHSRV_EngineCloseState {
  *        ::ghsrv_allocator_default. Borrowed: it must outlive the engine.
  * @param[out] out_engine The engine, owned by the caller and freed with
  *        ::ghsrv_engine_destroy.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a role or kind outside the
- *         enums, limits or timeouts that ::ghsrv_limits_validate or
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a kind outside the enum,
+ *         limits or timeouts that ::ghsrv_limits_validate or
  *         ::ghsrv_timeouts_validate refuses, @p now_ms above
  *         ::GHSRV_TIME_MAX, or a NULL @p out_engine; ::GHSRV_ERR_OOM.
  */
-GHSRV_API GHSRV_Result ghsrv_engine_create(GHSRV_Role role,
-    GHSRV_EngineKind kind, const GHSRV_Limits * limits,
+GHSRV_API GHSRV_Result ghsrv_engine_create(GHSRV_EngineKind kind,
+    const GHSRV_Limits * limits,
     const GHSRV_Timeouts * timeouts, uint64_t now_ms,
     const GHSRV_Allocator * allocator, GHSRV_Engine ** out_engine);
 
@@ -351,14 +311,6 @@ GHSRV_API GHSRV_Result ghsrv_engine_create(GHSRV_Role role,
  * @param engine The engine; NULL is ignored.
  */
 GHSRV_API void ghsrv_engine_destroy(GHSRV_Engine * engine);
-
-/**
- * @brief The role the engine was made with.
- *
- * @param engine The engine.
- * @return Its role; 0, which is no role, for NULL.
- */
-GHSRV_API GHSRV_Role ghsrv_engine_role(const GHSRV_Engine * engine);
 
 /**
  * @brief The protocol the engine was made for.
@@ -580,7 +532,7 @@ GHSRV_API uint64_t ghsrv_engine_next_deadline(const GHSRV_Engine * engine);
 /// @{
 
 /**
- * @brief Send a response head (server role only).
+ * @brief Send a response head.
  *
  * @param engine The engine.
  * @param now_ms The monotonic clock, in milliseconds.
@@ -589,8 +541,7 @@ GHSRV_API uint64_t ghsrv_engine_next_deadline(const GHSRV_Engine * engine);
  *        fields are the engine's to write.
  * @param end Non-zero when the response has no content to follow; never with
  *        an interim status.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID from a client engine (whatever else
- *         is wrong), for a NULL argument, an exchange the engine does not
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, an exchange the engine does not
  *         know, a status outside 100 to 599, an interim status with @p end
  *         set, 101 from an HTTP/2 engine, a field array that is NULL with a
  *         non-zero count, a field with a NULL or empty name or a NULL value
@@ -604,32 +555,7 @@ GHSRV_API GHSRV_Result ghsrv_engine_respond(GHSRV_Engine * engine,
     int end);
 
 /**
- * @brief Send a request head, starting an exchange (client role only).
- *
- * @param engine The engine.
- * @param now_ms The monotonic clock, in milliseconds.
- * @param head The request, borrowed for the call. The framing fields are the
- *        engine's to write.
- * @param end Non-zero when the request has no content to follow.
- * @param[out] out_exchange The new exchange.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID from a server engine (whatever else
- *         is wrong), for a NULL argument, an empty method or authority, a
- *         scheme, target or protocol present or absent against the form
- *         ::GHSRV_RequestHead gives (a protocol from an HTTP/1.1 engine
- *         included), a field array that is NULL with a non-zero count, a
- *         field with a NULL or empty name or a NULL value with a non-zero
- *         length, or a @p now_ms earlier than the time last told or above
- *         ::GHSRV_TIME_MAX; ::GHSRV_ERR_REFUSED once the engine is shutting
- *         down, or when the peer admits no more exchanges;
- *         ::GHSRV_ERR_UNSUPPORTED while the protocol is not built.
- */
-GHSRV_API GHSRV_Result ghsrv_engine_request(GHSRV_Engine * engine,
-    uint64_t now_ms, const GHSRV_RequestHead * head, int end,
-    uint64_t * out_exchange);
-
-/**
- * @brief Send content of the message this end is sending on an exchange: a
- *        response's at a server, a request's at a client.
+ * @brief Send content of the response to an exchange.
  *
  * @param engine The engine.
  * @param now_ms The monotonic clock, in milliseconds.
@@ -719,12 +645,11 @@ GHSRV_API GHSRV_Result ghsrv_engine_abort(
 /**
  * @brief Say that the application failed on an exchange, and end it so.
  *
- * At a server, with no final response head sent, HTTP/1.1 answers 500 with
+ * With no final response head sent, HTTP/1.1 answers 500 with
  * `Connection: close` and closes the connection after it, and HTTP/2 answers
  * 500 on the stream; with a head sent, the response is left incomplete:
- * HTTP/1.1 closes, and HTTP/2 resets the stream with `INTERNAL_ERROR`. Either way the peer is never
- * given a cut-short response for a whole one. At a client it is
- * ::ghsrv_engine_abort.
+ * HTTP/1.1 closes, and HTTP/2 resets the stream with `INTERNAL_ERROR`. Either
+ * way the peer is never given a cut-short response for a whole one.
  *
  * @param engine The engine.
  * @param now_ms The monotonic clock, in milliseconds.

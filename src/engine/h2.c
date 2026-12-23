@@ -1194,7 +1194,7 @@ static int run_timers(H2 * h, uint64_t now) {
   }
   GHSRV_Outcome o;
   if (h->fault ||
-      ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
+      ghsrv_message_timeout_outcome(GHSRV_ENGINE_HTTP2,
           due.kind, &state, &o) != GHSRV_OK) {
     h->e->internal_errors++;
     ghsrv_engine_note_end(h->e, GHSRV_CONNECTION_INTERNAL);
@@ -1519,7 +1519,7 @@ static unsigned refuse_as(H2 * h, uint32_t id, GHSRV_RefusalCause cause,
   GHSRV_ExchangeState state;
   memset(&state, 0, sizeof state);
   GHSRV_Outcome o;
-  if (ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
+  if (ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP2,
           cause, &state, &o) != GHSRV_OK) {
     h->e->internal_errors++;
     (void)reset_unserved(h, id, GHTTP_H2_INTERNAL_ERROR, 0);
@@ -1755,9 +1755,9 @@ static void on_request(
   GHSRV_ExpectAction at_head;
   GHSRV_ExpectAction wanted;
   if (h->fault ||
-      ghsrv_message_expect(GHSRV_ROLE_SERVER, &info, GHSRV_EXPECT_AT_HEAD,
+      ghsrv_message_expect(&info, GHSRV_EXPECT_AT_HEAD,
           &state, &at_head) != GHSRV_OK ||
-      ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
+      ghsrv_message_expect(&info,
           GHSRV_EXPECT_AT_CONTENT_WANTED, &state, &wanted) != GHSRV_OK) {
     h->e->internal_errors++;
     refuse(h, id, GHSRV_REFUSE_INTERNAL, ended, https);
@@ -1825,7 +1825,7 @@ static void content_too_large(H2 * h, H2Stream * s) {
   GHSRV_Outcome o;
   ghsrv_engine_count_refusal(h->e, GHSRV_REFUSE_BODY);
   s->refusal = GHSRV_REFUSE_BODY;
-  if (ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
+  if (ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP2,
           GHSRV_REFUSE_BODY, &s->st, &o) != GHSRV_OK) {
     h->e->internal_errors++;
     abandon(h, s);
@@ -2331,7 +2331,7 @@ static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
   info.status = head->status;
   info.fields = head->fields;
   info.field_count = head->field_count;
-  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+  if (ghsrv_message_check_fields(&info) != GHSRV_OK) {
     return GHSRV_ERR_INVALID;
   }
   if (status < 200) {
@@ -2344,7 +2344,7 @@ static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
   }
 
   GHSRV_ContentRule rule;
-  if (ghsrv_message_content_rule(GHSRV_ROLE_SERVER, &info, &rule) !=
+  if (ghsrv_message_content_rule(&info, &rule) !=
       GHSRV_OK) {
     return GHSRV_ERR_INVALID;
   }
@@ -2397,17 +2397,6 @@ static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
     response_done(h, s);
   }
   return settled(h, exchange, GHSRV_OK);
-}
-
-static GHSRV_Result h2_request(GHSRV_Engine * e, uint64_t now_ms,
-    const GHSRV_RequestHead * head, int end, uint64_t * out_exchange) {
-  // Never reached: engine.c refuses the call from a server engine.
-  (void)now_ms;
-  (void)head;
-  (void)end;
-  (void)out_exchange;
-  e->internal_errors++;
-  return GHSRV_ERR_INVALID;
 }
 
 // An exchange whose response is under way.
@@ -2564,7 +2553,7 @@ static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
   info.status = 200;
   info.fields = fields;
   info.field_count = field_count;
-  if (ghsrv_message_check_trailers(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+  if (ghsrv_message_check_trailers(&info) != GHSRV_OK) {
     return write_refused(h, s, GHSRV_ERR_INVALID);
   }
   if (ghsrv_message_length_end(&s->sent) != GHSRV_OK) {
@@ -2646,7 +2635,7 @@ static GHSRV_Result h2_consume(
   info.fields = &expect;
   info.field_count = s->expects_continue;
   GHSRV_ExpectAction action;
-  if (ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
+  if (ghsrv_message_expect(&info,
           GHSRV_EXPECT_AT_CONTENT_WANTED, &s->st, &action) != GHSRV_OK) {
     e->internal_errors++;
     abandon(h, s);
@@ -2783,7 +2772,7 @@ GHSRV_Result ghsrv_h2_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
   info.status = status;
   info.fields = fields;
   info.field_count = count;
-  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+  if (ghsrv_message_check_fields(&info) != GHSRV_OK) {
     return GHSRV_ERR_INVALID;
   }
   static const uint64_t kNone = 0;
@@ -3074,7 +3063,6 @@ const GHSRV_EngineOps ghsrv_h2_server_ops = {
     .tick = h2_tick,
     .next_deadline = h2_next_deadline,
     .respond = h2_respond,
-    .request = h2_request,
     .send_body = h2_send_body,
     .send_trailers = h2_send_trailers,
     .consume = h2_consume,

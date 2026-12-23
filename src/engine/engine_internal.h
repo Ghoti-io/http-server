@@ -24,9 +24,8 @@
  * What the engines share, and the table each protocol fills in.
  *
  * The public entry points of engine.h live in engine.c and do everything that
- * is the same for every protocol: the argument checks, the role checks (so no
- * protocol can forget one), the time checks, and the settings. A protocol
- * supplies the rest through a ::GHSRV_EngineOps table; an engine whose
+ * is the same for every protocol: the argument checks, the time checks, and
+ * the settings. A protocol supplies the rest through a ::GHSRV_EngineOps table; an engine whose
  * protocol has no table yet reports ::GHSRV_ERR_UNSUPPORTED from every call
  * that would run it.
  */
@@ -107,11 +106,9 @@ typedef void (*GHSRV_RefusedFn)(
 /**
  * @brief One protocol's half of an engine.
  *
- * Each entry is called only after engine.c has checked its arguments, the
- * engine's role and the time, and has kept the time in
- * GHSRV_Engine::now_ms, so a protocol sees only calls its role may make. Each
- * protocol reads the role from the engine and assumes none. Every entry must
- * be set.
+ * Each entry is called only after engine.c has checked its arguments and the
+ * time, and has kept the time in GHSRV_Engine::now_ms. Every entry must be
+ * set, but for those that say what NULL means.
  */
 typedef struct GHSRV_EngineOps {
   /** Make the protocol's state (GHSRV_Engine::state). */
@@ -131,12 +128,8 @@ typedef struct GHSRV_EngineOps {
   GHSRV_Result (*tick)(
       GHSRV_Engine * engine, uint64_t now_ms, GHSRV_EngineEvent * out_event);
   uint64_t (*next_deadline)(const GHSRV_Engine * engine);
-  /** Server role only. */
   GHSRV_Result (*respond)(GHSRV_Engine * engine, uint64_t now_ms,
       uint64_t exchange, const GHSRV_ResponseHead * head, int end);
-  /** Client role only. */
-  GHSRV_Result (*request)(GHSRV_Engine * engine, uint64_t now_ms,
-      const GHSRV_RequestHead * head, int end, uint64_t * out_exchange);
   GHSRV_Result (*send_body)(GHSRV_Engine * engine, uint64_t now_ms,
       uint64_t exchange, const uint8_t * data, size_t len, int end,
       size_t * out_accepted);
@@ -150,7 +143,7 @@ typedef struct GHSRV_EngineOps {
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t exchange);
   GHSRV_Result (*shutdown)(
       GHSRV_Engine * engine, uint64_t now_ms, uint64_t deadline_ms);
-  // What the connection layer asks of a server's engine besides.
+  // What the connection layer asks of an engine besides.
   /** The HTTP version of its requests: ::major, and the minor of the one
    *  whose head was reported last. */
   unsigned major;
@@ -187,7 +180,6 @@ typedef struct GHSRV_EngineOps {
 
 /** @brief An engine: what every protocol shares, then the protocol's own. */
 struct GHSRV_Engine {
-  GHSRV_Role role;                   ///< As given to create; never assumed.
   GHSRV_EngineKind kind;             ///< As given to create.
   GHSRV_Limits limits;               ///< Copied at create, validated.
   GHSRV_Timeouts timeouts;           ///< Copied at create, validated.
@@ -277,14 +269,12 @@ void ghsrv_engine_set_refused(
     GHSRV_Engine * engine, GHSRV_RefusedFn fn, void * user);
 
 /**
- * @brief The table for a protocol in a role.
+ * @brief The table for a protocol.
  *
- * @param role A valid ::GHSRV_Role.
  * @param kind A valid ::GHSRV_EngineKind.
- * @return The table, or NULL while that protocol is not built for the role.
+ * @return The table, or NULL while that protocol is not built.
  */
-const GHSRV_EngineOps * ghsrv_engine_ops_for(
-    GHSRV_Role role, GHSRV_EngineKind kind);
+const GHSRV_EngineOps * ghsrv_engine_ops_for(GHSRV_EngineKind kind);
 
 /**
  * @brief Send @p value as `Strict-Transport-Security` on every final https
@@ -300,7 +290,6 @@ void ghsrv_engine_set_head_check(
 
 /** The HTTP/1.1 server's table (h1.c). */
 extern const GHSRV_EngineOps ghsrv_h1_server_ops;
-extern const GHSRV_EngineOps ghsrv_h1_client_ops;
 
 /** The HTTP/2 server's table (h2.c). */
 extern const GHSRV_EngineOps ghsrv_h2_server_ops;
@@ -536,7 +525,7 @@ void ghsrv_h2_test_feed_fault(GHSRV_Engine * engine, int memory);
  * @return As ::ghsrv_engine_create, plus whatever @p ops' start returns,
  *         after which nothing is left allocated.
  */
-GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
+GHSRV_Result ghsrv_engine_create_with(GHSRV_EngineKind kind,
     const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
     const GHSRV_Timeouts * timeouts, uint64_t now_ms,
     const GHSRV_Allocator * allocator, GHSRV_Engine ** out_engine);
@@ -545,7 +534,7 @@ GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
  * @brief ::ghsrv_engine_create_with for a connection of a server that has a
  *        WebSocket handler (@p ws_enabled non-zero).
  */
-GHSRV_Result ghsrv_engine_create_ws(GHSRV_Role role, GHSRV_EngineKind kind,
+GHSRV_Result ghsrv_engine_create_ws(GHSRV_EngineKind kind,
     const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
     const GHSRV_Timeouts * timeouts, uint64_t now_ms,
     const GHSRV_Allocator * allocator, int ws_enabled,

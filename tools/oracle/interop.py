@@ -538,8 +538,8 @@ def _forwarding_early(name):
             + indent + "        lambda: counts(tree, early_srv.port))\n")
 
 ANSWER_DROPPED = [(
-    "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
-    "    GHSRV_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]
+    "    GCFETCH_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, f->len);",
+    "    GCFETCH_Result r = s->host.answer(s->host.ctx, w->index, kind, f->buf, 0);")]
 HARD_IGNORED = [(
     "        t->revocation_hard ? GTLS_REVOCATION_HARD : GTLS_REVOCATION_SOFT;",
     "        GTLS_REVOCATION_SOFT;")]
@@ -649,28 +649,28 @@ PLANTS = [
     ("interop-testssl-nist-ignored", "examples/options.h", "testssl-nist",
      [("  if (o->nist) {\n", "  if (o->nist && o->id_count == 0) {\n")]),
     # How a list or a status is asked for.
-    ("interop-ocsp-long-get", "src/fetch/request.c", "openssl-ocsp-post",
-     [("    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&",
+    ("interop-ocsp-long-get", "fetch:src/fetch/request.c", "openssl-ocsp-post",
+     [("    if (cr == GCERT_OK && n <= GCFETCH_GET_URL_MAX &&",
        "    if (cr == GCERT_OK && n <= 4096 &&")]),
     ("interop-ocsp-unknown-served", "examples/echo_server.c",
      "openssl-ocsp-unknown", HARD_IGNORED),
     ("interop-ocsp-no-nonce", "examples/echo_server.c", "openssl-ocsp-nonce",
      [("        ? GTLS_REVOCATION_FETCH_NONCE : GTLS_REVOCATION_FETCH_ON;",
        "        ? GTLS_REVOCATION_FETCH_ON : GTLS_REVOCATION_FETCH_ON;")]),
-    ("interop-ocsp-unshared", "src/fetch/fetch.c", "openssl-ocsp-shared",
+    ("interop-ocsp-unshared", "fetch:src/fetch/fetch.c", "openssl-ocsp-shared",
      [("    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&",
        "    if (f->done && f->kind == kind && f->bound == bound &&")]),
-    ("interop-crl-type-read", "src/fetch/fetch.c", "crl-content-type",
-     [('    if (name_is(f, "transfer-encoding") && !value_is(f, "chunked")) {',
-       '    if ((name_is(f, "content-type") &&\n'
-       '            !value_is(f, "application/pkix-crl")) ||\n'
-       '        (name_is(f, "transfer-encoding") && !value_is(f, "chunked"))) {')]),
+    ("interop-crl-type-read", "fetch:src/fetch/fetch.c", "crl-content-type",
+     [('    if (name_is(&f, "transfer-encoding") && !value_is(&f, "chunked")) {',
+       '    if ((name_is(&f, "content-type") &&\n'
+       '            !value_is(&f, "application/pkix-crl")) ||\n'
+       '        (name_is(&f, "transfer-encoding") && !value_is(&f, "chunked"))) {')]),
     # The question after the handshake.
     ("interop-pha-demand-softened", "examples/echo_server.c",
      "s_client-pha-declined",
      [("        echo.pha_mode = GTLS_CLIENT_AUTH_REQUIRE;",
        "        echo.pha_mode = GTLS_CLIENT_AUTH_REQUEST;")]),
-    ("interop-pha-unchecked", "src/fetch/fetch.c", "s_client-pha-revoked",
+    ("interop-pha-unchecked", "fetch:src/fetch/fetch.c", "s_client-pha-revoked",
      ANSWER_DROPPED),
     ("interop-pha-clock-short", "src/session/pha.c", "s_client-pha-clock",
      [("  return span > UINT64_MAX - t ? UINT64_MAX : t + span;",
@@ -678,34 +678,34 @@ PLANTS = [
     ("interop-pha-pipelined-old-identity-gnutls", "src/driver/driver.c",
      "gnutls-pha-declined", [("    hold_tls(d, fresh);\n  }", "  }")]),
     # Revocation fetching.
-    ("interop-fetch-addr-open", "src/fetch/fetch.c", "crl-address-policy",
-     [("    if (family != 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {",
-       "    if (family < 0 &&\n        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {")]),
+    ("interop-fetch-addr-open", "fetch:src/fetch/fetch.c", "crl-address-policy",
+     [("    if (gcfetch_url_address(&parsed, &literal) &&\n        !gnio_address_allowed(",
+       "    if (gcfetch_url_address(&parsed, &literal) && 0 &&\n        !gnio_address_allowed(")]),
     # The scheme is not enforced: a URL of any scheme is fetched as http, at
     # the place that picks the URLs and where the fetch keeps its copy.
-    ("interop-fetch-nonhttp-dialed", "src/fetch/fetch.c",
+    ("interop-fetch-nonhttp-dialed", "fetch:src/fetch/fetch.c",
      "revocation-non-http-urls",
-     [("    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {",
-       "    char scheme_off[GHSRV_FETCH_URL_MAX + 1];\n"
-       "    if (u->len > GHSRV_FETCH_URL_MAX) {\n      continue;\n    }\n"
+     [("    if (!u->fetchable || gcfetch_url_parse(u->url, u->len, &parsed) != GCFETCH_OK) {",
+       "    char scheme_off[GCFETCH_URL_MAX + 1];\n"
+       "    if (u->len > GCFETCH_URL_MAX) {\n      continue;\n    }\n"
        "    memcpy(scheme_off, u->url, u->len);\n"
        "    if (u->len > 4) {\n      memcpy(scheme_off, \"http\", 4);\n    }\n"
-       "    if (ghsrv_fetch_url_parse(scheme_off, u->len, &parsed) != GHSRV_OK) {"),
+       "    if (gcfetch_url_parse(scheme_off, u->len, &parsed) != GCFETCH_OK) {"),
       ("  memcpy(f->url, u->url, u->len);",
        "  memcpy(f->url, u->url, u->len);\n"
        "  if (u->len > 4) {\n    memcpy(f->url, \"http\", 4);\n  }")]),
-    ("interop-fetch-answer-dropped-ocsp", "src/fetch/fetch.c",
+    ("interop-fetch-answer-dropped-ocsp", "fetch:src/fetch/fetch.c",
      "openssl-ocsp-responder",
      ANSWER_DROPPED),
-    ("interop-fetch-answer-dropped-crl", "src/fetch/fetch.c", "crl-server",
+    ("interop-fetch-answer-dropped-crl", "fetch:src/fetch/fetch.c", "crl-server",
      ANSWER_DROPPED),
-    ("interop-fetch-answer-dropped-gnutls", "src/fetch/fetch.c",
+    ("interop-fetch-answer-dropped-gnutls", "fetch:src/fetch/fetch.c",
      "gnutls-client-cert-revocation",
      ANSWER_DROPPED),
-    ("interop-fetch-url-clock-off", "src/fetch/fetch.c", "crl-pathologies",
-     [("  w->uclock = now + c->cfg.timeouts.revocation_url_ms;",
+    ("interop-fetch-url-clock-off", "fetch:src/fetch/fetch.c", "crl-pathologies",
+     [("  w->uclock = now + c->cfg.settings.url_ms;",
        "  w->uclock = now + 3600000;"),
-      ("  s->deadline = now_ms + c->cfg.timeouts.revocation_fetch_ms;",
+      ("  s->deadline = now_ms + c->cfg.settings.fetch_ms;",
        "  s->deadline = now_ms + 3600000;")]),
     # A server that did not offer to wait for a hard answer.
     ("interop-revocation-hard-ignored", "examples/echo_server.c",
@@ -727,8 +727,8 @@ PLANTS = [
      [("    GHSRV_TlsRecord * fresh = ghsrv_tls_record_retain(record);\n    GHSRV_TlsRecord * old = gcu_atomic_ptr_exchange(&r->tls, fresh);\n    ghsrv_tls_record_release(old);",
        "    (void)record;")]),
     ("interop-curl-100-dropped", "src/message/message.c", "curl-expect-100",
-     [("          !state->no_content) {\n        a = GHSRV_EXPECT_CONTINUE;",
-       "          !state->no_content) {\n        a = GHSRV_EXPECT_NONE;")]),
+     [("        !state->no_content) {\n      a = GHSRV_EXPECT_CONTINUE;",
+       "        !state->no_content) {\n      a = GHSRV_EXPECT_NONE;")]),
     ("interop-head-timeout-removed", "src/engine/h1.c", "slow-head",
      [("  case H1_READ_HEAD:\n    d = min_u64(d, add_sat(h->head_start, t->h1_head_ms));\n",
        "  case H1_READ_HEAD:\n"),
@@ -851,8 +851,8 @@ PLANTS = [
        "  cl->max_cookie_fields = 1;\n")]),
     # No 100 for a request that expects one, over HTTP/2 as over HTTP/1.1.
     ("interop-curl-h2-100-dropped", "src/message/message.c", "curl-h2-upload",
-     [("          !state->no_content) {\n        a = GHSRV_EXPECT_CONTINUE;",
-       "          !state->no_content) {\n        a = GHSRV_EXPECT_NONE;")]),
+     [("        !state->no_content) {\n      a = GHSRV_EXPECT_CONTINUE;",
+       "        !state->no_content) {\n      a = GHSRV_EXPECT_NONE;")]),
     # The preface is not recognized: prior knowledge is HTTP/1.1's to refuse.
     ("interop-curl-h2-prior-knowledge-unserved", "src/driver/driver.c",
      "curl-h2-prior-knowledge",
@@ -1297,41 +1297,63 @@ def repository(tree, what):
                           what, tree, " ".join(r.stderr.split())))
 
 
-def preflight(tree, http_tree, plants):
+# The libraries under this one that a plant may edit, by what its path begins
+# with: the option that names the source tree, and what the library is called.
+OTHERS = {
+    "http:": ("--http-tree", "the HTTP library"),
+    "fetch:": ("--fetch-tree", "certificate-fetch"),
+}
+
+
+def other_of(path):
+    """The key of OTHERS that @p path begins with, or None: this library."""
+    return next((k for k in OTHERS if path.startswith(k)), None)
+
+
+def trees_of(a):
+    """The source trees the options @p a name, by the keys of OTHERS."""
+    return {"http:": a.http_tree, "fetch:": a.fetch_tree}
+
+
+def preflight(tree, trees, plants):
     """What the @p plants need and is not there, before any of them runs."""
     if plants:
         repository(tree, "--tree")
-    if any(p[1].startswith("http:") for p in plants):
-        if http_tree is None:
-            raise Failure("%s edit the HTTP library, and --http-tree does not "
-                          "name it" % ", ".join(
-                              p[0] for p in plants if p[1].startswith("http:")))
-        repository(http_tree, "--http-tree")
+    for key, (option, library) in OTHERS.items():
+        needing = [p[0] for p in plants if other_of(p[1]) == key]
+        if not needing:
+            continue
+        if trees[key] is None:
+            raise Failure("%s edit %s, and %s does not name it"
+                          % (", ".join(needing), library, option))
+        repository(trees[key], option)
 
 
 def repository_unseen():
     """What is wrong with preflight(): a list, empty when a tree that is no
     repository, and one that is not named, are refused before the start."""
     wrong = []
-    mine = [("a", "src/a.c"), ("b", "http:src/b.c")]
+    mine = [("a", "src/a.c"), ("b", "http:src/b.c"), ("c", "fetch:src/c.c")]
     with tempfile.TemporaryDirectory(prefix="ghsrv-none-") as none, \
             tempfile.TemporaryDirectory(prefix="ghsrv-git-") as good:
         subprocess.run(["git", "init", "-q", good], check=True)
-        for what, tree, http_tree, want in (
-                ("no --http-tree", good, None, "does not name it"),
-                ("an --http-tree that is no repository", good, none,
-                 "--http-tree, "),
-                ("a --tree that is no repository", none, good, "--tree, ")):
+        cases = [("a --tree that is no repository", none, {}, "--tree, ")]
+        for key, (option, _library) in OTHERS.items():
+            cases += [("no " + option, good, {key: None},
+                       option + " does not name it"),
+                      ("%s that is no repository" % option, good, {key: none},
+                       option + ", ")]
+        for what, tree, but, want in cases:
             try:
-                preflight(tree, http_tree, mine)
+                preflight(tree, {**dict.fromkeys(OTHERS, good), **but}, mine)
                 wrong.append("%s was let through" % what)
             except Failure as why:
                 if want not in str(why):
                     wrong.append("%s: %s" % (what, why))
         try:
-            preflight(good, good, mine)
+            preflight(good, dict.fromkeys(OTHERS, good), mine)
         except Failure as why:
-            wrong.append("two repositories were refused: %s" % why)
+            wrong.append("repositories were refused: %s" % why)
     return wrong
 
 
@@ -1359,16 +1381,18 @@ def build_example(tree, prefix):
                       + r.stderr[-3000:])
 
 
-def build_http_copy(http_tree, scratch, prefix, path, edits):
-    """A copy of the HTTP library with @p edits applied, built and installed
-    into a prefix of its own; the example then finds it ahead of @p prefix."""
-    if http_tree is None:
-        raise Failure("this plant edits the HTTP library: --http-tree names it")
-    copy = os.path.join(scratch, "http")
-    copy_sources(http_tree, copy)
+def build_other_copy(source, key, scratch, prefix, path, edits):
+    """A copy of another library's tree @p source with @p edits applied, built
+    and installed into a prefix of its own; the example then finds it ahead of
+    @p prefix."""
+    option, library = OTHERS[key]
+    if source is None:
+        raise Failure("this plant edits %s: %s names it" % (library, option))
+    copy = os.path.join(scratch, "other")
+    copy_sources(source, copy)
     for old, new in edits:
         edit(copy, path, old, new)
-    inst = os.path.join(scratch, "http-prefix")
+    inst = os.path.join(scratch, "other-prefix")
     os.makedirs(inst)
     cmd = lifetime.command(
         ENGINE, BUILD_IMAGE, ["make", "-j4", "install",
@@ -1380,9 +1404,9 @@ def build_http_copy(http_tree, scratch, prefix, path, edits):
         ["-w", copy,
          "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig" % common.pfx(prefix)])
     r = subprocess.run(cmd, capture_output=True, text=True)
-    never_started("the HTTP library's build", r.returncode, r.stderr)
+    never_started("the build of " + library, r.returncode, r.stderr)
     if r.returncode != 0:
-        raise Failure("the planted HTTP library did not build:\n"
+        raise Failure("the plant in %s did not build:\n" % library
                       + r.stdout[-3000:] + r.stderr[-3000:])
     return inst
 
@@ -1526,7 +1550,7 @@ def stub_cases(plants, every):
                                   not n.startswith("autobahn-")]))
 
 
-def build_plant(name, control, scratch, prefix, http_tree):
+def build_plant(name, control, scratch, prefix, trees):
     """The built copy @p control with the plant @p name in it, built again, as
     @p scratch/tree. Only what the edit touches is compiled: a build that did
     not see the edit has no defect in it, and its case then passes, which is
@@ -1534,9 +1558,10 @@ def build_plant(name, control, scratch, prefix, http_tree):
     _name, path, _case, edits = next(p for p in PLANTS if p[0] == name)
     copy = os.path.join(scratch, "tree")
     subprocess.run(["cp", "-a", control, copy], check=True)
-    if path.startswith("http:"):
-        common.EXTRA_PREFIXES[:] = [build_http_copy(
-            http_tree, scratch, prefix, path[5:], edits)]
+    key = other_of(path)
+    if key:
+        common.EXTRA_PREFIXES[:] = [build_other_copy(
+            trees[key], key, scratch, prefix, path[len(key):], edits)]
     else:
         for old, new in edits:
             edit(copy, path, old, new)
@@ -1548,7 +1573,7 @@ def try_plant(name, scratch, prefix, app_dir):
     against the copy build_plant made."""
     _name, path, case, _edits = next(p for p in PLANTS if p[0] == name)
     copy = os.path.join(scratch, "tree")
-    inst = os.path.join(scratch, "http-prefix")
+    inst = os.path.join(scratch, "other-prefix")
     common.EXTRA_PREFIXES[:] = [inst] if os.path.isdir(inst) else []
     if path.startswith("tools/oracle/"):
         passed, said = run_copied_case(copy, prefix, app_dir, case, path)
@@ -1634,7 +1659,7 @@ def run_one(a, tree, prefix):
     else:
         ok = True
         if a.control:
-            build_plant(a.plant, a.control, a.scratch, prefix, a.http_tree)
+            build_plant(a.plant, a.control, a.scratch, prefix, trees_of(a))
         if not a.build_only:
             ok = try_plant(a.plant, a.scratch, prefix, a.app_dir)
     verdict(ok)
@@ -1658,6 +1683,8 @@ def schedule(a, tree, prefix, scratch):
           "--prefix", prefix, "--build", a.build]
     if a.http_tree:
         me += ["--http-tree", a.http_tree]
+    if a.fetch_tree:
+        me += ["--fetch-tree", a.fetch_tree]
     names, tasks = [], []
 
     def add(name, args, case, build=False, **how):
@@ -1778,6 +1805,8 @@ def main():
                          "libraries under --prefix")
     ap.add_argument("--http-tree", help="the HTTP library's tree, for the "
                     "plants that edit it")
+    ap.add_argument("--fetch-tree", help="certificate-fetch's tree, for the "
+                    "plants that edit it")
     ap.add_argument("--only", action="append",
                     help="run only this case (check) or plant (plants); "
                          "may be repeated. A name that matches nothing is "
@@ -1811,12 +1840,13 @@ def main():
     tree = os.path.abspath(a.tree)
     prefix = os.path.abspath(a.prefix)
     a.http_tree = os.path.abspath(a.http_tree) if a.http_tree else None
+    a.fetch_tree = os.path.abspath(a.fetch_tree) if a.fetch_tree else None
     try:
         if a.mode == "one":
             return run_one(a, tree, prefix)
         if a.mode != "check":
             repository(tree, "--tree")
-        preflight(tree, a.http_tree, chosen_plants(a))
+        preflight(tree, trees_of(a), chosen_plants(a))
         print("interop: " + check_pins(), flush=True)
         known = plant_names() if a.mode == "plants" else [
             n for n, _ in CASES + (PLANT_CASES if a.mode == "stub" else [])]

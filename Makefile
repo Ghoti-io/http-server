@@ -14,12 +14,13 @@ PROJECT := http-server
 # certificate - matching a request's authority against the certificate served;
 # tls - TLS configuration and what a connection negotiated; http - the
 # HTTP/1.1, HTTP/2 and WebSocket codecs; net - listening, connections,
-# deadlines, TLS endpoints and the memory budget.
-DEPS := cutil certificate tls http net
+# deadlines, TLS endpoints and the memory budget; certificate-fetch - the
+# revocation evidence a client's certificate names.
+DEPS := cutil certificate tls http net certificate-fetch
 
 # The Ghoti libraries this one may include or link (check-edges): exactly DEPS,
 # so an edge is allowed only once the suite manifest declares it.
-EDGES_ALLOWED := cutil|certificate|tls|http|net
+EDGES_ALLOWED := cutil|certificate|tls|http|net|certificate-fetch
 
 BUILD ?= release
 # The build as given (release or debug), before the platform is prefixed to it
@@ -466,7 +467,7 @@ check-bench: ## Fail unless the benchmark's judging tells a slowdown from none a
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
 .PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core fuzz-h1_engine \
 	fuzz-run-h1_engine fuzz-h2_engine fuzz-run-h2_engine fuzz-forwarded \
-	fuzz-run-forwarded fuzz-ws_engine fuzz-run-ws_engine fuzz-fetch fuzz-run-fetch \
+	fuzz-run-forwarded fuzz-ws_engine fuzz-run-ws_engine \
 	fuzz-early fuzz-run-early fuzz-replay check-fuzz-ub check-fuzz-ub-run
 
 watch: ## Watch sources and rebuild
@@ -630,7 +631,8 @@ check-defects: ## Fail unless the tests catch each planted defect
 # targets. They are not part of `make test`, which needs no container engine.
 # check-interop fails, never skips, when a peer is not the pinned version;
 # interop-plants requires that each planted defect fail the case written for it;
-# the plants that edit the HTTP library need HTTP_TREE=<its source tree>.
+# the plants that edit the HTTP library need HTTP_TREE=<its source tree>, and
+# those that edit certificate-fetch CERTIFICATE_FETCH_TREE.
 # README has the whole sequence, from a clone. interop-all is both, with
 # interop-peers, and runs no case twice. INTEROP_JOBS=N is how many run at
 # once; by default the machine's CPUs and memory say. check-interop-runner is
@@ -662,14 +664,14 @@ check-container-lifetime: ## Kill a harness holding a container, require it to g
 	$(PYTHON) tools/oracle/lifetime.py --control $(INTEROP_PEERS)
 	$(PYTHON) tools/oracle/lifetime.py --plants $(INTEROP_PEERS)
 
-interop-plants: ## Fail unless each planted defect fails its interoperability case (HTTP_TREE=<the HTTP library's tree>)
-	$(PYTHON) tools/oracle/interop.py plants $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE))
+interop-plants: ## Fail unless each planted defect fails its interoperability case (HTTP_TREE= and CERTIFICATE_FETCH_TREE=, those libraries' trees)
+	$(PYTHON) tools/oracle/interop.py plants $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE)) $(if $(CERTIFICATE_FETCH_TREE),--fetch-tree $(CERTIFICATE_FETCH_TREE))
 
 interop-peers: ## Fail unless every peer notices its own defect in one copy that has them all
 	$(PYTHON) tools/oracle/interop.py peers $(INTEROP_ARGS)
 
-interop-all: ## check-interop, interop-plants and interop-peers in one run (HTTP_TREE=<the HTTP library's tree>)
-	$(PYTHON) tools/oracle/interop.py all $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE))
+interop-all: ## check-interop, interop-plants and interop-peers in one run (HTTP_TREE= and CERTIFICATE_FETCH_TREE=, those libraries' trees)
+	$(PYTHON) tools/oracle/interop.py all $(INTEROP_ARGS) $(if $(HTTP_TREE),--http-tree $(HTTP_TREE)) $(if $(CERTIFICATE_FETCH_TREE),--fetch-tree $(CERTIFICATE_FETCH_TREE))
 
 check-interop-runner: ## Fail if a lost, stuck, skipped or repeated interoperability case could pass
 	@$(PYTHON) -B tools/oracle/runner.py --selftest --plants
@@ -1118,10 +1120,9 @@ $(eval $(call fuzz-rule,fuzz_h1_engine,h1_engine))
 $(eval $(call fuzz-rule,fuzz_h2_engine,h2_engine))
 $(eval $(call fuzz-rule,fuzz_forwarded,forwarded))
 $(eval $(call fuzz-rule,fuzz_ws_engine,ws_engine))
-$(eval $(call fuzz-rule,fuzz_fetch,fetch))
 $(eval $(call fuzz-rule,fuzz_early,early))
 
-fuzz: fuzz-run-core fuzz-run-h1_engine fuzz-run-h2_engine fuzz-run-forwarded fuzz-run-ws_engine fuzz-run-fetch fuzz-run-early ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+fuzz: fuzz-run-core fuzz-run-h1_engine fuzz-run-h2_engine fuzz-run-forwarded fuzz-run-ws_engine fuzz-run-early ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
 
 # One harness with an overflow in it, built with the flags the fuzzers use, has
 # to exit nonzero, and the same without it to exit 0: a gate that fails for

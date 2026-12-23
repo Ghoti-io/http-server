@@ -246,7 +246,6 @@ struct Rig {
   Rig & operator=(const Rig &) = delete;
 
   GHSRV_Result Make() {
-    params.role = GHSRV_ROLE_SERVER;
     params.limits = &limits;
     params.timeouts = &timeouts;
     params.allocator = allocator;

@@ -798,8 +798,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
         std::max<size_t>(65535,
             std::min<size_t>(
                 limits.h2_max_connection_buffered_bytes, size_t{1} << 20));
-    const GHSRV_Result made = ghsrv_engine_create(GHSRV_ROLE_SERVER,
-        GHSRV_ENGINE_HTTP2, &limits, nullptr, kStart, &memory.allocator,
+    const GHSRV_Result made = ghsrv_engine_create(GHSRV_ENGINE_HTTP2, &limits, nullptr, kStart, &memory.allocator,
         &run.e);
     if (made == GHSRV_ERR_OOM && MemoryRefused() && run.e == nullptr) {
       if (memory.in_use != 0) {

@@ -487,9 +487,9 @@ run_queued() {
 # A 100 sent when the content is wanted although content has already arrived.
 plant expect-100-after-content src/message/message.c testMessage \
   'MessageExpect.NoHundredAfterContentHasArrivedOrTheResponseStarted' \
-    '          !state->content_received && !state->content_complete &&
-          !state->no_content) {' \
-    '          !state->no_content) {'
+    '        !state->content_received && !state->content_complete &&
+        !state->no_content) {' \
+    '        !state->no_content) {'
 
 # A 100 sent to an HTTP/1.0 request.
 plant expect-100-to-http10 src/message/message.c testMessage \
@@ -574,12 +574,6 @@ plant status-oom-not-503 src/message/message.c testMessage \
     return 500;'
 
 # ---- The HTTP/1.1 engine ---------------------------------------------------------
-
-# A client engine given the server's table: the role decides the protocol.
-plant role-h1-client-runs-server src/engine/engine.c testH1_client \
-  'H1Client.IsBuiltAndWritesTheRequestExactly @ role-h1-client-runs-server' \
-    '                                     : &ghsrv_h1_client_ops;' \
-    '                                     : &ghsrv_h1_server_ops;'
 
 # Reading goes on while a response is outstanding: a pipelined request is
 # taken before the one ahead of it is answered.
@@ -1077,9 +1071,9 @@ plant no-content-expect-closes src/message/message.c testH1_engine \
 # A 100 to a request with no content.
 plant no-content-hundred src/message/message.c testSession \
   'Session.NoHundredForARequestWithNoContent' \
-    '          !state->content_received && !state->content_complete &&
-          !state->no_content) {' \
-    '          !state->content_received && !state->content_complete) {'
+    '        !state->content_received && !state->content_complete &&
+        !state->no_content) {' \
+    '        !state->content_received && !state->content_complete) {'
 
 # The 100 waits for a read the handler may never make.
 plant hundred-only-at-read src/session/session.c testSession \
@@ -3314,14 +3308,6 @@ plant ws-origin-before-validation src/message/ws_message.c testWs_message \
 
 # ---- WebSocket: the engine ----------------------------------------------------
 
-# The server role is assumed: a client is made where one was asked for.
-plant ws-role-assumed src/engine/ws.c testWs_engine \
-  'WsEngine.OnlyTheServerRoleIsBuilt @ role-assumed' \
-    '  if (p->role != GHSRV_ROLE_SERVER) {
-    return GHSRV_ERR_UNSUPPORTED;  // the client role is not provided
-  }' \
-    '  (void)0;'
-
 # The codec is made in the client role: it expects unmasked frames and masks its own.
 plant ws-role-client src/engine/ws.c testWs_engine \
   'WsEngine.MaskedTextAndBinaryMessagesAreDelivered @ role-client' \
@@ -4320,11 +4306,6 @@ plant h2-oom-leak src/engine/h2.c testH2_engine \
   ghttp_h2_conn_tick' '    return GHSRV_ERR_OOM;
   }
   ghttp_h2_conn_tick'
-plant role-h2-client-runs-server src/engine/engine.c testEngine \
-    'EngineUnbuilt.EveryProtocolCallIsUnsupportedAndWritesNothing' \
-    '    return role == GHSRV_ROLE_SERVER ? &ghsrv_h2_server_ops : NULL;' \
-    '    (void)role;
-    return &ghsrv_h2_server_ops;'
 plant fuzz-h2-cancel-twice src/engine/h2.c fuzz-replay \
     'a cancel delivered twice' \
     '  if (s->cancelled) {
@@ -5931,8 +5912,8 @@ plant ws-accept-sec-field src/session/session_ws.c testWs_session \
 
 plant ws-accept-framing-field src/session/session_ws.c testWs_session \
   'WsSessionOptions.AFieldTheLibraryOwnsIsRefused @ h1-accept-framing-field' \
-    '  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {' \
-    '  if (0 && ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {'
+    '  if (ghsrv_message_check_fields(&info) != GHSRV_OK) {' \
+    '  if (0 && ghsrv_message_check_fields(&info) != GHSRV_OK) {'
 
 plant ws-second-read-accepted src/session/session_ws.c testWs_session_h2 \
   'WsSessionH2Calls.ASecondReadIsRefusedAndTheFirstIsStillAnswered @ h2-second-read' \
@@ -6152,580 +6133,52 @@ plant ws-tcp-closed-by-peer src/engine/h1.c testWs_session \
     staged_close(h);' \
     '    // The server'"'"'s FIN first (RFC 6455 section 7.1.1), then a bounded wait.'
 
-# The URL reader judges every octet before it reads a field.
-# A control character is refused by the octet check, and again by the host
-# check and the path check; the plant removes all three, because removing one
-# changes nothing anyone can see.
-plant url-control-accepted src/fetch/url.c testFetch_url \
-  'FetchUrl.ControlCharactersNeverReachTheRequest @ url-control-accepted' \
-    '    if (c < 0x21 || c > 0x7E ||' \
-    '    if (c > 0x7E ||' \
-    '  return is_unreserved(c) || is_sub_delim(c);' \
-    '  (void)c;
-  return 1;' \
-    '  if (!path_and_query_are_valid(url + auth_end, len - auth_end)) {' \
-    '  if (0) {'
-
-# The scheme compared by its first letter only.
-plant url-scheme-open src/fetch/url.c testFetch_url \
-  'FetchUrl.TheSchemeIsHttpInAnyCase @ url-scheme-open' \
-    '    if (c != scheme[i]) {' \
-    '    if (i > 0 && c != scheme[i]) {'
-
-# Every octet of "http://" compared, not the first letter only.
-plant url-scheme-letter src/fetch/url.c testFetch_url \
-  'FetchUrl.EveryOctetOfTheSchemeIsCompared @ url-scheme-letter' \
-    '  for (size_t i = 0; i < sizeof scheme - 1; i++) {
-    char c = url[i];' \
-    '  for (size_t i = 0; i < sizeof scheme - 3; i++) {
-    char c = url[i];'
-
-# The whole URL bounded at the spec's 2,048 octets.
-plant url-length-bound src/fetch/fetch_internal.h testFetch_url \
-  'FetchUrl.TheWholeUrlIsBounded @ url-length-bound' \
-    '#define GHSRV_FETCH_URL_MAX 2048u' \
-    '#define GHSRV_FETCH_URL_MAX 2049u'
-
-# A percent-encoded octet in a host let through.
-plant url-host-pct src/fetch/url.c testFetch_url \
-  'FetchUrl.AHostIsNeverPercentEncoded @ url-host-pct' \
-    '  return is_unreserved(c) || is_sub_delim(c);' \
-    "  return is_unreserved(c) || is_sub_delim(c) || c == '%';"
-
-# 127.1, 2130706433 and 0x7f.1 let through as names.
-plant url-numeric-host src/fetch/url.c testFetch_url \
-  'FetchUrl.ANumericHostIsADottedQuadOrNothing @ url-numeric-host' \
-    '  if (last_label_is_number(s, n)) {' \
-    '  if (0) {'
-
-# An IPv6 literal judged by its length, not by its grammar.
-plant url-ipv6-grammar src/fetch/url.c testFetch_url \
-  'FetchUrl.AnIpv6AddressIsReadByTheGrammarNotByTheCharacters @ url-ipv6-grammar' \
-    '    if (!ghsrv_fetch_parse_ipv6(r.host, host_len, v6)) {' \
-    '    if ((void)v6, host_len < 2) {'
-
-# A path and a query carried as written, whatever they hold.
-plant url-path-syntax src/fetch/url.c testFetch_url \
-  'FetchUrl.ThePathAndQueryAreRfc3986 @ url-path-syntax' \
-    '  if (!path_and_query_are_valid(url + auth_end, len - auth_end)) {' \
-    '  if (0) {'
-
-plant url-path-pct src/fetch/url.c testFetch_url \
-  'FetchUrl.ThePathAndQueryAreRfc3986 @ url-path-syntax' \
-    '      if (n - i < 3 || !is_hex(s[i + 1]) || !is_hex(s[i + 2])) {' \
-    '      if (0) {'
-
-# The Host field without the port the URL gave, when it is 80.
-plant fetch-host-port-dropped src/fetch/request.c testFetch_request \
-  'FetchRequest.TheAuthorityIsTheDialedHost @ fetch-host-port-dropped' \
-    '  out->authority_len = u->authority_len;' \
-    '  out->authority_len = u->authority_len;
-  if (u->authority_len > 3 && memcmp(u->authority + u->authority_len - 3, ":80", 3) == 0) {
-    out->authority_len -= 3;
-    out->authority[out->authority_len] = 0;
-  }'
-
-# The address policy (src/fetch/addr.c).
-plant addr-private-172 src/fetch/addr.c testFetch_addr \
-  'FetchAddr.EveryClassOfIpv4 @ addr-v4-ranges' \
-    '(a[0] == 172 && (a[1] & 0xf0) == 16)' \
-    '(a[0] == 172 && (a[1] & 0xe0) == 0)'
-
-plant addr-unspecified-slash-8 src/fetch/addr.c testFetch_addr \
-  'FetchAddr.EveryClassOfIpv4 @ addr-v4-ranges' \
-    '  if (a[0] == 0) {' \
-    '  if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0) {'
-
-plant addr-metadata-unnamed src/fetch/addr.c testFetch_addr \
-  'FetchAddr.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate @ addr-metadata' \
-    '  if (is_v4(a, 169, 254, 169, 254) || is_v4(a, 169, 254, 170, 2) ||' \
-    '  if (is_v4(a, 169, 254, 169, 1) || is_v4(a, 169, 254, 170, 2) ||'
-
-plant addr-metadata-is-link-local src/fetch/addr.c testFetch_addr \
-  'FetchAddr.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate @ addr-metadata-distinct' \
-    '  return (ghsrv_fetch_addr_classify(family, addr) & ~allow) == 0;' \
-    '  unsigned c = ghsrv_fetch_addr_classify(family, addr);
-  if (c == GHSRV_ADDR_METADATA) {
-    c = GHSRV_ADDR_LINK_LOCAL;
-  }
-  return (c & ~allow) == 0;'
-
-plant addr-v6-link-local-wide src/fetch/addr.c testFetch_addr \
-  'FetchAddr.EveryClassOfIpv6 @ addr-v6-ranges' \
-    '  if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) {' \
-    '  if (a[0] == 0xfe && (a[1] & 0x80) == 0x80) {'
-
-plant addr-mapped-unwrapped src/fetch/addr.c testFetch_addr \
-  'FetchAddr.AnAddressInsideAnotherIsJudgedAsTheOneItCarries @ addr-embedded' \
-    '  if (all_zero(a, 10) && a[10] == 0xff && a[11] == 0xff) {' \
-    '  if (0) {'
-
-plant addr-nat64-unwrapped src/fetch/addr.c testFetch_addr \
-  'FetchAddr.AnAddressInsideAnotherIsJudgedAsTheOneItCarries @ addr-embedded' \
-    '    if (all_zero(a + 4, 8)) {
-      return classify_v4(a + 12);' \
-    '    if (all_zero(a + 4, 8)) {
-      return 0;'
-
-plant addr-6to4-unwrapped src/fetch/addr.c testFetch_addr \
-  'FetchAddr.AnAddressInsideAnotherIsJudgedAsTheOneItCarries @ addr-embedded' \
-    '  if (a[0] == 0x20 && a[1] == 0x02) {
-    return classify_v4(a + 2);' \
-    '  if (a[0] == 0x20 && a[1] == 0x02) {
-    return 0;'
-
-plant addr-policy-null-allows src/fetch/addr.c testFetch_addr \
-  'FetchAddr.AZeroPolicyAllowsOnlyAPublicAddress @ addr-policy-default-denies' \
-    '  const unsigned allow = policy != NULL ? policy->allow : 0;' \
-    '  const unsigned allow = policy != NULL ? policy->allow : GHSRV_ADDR_ALL;'
-
-plant addr-policy-one-bit-allows-all src/fetch/addr.c testFetch_addr \
-  'FetchAddr.EachBitAllowsItsOwnClassOnly @ addr-policy-bits' \
-    '  return (ghsrv_fetch_addr_classify(family, addr) & ~allow) == 0;' \
-    '  return ghsrv_fetch_addr_classify(family, addr) == 0 || allow != 0;'
-
-# An OCSP request that fits a GET sent as a POST (RFC 5019 section 5).
-plant fetch-post-short src/fetch/request.c testFetch_request \
-  'FetchRequest.AShortOcspRequestIsAGet @ fetch-post-short' \
-    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&' \
-    '    if (cr == GCERT_OK && n <= 0 &&'
-
-# One that does not fit sent as a GET.
-plant fetch-get-long src/fetch/request.c testFetch_request \
-  'FetchRequest.ALongOcspRequestIsAPostOfTheRequestAsItWas @ fetch-get-long' \
-    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&' \
-    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_URL_MAX &&'
-
-# base64url, where the standard alphabet is the one a responder reads.
-plant fetch-base64url src/fetch/request.c testFetch_request \
-  'FetchRequest.TheEncodingIsStandardBase64WithThreeCharactersEscaped @ fetch-base64url' \
-    '    GHSRV_FetchUrl g;
-' \
-    '    GHSRV_FetchUrl g;
-    for (size_t i = 0; cr == GCERT_OK && i + 2 < n; i++) {
-      if (get[i] == '"'%'"' && get[i + 1] == '"'2'"' && get[i + 2] == '"'B'"') {
-        get[i] = '"'-'"';
-        memmove(get + i + 1, get + i + 3, n - i - 3);
-        n -= 2;
-      }
-    }
-'
-
-# A second request on the same connection taken, as a pooled connection would.
-plant fetch-pooled src/engine/h1_client.c testH1_client \
-  'H1Client.OneExchangeAndNoSecond @ fetch-pooled' \
-    '  if (h->shutting || h->phase != C_IDLE) {' \
-    '  if (h->shutting) {'
-
-# A body that ends short of its length reported as the whole answer.
-plant fetch-short-body-complete src/engine/h1_client.c testH1_client \
-  'H1Client.ATruncatedBodyIsNeverAShortAnswer @ fetch-short-body-complete' \
-    '  // Closed before a whole response: never a complete one.
-  cut(h, out_event);' \
-    '  // Closed before a whole response: never a complete one.
-  out_event->type = GHSRV_ENGINE_EVENT_END;
-  out_event->exchange = 1;
-  end_exchange(h, GHSRV_ENGINE_CLOSED);'
-
-# The content cap not given to the parser.
-plant fetch-body-past-bound src/engine/h1_client.c testH1_client \
-  'H1Client.TheContentIsBoundedByTheLimit @ fetch-body-past-bound' \
-    '  cl.max_body_bytes = e->limits.body_max_bytes;' \
-    '  cl.max_body_bytes = UINT64_MAX;
-  cl.max_chunk_size = UINT64_MAX;' \
-    '  cl.max_chunk_size = e->limits.body_max_bytes;' \
-    '  (void)cl.max_chunk_size;'
-
-# The head cap not given to the parser.
-plant fetch-head-unbounded src/engine/h1_client.c testH1_client \
-  'H1Client.TheHeadIsBoundedByItsOwnLimit @ fetch-head-unbounded' \
-    '  cl.max_head_bytes = e->limits.revocation_max_response_head_bytes;
-  if (cl.max_line_length > cl.max_head_bytes) {
-    cl.max_line_length = cl.max_head_bytes;
-  }' \
-    '  cl.max_head_bytes = 1u << 24;
-  cl.max_line_length = 1u << 24;'
-
-# The fetcher's core (src/fetch/fetch.c).
-plant fetch-sharing-never src/fetch/fetch.c testFetch_core \
-  'FetchCore.OneFetchServesEveryWaiter @ fetch-sharing-never' \
-    '    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&' \
-    '    if (0 && !f->nonce && !f->done && f->kind == kind && f->bound == bound &&'
-
-plant fetch-nonce-shared src/fetch/fetch.c testFetch_core \
-  'FetchCore.AWantWithANonceIsNeverShared @ fetch-nonce-shared' \
-    '    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&' \
-    '    if (!f->done && f->kind == kind && f->bound == bound &&' \
-    '  if (t->nonce_len != 0) {
-    return NULL;' \
-    '  if (0) {
-    return NULL;'
-
-plant fetch-cap-unenforced src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheCapAndTheQueue @ fetch-cap-unenforced' \
-    '  if (c->nfetch >= c->cfg.limits.revocation_max_fetches_per_loop || pressed ||' \
-    '  if (pressed ||'
-
-plant fetch-no-cancel-at-zero src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheLastWaiterGoingTakesTheFetchWithIt @ fetch-no-cancel-at-zero' \
-    '  if (f->waiter_count == 0 && !f->delivering) {' \
-    '  if (0) {'
-
-plant fetch-urls-uncapped src/fetch/fetch.c testFetch_core \
-  'FetchCore.EveryUrlButTheEighthIsNeverTried @ fetch-urls-uncapped' \
-    '         w->tried < GHSRV_FETCH_URLS_MAX) {' \
-    '         1) {'
-
-plant fetch-bytes-uncounted src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheBytesInFlightAreChargedAndBounded @ fetch-bytes-uncounted' \
-    '      c->cfg.ports.charge(c->cfg.ports.ctx, add) != 0) {' \
-    '      0) {'
-
-plant fetch-bounds-unapplied src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheUrlClockAndTheSuspensionClock @ fetch-bounds-unapplied' \
-    '    if (w == NULL || w->uclock > now_ms) {' \
-    '    if (w == NULL || 1) {'
-
-plant fetch-queue-outlives src/fetch/fetch.c testFetch_core \
-  'FetchCore.AQueuedWantExpiresWithItsSuspension @ fetch-queue-outlives' \
-    '    if (late == NULL || late->deadline > now_ms) {' \
-    '    if (late == NULL || 1) {'
-
-plant fetch-resume-want-open src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheHandshakeResumesOnlyWhenEveryWantIsClosed @ fetch-resume-want-open' \
-    '  for (size_t i = 0; i < s->count; i++) {
-    if (s->wants[i].state != W_CLOSED) {' \
-    '  for (size_t i = 0; i < 1 && i < s->count; i++) {
-    if (s->wants[i].state != W_CLOSED) {'
-
-plant fetch-oom-left-open src/fetch/fetch.c testFetch_core \
-  'FetchCore.AnAllocationThatFailsLeavesNoWantOpen @ fetch-oom-left-open' \
-    '      if (wants[i].state == GTLS_FETCH_NONE) {
-        c->st.asked++;
-        host->unavailable(host->ctx, i);
-        c->st.unavailable++;
-      }' \
-    '      (void)i;'
-
-plant fetch-answer-judged src/fetch/fetch.c testFetch_core \
-  'FetchCore.AFetchIsDialedWrittenReadAndHandedBack @ fetch-answer-judged' \
-    '    if (f->status_ok && f->len > 0) {' \
-    '    if (f->status_ok && f->len > 3 && f->buf[0] == 0x30) {'
-
-plant fetch-status-unjudged src/fetch/fetch.c testFetch_core \
-  'FetchCore.OnlyA200IsAnAnswer @ fetch-status-unjudged' \
-    '    if (st != 200 || !head_codings_are_plain(ev->response)) {' \
-    '    if (!head_codings_are_plain(ev->response)) {'
-
-plant fetch-nonfetchable src/fetch/fetch.c testFetch_core \
-  'FetchCore.ANotFetchableUrlIsNeverDialed @ fetch-nonfetchable' \
-    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {' \
-    '    if (ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {'
-
-# Where a fetch may go: the allow callback and the address policy.
-plant fetch-allow-ignored src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheAllowCallbackIsGivenTheParsedHostAndPort @ fetch-allow-ignored' \
-    '    if (s->host.allow != NULL &&' \
-    '    if (0 && s->host.allow != NULL &&'
-
-plant fetch-allow-url-text src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheAllowCallbackIsGivenTheParsedHostAndPort @ fetch-allow-url-text' \
-    '        !s->host.allow(s->host.ctx, parsed.host, parsed.host_len, parsed.port)) {' \
-    '        !s->host.allow(s->host.ctx, u->url, u->len, parsed.port)) {'
-
-plant fetch-literal-unchecked src/fetch/fetch.c testFetch_core \
-  'FetchCore.AnAddressLiteralTheDefaultPolicyRefusesIsNeverDialed @ fetch-literal-unchecked' \
-    '    if (family != 0 &&' \
-    '    if (0 && family != 0 &&'
-
-plant fetch-policy-ignored src/fetch/fetch.c testFetch_core \
-  'FetchCore.ThePolicyTheCoreWasMadeWithIsTheOneApplied @ fetch-policy-ignored' \
-    '        !ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, literal)) {' \
-    '        !ghsrv_fetch_addr_allowed(&(GHSRV_FetchAddrPolicy){0}, family, literal)) {'
-
-plant fetch-address-check-open src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheAddressCheckAnswersFromTheCoresPolicy @ fetch-address-check-open' \
-    '  return c != NULL && ghsrv_fetch_addr_allowed(&c->cfg.address_policy, family, addr);' \
-    '  return c != NULL && (family == 4 || family == 6 || addr != NULL);'
-
-# Time, cancel, and the order things happen in.
-plant fetch-cancel-clock-zero src/fetch/fetch.c testFetch_core \
-  'FetchCore.ACancelAdmitsWhatWaitedOnTheCallersClock @ fetch-cancel-clock-zero' \
-    '  now_ms = mono(c, now_ms);
-  GHSRV_FetchSusp * s = *slot;' \
-    '  now_ms = 0;
-  GHSRV_FetchSusp * s = *slot;'
-
-plant fetch-clock-backward src/fetch/fetch.c testFetch_core \
-  'FetchCore.TimeNeverRunsBackward @ fetch-clock-backward' \
-    '  if (now < c->clock) {' \
-    '  if (0) {'
-
-plant fetch-cancel-admits-own src/fetch/fetch.c testFetch_core \
-  'FetchCore.ACancelNeverAdmitsOrAnswersTheSuspensionItEnds @ fetch-cancel-admits-own' \
-    '    if (f != NULL && fetch_drop_if_unwanted(f)) {' \
-    '    if (f != NULL && (fetch_release_if_unwanted(f, now_ms), 0)) {'
-
-plant fetch-waiter-freed src/fetch/fetch.c testFetch_core \
-  'FetchCore.ADeliveryWhoseWaitersAreAllCanceledIsNotFreedUnderIt @ fetch-waiter-freed' \
-    '  if (f->waiter_count == 0 && !f->delivering) {
-    fetch_unlink(f);' \
-    '  if (f->waiter_count == 0) {
-    fetch_unlink(f);'
-
-plant fetch-open-failed src/fetch/fetch.c testFetch_core \
-  'FetchCore.AFailureReportedInsideOpenIsNotAUseAfterFree @ fetch-open-failed' \
-    '    f->pend_failed = 1;' \
-    '    f->pend_failed = 0;'
-
-plant fetch-open-connected src/fetch/fetch.c testFetch_core \
-  'FetchCore.AConnectReportedInsideOpenSendsTheRequestWhenOpenReturns @ fetch-open-connected' \
-    '    f->pend_connected = 1;' \
-    '    f->pend_connected = 0;'
-
-plant fetch-open-bytes src/fetch/fetch.c testFetch_core \
-  'FetchCore.BytesReportedInsideOpenFailTheUrl @ fetch-open-bytes' \
-    '  if (r != GHSRV_OK || f->pend_failed || f->pend_bad ||' \
-    '  if (r != GHSRV_OK || f->pend_failed ||'
-
-plant fetch-conn-id-reused src/fetch/fetch.c testFetch_core \
-  'FetchCore.AnEventForAConnectionThatIsGoneIsIgnored @ fetch-conn-id-reused' \
-    '  f->id = ++c->next_id;' \
-    '  f->id = 1; (void)c->next_id;'
-
-plant fetch-url-clock-shared src/fetch/fetch.c testFetch_core \
-  'FetchCore.AWantThatJoinsHasItsOwnUrlClock @ fetch-url-clock-shared' \
-    '  w->uclock = now + c->cfg.timeouts.revocation_url_ms;' \
-    '  w->uclock = w->f->waiter_count > 1 ? w->f->waiters->wnext->uclock : now + c->cfg.timeouts.revocation_url_ms;'
-
-plant fetch-pressed-no-retry src/fetch/fetch.c testFetch_core \
-  'FetchCore.APressedBudgetIsRetriedOnTheClock @ fetch-pressed-no-retry' \
-    '  if (c->retry && c->nqueue > 0 && c->retry_at < d) {' \
-    '  if (0 && c->retry && c->nqueue > 0 && c->retry_at < d) {'
-
-plant fetch-susp-share-unbounded src/fetch/fetch.c testFetch_core \
-  'FetchCore.OneSuspensionCannotTakeEveryDial @ fetch-susp-share-unbounded' \
-    '  if (w->s->active >= GHSRV_FETCH_PER_SUSPENSION_MAX) {' \
-    '  if (0 && w->s->active >= GHSRV_FETCH_PER_SUSPENSION_MAX) {'
-
-# What a response may be.
-plant fetch-interim-once src/fetch/fetch.c testFetch_core \
-  'FetchCore.InterimResponsesAreSkippedUpToABound @ fetch-interim-once' \
-    '      if (f->interim < GHSRV_FETCH_INTERIM_MAX) {' \
-    '      if (st == 100 && f->interim < 1) {'
-
-plant fetch-interim-unbounded src/fetch/fetch.c testFetch_core \
-  'FetchCore.InterimResponsesAreSkippedUpToABound @ fetch-interim-unbounded' \
-    '      if (f->interim < GHSRV_FETCH_INTERIM_MAX) {' \
-    '      if (1) {'
-
-plant fetch-coding-ignored src/fetch/fetch.c testFetch_core \
-  'FetchCore.ACodedResponseIsNotAnAnswer @ fetch-coding-ignored' \
-    '    if (st != 200 || !head_codings_are_plain(ev->response)) {' \
-    '    if (st != 200) {'
-
-plant fetch-chunked-cut src/fetch/fetch.c testFetch_core \
-  'FetchCore.WhatAConnectionEndedBodyTells @ fetch-chunked-cut' \
-    '  case GHSRV_ENGINE_EVENT_CANCELLED:
-    fetch_fail(f, now);
-    return 1;' \
-    '  case GHSRV_ENGINE_EVENT_CANCELLED:
-    return 1;'
-
-# The library's own limits, the ports that can refuse, and what is fetched.
-plant fetch-bytes-limit-ignored src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheLibraryLimitOnBytesInFlightIsCrossed @ fetch-bytes-limit-ignored' \
-    '  if (c->bytes + add > c->cfg.limits.revocation_max_bytes_in_flight ||
-      c->cfg.ports.charge(c->cfg.ports.ctx, add) != 0) {' \
-    '  if (c->cfg.ports.charge(c->cfg.ports.ctx, add) != 0) {'
-
-plant fetch-bytes-admit-ignored src/fetch/fetch.c testFetch_core \
-  'FetchCore.AWantIsNotAdmittedWhileTheLimitOnBytesIsReached @ fetch-bytes-admit-ignored' \
-    '      c->bytes >= c->cfg.limits.revocation_max_bytes_in_flight) {' \
-    '      0) {'
-
-plant fetch-length-bound-off-by-one src/fetch/fetch.c testFetch_core \
-  'FetchCore.AContentLengthAtTheBoundIsAnAnswerAndOnePastIsNot @ fetch-length-bound-off-by-one' \
-    '    if (ev->response->declares_length && ev->response->content_length > f->bound) {' \
-    '    if (ev->response->declares_length && ev->response->content_length >= f->bound) {'
-
-plant fetch-write-failure-ignored src/fetch/fetch.c testFetch_core \
-  'FetchCore.AWriteThatFailsFailsTheUrlAtOnce @ fetch-write-failure-ignored' \
-    '  if (n > 0 && c->cfg.ports.write(c->cfg.ports.ctx, f->handle, out, n) != GHSRV_OK) {' \
-    '  if (n > 0 && c->cfg.ports.write(c->cfg.ports.ctx, f->handle, out, n) == 12345) {'
-
-plant fetch-answer-oom-final src/fetch/fetch.c testFetch_core \
-  'FetchCore.AnAnswerRefusedForMemoryGoesOnToTheNextUrl @ fetch-answer-oom-final' \
-    '      } else if (r == GHSRV_ERR_OOM) {' \
-    '      } else if (0) {'
-
-plant fetch-ocsp-depth-ignored src/fetch/fetch.c testFetch_core \
-  'FetchCore.AnOcspUrlOfAWantAboveTheLeafIsNotFetched @ fetch-ocsp-depth-ignored' \
-    '      if (t->request == NULL || t->request_len == 0 || t->depth != 0) {' \
-    '      if (t->request == NULL || t->request_len == 0) {'
-
-plant fetch-delta-skipped src/fetch/fetch.c testFetch_core \
-  'FetchCore.ADeltaCrlUrlIsFetchedAsACrl @ fetch-delta-skipped' \
-    '    } else if (u->kind == GCERT_URL_CRL || u->kind == GCERT_URL_DELTA_CRL) {' \
-    '    } else if (u->kind == GCERT_URL_CRL) {'
-
-plant fetch-crl-cap-ignored src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheLibraryCapOnACrlBoundsTheWantsOwn @ fetch-crl-cap-ignored' \
-    '  if (b > w->s->core->cfg.limits.revocation_max_crl_bytes) {' \
-    '  if (0) {'
-
-plant fetch-bound-unkeyed src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheBoundIsPartOfWhatIsShared @ fetch-bound-unkeyed' \
-    '    if (!f->nonce && !f->done && f->kind == kind && f->bound == bound &&' \
-    '    if (!f->nonce && !f->done && f->kind == kind && (f->bound == bound || 1) &&'
-
-plant fetch-queue-lifo src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheQueueIsServedInTheOrderItWasJoined @ fetch-queue-lifo' \
-    '    for (Want * w = c->qhead; w != NULL; w = w->qnext) {' \
-    '    for (Want * w = c->qtail; w != NULL; w = w->qprev) {'
-
-plant fetch-queue-jumped src/fetch/fetch.c testFetch_core \
-  'FetchCore.ANewWantNeverJumpsAQueueThatWaits @ fetch-queue-jumped' \
-    '    enqueue(w);
-    drain_queue(c, now);
-    return;' \
-    '    {
-      const Admit direct = admit(w, now);
-      if (direct == ADMIT_ATTACHED) {
-        return;
-      }
-    }
-    enqueue(w);
-    drain_queue(c, now);
-    return;'
-
-plant fetch-redirect-followed src/fetch/fetch.c testFetch_core \
-  'FetchCore.Cve2026_118766_AndCve2026_70667_ARedirectIsNeverFollowed @ fetch-redirect-followed' \
-    '    if (st != 200 || !head_codings_are_plain(ev->response)) {' \
-    '    if (st >= 300 && st < 400) {
-      void * other = NULL;
-      GHSRV_FetchConn none = {0};
-      (void)f->core->cfg.ports.open(f->core->cfg.ports.ctx, "third.test", 10, 0, 80, none, &other);
-    }
-    if (st != 200 || !head_codings_are_plain(ev->response)) {'
-
-# The fetch harness: what it asserts is seen to fail.
-plant fuzz-fetch-port-zero src/fetch/url.c fuzz-replay \
-  'port zero read' \
-    '  r.port = 80;' \
-    '  r.port = 0;'
-
-plant fuzz-fetch-get-boundary-low src/fetch/request.c fuzz-replay \
-  'a request that is a GET past 255 octets or a POST within them' \
-    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&' \
-    '    if (cr == GCERT_OK && n < GHSRV_FETCH_GET_URL_MAX &&'
-
-plant fuzz-fetch-get-boundary-high src/fetch/request.c fuzz-replay \
-  'a request that is a GET past 255 octets or a POST within them' \
-    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX &&' \
-    '    if (cr == GCERT_OK && n <= GHSRV_FETCH_GET_URL_MAX + 1 &&'
-
-plant fuzz-fetch-body-past-bound src/engine/h1_client.c fuzz-replay \
-  'content past its bound' \
-    '  cl.max_body_bytes = e->limits.body_max_bytes;' \
-    '  cl.max_body_bytes = UINT64_MAX;
-  cl.max_chunk_size = UINT64_MAX;' \
-    '  cl.max_chunk_size = e->limits.body_max_bytes;' \
-    '  (void)cl.max_chunk_size;'
-
-plant fuzz-fetch-short-body src/engine/h1_client.c fuzz-replay \
-  'an end before the declared length' \
-    '  // Closed before a whole response: never a complete one.
-  cut(h, out_event);' \
-    '  // Closed before a whole response: never a complete one.
-  out_event->type = GHSRV_ENGINE_EVENT_END;
-  out_event->exchange = 1;
-  end_exchange(h, GHSRV_ENGINE_CLOSED);'
-
-plant fuzz-core-resume-open src/fetch/fetch.c fuzz-replay \
-  'a handshake resumed with a want open' \
-    '    if (s->wants[i].state != W_CLOSED) {
-      return;' \
-    '    if (0) {
-      return;'
-
-plant fuzz-core-bytes src/fetch/fetch.c fuzz-replay \
-  'what the core holds is not what the budget was charged' \
-    '    c->bytes -= f->cap;
-    c->cfg.ports.release' \
-    '    c->cfg.ports.release'
-
-plant fuzz-core-cap src/fetch/fetch.c fuzz-replay \
-  'more fetches running than the cap' \
-    '  if (c->nfetch >= c->cfg.limits.revocation_max_fetches_per_loop || pressed ||' \
-    '  if (c->nfetch > c->cfg.limits.revocation_max_fetches_per_loop || pressed ||'
-
-plant fuzz-core-due-left src/fetch/fetch.c fuzz-replay \
-  'something left due at the time of a tick' \
-    '    if (w == NULL || w->uclock > now_ms) {' \
-    '    if (w == NULL || 1) {'
-
-# Roles the fetcher does not play: no proxy from the environment, no TLS.
-plant fetch-proxy-env src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheEnvironmentIsNeverConsulted @ fetch-proxy-env' \
-    '#include <string.h>' \
-    '#include <stdlib.h>
-#include <string.h>' \
-    '  r = c->cfg.ports.open(c->cfg.ports.ctx, parsed.host, parsed.host_len,' \
-    '  r = c->cfg.ports.open(c->cfg.ports.ctx,
-          getenv("http_proxy") ? "proxy.test" : parsed.host,
-          getenv("http_proxy") ? 10 : parsed.host_len,'
-
-plant fetch-tls-offered src/fetch/url.c testFetch_core \
-  'FetchCore.NoTlsIsOffered @ fetch-tls-offered' \
-    '  for (size_t i = 0; i < sizeof scheme - 1; i++) {
-    char c = url[i];' \
-    '  const int tls = len > 8 && (url[4] == 115 || url[4] == 83);
-  for (size_t i = 0; i < sizeof scheme - 1; i++) {
-    char c = url[i + (i >= 4 && tls ? 1 : 0)];' \
-    '  size_t pos = sizeof scheme - 1;' \
-    '  size_t pos = sizeof scheme - 1 + (tls ? 1 : 0);'
-
-# S7b: the server's revocation fetching (src/server/revocation*.c).
-plant fetch-addr-unchecked src/server/revocation_resolve.c testRevocation_resolve \
-  'RevocationResolve.LoopbackIsRefusedByTheZeroPolicy @ fetch-addr-unchecked' \
-    '  return family != 0 && ghsrv_fetch_addr_allowed(r->policy, family, a->bytes);' \
-    '  return family != 0 || ghsrv_fetch_addr_allowed(r->policy, family, a->bytes);'
-
-plant fetch-addr-mixed src/server/revocation_resolve.c testRevocation_resolve \
-  'RevocationResolve.AMixedNameIsRefusedWhole @ fetch-addr-mixed' \
-    '        if (!address_ok(l->resolve, &copy[i])) {' \
-    '        if (i == 0 && !address_ok(l->resolve, &copy[i])) {'
-
-plant fetch-addr-families src/server/revocation_resolve.c testRevocation_resolve \
-  'RevocationResolve.AnAddressInTheOtherFamilyRefusesTheNameToo @ fetch-addr-families' \
-    '        if (!address_ok(l->resolve, &copy[i])) {' \
-    '        if (f == V4 && !address_ok(l->resolve, &copy[i])) {'
+# ---- The revocation fetcher, which is certificate-fetch's ------------------------
+#
+# What this library adds: the settings, the policy, and the counts by name.
+
+plant fetch-policy-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.AFetchNeverGoesToAnAddressThePolicyRefuses @ fetch-policy-wired' \
+    '  config.address_rule.allow = policy->address_policy.allow;' \
+    '  config.address_rule.allow = GNIO_ADDRESS_ALL;'
 
 plant fetch-allow-wired src/server/revocation.c testRevocation_server \
   'RevocationServer.TheAllowCallbackSeesTheHostAndPortAndCanRefuse @ fetch-allow-wired' \
-    '  host.allow = rev->policy.allow != NULL ? host_allow : NULL;' \
-    '  host.allow = NULL;'
+    '  config.allow = policy->allow;' \
+    '  config.allow = NULL;'
+
+plant fetch-names-the-server src/server/revocation.c testRevocation_server \
+  'RevocationServer.AGoodClientIsFetchedForOverTheServersOwnDialer @ fetch-names-the-server' \
+    '  config.user_agent = "ghoti.io-http-server";' ''
+
+plant fetch-bounds-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.AnAnswererThatNeverAnswersEndsAtTheClocks @ fetch-bounds-wired' \
+    '  s.fetch_ms = timeouts->revocation_fetch_ms;
+  s.url_ms = timeouts->revocation_url_ms;' \
+    '  (void)timeouts;'
+
+plant fetch-head-bound-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.AHeadOverItsBoundIsNotAnAnswer @ fetch-head-bound-wired' \
+    '  s.max_response_head_bytes = limits->revocation_max_response_head_bytes;' ''
+
+plant fetch-number-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.AFetchOverTheLoopsNumberWaits @ fetch-number-wired' \
+    '  s.max_fetches_per_loop = limits->revocation_max_fetches_per_loop;' ''
+
+plant fetch-crl-bound-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.AReloadedByteCapAppliesToTheNextHandshake @ reload-revocation-bytes' \
+    '  s.max_crl_bytes = limits->revocation_max_crl_bytes;' \
+    '  s.max_crl_bytes = 64;'
+
+plant fetch-bytes-bound-wired src/server/revocation.c testRevocation_server \
+  'RevocationServer.AReloadedByteCapAppliesToTheNextHandshake @ reload-revocation-starts' \
+    '  s.max_bytes_in_flight = limits->revocation_max_bytes_in_flight;
+  s.max_crl_bytes = limits->revocation_max_crl_bytes;' ''
 
 plant fetch-fetcher-supplied src/server/listener.c testRevocation_server \
   'RevocationServer.ACallerSuppliedFetcherIsRefused @ fetch-fetcher-supplied' \
     '  if (s->fetcher != NULL) {' \
     '  if (0 && s->fetcher != NULL) {'
-
-plant fetch-bounds-wired src/server/revocation.c testRevocation_server \
-  'RevocationServer.AnAnswererThatNeverAnswersEndsAtTheClocks @ fetch-bounds-wired' \
-    '  fc.timeouts = rev->timeouts;' \
-    '  ghsrv_timeouts_default(&fc.timeouts);'
-
-plant fetch-sharing-wired src/server/revocation.c testRevocation_server \
-  'RevocationServer.TwoClientsAtOnceShareOneFetch @ fetch-sharing-wired' \
-    '  LoopFetch * lf = lf_find(rev, loop);
-  if (lf == NULL) {
-    lf = lf_make(rev, loop);
-  } else {
-    lf_refresh(lf);
-  }' \
-    '  LoopFetch * lf = lf_make(rev, loop);'
 
 plant fetch-store-unused src/server/listener.c testRevocation_server \
   'RevocationServer.TheSameClientTwiceIsFetchedForOnce @ fetch-store-unused' \
@@ -6856,12 +6309,6 @@ plant pha-asks-the-authenticated src/driver/driver.c testPha \
     '      status == (GTLS_ClientAuthStatus)99) {
     // `tls` says the same'
 
-# S7b: a URL a real certificate carries, refused by the reader.
-plant url-corpus-refused src/fetch/url.c testFetch_url_corpus \
-  'FetchUrlCorpus.EveryHttpUrlACertificateCarriesIsRead @ url-corpus-refused' \
-    "strchr(\"!\$&'()*+,;=\", c)" \
-    "strchr(\"!\$&'*+,;=\", c)"
-
 # S7b: what `tls` says about a client that cannot be asked (it did not offer
 # it, or the connection is TLS 1.2) reaches the handler as unsupported.
 plant pha-unsupported-mapped src/driver/driver.c testPha \
@@ -6887,104 +6334,10 @@ plant pha-h2-reset-unwoken src/session/session.c testPha_h2 \
     '        settle(s);
         *changed = 0;'
 
-# S7b review: a suspended handshake is found on the loop its connection runs
-# on, not on the loop the thread last started a fetch for.
-plant fetch-cancel-own-loop src/server/revocation.c testRevocation_server \
-  'RevocationServer.ACancelFindsTheLoopTheConnectionRunsOnNotTheThreads @ fetch-cancel-own-loop' \
-    '// The loop a connection runs on, read off the connection itself: never from' \
-    'static GCU_Loop * last_loop;
-// The loop a connection runs on, read off the connection itself: never from' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  if (loop == NULL) {' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  last_loop = loop;
-  if (loop == NULL) {' \
-    '  GCU_Loop * loop = conn_loop(conn);
-  LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);' \
-    '  GCU_Loop * loop = last_loop;
-  LoopFetch * lf = loop == NULL ? NULL : lf_find(rev, loop);'
-
-# S7b review: the wiring of the fetcher to its dialer, budget and timer.
-plant fetch-pressed-held src/server/revocation.c testRevocation_server \
-  'RevocationServer.APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer @ fetch-pressed-held' \
-    '  return gnio_budget_pressed(lf->rev->budget) ? 1 : 0;' \
-    '  return gnio_budget_pressed(lf->rev->budget) ? 0 : 0;'
-
-plant fetch-timer-rearmed src/server/revocation.c testRevocation_server \
-  'RevocationServer.APressedBudgetHoldsAFetchAndTheRetryMovesTheTimer @ fetch-timer-rearmed' \
-    '  if (lf->timer_at > next && !lf->timer_cancel_asked) {' \
-    '  if (0 && lf->timer_at > next && !lf->timer_cancel_asked) {'
-
-plant fetch-bytes-bound src/server/revocation.c testRevocation_server \
-  'RevocationServer.TheServerWideBoundOnAnswerBytesHoldsAcrossLoops @ fetch-bytes-bound' \
-    '  if (before > cap || bytes > cap - before) {' \
-    '  if (before > cap) {'
-
-plant fetch-cancel-reaches-core src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-cancel-reaches-core' \
-    '  ghsrv_fetch_cancel(lf->core, now_ms(), &s->slot);
-  gcu_allocator_free(rev->budget_alloc, s);' \
-    '  (void)now_ms();'
-
-plant fetch-close-cancels-dial src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidDialTakesItsFetchWithIt @ fetch-close-cancels-dial' \
-    '  if (d->dial != NULL) {
-    GNIO_Dial * dial = d->dial;' \
-    '  if (0 && d->dial != NULL) {
-    GNIO_Dial * dial = d->dial;'
-
-plant fetch-cancel-closes-connection src/server/revocation.c testRevocation_server \
-  'RevocationServer.AClientThatLeavesMidAnswerClosesTheFetchsConnection @ fetch-cancel-closes-connection' \
-    '  if (d->conn != NULL) {
-    (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);' \
-    '  if (0 && d->conn != NULL) {
-    (void)gnio_conn_close(d->conn, GNIO_END_LOCAL);'
-
-plant fetch-totals-kept src/server/revocation.c testRevocation_server \
-  'RevocationServer.TheTotalsOutliveTheLoopsFetcher @ fetch-totals-kept' \
-    '  rev->totals.answered += st.answered;' \
-    '  rev->totals.answered += 0 * st.answered;'
-
 plant fetch-reload-keeps-fetcher src/server/server.c testRevocation_server \
   'RevocationServer.AReloadedListenerStillFetches @ fetch-reload-keeps-fetcher' \
-    '        r, settings, ghsrv_revocation_fetcher(server->revocation));' \
+    '        r, settings, gcfetch_tls_fetcher(server->revocation));' \
     '        r, settings, NULL);'
-
-# The two the wiring tests name: a URL that is not fetched is
-# skipped, and a certificate with none that is fetched follows the policy.
-plant fetch-skip-ldap src/fetch/fetch.c testRevocation_server \
-  'RevocationServer.NonHttpUrlsAreSkippedAndTheHttpUrlIsUsed @ fetch-skip-ldap' \
-    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {
-      continue;
-    }' \
-    '    if (!u->fetchable || ghsrv_fetch_url_parse(u->url, u->len, &parsed) != GHSRV_OK) {
-      break;
-    }'
-
-plant fetch-ldap-only-hard src/server/revocation.c testRevocation_server \
-  'RevocationServer.AnLdapOnlyCertificateFollowsThePolicyAndDialsNothing @ fetch-ldap-only-hard' \
-    '  Susp * s = ctx;
-  (void)gtls_conn_revocation_unavailable(s->tls, index);' \
-    '  Susp * s = ctx;
-  (void)s;
-  (void)index;'
-
-# A dial canceled before it connected is reported by nothing, so its record
-# is freed by the cancel (and the loop's fetcher with it).
-plant fetch-canceled-dial-freed src/server/revocation.c testRevocation_server \
-  'RevocationServer.ABlackholedAddressEndsAtTheUrlClock @ fetch-canceled-dial-freed' \
-    '  d->guard--;
-  dial_settle(d);
-}' \
-    '  d->guard--;
-}'
-
-# The dialer's own clock: a dial ends at the URL clock of the fetch that made
-# it, so a client that joined it late does not extend it.
-plant fetch-dial-unbounded src/server/revocation.c testRevocation_server \
-  'RevocationServer.ADialIsEndedByTheClockOfTheFetchThatMadeIt @ fetch-dial-unbounded' \
-    '  o.dial_ms = lf->url_ms;' \
-    '  o.dial_ms = 3600000;'
 
 # S7b review: the PHA wait stops the clocks of a request body in progress.
 plant pha-body-clock-runs src/session/pha.c testPha_session \
@@ -7039,23 +6392,6 @@ plant pha-map-net-io src/driver/driver.c testPha \
     '  if (nr != GNIO_OK) {
     return GHSRV_ERR_INVALID;
   }'
-
-# S7b review: the OOM arms of the fetcher's wiring give back what they took.
-plant fetch-oom-nothing-held-dial src/server/revocation.c testRevocation_server \
-  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
-    '    dial_unlink(d);
-    gcu_allocator_free(lf->rev->budget_alloc, d);
-    return r == GNIO_ERR_OOM' \
-    '    dial_unlink(d);
-    return r == GNIO_ERR_OOM'
-
-plant fetch-oom-nothing-held-loop src/server/revocation.c testRevocation_server \
-  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ fetch-oom-nothing-held' \
-    '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
-    gcu_allocator_free(rev->budget_alloc, lf);
-    return NULL;' \
-    '  if (ghsrv_fetch_create(&fc, &lf->core) != GHSRV_OK) {
-    return NULL;'
 
 # S7b review: the allocation sweep's accounting sees a record that is not given
 # back (the answer's new record holds the one it replaces).
@@ -8844,14 +8180,6 @@ plant reload-read-in-two-holds src/server/server.c testServer \
   (void)GCU_MUTEX_LOCK(server->lock);
 '
 
-plant reload-fetch-limits-kept src/fetch/fetch.c testFetch_core \
-  'FetchCore.ALowerFetchCapGivenLaterHoldsWhatIsBegunNext @ reload-fetch-cap' \
-    '  c->cfg.limits = *limits;
-  c->cfg.timeouts = *timeouts;
-' \
-    '  c->cfg.timeouts = *timeouts;
-'
-
 # Only a reload of this library's timeouts is held to the handshake time.
 plant reload-fetch-clock-net-unchecked src/server/server.c testServer \
   'Reload.AHandshakeTimeAloneIsHeldToTheFetchClockInForce @ reload-fetch-fit-net' \
@@ -8887,24 +8215,9 @@ plant reload-during-destroy-taken src/server/server.c testRevocation_server \
 plant reload-limits-not-told-to-fetcher src/server/server.c testRevocation_server \
   'RevocationServer.AReloadedByteCapAppliesToTheNextHandshake @ reload-revocation-bytes' \
     '  if (limits != NULL || timeouts != NULL) {
-    server->revocation_params' \
+    return ghsrv_revocation_configure(' \
     '  if (timeouts != NULL) {
-    server->revocation_params'
-
-# The cap all loops share stays as it was made.
-plant reload-shared-byte-cap-kept src/server/revocation.c testRevocation_server \
-  'RevocationServer.AReloadedByteCapAppliesToTheNextHandshake @ reload-revocation-bytes' \
-    '  gcu_atomic_size_store(
-      &rev->max_bytes, limits->revocation_max_bytes_in_flight);
-' \
-    ''
-
-# The fetch has the new URL clock and its dial the old.
-plant reload-dial-clock-kept src/server/revocation.c testRevocation_server \
-  'RevocationServer.AReloadedUrlClockIsTheDialsToo @ reload-revocation-dial' \
-    '    lf->url_ms = rev->timeouts.revocation_url_ms;
-' \
-    ''
+    return ghsrv_revocation_configure('
 
 # A new size for a store already made is taken and ignored.
 plant reload-store-resize-ignored src/server/server.c testEarly_listener \
@@ -8918,20 +8231,9 @@ plant reload-store-resize-ignored src/server/server.c testEarly_listener \
 # The revocation fetcher keeps the settings it was made with.
 plant reload-revocation-not-told src/server/server.c testRevocation_server \
   'RevocationServer.ReloadedClocksApplyToTheNextHandshake @ reload-revocation-next' \
-    '    ghsrv_revocation_configure(
+    '    return ghsrv_revocation_configure(
         server->revocation, &server->limits, &server->timeouts);' \
     ''
-
-# A shorter URL clock waits behind a longer one given earlier.
-plant reload-fetch-url-order src/fetch/fetch.c testFetch_core \
-  'FetchCore.ShorterClocksGivenLaterFireFirst @ reload-fetch-order' \
-    '  while (before != NULL && before->uclock > w->uclock) {' \
-    '  while (0 && before->uclock > w->uclock) {'
-
-plant reload-fetch-suspension-order src/fetch/fetch.c testFetch_core \
-  'FetchCore.ShorterClocksGivenLaterFireFirst @ reload-fetch-suspension-order' \
-    '  while (before != NULL && before->deadline > s->deadline) {' \
-    '  while (0 && before->deadline > s->deadline) {'
 
 # ---- A request's cancel watch and label ----------------------------------------
 
@@ -9921,49 +9223,31 @@ plant count-rotation-as-tls src/server/server.c testCounters \
     '      server, GHSRV_RELOAD_TICKET_KEY, r != NULL ? r->name : NULL, result);' \
     '      server, GHSRV_RELOAD_TLS, r != NULL ? r->name : NULL, result);'
 
-# The revocation questions: each one asked, and its one end.
-plant fetch-asked-lost src/fetch/fetch.c testFetch_core \
-  'FetchCore.OneFetchServesEveryWaiter @ fetch-asked' \
-    '    c->st.asked += ws[i].state == W_IDLE;' ''
-plant fetch-abandoned-lost src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheLastWaiterGoingTakesTheFetchWithIt @ fetch-abandoned' \
-    '    c->st.abandoned += w->state != W_CLOSED;' ''
-plant fetch-abandoned-closed src/fetch/fetch.c testFetch_core \
-  'FetchCore @ fetch-wants-balance' \
-    '    c->st.abandoned += w->state != W_CLOSED;' '    c->st.abandoned++;'
-plant fetch-asked-without-memory src/fetch/fetch.c testFetch_core \
-  'FetchCore @ fetch-wants-balance' \
-    '        c->st.asked++;' ''
-plant fetch-late-lost src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheUrlClockAndTheSuspensionClock @ fetch-late' \
-    '    c->st.late++;' ''
-plant fetch-urls-late-lost src/fetch/fetch.c testFetch_core \
-  'FetchCore.TheUrlClockAndTheSuspensionClock @ fetch-urls-late' \
-    '    c->st.urls_late++;' ''
+
+# What certificate-fetch counted, under the names of this library.
 plant revocation-end-swapped src/server/revocation.c testRevocation_server \
   'RevocationServer.AnAnsweredQuestionIsCountedByName' \
-    '  ghsrv_counts_add(&to->revocation_ended[GHSRV_REVOCATION_ANSWERED],' \
-    '  ghsrv_counts_add(&to->revocation_ended[GHSRV_REVOCATION_UNAVAILABLE],'
+    '  out->revocation_ended[GHSRV_REVOCATION_ANSWERED] = c.answered;
+  out->revocation_ended[GHSRV_REVOCATION_UNAVAILABLE] = c.unavailable;' \
+    '  out->revocation_ended[GHSRV_REVOCATION_ANSWERED] = c.unavailable;
+  out->revocation_ended[GHSRV_REVOCATION_UNAVAILABLE] = c.answered;'
 plant revocation-clocks-swapped src/server/revocation.c testRevocation_server \
   'RevocationServer.AQuestionOutOfTimeIsCountedByWhichClock' \
-    '      now.late - was->late);' '      now.urls_late - was->urls_late);' \
-    '  ghsrv_counts_add(&to->timeouts[GHSRV_TIMEOUT_REVOCATION_URL],
-      now.urls_late - was->urls_late);' \
-    '  ghsrv_counts_add(&to->timeouts[GHSRV_TIMEOUT_REVOCATION_URL],
-      now.late - was->late);'
-plant revocation-folded-twice src/server/revocation.c testRevocation_server \
-  'RevocationServer.AnAbandonedAndASharedQuestionAreCountedByName' \
-    '  lf->folded = now;' ''
+    '  out->timeouts[GHSRV_TIMEOUT_REVOCATION_FETCH] = c.fetch_timeouts;
+  out->timeouts[GHSRV_TIMEOUT_REVOCATION_URL] = c.url_timeouts;' \
+    '  out->timeouts[GHSRV_TIMEOUT_REVOCATION_FETCH] = c.url_timeouts;
+  out->timeouts[GHSRV_TIMEOUT_REVOCATION_URL] = c.fetch_timeouts;'
 plant revocation-shared-as-dial src/server/revocation.c testRevocation_server \
   'RevocationServer.AnAbandonedAndASharedQuestionAreCountedByName' \
-    '  ghsrv_counts_add(&to->revocation_shared, now.shared - was->shared);' \
-    '  ghsrv_counts_add(&to->revocation_dials, now.shared - was->shared);'
-plant revocation-unmade-uncounted src/server/revocation.c testRevocation_server \
-  'RevocationServer.MemoryRefusedAtEveryPointOfAFetchLeavesNothingHeld @ revocation-unmade-counted' \
-    '        if (rev->counts != NULL) {' '        if (rev->counts != NULL && i > 100) {'
+    '  out->revocation_dials = c.dials;
+  out->revocation_shared = c.shared;' \
+    '  out->revocation_dials = c.dials + c.shared;'
+plant revocation-abandoned-uncounted src/server/revocation.c testRevocation_server \
+  'RevocationServer.AnAbandonedAndASharedQuestionAreCountedByName' \
+    '  out->revocation_ended[GHSRV_REVOCATION_ABANDONED] = c.abandoned;' ''
 plant balance-revocation src/server/revocation.c testRevocation_server \
   'RevocationServer @ balance-revocation' \
-    '          ghsrv_counts_add(&rev->counts->revocation_asked, 1);' ''
+    '  out->revocation_asked = c.asked;' '  out->revocation_asked = c.dials;'
 
 # ---- What the application is told of each request --------------------------------
 
@@ -10488,16 +9772,6 @@ plant event-record-unnamed src/server/listener.c testEvents \
 plant stop-lets-go-early src/server/server.c testEvents \
   'Events.ADestroyWaitsForAStopToReturn @ stop-holds-server' \
     '  while (server->in_stop) {' '  while (0) {'
-
-# A loop's fetcher off the list before its memory is back.
-plant revocation-freed-uncounted src/server/revocation.c testRevocation_server \
-  'RevocationServer.ALoopsFetcherIsCountedUntilItIsFreed @ revocation-freed-counted' \
-    '  ghsrv_fetch_destroy(lf->core);
-  gcu_allocator_free(rev->budget_alloc, lf);
-  (void)GCU_MUTEX_UNLOCK(rev->lock);' \
-    '  (void)GCU_MUTEX_UNLOCK(rev->lock);
-  ghsrv_fetch_destroy(lf->core);
-  gcu_allocator_free(rev->budget_alloc, lf);'
 
 # Told inside the call that led to it.
 plant event-inline src/server/events.c testEvents \
@@ -12040,7 +11314,7 @@ run_queued
 # some without a plant; they are not read here.)
 untagged=''
 for f in tests/unit/test_revocation_*.cpp tests/unit/test_pha*.cpp \
-    tests/unit/test_fetch_*.cpp tests/unit/test_early*.cpp \
+    tests/unit/test_early*.cpp \
     tests/unit/test_count*.cpp tests/unit/test_report*.cpp tests/counts.h \
     tests/unit/test_event*.cpp tests/unit/test_sentinel*.cpp \
     tests/unit/test_names.cpp tests/unit/test_fit*.cpp \

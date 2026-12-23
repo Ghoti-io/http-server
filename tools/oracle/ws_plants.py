@@ -43,10 +43,8 @@ WS_PLANTS = [
     # The payload of a masked frame is not unmasked: every echo is garbled.
     ("interop-ws-masking-ignored", "http:src/http/ws_conn.c",
      "autobahn-ws-default-1",
-     [("        if (c->fh.masked) {\n"
-       "          ghttp_ws_mask(piece, k, c->fh.mask_key, c->payload_done);\n",
-       "        if (c->fh.masked && 0) {\n"
-       "          ghttp_ws_mask(piece, k, c->fh.mask_key, c->payload_done);\n")]),
+     [("          ghttp_ws_mask(piece, k, c->fh.mask_key, c->payload_done);\n",
+       "")]),
     # The server's END_STREAM after both Closes is never sent: the tunnel's
     # end is awaited and never comes.
     ("interop-ws-tunnel-end-lost", "src/session/session_ws.c",

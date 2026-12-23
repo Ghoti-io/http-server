@@ -10,7 +10,7 @@
  *
  * | Offset | Size | What |
  * | --- | --- | --- |
- * | 0 | 1 | options: bits 0-3 a result code to describe (every member, the count and the values past it); bits 4-5 an engine role and bits 6-7 a protocol, 0 to 3 each, so values outside both enums are reached |
+ * | 0 | 1 | options: bits 0-3 a result code to describe (every member, the count and the values past it); bits 4-5 are not read; bits 6-7 a protocol, 0 to 3, so values outside the enum are reached |
  * | 1 | 1 | flags: bit 0 passes NULL limits, bit 1 NULL timeouts; bits 2-3 choose the creation time: 0 the field below, 1 `GHSRV_TIME_MAX`, 2 one past it, 3 `UINT64_MAX` |
  * | 2 | 8 | the creation time, `now_ms` |
  * | 10 | 8 each | the fields of `GHSRV_Limits` in order, each saturated to `SIZE_MAX` |
@@ -18,9 +18,9 @@
  *
  * A part the input is too short for takes its default (a time of 0, the
  * default settings). Checked: each validation agrees with the rules its header
- * states, written out again here; an engine is created exactly when the role,
- * the protocol, the time and both settings are valid (NULL settings meaning
- * the defaults), reporting the role and protocol it was given, and otherwise
+ * states, written out again here; an engine is created exactly when the
+ * protocol, the time and both settings are valid (NULL settings meaning the
+ * defaults), reporting the protocol it was given, and otherwise
  * nothing is written; a created engine refuses a time earlier than its
  * creation and keeps it otherwise; and a running server given both by a
  * reload takes them, or refuses them and keeps what it had, by the same rules.
@@ -305,17 +305,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   const bool null_timeouts = (flags & 0x2u) != 0;
   Reload(null_limits ? nullptr : &limits, null_timeouts ? nullptr : &timeouts);
 
-  const int role = static_cast<int>((options >> 4) & 0x3u);
   const int kind = static_cast<int>((options >> 6) & 0x3u);
   const bool creatable =
-      (role == GHSRV_ROLE_SERVER || role == GHSRV_ROLE_CLIENT) &&
       (kind == GHSRV_ENGINE_HTTP1 || kind == GHSRV_ENGINE_HTTP2) &&
       (null_limits || LimitsAreValid(limits)) &&
       (null_timeouts || TimeoutsAreValid(timeouts)) && now <= GHSRV_TIME_MAX;
   GHSRV_Engine * const sentinel =
       reinterpret_cast<GHSRV_Engine *>(static_cast<uintptr_t>(0x10));
   GHSRV_Engine * engine = sentinel;
-  const GHSRV_Result made = ghsrv_engine_create(static_cast<GHSRV_Role>(role),
+  const GHSRV_Result made = ghsrv_engine_create(
       static_cast<GHSRV_EngineKind>(kind), null_limits ? nullptr : &limits,
       null_timeouts ? nullptr : &timeouts, now, nullptr, &engine);
   if (creatable && made == GHSRV_ERR_OOM && MemoryRefused()) {
@@ -331,7 +329,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     return 0;
   }
   if (made != GHSRV_OK || engine == sentinel || engine == nullptr ||
-      ghsrv_engine_role(engine) != role || ghsrv_engine_kind(engine) != kind) {
+      ghsrv_engine_kind(engine) != kind) {
     std::abort();
   }
   // The creation time is kept: an earlier time is refused, and the same time

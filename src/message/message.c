@@ -35,10 +35,6 @@
 
 // ---- Small helpers ----------------------------------------------------------
 
-static int role_is_valid(GHSRV_Role role) {
-  return role == GHSRV_ROLE_SERVER || role == GHSRV_ROLE_CLIENT;
-}
-
 static int kind_is_valid(GHSRV_EngineKind kind) {
   return kind == GHSRV_ENGINE_HTTP1 || kind == GHSRV_ENGINE_HTTP2;
 }
@@ -129,10 +125,10 @@ int ghsrv_message_expects_continue(const GHSRV_MessageInfo * request) {
   return expects_of(request) == EXPECTS_CONTINUE;
 }
 
-GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
-    const GHSRV_MessageInfo * request, GHSRV_ExpectPoint at,
-    const GHSRV_ExchangeState * state, GHSRV_ExpectAction * out_action) {
-  if (!role_is_valid(role) || request == NULL || state == NULL ||
+GHSRV_Result ghsrv_message_expect(const GHSRV_MessageInfo * request,
+    GHSRV_ExpectPoint at, const GHSRV_ExchangeState * state,
+    GHSRV_ExpectAction * out_action) {
+  if (request == NULL || state == NULL ||
       out_action == NULL || at < GHSRV_EXPECT_AT_HEAD ||
       at > GHSRV_EXPECT_AT_FINAL_RESPONSE ||
       (request->fields == NULL && request->field_count != 0)) {
@@ -163,26 +159,22 @@ GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
     // Nothing yet: the 100 waits until the content is wanted.
     break;
   case GHSRV_EXPECT_AT_CONTENT_WANTED:
-    // Server: send the 100 unless one was sent, the response has started, or
-    // content has arrived (the server MAY omit it then, and the client is
-    // already sending). Client: wait for the 100 unless it came.
-    if (role == GHSRV_ROLE_SERVER) {
-      if (!state->continue_sent && !state->response_started &&
-          !state->content_received && !state->content_complete &&
-          !state->no_content) {
-        a = GHSRV_EXPECT_CONTINUE;
-      }
-    } else if (!state->continue_sent) {
+    // Send the 100 unless one was sent, the response has started, or content
+    // has arrived (a server MAY omit it then, and the client is already
+    // sending).
+    if (!state->continue_sent && !state->response_started &&
+        !state->content_received && !state->content_complete &&
+        !state->no_content) {
       a = GHSRV_EXPECT_CONTINUE;
     }
     break;
   case GHSRV_EXPECT_AT_FINAL_RESPONSE:
-    // HTTP/1.1, server: a final response with no 100 to a request still
+    // HTTP/1.1: a final response with no 100 to a request still
     // incomplete leaves the connection's next bytes unknowable, so it is
     // closed after the response. HTTP/2 resets the stream instead when the
     // content is incomplete (RFC 9113 section 8.1).
     // A request with no content leaves no bytes in doubt.
-    if (role == GHSRV_ROLE_SERVER && request->kind == GHSRV_ENGINE_HTTP1 &&
+    if (request->kind == GHSRV_ENGINE_HTTP1 &&
         !state->continue_sent && !state->content_complete &&
         !state->no_content) {
       a = GHSRV_EXPECT_CLOSE_AFTER;
@@ -195,9 +187,9 @@ GHSRV_Result ghsrv_message_expect(GHSRV_Role role,
 
 // ---- Content (RFC 9110 sections 6.4.1, 9.3.6, 15) ----------------------------
 
-GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
+GHSRV_Result ghsrv_message_content_rule(
     const GHSRV_MessageInfo * response, GHSRV_ContentRule * out_rule) {
-  if (!role_is_valid(role) || response == NULL || out_rule == NULL ||
+  if (response == NULL || out_rule == NULL ||
       response->status < 100 || response->status > 599 ||
       (response->method == NULL && response->method_len != 0)) {
     return GHSRV_ERR_INVALID;
@@ -217,8 +209,7 @@ GHSRV_Result ghsrv_message_content_rule(GHSRV_Role role,
 
 // ---- The fields the library owns ---------------------------------------------
 
-static int field_is_owned(
-    GHSRV_Role role, GHSRV_EngineKind kind, const GHSRV_Field * f) {
+static int field_is_owned(GHSRV_EngineKind kind, const GHSRV_Field * f) {
   static const char * const always[] = {"content-length",
       "transfer-encoding", "connection", "keep-alive", "proxy-connection",
       "upgrade"};
@@ -230,13 +221,7 @@ static int field_is_owned(
   if (kind == GHSRV_ENGINE_HTTP2 && name_is(f->name, f->name_len, "te")) {
     return 1;
   }
-  if (role == GHSRV_ROLE_SERVER && name_is(f->name, f->name_len, "date")) {
-    return 1;
-  }
-  if (role == GHSRV_ROLE_CLIENT && name_is(f->name, f->name_len, "host")) {
-    return 1;
-  }
-  return 0;
+  return name_is(f->name, f->name_len, "date");
 }
 
 static int field_is_well_formed(const GHSRV_Field * f) {
@@ -260,16 +245,15 @@ static int field_is_well_formed(const GHSRV_Field * f) {
   return 1;
 }
 
-GHSRV_Result ghsrv_message_check_fields(
-    GHSRV_Role role, const GHSRV_MessageInfo * message) {
-  if (!role_is_valid(role) || message == NULL ||
+GHSRV_Result ghsrv_message_check_fields(const GHSRV_MessageInfo * message) {
+  if (message == NULL ||
       !kind_is_valid(message->kind) ||
       (message->fields == NULL && message->field_count != 0)) {
     return GHSRV_ERR_INVALID;
   }
   for (size_t i = 0; i < message->field_count; i++) {
     const GHSRV_Field * f = &message->fields[i];
-    if (!field_is_well_formed(f) || field_is_owned(role, message->kind, f)) {
+    if (!field_is_well_formed(f) || field_is_owned(message->kind, f)) {
       return GHSRV_ERR_INVALID;
     }
   }
@@ -278,9 +262,8 @@ GHSRV_Result ghsrv_message_check_fields(
 
 // ---- Trailer fields (RFC 9110 sections 6.5.1 and 6.5.2) ---------------------
 
-GHSRV_Result ghsrv_message_check_trailers(
-    GHSRV_Role role, const GHSRV_MessageInfo * message) {
-  GHSRV_Result r = ghsrv_message_check_fields(role, message);
+GHSRV_Result ghsrv_message_check_trailers(const GHSRV_MessageInfo * message) {
+  GHSRV_Result r = ghsrv_message_check_fields(message);
   if (r != GHSRV_OK) {
     return r;
   }
@@ -599,16 +582,13 @@ static GHSRV_Result h2_timeout(GHSRV_TimeoutKind which,
   return GHSRV_ERR_INVALID;
 }
 
-GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
+GHSRV_Result ghsrv_message_refusal_outcome(
     GHSRV_EngineKind kind, GHSRV_RefusalCause cause,
     const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome) {
-  if (!role_is_valid(role) || !kind_is_valid(kind) || state == NULL ||
+  if (!kind_is_valid(kind) || state == NULL ||
       out_outcome == NULL || cause < GHSRV_REFUSE_MALFORMED ||
       cause > GHSRV_REFUSE_CONNECT_PROTOCOL) {
     return GHSRV_ERR_INVALID;
-  }
-  if (role != GHSRV_ROLE_SERVER) {
-    return GHSRV_ERR_UNSUPPORTED;
   }
   if (kind == GHSRV_ENGINE_HTTP2) {
     h2_refusal(cause, state, out_outcome);
@@ -627,16 +607,13 @@ GHSRV_Result ghsrv_message_refusal_outcome(GHSRV_Role role,
   return GHSRV_OK;
 }
 
-GHSRV_Result ghsrv_message_timeout_outcome(GHSRV_Role role,
+GHSRV_Result ghsrv_message_timeout_outcome(
     GHSRV_EngineKind kind, GHSRV_TimeoutKind which,
     const GHSRV_ExchangeState * state, GHSRV_Outcome * out_outcome) {
-  if (!role_is_valid(role) || !kind_is_valid(kind) || state == NULL ||
+  if (!kind_is_valid(kind) || state == NULL ||
       out_outcome == NULL || which < GHSRV_TIMEOUT_H1_HEAD ||
       which > GHSRV_TIMEOUT_DRAIN) {
     return GHSRV_ERR_INVALID;
-  }
-  if (role != GHSRV_ROLE_SERVER) {
-    return GHSRV_ERR_UNSUPPORTED;
   }
   if (kind == GHSRV_ENGINE_HTTP2) {
     return h2_timeout(which, state, out_outcome);

@@ -578,7 +578,7 @@ static int options_valid(GHSRV_WsConn * wc, const GHSRV_WsOptions * o) {
   info.kind = wc->s->engine->kind;
   info.fields = o->fields;
   info.field_count = o->field_count;
-  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+  if (ghsrv_message_check_fields(&info) != GHSRV_OK) {
     return 0;
   }
   for (size_t i = 0; i < o->field_count; i++) {
@@ -641,7 +641,6 @@ static void progress(GHSRV_WsConn * wc) {
   }
   GHSRV_WsParams p;
   memset(&p, 0, sizeof p);
-  p.role = GHSRV_ROLE_SERVER;
   p.limits = &s->engine->limits;
   p.timeouts = &s->engine->timeouts;
   p.allocator = s->allocator;

@@ -3,8 +3,7 @@
  *
  * The shared message layer: the content-length count, which is built; the
  * date's range; and every other entry point declared and, until each rule is
- * built, saying so in both roles and both versions, writing none of its
- * outputs.
+ * built, saying so in both versions, writing none of its outputs.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -23,7 +22,6 @@
 
 namespace {
 
-const GHSRV_Role kRoles[] = {GHSRV_ROLE_SERVER, GHSRV_ROLE_CLIENT};
 const GHSRV_EngineKind kKinds[] = {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2};
 const GHSRV_Field kFields[] = {{"expect", 6, "100-continue", 12}};
 
@@ -176,10 +174,10 @@ GHSRV_ExchangeState NoState() {
   return s;
 }
 
-GHSRV_ExpectAction ExpectAt(GHSRV_Role role, const GHSRV_MessageInfo & m,
+GHSRV_ExpectAction ExpectAt(const GHSRV_MessageInfo & m,
     GHSRV_ExpectPoint at, const GHSRV_ExchangeState & state) {
   auto action = static_cast<GHSRV_ExpectAction>(0x5A);
-  EXPECT_EQ(ghsrv_message_expect(role, &m, at, &state, &action), GHSRV_OK);
+  EXPECT_EQ(ghsrv_message_expect(&m, at, &state, &action), GHSRV_OK);
   return action;
 }
 
@@ -189,14 +187,14 @@ TEST(MessageExpect, HundredContinueIsSentWhenTheContentIsFirstWanted) {
   for (GHSRV_EngineKind kind : kKinds) {
     const GHSRV_MessageInfo m = ARequest(kind);
     GHSRV_ExchangeState s = NoState();
-    EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_HEAD, s),
+    EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_HEAD, s),
         GHSRV_EXPECT_NONE);
-    EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
+    EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
         GHSRV_EXPECT_CONTINUE);
     s.continue_sent = 1;
-    EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
+    EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
         GHSRV_EXPECT_NONE);
-    EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_FINAL_RESPONSE, s),
+    EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_FINAL_RESPONSE, s),
         GHSRV_EXPECT_NONE);
   }
 }
@@ -207,15 +205,15 @@ TEST(MessageExpect, NoHundredAfterContentHasArrivedOrTheResponseStarted) {
   const GHSRV_MessageInfo m = ARequest(GHSRV_ENGINE_HTTP1);
   GHSRV_ExchangeState s = NoState();
   s.content_received = 1;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
       GHSRV_EXPECT_NONE);
   s = NoState();
   s.content_complete = 1;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
       GHSRV_EXPECT_NONE);
   s = NoState();
   s.response_started = 1;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
       GHSRV_EXPECT_NONE);
 }
 
@@ -226,9 +224,9 @@ TEST(MessageExpect, NoContentNeedsNoHundredAndNoClose) {
   const GHSRV_MessageInfo m = ARequest(GHSRV_ENGINE_HTTP1);
   GHSRV_ExchangeState s = NoState();
   s.no_content = 1;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
       GHSRV_EXPECT_NONE);
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_FINAL_RESPONSE, s),
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_FINAL_RESPONSE, s),
       GHSRV_EXPECT_NONE);
 }
 
@@ -236,18 +234,18 @@ TEST(MessageExpect, NoContentNeedsNoHundredAndNoClose) {
 // connection after it; HTTP/2 resets the stream instead, elsewhere.
 TEST(MessageExpect, AFinalResponseWithoutAHundredClosesHttp1) {
   GHSRV_ExchangeState s = NoState();
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, ARequest(GHSRV_ENGINE_HTTP1),
+  EXPECT_EQ(ExpectAt(ARequest(GHSRV_ENGINE_HTTP1),
                 GHSRV_EXPECT_AT_FINAL_RESPONSE, s),
       GHSRV_EXPECT_CLOSE_AFTER);
   s.content_received = 1;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, ARequest(GHSRV_ENGINE_HTTP1),
+  EXPECT_EQ(ExpectAt(ARequest(GHSRV_ENGINE_HTTP1),
                 GHSRV_EXPECT_AT_FINAL_RESPONSE, s),
       GHSRV_EXPECT_CLOSE_AFTER);
   s.content_complete = 1;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, ARequest(GHSRV_ENGINE_HTTP1),
+  EXPECT_EQ(ExpectAt(ARequest(GHSRV_ENGINE_HTTP1),
                 GHSRV_EXPECT_AT_FINAL_RESPONSE, s),
       GHSRV_EXPECT_NONE);
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, ARequest(GHSRV_ENGINE_HTTP2),
+  EXPECT_EQ(ExpectAt(ARequest(GHSRV_ENGINE_HTTP2),
                 GHSRV_EXPECT_AT_FINAL_RESPONSE, NoState()),
       GHSRV_EXPECT_NONE);
 }
@@ -262,7 +260,7 @@ TEST(MessageExpect, HttpOneZeroIgnoresEveryExpectation) {
     }
     for (int at = GHSRV_EXPECT_AT_HEAD; at <= GHSRV_EXPECT_AT_FINAL_RESPONSE;
          at++) {
-      EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m,
+      EXPECT_EQ(ExpectAt(m,
                     static_cast<GHSRV_ExpectPoint>(at), NoState()),
           GHSRV_EXPECT_NONE)
           << at;
@@ -278,29 +276,19 @@ TEST(MessageExpect, AnotherExpectationFailsAndTheFieldIsAList) {
       {"x", 1, "y", 1}, {"expect", 6, "100-continue, foo", 17}};
   m.fields = mixed;
   m.field_count = 3;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_HEAD, NoState()),
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_HEAD, NoState()),
       GHSRV_EXPECT_FAILED);
   m.field_count = 2;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_HEAD, NoState()),
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_HEAD, NoState()),
       GHSRV_EXPECT_NONE);
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED,
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_CONTENT_WANTED,
                 NoState()),
       GHSRV_EXPECT_CONTINUE);
   const GHSRV_Field empty[] = {{"expect", 6, nullptr, 0}};
   m.fields = empty;
   m.field_count = 1;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_SERVER, m, GHSRV_EXPECT_AT_CONTENT_WANTED,
+  EXPECT_EQ(ExpectAt(m, GHSRV_EXPECT_AT_CONTENT_WANTED,
                 NoState()),
-      GHSRV_EXPECT_NONE);
-}
-
-TEST(MessageExpect, AClientWaitsForTheHundred) {
-  const GHSRV_MessageInfo m = ARequest(GHSRV_ENGINE_HTTP1);
-  GHSRV_ExchangeState s = NoState();
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_CLIENT, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
-      GHSRV_EXPECT_CONTINUE);
-  s.continue_sent = 1;
-  EXPECT_EQ(ExpectAt(GHSRV_ROLE_CLIENT, m, GHSRV_EXPECT_AT_CONTENT_WANTED, s),
       GHSRV_EXPECT_NONE);
 }
 
@@ -308,19 +296,16 @@ TEST(MessageExpect, RefusesBadArguments) {
   const GHSRV_MessageInfo m = ARequest(GHSRV_ENGINE_HTTP1);
   const GHSRV_ExchangeState s = NoState();
   GHSRV_ExpectAction a;
-  EXPECT_EQ(ghsrv_message_expect(static_cast<GHSRV_Role>(0), &m,
-                GHSRV_EXPECT_AT_HEAD, &s, &a),
-      GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_expect(GHSRV_ROLE_SERVER, &m,
+  EXPECT_EQ(ghsrv_message_expect(&m,
                 static_cast<GHSRV_ExpectPoint>(0), &s, &a),
       GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_expect(GHSRV_ROLE_SERVER, nullptr,
+  EXPECT_EQ(ghsrv_message_expect(nullptr,
                 GHSRV_EXPECT_AT_HEAD, &s, &a),
       GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_expect(GHSRV_ROLE_SERVER, &m, GHSRV_EXPECT_AT_HEAD,
+  EXPECT_EQ(ghsrv_message_expect(&m, GHSRV_EXPECT_AT_HEAD,
                 nullptr, &a),
       GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_expect(GHSRV_ROLE_SERVER, &m, GHSRV_EXPECT_AT_HEAD,
+  EXPECT_EQ(ghsrv_message_expect(&m, GHSRV_EXPECT_AT_HEAD,
                 &s, nullptr),
       GHSRV_ERR_INVALID);
 }
@@ -328,28 +313,26 @@ TEST(MessageExpect, RefusesBadArguments) {
 // ---- The content rule (RFC 9110 sections 6.4.1, 9.3.2, 9.3.6) --------------------
 
 TEST(MessageContent, HeadOneXxTwoOhFourAndThreeOhFourCarryNone) {
-  for (GHSRV_Role role : kRoles) {
-    for (GHSRV_EngineKind kind : kKinds) {
-      GHSRV_MessageInfo m = AResponse(kind);
-      GHSRV_ContentRule rule;
-      // A response to HEAD, whatever its status.
-      for (uint16_t status : {200, 404, 500}) {
-        m.status = status;
-        ASSERT_EQ(ghsrv_message_content_rule(role, &m, &rule), GHSRV_OK);
-        EXPECT_EQ(rule, GHSRV_CONTENT_NONE) << status;
-      }
-      m.method = "GET";
-      m.method_len = 3;
-      for (uint16_t status : {100, 103, 199, 204, 304}) {
-        m.status = status;
-        ASSERT_EQ(ghsrv_message_content_rule(role, &m, &rule), GHSRV_OK);
-        EXPECT_EQ(rule, GHSRV_CONTENT_NONE) << status;
-      }
-      for (uint16_t status : {200, 205, 302, 404, 599}) {
-        m.status = status;
-        ASSERT_EQ(ghsrv_message_content_rule(role, &m, &rule), GHSRV_OK);
-        EXPECT_EQ(rule, GHSRV_CONTENT_FRAMED) << status;
-      }
+  for (GHSRV_EngineKind kind : kKinds) {
+    GHSRV_MessageInfo m = AResponse(kind);
+    GHSRV_ContentRule rule;
+    // A response to HEAD, whatever its status.
+    for (uint16_t status : {200, 404, 500}) {
+      m.status = status;
+      ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
+      EXPECT_EQ(rule, GHSRV_CONTENT_NONE) << status;
+    }
+    m.method = "GET";
+    m.method_len = 3;
+    for (uint16_t status : {100, 103, 199, 204, 304}) {
+      m.status = status;
+      ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
+      EXPECT_EQ(rule, GHSRV_CONTENT_NONE) << status;
+    }
+    for (uint16_t status : {200, 205, 302, 404, 599}) {
+      m.status = status;
+      ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
+      EXPECT_EQ(rule, GHSRV_CONTENT_FRAMED) << status;
     }
   }
 }
@@ -361,17 +344,17 @@ TEST(MessageContent, ATwoXxToConnectIsATunnelAndOnlyThat) {
   GHSRV_ContentRule rule;
   for (uint16_t status : {200, 299}) {
     m.status = status;
-    ASSERT_EQ(ghsrv_message_content_rule(GHSRV_ROLE_SERVER, &m, &rule),
+    ASSERT_EQ(ghsrv_message_content_rule(&m, &rule),
         GHSRV_OK);
     EXPECT_EQ(rule, GHSRV_CONTENT_TUNNEL);
   }
   m.status = 407;
-  ASSERT_EQ(ghsrv_message_content_rule(GHSRV_ROLE_SERVER, &m, &rule), GHSRV_OK);
+  ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
   EXPECT_EQ(rule, GHSRV_CONTENT_FRAMED);
   // Methods are case-sensitive: "connect" is not CONNECT.
   m.method = "connect";
   m.status = 200;
-  ASSERT_EQ(ghsrv_message_content_rule(GHSRV_ROLE_SERVER, &m, &rule), GHSRV_OK);
+  ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
   EXPECT_EQ(rule, GHSRV_CONTENT_FRAMED);
 }
 
@@ -380,15 +363,13 @@ TEST(MessageContent, RefusesBadArguments) {
   GHSRV_ContentRule rule;
   for (uint16_t status : {0, 99, 600}) {
     m.status = status;
-    EXPECT_EQ(ghsrv_message_content_rule(GHSRV_ROLE_SERVER, &m, &rule),
+    EXPECT_EQ(ghsrv_message_content_rule(&m, &rule),
         GHSRV_ERR_INVALID);
   }
   m.status = 200;
-  EXPECT_EQ(ghsrv_message_content_rule(GHSRV_ROLE_SERVER, nullptr, &rule),
+  EXPECT_EQ(ghsrv_message_content_rule(nullptr, &rule),
       GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_content_rule(GHSRV_ROLE_SERVER, &m, nullptr),
-      GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_content_rule(static_cast<GHSRV_Role>(3), &m, &rule),
+  EXPECT_EQ(ghsrv_message_content_rule(&m, nullptr),
       GHSRV_ERR_INVALID);
 }
 
@@ -396,42 +377,35 @@ TEST(MessageContent, RefusesBadArguments) {
 
 namespace {
 
-GHSRV_Result CheckOne(GHSRV_Role role, GHSRV_EngineKind kind, const char * name,
+GHSRV_Result CheckOne(GHSRV_EngineKind kind, const char * name,
     const char * value) {
   GHSRV_Field f = {name, std::strlen(name), value, std::strlen(value)};
   GHSRV_MessageInfo m = AResponse(kind);
   m.fields = &f;
   m.field_count = 1;
-  return ghsrv_message_check_fields(role, &m);
+  return ghsrv_message_check_fields(&m);
 }
 
 }  // namespace
 
 TEST(MessageFields, TheFramingAndConnectionFieldsAreTheLibrarys) {
-  for (GHSRV_Role role : kRoles) {
-    for (GHSRV_EngineKind kind : kKinds) {
-      for (const char * name : {"Content-Length", "content-length",
-               "TRANSFER-ENCODING", "Connection", "Keep-Alive",
-               "Proxy-Connection", "Upgrade"}) {
-        EXPECT_EQ(CheckOne(role, kind, name, "1"), GHSRV_ERR_INVALID) << name;
-      }
-      EXPECT_EQ(CheckOne(role, kind, "Content-Type", "text/plain"), GHSRV_OK);
-      EXPECT_EQ(CheckOne(role, kind, "Server", "x"), GHSRV_OK);
+  for (GHSRV_EngineKind kind : kKinds) {
+    for (const char * name : {"Content-Length", "content-length",
+             "TRANSFER-ENCODING", "Connection", "Keep-Alive",
+             "Proxy-Connection", "Upgrade"}) {
+      EXPECT_EQ(CheckOne(kind, name, "1"), GHSRV_ERR_INVALID) << name;
     }
+    EXPECT_EQ(CheckOne(kind, "Content-Type", "text/plain"), GHSRV_OK);
+    EXPECT_EQ(CheckOne(kind, "Server", "x"), GHSRV_OK);
   }
-  // A server writes Date; a client writes Host from the authority; HTTP/2
-  // refuses TE as connection-specific (RFC 9113 section 8.2.2).
-  EXPECT_EQ(CheckOne(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, "date", "x"),
+  // The library writes Date, and Host is a request's; HTTP/2 refuses TE as connection-specific (RFC 9113 section 8.2.2).
+  EXPECT_EQ(CheckOne(GHSRV_ENGINE_HTTP1, "date", "x"),
       GHSRV_ERR_INVALID);
-  EXPECT_EQ(CheckOne(GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1, "date", "x"),
+  EXPECT_EQ(CheckOne(GHSRV_ENGINE_HTTP1, "Host", "x"),
       GHSRV_OK);
-  EXPECT_EQ(CheckOne(GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1, "Host", "x"),
+  EXPECT_EQ(CheckOne(GHSRV_ENGINE_HTTP2, "TE", "trailers"),
       GHSRV_ERR_INVALID);
-  EXPECT_EQ(CheckOne(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, "Host", "x"),
-      GHSRV_OK);
-  EXPECT_EQ(CheckOne(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2, "TE", "trailers"),
-      GHSRV_ERR_INVALID);
-  EXPECT_EQ(CheckOne(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, "TE", "trailers"),
+  EXPECT_EQ(CheckOne(GHSRV_ENGINE_HTTP1, "TE", "trailers"),
       GHSRV_OK);
 }
 
@@ -439,7 +413,7 @@ TEST(MessageFields, TheFramingAndConnectionFieldsAreTheLibrarys) {
 // name is a token: nothing an application passes can split the head.
 TEST(MessageFields, NoFieldCanSplitTheHead) {
   for (const char * value : {"a\r\nX-Injected: 1", "a\nb", "a\rb", "\x7f"}) {
-    EXPECT_EQ(CheckOne(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, "X-A", value),
+    EXPECT_EQ(CheckOne(GHSRV_ENGINE_HTTP1, "X-A", value),
         GHSRV_ERR_INVALID)
         << value;
   }
@@ -447,17 +421,17 @@ TEST(MessageFields, NoFieldCanSplitTheHead) {
   GHSRV_MessageInfo m = AResponse(GHSRV_ENGINE_HTTP1);
   m.fields = &nul;
   m.field_count = 1;
-  EXPECT_EQ(ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &m),
+  EXPECT_EQ(ghsrv_message_check_fields(&m),
       GHSRV_ERR_INVALID);
   for (const char * name : {"X A", "X:A", "X\r\nA", "(x)", "x@y"}) {
-    EXPECT_EQ(CheckOne(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, name, "1"),
+    EXPECT_EQ(CheckOne(GHSRV_ENGINE_HTTP1, name, "1"),
         GHSRV_ERR_INVALID)
         << name;
   }
-  EXPECT_EQ(CheckOne(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, "X-A",
+  EXPECT_EQ(CheckOne(GHSRV_ENGINE_HTTP1, "X-A",
                 "tab\tand obs-text \xC3\xA9"),
       GHSRV_OK);
-  EXPECT_EQ(CheckOne(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1,
+  EXPECT_EQ(CheckOne(GHSRV_ENGINE_HTTP1,
                 "!#$%&'*+-.^_`|~09azAZ", ""),
       GHSRV_OK);
 }
@@ -492,8 +466,7 @@ TEST(MessageRefusal, EachCauseHasItsStatusAndClosesHttp1) {
   for (const auto & r : rows) {
     GHSRV_ExchangeState s = NoState();
     GHSRV_Outcome o = Untouched();
-    ASSERT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
-                  GHSRV_ENGINE_HTTP1, r.cause, &s, &o),
+    ASSERT_EQ(ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP1, r.cause, &s, &o),
         GHSRV_OK);
     EXPECT_EQ(o.action, GHSRV_OUTCOME_RESPOND_AND_CLOSE) << r.cause;
     EXPECT_EQ(o.status, r.status) << r.cause;
@@ -503,8 +476,7 @@ TEST(MessageRefusal, EachCauseHasItsStatusAndClosesHttp1) {
     s.response_started = 1;
     s.dispatched = 1;
     o = Untouched();
-    ASSERT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
-                  GHSRV_ENGINE_HTTP1, r.cause, &s, &o),
+    ASSERT_EQ(ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP1, r.cause, &s, &o),
         GHSRV_OK);
     EXPECT_EQ(o.action, GHSRV_OUTCOME_CLOSE) << r.cause;
     EXPECT_EQ(o.status, 0);
@@ -517,8 +489,7 @@ namespace {
 GHSRV_Outcome H2Refuse(GHSRV_RefusalCause cause,
     const GHSRV_ExchangeState & s) {
   GHSRV_Outcome o = Untouched();
-  EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
-                GHSRV_ENGINE_HTTP2, cause, &s, &o),
+  EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP2, cause, &s, &o),
       GHSRV_OK)
       << cause;
   return o;
@@ -536,8 +507,7 @@ TEST(MessageRefusal, Http2OutcomesAreTheTable) {
         cause == GHSRV_REFUSE_DRAINING;
     GHSRV_ExchangeState s = NoState();
     GHSRV_Outcome h1 = Untouched();
-    ASSERT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
-                  GHSRV_ENGINE_HTTP1, cause, &s, &h1),
+    ASSERT_EQ(ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP1, cause, &s, &h1),
         GHSRV_OK);
     GHSRV_Outcome o = H2Refuse(cause, s);
     if (retry) {
@@ -573,32 +543,18 @@ TEST(MessageRefusal, Http2OutcomesAreTheTable) {
   }
 }
 
-TEST(MessageRefusal, TheClientsTablesAreBuiltWithItsEngines) {
+TEST(MessageRefusal, RefusesBadArguments) {
   GHSRV_ExchangeState s = NoState();
-  for (int cause = GHSRV_REFUSE_MALFORMED; cause <= GHSRV_REFUSE_CONNECT_PROTOCOL;
-       cause++) {
-    for (auto [role, kind] : {std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1},
-             std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP2}}) {
-      GHSRV_Outcome o = Untouched();
-      const GHSRV_Outcome untouched = o;
-      EXPECT_EQ(ghsrv_message_refusal_outcome(role, kind,
-                    static_cast<GHSRV_RefusalCause>(cause), &s, &o),
-          GHSRV_ERR_UNSUPPORTED);
-      EXPECT_EQ(std::memcmp(&o, &untouched, sizeof o), 0);
-    }
-  }
   GHSRV_Outcome o;
   // A 425 is written by the engines themselves, only before a dispatch, and
   // has no row.
   for (int cause : {0, static_cast<int>(GHSRV_REFUSE_TOO_EARLY),
            GHSRV_REFUSE_TOO_EARLY + 1}) {
-    EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
-                  GHSRV_ENGINE_HTTP1, static_cast<GHSRV_RefusalCause>(cause),
+    EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP1, static_cast<GHSRV_RefusalCause>(cause),
                   &s, &o),
         GHSRV_ERR_INVALID);
   }
-  EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
-                GHSRV_ENGINE_HTTP1, GHSRV_REFUSE_MALFORMED, nullptr, &o),
+  EXPECT_EQ(ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP1, GHSRV_REFUSE_MALFORMED, nullptr, &o),
       GHSRV_ERR_INVALID);
 }
 
@@ -608,7 +564,7 @@ namespace {
 
 GHSRV_Outcome Fire(GHSRV_TimeoutKind which, const GHSRV_ExchangeState & s) {
   GHSRV_Outcome o = Untouched();
-  EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1,
+  EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ENGINE_HTTP1,
                 which, &s, &o),
       GHSRV_OK)
       << which;
@@ -657,8 +613,7 @@ TEST(MessageTimeout, Http1OutcomesAreTheTable) {
            GHSRV_TIMEOUT_H2_PREFACE, GHSRV_TIMEOUT_H2_IDLE,
            GHSRV_TIMEOUT_H2_SETTINGS_ACK,
            GHSRV_TIMEOUT_H2_CONNECTION_WRITE}) {
-    EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
-                  GHSRV_ENGINE_HTTP1, k, &s, &o),
+    EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ENGINE_HTTP1, k, &s, &o),
         GHSRV_ERR_INVALID);
   }
 }
@@ -691,8 +646,7 @@ TEST(MessageTimeout, Http2OutcomesAreTheTable) {
   s.dispatched = 1;
   for (const auto & r : rows) {
     GHSRV_Outcome o = Untouched();
-    ASSERT_EQ(ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
-                  GHSRV_ENGINE_HTTP2, r.kind, &s, &o),
+    ASSERT_EQ(ghsrv_message_timeout_outcome(GHSRV_ENGINE_HTTP2, r.kind, &s, &o),
         GHSRV_OK)
         << r.kind;
     if (r.kind == GHSRV_TIMEOUT_WRITE_PROGRESS) {
@@ -707,24 +661,9 @@ TEST(MessageTimeout, Http2OutcomesAreTheTable) {
   for (GHSRV_TimeoutKind k : {GHSRV_TIMEOUT_H1_HEAD, GHSRV_TIMEOUT_H1_IDLE,
            GHSRV_TIMEOUT_PHA_ANSWER}) {
     GHSRV_Outcome o = Untouched();
-    EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
-                  GHSRV_ENGINE_HTTP2, k, &s, &o),
+    EXPECT_EQ(ghsrv_message_timeout_outcome(GHSRV_ENGINE_HTTP2, k, &s, &o),
         GHSRV_ERR_INVALID)
         << k;
-  }
-}
-
-TEST(MessageTimeout, TheClientsTablesAreBuiltWithItsEngines) {
-  GHSRV_ExchangeState s = NoState();
-  for (int which = GHSRV_TIMEOUT_H1_HEAD; which <= GHSRV_TIMEOUT_DRAIN;
-       which++) {
-    for (auto [role, kind] : {std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP2},
-             std::pair{GHSRV_ROLE_CLIENT, GHSRV_ENGINE_HTTP1}}) {
-      GHSRV_Outcome o = Untouched();
-      EXPECT_EQ(ghsrv_message_timeout_outcome(role, kind,
-                    static_cast<GHSRV_TimeoutKind>(which), &s, &o),
-          GHSRV_ERR_UNSUPPORTED);
-    }
   }
 }
 

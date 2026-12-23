@@ -24,9 +24,8 @@
  * The engine entry points: everything every protocol shares, then the
  * protocol's table.
  *
- * Each entry point checks, in this order: the engine and, for a call only one
- * role may make, the role; then its other arguments and the time. Only a call
- * that passes every check keeps its time and reaches the protocol.
+ * Each entry point checks the engine, its other arguments and the time. Only
+ * a call that passes every check keeps its time and reaches the protocol.
  */
 
 #include <ghoti.io/http-server/macros.h>
@@ -38,22 +37,14 @@
 
 #include <string.h>
 
-const GHSRV_EngineOps * ghsrv_engine_ops_for(
-    GHSRV_Role role, GHSRV_EngineKind kind) {
+const GHSRV_EngineOps * ghsrv_engine_ops_for(GHSRV_EngineKind kind) {
   switch (kind) {
   case GHSRV_ENGINE_HTTP1:
-    // The HTTP/1.1 client is built for its one user, the revocation
-    // fetcher.
-    return role == GHSRV_ROLE_SERVER ? &ghsrv_h1_server_ops
-                                     : &ghsrv_h1_client_ops;
+    return &ghsrv_h1_server_ops;
   case GHSRV_ENGINE_HTTP2:
-    return role == GHSRV_ROLE_SERVER ? &ghsrv_h2_server_ops : NULL;
+    return &ghsrv_h2_server_ops;
   }
   return NULL;
-}
-
-static int role_is_valid(GHSRV_Role role) {
-  return role == GHSRV_ROLE_SERVER || role == GHSRV_ROLE_CLIENT;
 }
 
 static int kind_is_valid(GHSRV_EngineKind kind) {
@@ -96,33 +87,6 @@ static int exchange_is_valid(const GHSRV_Engine * engine, uint64_t exchange) {
   return engine->kind != GHSRV_ENGINE_HTTP2 || exchange <= GHSRV_H2_STREAM_MAX;
 }
 
-// What a request head carries depends on its form (RFC 9110 section 7.1,
-// RFC 9113 sections 8.3.1 and 8.5, RFC 8441 section 4).
-static int request_head_is_valid(
-    const GHSRV_Engine * engine, const GHSRV_RequestHead * head) {
-  if (!text_is_set(head->method, head->method_len) ||
-      !text_is_set(head->authority, head->authority_len) ||
-      !bytes_are_valid(head->scheme, head->scheme_len) ||
-      !bytes_are_valid(head->target, head->target_len) ||
-      !bytes_are_valid(head->protocol, head->protocol_len) ||
-      !fields_are_valid(head->fields, head->field_count)) {
-    return 0;
-  }
-  // Methods are case-sensitive (RFC 9110 section 9.1).
-  const int connect = head->method_len == 7 &&
-      memcmp(head->method, "CONNECT", 7) == 0;
-  const int scheme_and_target = head->scheme_len != 0 && head->target_len != 0;
-  if (head->protocol_len != 0) {
-    // Extended CONNECT exists only in HTTP/2, and carries both.
-    return connect && engine->kind == GHSRV_ENGINE_HTTP2 && scheme_and_target;
-  }
-  if (connect) {
-    // CONNECT names only the authority it connects to.
-    return head->scheme_len == 0 && head->target_len == 0;
-  }
-  return scheme_and_target;
-}
-
 static int response_head_is_valid(
     const GHSRV_Engine * engine, const GHSRV_ResponseHead * head, int end) {
   if (head->status < 100 || head->status > 599) {
@@ -140,20 +104,20 @@ static int response_head_is_valid(
   return fields_are_valid(head->fields, head->field_count);
 }
 
-GHSRV_Result ghsrv_engine_create_with(GHSRV_Role role, GHSRV_EngineKind kind,
+GHSRV_Result ghsrv_engine_create_with(GHSRV_EngineKind kind,
     const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
     const GHSRV_Timeouts * timeouts, uint64_t now_ms,
     const GHSRV_Allocator * allocator, GHSRV_Engine ** out_engine) {
-  return ghsrv_engine_create_ws(role, kind, ops, limits, timeouts, now_ms,
+  return ghsrv_engine_create_ws(kind, ops, limits, timeouts, now_ms,
       allocator, 0, out_engine);
 }
 
-GHSRV_Result ghsrv_engine_create_ws(GHSRV_Role role, GHSRV_EngineKind kind,
+GHSRV_Result ghsrv_engine_create_ws(GHSRV_EngineKind kind,
     const GHSRV_EngineOps * ops, const GHSRV_Limits * limits,
     const GHSRV_Timeouts * timeouts, uint64_t now_ms,
     const GHSRV_Allocator * allocator, int ws_enabled,
     GHSRV_Engine ** out_engine) {
-  if (out_engine == NULL || !role_is_valid(role) || !kind_is_valid(kind) ||
+  if (out_engine == NULL || !kind_is_valid(kind) ||
       now_ms > GHSRV_TIME_MAX) {
     return GHSRV_ERR_INVALID;
   }
@@ -180,7 +144,6 @@ GHSRV_Result ghsrv_engine_create_ws(GHSRV_Role role, GHSRV_EngineKind kind,
   if (e == NULL) {
     return GHSRV_ERR_OOM;
   }
-  e->role = role;
   e->kind = kind;
   e->limits = l;
   e->timeouts = t;
@@ -206,15 +169,14 @@ GHSRV_Result ghsrv_engine_create_ws(GHSRV_Role role, GHSRV_EngineKind kind,
   return GHSRV_OK;
 }
 
-GHSRV_Result ghsrv_engine_create(GHSRV_Role role, GHSRV_EngineKind kind,
+GHSRV_Result ghsrv_engine_create(GHSRV_EngineKind kind,
     const GHSRV_Limits * limits, const GHSRV_Timeouts * timeouts,
     uint64_t now_ms, const GHSRV_Allocator * allocator,
     GHSRV_Engine ** out_engine) {
   // An invalid kind finds no table; create_with refuses it anyway.
-  const GHSRV_EngineOps * ops = kind_is_valid(kind) && role_is_valid(role)
-      ? ghsrv_engine_ops_for(role, kind)
-      : NULL;
-  return ghsrv_engine_create_with(role, kind, ops, limits, timeouts, now_ms,
+  const GHSRV_EngineOps * ops =
+      kind_is_valid(kind) ? ghsrv_engine_ops_for(kind) : NULL;
+  return ghsrv_engine_create_with(kind, ops, limits, timeouts, now_ms,
       allocator, out_engine);
 }
 
@@ -468,10 +430,6 @@ void ghsrv_engine_set_refused(
   engine->refused_user = user;
 }
 
-GHSRV_Role ghsrv_engine_role(const GHSRV_Engine * engine) {
-  return engine == NULL ? (GHSRV_Role)0 : engine->role;
-}
-
 GHSRV_EngineKind ghsrv_engine_kind(const GHSRV_Engine * engine) {
   return engine == NULL ? (GHSRV_EngineKind)0 : engine->kind;
 }
@@ -588,12 +546,7 @@ uint64_t ghsrv_engine_next_deadline(const GHSRV_Engine * engine) {
 
 GHSRV_Result ghsrv_engine_respond(GHSRV_Engine * engine, uint64_t now_ms,
     uint64_t exchange, const GHSRV_ResponseHead * head, int end) {
-  // The role first: a client has no response to send, whatever else is
-  // wrong with the call.
-  if (engine == NULL || engine->role != GHSRV_ROLE_SERVER) {
-    return GHSRV_ERR_INVALID;
-  }
-  if (!exchange_is_valid(engine, exchange) || head == NULL ||
+  if (engine == NULL || !exchange_is_valid(engine, exchange) || head == NULL ||
       !response_head_is_valid(engine, head, end) ||
       !time_is_valid(engine, now_ms)) {
     return GHSRV_ERR_INVALID;
@@ -605,28 +558,6 @@ GHSRV_Result ghsrv_engine_respond(GHSRV_Engine * engine, uint64_t now_ms,
   engine->now_ms = now_ms;
   GHSRV_Result r =
       engine->ops->respond(engine, now_ms, exchange, head, end);
-  return keep_time_if_taken(engine, before, r);
-}
-
-GHSRV_Result ghsrv_engine_request(GHSRV_Engine * engine, uint64_t now_ms,
-    const GHSRV_RequestHead * head, int end, uint64_t * out_exchange) {
-  // The role first: a server starts no exchange, whatever else is wrong with
-  // the call.
-  if (engine == NULL || engine->role != GHSRV_ROLE_CLIENT) {
-    return GHSRV_ERR_INVALID;
-  }
-  if (head == NULL || out_exchange == NULL ||
-      !request_head_is_valid(engine, head) ||
-      !time_is_valid(engine, now_ms)) {
-    return GHSRV_ERR_INVALID;
-  }
-  if (engine->ops == NULL) {
-    return GHSRV_ERR_UNSUPPORTED;
-  }
-  const uint64_t before = engine->now_ms;
-  engine->now_ms = now_ms;
-  GHSRV_Result r =
-      engine->ops->request(engine, now_ms, head, end, out_exchange);
   return keep_time_if_taken(engine, before, r);
 }
 

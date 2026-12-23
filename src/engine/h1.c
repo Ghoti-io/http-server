@@ -21,7 +21,7 @@
 /**
  * @file
  *
- * The HTTP/1.1 engine, server role: requests read with the HTTP/1.1 codec's
+ * The HTTP/1.1 engine: requests read with the HTTP/1.1 codec's
  * parser, responses written here, over the shared message layer's rules.
  *
  * One exchange at a time (RFC 9112 section 9.3.2): while a request is
@@ -771,8 +771,7 @@ static void refuse(H1 * h, GHSRV_RefusalCause cause) {
   h->e->answered = 0;
   GHSRV_ExchangeState st = rule_state(h);
   GHSRV_Outcome o;
-  if (rule_result(h, ghsrv_message_refusal_outcome(GHSRV_ROLE_SERVER,
-                 GHSRV_ENGINE_HTTP1, cause, &st, &o)) != GHSRV_OK) {
+  if (rule_result(h, ghsrv_message_refusal_outcome(GHSRV_ENGINE_HTTP1, cause, &st, &o)) != GHSRV_OK) {
     internal_failure(h);
   } else {
     apply_outcome(h, &o, refusal_why(h, cause));
@@ -793,8 +792,7 @@ static void on_timeout(H1 * h, GHSRV_TimeoutKind which) {
   h->e->answered = 0;
   GHSRV_ExchangeState st = rule_state(h);
   GHSRV_Outcome o;
-  if (rule_result(h, ghsrv_message_timeout_outcome(GHSRV_ROLE_SERVER,
-                 GHSRV_ENGINE_HTTP1, which, &st, &o)) != GHSRV_OK) {
+  if (rule_result(h, ghsrv_message_timeout_outcome(GHSRV_ENGINE_HTTP1, which, &st, &o)) != GHSRV_OK) {
     internal_failure(h);
     return;
   }
@@ -1091,7 +1089,7 @@ static int continue_owed(const H1 * h) {
   GHSRV_MessageInfo info;
   fill_info(h, &info);
   GHSRV_ExpectAction a = GHSRV_EXPECT_NONE;
-  return ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
+  return ghsrv_message_expect(&info,
              GHSRV_EXPECT_AT_CONTENT_WANTED, &h->x.st, &a) == GHSRV_OK &&
       a == GHSRV_EXPECT_CONTINUE;
 }
@@ -1197,7 +1195,7 @@ static void on_head(H1 * h, GHSRV_EngineEvent * ev) {
   GHSRV_MessageInfo info;
   fill_info(h, &info);
   GHSRV_ExpectAction expect;
-  if (ghsrv_message_expect(GHSRV_ROLE_SERVER, &info, GHSRV_EXPECT_AT_HEAD,
+  if (ghsrv_message_expect(&info, GHSRV_EXPECT_AT_HEAD,
           &h->x.st, &expect) != GHSRV_OK) {
     h->e->internal_errors++;
     refuse(h, GHSRV_REFUSE_INTERNAL);
@@ -1877,7 +1875,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
   info.status = head->status;
   info.fields = head->fields;
   info.field_count = head->field_count;
-  if (ghsrv_message_check_fields(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+  if (ghsrv_message_check_fields(&info) != GHSRV_OK) {
     return GHSRV_ERR_INVALID;
   }
   size_t before = h->out_len;
@@ -1904,7 +1902,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
   }
 
   GHSRV_ContentRule rule;
-  if (ghsrv_message_content_rule(GHSRV_ROLE_SERVER, &info, &rule) !=
+  if (ghsrv_message_content_rule(&info, &rule) !=
       GHSRV_OK) {
     return GHSRV_ERR_INVALID;
   }
@@ -1930,7 +1928,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     return GHSRV_ERR_INVALID;
   }
   GHSRV_ExpectAction expect;
-  if (rule_result(h, ghsrv_message_expect(GHSRV_ROLE_SERVER, &request,
+  if (rule_result(h, ghsrv_message_expect(&request,
                  GHSRV_EXPECT_AT_FINAL_RESPONSE, &h->x.st, &expect)) !=
       GHSRV_OK) {
     internal_failure(h);
@@ -1989,17 +1987,6 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     response_done(h);
   }
   return GHSRV_OK;
-}
-
-static GHSRV_Result h1_request(GHSRV_Engine * e, uint64_t now_ms,
-    const GHSRV_RequestHead * head, int end, uint64_t * out_exchange) {
-  // Never reached: engine.c refuses the call from a server engine.
-  (void)now_ms;
-  (void)head;
-  (void)end;
-  (void)out_exchange;
-  e->internal_errors++;
-  return GHSRV_ERR_INVALID;
 }
 
 // Ends the content: the last chunk, or the length met; a declared length not
@@ -2105,7 +2092,7 @@ static GHSRV_Result h1_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
   info.status = 200;
   info.fields = fields;
   info.field_count = field_count;
-  if (ghsrv_message_check_trailers(GHSRV_ROLE_SERVER, &info) != GHSRV_OK) {
+  if (ghsrv_message_check_trailers(&info) != GHSRV_OK) {
     return GHSRV_ERR_INVALID;
   }
   return end_content(h, fields, field_count);
@@ -2135,7 +2122,7 @@ static GHSRV_Result h1_consume(
   GHSRV_MessageInfo info;
   fill_info(h, &info);
   GHSRV_ExpectAction expect;
-  if (rule_result(h, ghsrv_message_expect(GHSRV_ROLE_SERVER, &info,
+  if (rule_result(h, ghsrv_message_expect(&info,
                  GHSRV_EXPECT_AT_CONTENT_WANTED, &h->x.st, &expect)) !=
       GHSRV_OK) {
     internal_failure(h);
@@ -2277,7 +2264,7 @@ GHSRV_Result ghsrv_h1_too_early(
   GHSRV_MessageInfo request;
   fill_info(h, &request);
   GHSRV_ExpectAction expect;
-  if (rule_result(h, ghsrv_message_expect(GHSRV_ROLE_SERVER, &request,
+  if (rule_result(h, ghsrv_message_expect(&request,
                  GHSRV_EXPECT_AT_FINAL_RESPONSE, &h->x.st, &expect)) !=
       GHSRV_OK) {
     internal_failure(h);
@@ -2454,7 +2441,6 @@ const GHSRV_EngineOps ghsrv_h1_server_ops = {
     h1_tick,
     h1_next_deadline,
     h1_respond,
-    h1_request,
     h1_send_body,
     h1_send_trailers,
     h1_consume,

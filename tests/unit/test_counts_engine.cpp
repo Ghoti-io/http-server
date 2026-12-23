@@ -163,7 +163,7 @@ struct Peer {
   Peer & operator=(const Peer &) = delete;
 
   void Start() {
-    ASSERT_EQ(ghsrv_engine_create(GHSRV_ROLE_SERVER, kind, &limits, &timeouts,
+    ASSERT_EQ(ghsrv_engine_create(kind, &limits, &timeouts,
                   now, allocator, &e),
         GHSRV_OK);
     ghsrv_engine_set_refused(e, Tell, &told);
@@ -638,7 +638,7 @@ TEST(CountsEngine, ARefusalTheCallerAsksForIsCounted) {
       GHSRV_Result (*op)(GHSRV_Engine *, uint64_t, uint64_t);
       unsigned status;
     };
-    const GHSRV_EngineOps * ops = ghsrv_engine_ops_for(GHSRV_ROLE_SERVER, kind);
+    const GHSRV_EngineOps * ops = ghsrv_engine_ops_for(kind);
     const Row rows[] = {
         {GHSRV_REFUSE_OUT_OF_MEMORY, ops->out_of_memory, 503},
         {GHSRV_REFUSE_OVER_BUDGET, ops->over_budget, 503},
@@ -751,8 +751,8 @@ TEST(CountsEngine, Http2RefusesEachHeadUnderItsOwnCause) {
 // An Extended CONNECT for what this server does not carry.
 TEST(CountsEngine, Http2CountsAProtocolNotCarried) {
   H2 p;
-  ASSERT_EQ(ghsrv_engine_create_ws(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
-                ghsrv_engine_ops_for(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2),
+  ASSERT_EQ(ghsrv_engine_create_ws(GHSRV_ENGINE_HTTP2,
+                ghsrv_engine_ops_for(GHSRV_ENGINE_HTTP2),
                 &p.limits, &p.timeouts, p.now, nullptr, 1, &p.e),
       GHSRV_OK);
   ghsrv_engine_set_refused(p.e, Tell, &p.told);
@@ -1230,8 +1230,8 @@ void Final(H2 & p) {
 
 // An engine that carries WebSockets.
 void OpenWs(H2 & p) {
-  ASSERT_EQ(ghsrv_engine_create_ws(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
-                ghsrv_engine_ops_for(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2),
+  ASSERT_EQ(ghsrv_engine_create_ws(GHSRV_ENGINE_HTTP2,
+                ghsrv_engine_ops_for(GHSRV_ENGINE_HTTP2),
                 &p.limits, &p.timeouts, p.now, nullptr, 1, &p.e),
       GHSRV_OK);
   ghsrv_engine_set_refused(p.e, Tell, &p.told);

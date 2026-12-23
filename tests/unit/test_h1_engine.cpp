@@ -156,7 +156,7 @@ class Conn {
   explicit Conn(const GHSRV_Limits * limits = nullptr,
       const GHSRV_Timeouts * timeouts = nullptr,
       const GHSRV_Allocator * allocator = nullptr, bool clock = true) {
-    EXPECT_EQ(ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1,
+    EXPECT_EQ(ghsrv_engine_create(GHSRV_ENGINE_HTTP1,
                   limits, timeouts, kStart, allocator, &e),
         GHSRV_OK);
     if (clock) {
@@ -894,7 +894,7 @@ TEST(H1Refusal, EachAllocationRefusedLeaksNothing) {
     f.allocator = {&f, FMalloc, FCalloc, FRealloc, FFree};
     f.refuse_at = n;
     GHSRV_Engine * e = nullptr;
-    if (ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1, nullptr,
+    if (ghsrv_engine_create(GHSRV_ENGINE_HTTP1, nullptr,
             nullptr, kStart, &f.allocator, &e) == GHSRV_OK) {
       (void)ghsrv_engine_set_wall_clock(e, kWall);
       size_t at = 0;

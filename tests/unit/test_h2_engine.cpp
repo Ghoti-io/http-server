@@ -2338,7 +2338,7 @@ std::string Taken(GHSRV_Engine * e, uint64_t now) {
 
 GHSRV_Engine * H1Engine(const GHSRV_Limits & limits) {
   GHSRV_Engine * e = nullptr;
-  EXPECT_EQ(ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP1,
+  EXPECT_EQ(ghsrv_engine_create(GHSRV_ENGINE_HTTP1,
                 &limits, nullptr, kStart, nullptr, &e),
       GHSRV_OK);
   return e;
@@ -2882,8 +2882,7 @@ void Carry(Counting & memory) {
   ghsrv_limits_default(&limits);
   limits.output_max_bytes = 256;
   GHSRV_Engine * e = nullptr;
-  const GHSRV_Result made = ghsrv_engine_create(GHSRV_ROLE_SERVER,
-      GHSRV_ENGINE_HTTP2, &limits, nullptr, kStart, &memory.allocator, &e);
+  const GHSRV_Result made = ghsrv_engine_create(GHSRV_ENGINE_HTTP2, &limits, nullptr, kStart, &memory.allocator, &e);
   if (made != GHSRV_OK) {
     EXPECT_EQ(made, GHSRV_ERR_OOM);
     return;

@@ -618,8 +618,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     }
   }
   run.ExpectNextMethod();
-  const GHSRV_Result made = ghsrv_engine_create(GHSRV_ROLE_SERVER,
-      GHSRV_ENGINE_HTTP1, &limits, nullptr, kStart, nullptr, &run.e);
+  const GHSRV_Result made = ghsrv_engine_create(GHSRV_ENGINE_HTTP1, &limits, nullptr, kStart, nullptr, &run.e);
   if (made == GHSRV_ERR_OOM && MemoryRefused() && run.e == nullptr) {
     ghttp_parser_destroy(run.client);
     return 0;

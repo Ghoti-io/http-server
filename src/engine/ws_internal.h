@@ -93,8 +93,6 @@ typedef struct GHSRV_Ws GHSRV_Ws;
 
 /** What a WebSocket is made of. */
 typedef struct GHSRV_WsParams {
-  /** Only ::GHSRV_ROLE_SERVER; the client role is not built. */
-  GHSRV_Role role;
   /** The server's caps (required); only the ws_ ones and output_max_bytes are read. */
   const GHSRV_Limits * limits;
   /** The server's timeouts (required); the ws_, body_ and write_ ones are read. */
@@ -140,9 +138,8 @@ typedef enum GHSRV_WsPhase {
 /**
  * @brief Make a WebSocket, open, at @p now_ms.
  *
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, a role that is
- *         not a role, limits or timeouts the codec cannot be made from;
- *         ::GHSRV_ERR_UNSUPPORTED for the client role; ::GHSRV_ERR_OOM.
+ * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument, limits or
+ *         timeouts the codec cannot be made from; ::GHSRV_ERR_OOM.
  */
 GHSRV_Result ghsrv_ws_create(
     const GHSRV_WsParams * params, uint64_t now_ms, GHSRV_Ws ** out);

@@ -1317,9 +1317,9 @@ GHSRV_Result ghsrv_session_create(
   s->loop = config->loop;
   s->config = *config;
   gcu_atomic_size_init(&s->unseen, 0);
-  GHSRV_Result r = ghsrv_engine_create_ws(GHSRV_ROLE_SERVER, config->kind,
+  GHSRV_Result r = ghsrv_engine_create_ws(config->kind,
       (config->kind == GHSRV_ENGINE_HTTP1 || config->kind == GHSRV_ENGINE_HTTP2)
-          ? ghsrv_engine_ops_for(GHSRV_ROLE_SERVER, config->kind)
+          ? ghsrv_engine_ops_for(config->kind)
           : NULL,
       config->limits,
       config->timeouts, config->now_ms(config->clock_user), a,

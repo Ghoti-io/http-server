@@ -37,9 +37,11 @@ The Ghoti.io network libraries are built in four layers:
 A codec takes the bare protocol name, its runtimes take `<protocol>-server` and
 `<protocol>-client`, and the connection layer has the one neutral name.
 
-This library is layer 4, a runtime: the `http` codec joined to `net`. It
-carries its own revocation fetcher (one plain-HTTP GET or POST, no proxy, no
-pool, no TLS), because `http-client` does not have one to take it from.
+This library is layer 4, a runtime: the `http` codec joined to `net`. The
+evidence that a client's certificate is not revoked is fetched by
+[certificate-fetch](https://github.com/Ghoti-io/certificate-fetch), which stands beside
+the runtimes: `http-client` checks a server's certificate with the same library,
+and neither runtime depends on the other.
 
 The layering fixes what may depend on what. A codec never depends on `net` or
 on a runtime, so it stays testable without a network. `net` never depends on a
@@ -53,15 +55,14 @@ except where its design says why.
 - **Protocols.** HTTP/1.1 as a server (RFC 9112); HTTP/2 selected by ALPN or by
   prior knowledge (RFC 9113); WebSocket over both (RFC 6455, RFC 8441); and the
   message rules the versions share (RFC 9110).
-- **Engines with a role.** The protocol engines do no I/O of their own, and
-  nothing in them assumes the connection was accepted, so a client can use them
-  too.
+- **Engines without I/O.** The protocol engines are given bytes and the time,
+  and do no I/O of their own.
 - **Authority and proxies.** A request for an authority the connection does not
   serve is answered 421. `Forwarded` and `X-Forwarded-*` are believed only from
   configured proxies; the PROXY protocol comes through `net`.
 - **TLS decisions.** Client certificates and post-handshake authentication,
   early data under RFC 8470, and revocation checking of client certificates,
-  with a fetcher for OCSP responses and CRLs.
+  with the OCSP responses and CRLs they name fetched.
 - **Timeouts and limits** on every quantity a peer controls, inside one memory
   budget, including the HTTP/2-specific resource-exhaustion patterns.
 - **Operations.** Draining, stopping and reloading without dropping listening
@@ -165,14 +166,11 @@ build.
   `ghsrv_limits_validate`, `ghsrv_timeouts_default` and
   `ghsrv_timeouts_validate`, and the calls that walk, read and set their
   fields by name (*Limits and timeouts* below).
-- The engine interface, `engine.h`: `GHSRV_Engine` with its role
-  (`GHSRV_Role`) and protocol (`GHSRV_EngineKind`), bytes in and out, the time
-  and one deadline, the close state, the application's calls, the events and
+- The engine interface, `engine.h`: `GHSRV_Engine` with its protocol
+  (`GHSRV_EngineKind`), bytes in and out, the time and one deadline, the close state, the application's calls, the events and
   what they carry, and every check the protocols share (*The engines* below).
-  The HTTP/1.1 and HTTP/2 servers are built behind it (*The HTTP/1.1 server
-  engine*, *The HTTP/2 server engine*), and an HTTP/1.1 client that carries one
-  exchange (*The revocation fetcher*). An HTTP/2 client is declared and not
-  built.
+  HTTP/1.1 and HTTP/2 are built behind it (*The HTTP/1.1 server engine*, *The
+  HTTP/2 server engine*).
 - The shared message layer, internal to the library: `Expect`, the content
   rule, the fields the library owns, `Date`, the content-length count, and the
   refusal and timeout outcomes (*The shared message layer*
@@ -190,10 +188,10 @@ build.
   `ghsrv_request_tls`.
 - Asking a client for a certificate after the handshake,
   `ghsrv_request_request_client_auth` (*Post-handshake authentication* below).
-- Revocation checking of client certificates with a fetcher for OCSP responses
-  and CRLs: `GHSRV_RevocationFetch` in the server's configuration turns it on,
-  and `revocation.h` holds the policy of where it may connect (*The revocation
-  fetcher* below). The fetcher itself is internal.
+- Revocation checking of client certificates, with the OCSP responses and CRLs
+  fetched: `GHSRV_RevocationFetch` in the server's configuration, and
+  `revocation.h`, hold the policy of where a fetch may connect (*Fetching
+  revocation evidence* below).
 - TLS listeners, ALPN dispatch and protocol hooks, the authority check, the
   forwarding fields and HSTS (*Serving on sockets*).
 - Early data: the replay store, the classification of early requests, 425, the
@@ -222,15 +220,14 @@ build.
   examples
   (*Interoperability* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
-- Unit tests of all of the above; seven fuzz harnesses: `fuzz_forwarded.cpp`,
+- Unit tests of all of the above; six fuzz harnesses: `fuzz_forwarded.cpp`,
   which drives the forwarding fields' walk; `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, by member, by name
-  and through a reload, NULL settings, and engine creation in every role and protocol and at every creation time, the
-  edges of the time range included; `fuzz_h1_engine.cpp`, which drives the
+  and through a reload, NULL settings, and engine creation in every protocol
+  and at every creation time, the edges of the time range included; `fuzz_h1_engine.cpp`, which drives the
   HTTP/1.1 engine (*The HTTP/1.1 server engine*); `fuzz_h2_engine.cpp`,
   which drives the HTTP/2 engine; `fuzz_ws_engine.cpp`, which drives the
-  WebSocket engine; `fuzz_fetch.cpp`, which drives the revocation fetcher's URL
-  reader, its requests, the client engine and the fetcher's core; and
+  WebSocket engine; and
   `fuzz_early.cpp`, which drives a session in its early window and the
   anti-replay store; and the gates `make test`
   runs. Each harness decodes every multi-byte field from fixed-width
@@ -371,9 +368,8 @@ change made through it directly is not checked against this library's.
 
 **A client's waits are not here.** These are a server's timeouts. The waits a
 client makes (for a response's first byte, for the rest of its head, for a
-response to an `Expect: 100-continue`) are planned as the HTTP client
-runtime's settings, made when that runtime is; the engines' client role takes
-them from there and gets no fields for them here.
+response to an `Expect: 100-continue`) are the HTTP client runtime's settings,
+and get no fields here.
 
 ### Timeouts
 
@@ -545,50 +541,27 @@ protocol is asked, so none can leave one out:
   Methods are case-sensitive (RFC 9110 section 9.1), so "connect" is an
   ordinary method.
 
-**The role is part of the interface.** An engine is made as a server or as a
-client and nothing in it assumes the connection was accepted, because a client needs the
-same interface: this library's own revocation fetcher sends its requests
-through an HTTP/1.1 client engine, and an HTTP client runtime needs both
-protocols. Where the RFCs' rules are the same in both
-directions they are written once and shared, so a client role does not get a
-second, less tested copy; and because the role is chosen, never defaulted, a
-piece of code that quietly assumes it is serving is a test failure. To make that hold:
-
-- the role is an argument of `ghsrv_engine_create`, with no default; zero is
-  not a role, so a zeroed variable cannot select one;
-- the calls only one role can make (`ghsrv_engine_respond` for a server,
-  `ghsrv_engine_request` for a client) check the role before anything else and
-  return `GHSRV_ERR_INVALID` in the other role, in code every protocol shares,
-  so no protocol can leave the check out, and keep no time when they do;
-- each protocol reads the role from the engine.
+**An engine is the server's end.** It takes a client's requests and sends the
+responses. A client's end keeps other clocks, trusts other fields and is asked
+other things, and the rules the two do share are the codec's, below both; so a
+client runtime has engines of its own, and there is no argument here for which
+end is meant.
 
 **The shared layer is tested apart from the protocols.** The shared layer hands each call to a
 protocol's table of entry points. The tests make engines with a recording
 table of their own (an internal entry point, not exported), so every line that
 hands a call on is run by itself: each entry receives its arguments unchanged and its
-answer comes back unchanged; every entry, the protocol's start included, sees
-the role the engine was made with; the role-restricted entries are never
-reached in the other role; and a start that fails leaves nothing allocated.
-Planted and seen to fail: a start that sees a server whatever the role was; a
-respond, and a request, without its role check; a clock allowed to go back; a
+answer comes back unchanged; every entry is reached; and a start that fails
+leaves nothing allocated. Planted and seen to fail: a clock allowed to go back; a
 create that takes a time past `GHSRV_TIME_MAX`; field arrays not looked inside;
 101 allowed over HTTP/2; HTTP/2 exchanges not capped at 31 bits; a dispatch
-that changes an argument; a failed start that leaks the engine. A protocol's
-own role assumptions are inside its engine, where this table cannot see them,
-so each engine has role plants of its own.
+that changes an argument; a failed start that leaks the engine.
 
-**What is built.** Every call is declared, with its arguments, its checks and
-its results. Three tables of entry points are filled in: the HTTP/1.1 server,
-the HTTP/2 server and the HTTP/1.1 client. The client is written for its one
-user here, the revocation fetcher, and does what that needs and no more: one
-exchange on a connection, no trailer section sent (`GHSRV_ERR_UNSUPPORTED`) and
-no deadlines of its own (*The revocation fetcher* describes it).
-`ghsrv_engine_create` makes one for any caller. The HTTP/2 client is not
-built: creating one succeeds and reports the protocol and role, such an engine
-has no output, no deadline and no wish to read, and every call that would run
-the protocol checks its arguments, role and time, keeps the time, and returns
-`GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. A role plant checks that
-the HTTP/1.1 client is not quietly given the server's table.
+**A protocol without a table.** An engine whose protocol has no table of entry
+points has no output, no deadline and no wish to read, and every call that would
+run the protocol checks its arguments and time, keeps the time, and returns
+`GHSRV_ERR_UNSUPPORTED`, writing none of its outputs. Both protocols have one, so
+only the tests make such an engine.
 
 **The close state.** `ghsrv_engine_close_state` says how far the connection is
 through ending, which is what a driver acts on: `OPEN`; `WRITE_DONE` (once
@@ -1073,7 +1046,7 @@ decides, for both versions alike, whether a request is a handshake, how it is
 answered and whether its `Origin` is allowed; a sans-I/O engine
 (`src/engine/ws.c`), like the other two, holds everything about one WebSocket,
 all its timers included; the two HTTP engines carry it; and the session holds
-the handle. The server role only is built; a client is refused as unsupported.
+the handle. It is the server's end of a WebSocket only.
 
 **Registration.** The server's handler is fixed when the server is made, like
 its ordinary handler. Without one every request is ordinary, `Upgrade` is a
@@ -1313,7 +1286,7 @@ delivered, and any that follow, are discarded (RFC 6455 section 1.4 allows
 it): the next delivery is the CLOSE. Over TLS the close sends `close_notify`; nothing else about `wss:`
 differs.
 
-**What is not provided:** the client role; WebSocket over HTTP/3; extensions
+**What is not provided:** a client's end; WebSocket over HTTP/3; extensions
 other than permessage-deflate; tunnels for a plain CONNECT; and application
 heartbeats beyond Ping (the library's pings and idle timeout notice a peer
 that has gone).
@@ -1336,18 +1309,12 @@ version and drift in the other:
 | An application that releases a request, or fails an exchange, with no response head given (RFC 9110, 15.6.1) | `ghsrv_engine_fail` | 500 and close | 500 on the stream, then `RST_STREAM NO_ERROR` if the request is not complete |
 | What each timeout does when it fires (*Limits and timeouts*); the timeout kinds are tied to the fields of `GHSRV_Timeouts` by a test whose table must grow with the struct | `ghsrv_message_timeout_outcome` | | |
 
-Each rule takes the role, because the same rule binds the server sending a
-response and the client reading one.
-
 The layer is internal: it is the engines' shared code, not a promise to an
 application, which sees its effects through the engines. Every rule that does
-not depend on the version is built for both versions and both roles: `Expect`,
+not depend on the version is built for both versions: `Expect`,
 the content rule, the fields the library owns, the date and the content-length
-count. The two outcome tables, a refusal's and a timeout's, are for the
-HTTP/1.1 server and the HTTP/2 server; for the client role they return
-`GHSRV_ERR_UNSUPPORTED` and write nothing, which a unit test requires for every
-cause and timeout. The HTTP/1.1 client engine does not use them: it refuses
-nothing with a status and keeps no clock.
+count. The two outcome tables, a refusal's and a timeout's, have a column for
+each version.
 
 How each rule reads its RFC, where the text leaves a choice:
 
@@ -2332,7 +2299,8 @@ oracle-build-gnutls` in the latter). The example is built and run in the suite's
 build image (`ghoti-build:gcc16`, which its `install.sh` makes;
 `GHSRV_BUILD_IMAGE` names another), against the libraries under `PREFIX`, all
 of them on the host's network. `make interop-plants` and `make interop-all`
-need the HTTP library's source tree too, as `HTTP_TREE`. README has the whole
+need the source trees of the HTTP library and of certificate-fetch too, as
+`HTTP_TREE` and `CERTIFICATE_FETCH_TREE`. README has the whole
 sequence, from a clone. The target needs a container engine, so it is not part
 of `make test`. The examples are of the kind of build make is asked for
 (`BUILD`), and are always built before they are run, where they are run.
@@ -3164,175 +3132,53 @@ an ordinary request marked as one that waited, a field that no longer makes an
 unsafe request 425, and a safe request that waits. Each peer is asked its
 version, and the option its cases use, before a run, and a difference fails it.
 
-## The revocation fetcher
+## Fetching revocation evidence
 
 A server context that asks for client certificates can check them against
 what their issuers publish: an OCSP responder (RFC 6960) or a CRL
 distribution point (RFC 5280 section 4.2.1.13). `tls` suspends the
-handshake and names what it wants; the fetcher gets it over plain HTTP/1.1
-and hands the bytes back, unjudged, for `tls` and `certificate` to judge.
-The URLs are text a peer's certificate chose, which is why every rule below
-is as strict as it is.
+handshake and names what it wants;
+[certificate-fetch](https://github.com/Ghoti-io/certificate-fetch) gets it over plain HTTP/1.1,
+at an address the certificate names and the policy allows; and `tls` and
+`certificate` judge what came. That library's design page says how a URL is read,
+what a request and an acceptable response are, how fetches are shared, bounded
+and given up, and what an address class holds.
 
-**The URL reader** (`src/fetch/url.c`) takes `http:` (any case) and nothing
-else. The whole URL is at most 2,048 octets, every one of them printable
-ASCII (0x21 to 0x7E), with no `#` and no backslash; there is no userinfo
-(any `@` in the authority refuses it). The host is 1 to 253 octets and is
-one of three things: a registered name (RFC 3986 `reg-name`, with no
-percent-encoding, because the host is dialed as written and never decoded);
-a dotted-quad IPv4 address (four decimal octets, no leading zeros); or a
-bracketed IPv6 address read by the RFC 3986 grammar, an embedded IPv4 tail
-allowed and a zone refused. A name whose last label is a number is refused
-unless it is a dotted quad, so that the spellings a resolver reads as an
-address (`127.1`, `2130706433`, `0x7f.1`, `010.0.0.1`) are not let through as
-names. The port is decimal 1 to 65,535 (an empty port is refused where RFC
-3986 would allow it), and 80 when absent. The path and query are RFC 3986
-`path-abempty` and `query`, carried as written: `pchar`, `/` and `?`, every
-`%` followed by two hex digits, which is what an origin-form request target
-is (RFC 9112 section 3.2.1) and refuses `"<>^`{|}[]` and the escape `%zz`.
-A URL the reader refuses is never dialed and never written into a request,
-so no octet of it can end a line, change the host a request names from the
-host that was dialed, or reach another scheme.
+What is this library's:
 
-The dialer's own bound on lookups in flight (256 by default) is shared by every
-loop, while the per-loop bound on fetches is 64: with more than four loops
-all fully busy at once, a URL past the lookup bound is refused by the dialer
-with a limit, and the core takes it as that URL failing and tries the next, so
-the check ends as unavailable under the context's mode, never in a hang. A
-fetch that waits for a free slot waits in the core, within its clock.
+- **One fetcher for the server.** It is made with the server, and every TLS
+  listener's settings are given it, at the listen and at each reload, so
+  handshakes on two listeners share a fetch and one bound. A caller's own fetcher
+  in the TLS settings is refused. It connects to nothing until a handshake is
+  suspended.
+- **Its settings are the server's.** The four `revocation_` limits and the two
+  `revocation_` timeouts are its bounds, at creation and at every reload. The
+  validation here holds every rule certificate-fetch has for them, so settings
+  accepted here are not refused there.
+- **Its memory is the server's budget.** What a fetch holds counts against the
+  budget with everything else, and no fetch begins while the budget is pressed.
+  So a destroy asks the fetcher to give back what it holds, and waits for the
+  fetches under way as it waits for connections, before it counts the budget.
+- **Its counts are the server's**, under the names in *Counters*.
+- **Its requests name this server**: the `User-Agent` is `ghoti.io-http-server`,
+  with no version.
 
-What the reader does not decide is where a name leads. A name resolves to
-whatever the resolver says when it is dialed, so the decision about
-loopback, private, link-local and metadata addresses is made on the resolved
-address, by the address policy below, and not on the text.
-
-**The request** (`src/fetch/request.c`) has `Host`, which is the URL's
-authority as it was written (RFC 9112 section 3.2: a port is there when the
-URL gave one, `:80` included, and not when it did not), `Connection: close` and
-`User-Agent` (the library's name, no version) and, by kind, `Accept:
-application/pkix-crl` for a CRL or `Content-Type: application/ocsp-request`
-and `Content-Length` for a POST: no credential, cookie, proxy field or
-`Accept-Encoding`. An OCSP request is a GET when the URL the certificate
-library writes for it (the responder's URL, a slash and the standard base64
-of the request, with `+`, `/` and `=` percent-encoded) is at most 255 octets
-(RFC 5019 section 5), and otherwise a POST of the request to the responder's
-URL as written. A CRL is a GET of the URL as written.
-
-**The client engine** (`src/engine/h1_client.c`) is the HTTP/1.1 client role
-of the engine interface, for this one user: one exchange per connection, a
-second request refused, the response parsed by the `http` codec with the head
-held to `revocation_max_response_head_bytes` and the content to the bound of
-the want. It reports each head (an interim head, `100` and the other 1xx, as
-one of its own) and the content as it arrives; a response that is malformed,
-past a bound, a switch of protocol, or a body whose framing was cut short is
-reported as cancelled, never as a short answer that looks whole. That holds
-for a body with a `Content-Length` (the connection ended before the length)
-and for a chunked body (it ended before the last chunk). It does not hold for
-a body that has neither: its end is the end of the connection (RFC 9112
-section 6.3), so a connection cut at any point looks like a whole body, and
-nothing in the protocol can tell the two apart. What guards that case is the
-bound on the answer, and the check the handshake makes of the bytes it is
-handed (a CRL or OCSP response that was cut does not parse or verify). It has
-no deadlines: the fetcher keeps them.
-
-**The address policy** (`src/fetch/addr.c`) decides where a fetch may
-connect, because the URL cannot: whoever can have a certificate issued that
-chains to the configured anchors chooses the host and the port, and a name
-resolves to whatever the resolver says when it is dialed. So the decision is
-made on the address, after resolution and before the connection. An address
-is in one class (unspecified, loopback, link-local, private, cloud metadata,
-multicast and broadcast, reserved) or in none, which is a public address; an
-address that carries another (an IPv4-mapped IPv6 address, an IPv4-compatible
-one, NAT64, 6to4) is in the class of the one it carries, so `::ffff:127.0.0.1`
-is loopback. The cloud metadata services (169.254.169.254 and its kin) are a
-class of their own, which allowing link-local or private addresses does not
-allow. The policy is a set of the classes a fetch may go to, and the zero
-policy allows public addresses only; an operator with a private CA allows the
-classes its responders live in, and nothing else. The core applies it to a URL
-whose host is an address literal before the dial, and offers
-`ghsrv_fetch_address_allowed` to the dialer, which has to call it for each
-address a name resolves to and connect to the address it checked (a second
-resolution of the name could answer differently), refusing a name if any one
-of its addresses is refused. The optional allow callback is given the parsed
-host and port, before resolution, for an operator who names hosts.
-
-An operator whose responders are on an internal network sets the classes in
+**Where a fetch may go.** Whoever can have a certificate issued that chains to
+the configured anchors chooses the host and the port. So the decision is made on
+the address, after resolution and before the connection. An operator whose
+responders are on an internal network sets the classes in
 `GHSRV_ServerConfig.revocation_fetch.address_policy.allow` (for instance
 `GHSRV_ADDR_PRIVATE`, or `GHSRV_ADDR_LOOPBACK` for a responder on the same
 host; the example server's `--revocation-allow-class`), and the optional allow
 callback narrows that to the hosts it names. Left at zero, which is the
 default, a name that resolves to anything but a public address is refused,
 and so is a literal. The cloud metadata class is never reached by allowing
-another.
+another. The classes are `net`'s, with this library's names; the build fails if a
+bit differs.
 
-**URLs that are not fetched.** A certificate often lists an `ldap:` URL, and
-sometimes `https:` or `file:`, beside the `http:` URL of the same list or
-responder. Only an `http:` URL is read by the URL reader (`src/fetch/url.c`),
-so the others are skipped without being dialed, resolved or counted as an
-error, and the check goes on with the next URL, in the order the certificate
-lists them. When no URL is left, the fetch ends as unavailable, and the
-context's revocation mode decides: `hard` refuses the certificate, `soft`
-accepts it and records that the check could not be made. An `ldap:`-only
-certificate is therefore the same case as a certificate with no URL at all.
-The reader's strictness is fixed, with no switches; a corpus of the URLs of
-real certificates (`tests/data/urls/cert-urls.txt`, extracted by
-`tools/extract-cert-urls.sh`) is read in full by the tests.
-
-**The core** (`src/fetch/fetch.c`) is one per event loop and does no I/O of
-its own: connections, the budget and the calendar are ports its caller
-supplies, and it is told the time.
-
-- A want's URLs are tried in order, at most eight for one want, each with
-  its own clock (`revocation_url_ms`, from the moment the want is attached to
-  that URL's fetch, so a want that joins a fetch already running has the
-  whole of it and not what the first waiter has left, once the connection is
-  made: the server's dialer ends a dial at `revocation_url_ms` from the
-  moment it began, whoever has joined it since, and the URL then fails for
-  every want on it); a suspension has
-  `revocation_fetch_ms` in all. At that time every want still
-  open is made unavailable and the handshake resumes. The handshake is
-  never resumed with a want open.
-- Only a `200` is an answer, with a body of at least one octet. A redirect
-  is not followed: its status fails the URL and the next one is tried, and
-  nothing in the response (a `Location`, a `Content-Type`) is read. Interim
-  responses (RFC 9110 section 15.2: `100`, `102`, `103`) are read past, up to
-  eight before the final one; a `101` ends the exchange. The bytes handed
-  to the handshake are the content as the responder framed it, so a response
-  with a `Transfer-Encoding` other than `chunked` alone, or a
-  `Content-Encoding` other than `identity`, is refused: the request offers no
-  coding (no `Accept-Encoding`, which is what an origin may take as leave to
-  send any), and what comes back in one is not something to decode here.
-- Fetches are shared: a want whose URL, kind, request and bound match one in
-  flight on the loop joins it. A want that carries a nonce is never shared,
-  because the answer is for that request alone. The waiters are counted, and
-  a fetch with none left is closed at once.
-- At most `revocation_max_fetches_per_loop` fetches run, and one suspended
-  handshake has at most four of its own running (what it wants beyond that
-  waits its turn and does not hold back the wants of others), so one
-  handshake cannot take every dial. A want that is not a joiner waits in a
-  first-in first-out queue under its suspension's clock, and is admitted when
-  a fetch ends, a want is canceled, or the budget eases; a budget that is
-  pressed is looked at again every fifty milliseconds, which
-  `ghsrv_fetch_next_deadline` reports.
-- A connection is named to the ports by a number the core never gives to a
-  second fetch. A port may report that a dial succeeded or failed from
-  inside `open` (the core finishes the open first and then acts on it); what
-  it reports for a connection the core has finished with is ignored, which
-  is what a late byte or a reset after a close is.
-- Time never runs backward in the core: a call given an earlier time than one
-  before it is run at the later, so the lists of deadlines, which are
-  appended to, stay in order and the next deadline is the head of one.
-- The answer buffer grows with arrival, never to a declared length, and what
-  it holds is charged to the budget and to `revocation_max_bytes_in_flight`
-  as it grows; growth the budget refuses fails the URL.
-- A host that cancels (its connection ended) during any callback is safe:
-  what the core walks it takes off its lists first. A cancel ends its
-  suspension before it releases anything, so nothing it asked for is
-  admitted in the slots it frees, its host is not called, and what waited for
-  a slot is admitted on the clock the caller gave. A fetch that is being
-  delivered is freed by the delivery, never by a cancel in a callback.
-- A want whose URL is not `http:`, or that the caller marked not to be
-  fetched, or that the optional allow callback refuses, is never dialed.
+**When nothing can be fetched**, because no URL is `http:`, none is allowed, or
+none answered in time, the context's revocation mode decides: `hard` refuses the
+certificate, `soft` accepts it and records that the check could not be made.
 
 ### Post-handshake authentication
 
@@ -3561,9 +3407,8 @@ The list, by the rule each plant breaks:
   lowered cap that closes what is open; a stop that uses the lingering time the
   server was made with; a fetch clock that no longer fits the handshake, taken
   at creation or at reload, or held to the default handshake time; a new size
-  for the replay store taken and ignored; a revocation fetcher never told, of
-  its limits, its byte cap or its dial's clock; and a shorter clock waiting
-  behind a longer one.
+  for the replay store taken and ignored; and a revocation fetcher never told,
+  or told of the timeouts alone.
 - **Counters**: each number uncounted, counted twice, or counted under another's
   name; a fold that loses or repeats what moved; a gauge never lowered; a name
   missing from the walk.
@@ -3588,7 +3433,6 @@ The list, by the rule each plant breaks:
   memory, and the public interface (registration, the agreement, the counts);
   a tunnel reset and left in place, ended tunnels piling up unread, and a
   release whose notice was lost taken for a failed handler.
-- **The engines' roles**: the HTTP/1.1 client given the server's table.
 - **The HTTP/1.1 engine**: a pipelined request read before the one ahead is
   answered; content written to HEAD; chunked to HTTP/1.0; an HTTP/1.0
   connection kept; a request read after `Connection: close`; the parser
@@ -3619,29 +3463,6 @@ The list, by the rule each plant breaks:
   close-delimited response closed in order by a refusal or a timeout; and
   the bytes that recognize the HTTP/2 preface kept from the first piece of a
   head only (caught by feeding fixtures cut at every byte).
-- **The revocation fetcher**: a URL reader that compares the scheme short of
-  its first letter, takes a numeric host that is not a dotted quad, a
-  percent-encoded host, an IPv6 address that is not one or a path outside RFC
-  3986, or a URL past 2,048 octets; a `Host` that drops the port; an address
-  policy with a range wrong, a metadata address not its own class, an
-  embedded address judged as itself, or an empty policy that allows
-  something; a literal address dialed, the allow callback given the URL
-  text, or the policy the core was made with ignored; a request that is a GET
-  one octet past 255 or a POST one octet short; a fetch shared across a
-  nonce, a bound or a kind, a cap or a queue not kept, a queue served last in
-  first out or jumped by a new want, a per-handshake share not kept; a
-  length, a bound, the library's byte limit or its CRL cap off by one or
-  unapplied; a cancel that admits on a clock of zero, admits its own wants,
-  or frees a fetch under its own delivery; a dial reported from inside open
-  acted on too early or never; a late event taken for a new connection's; a
-  joiner given the first waiter's clock; a pressed budget never looked at
-  again; a want closed twice or a handshake resumed with one open; one
-  interim response allowed, or any number; a coded response taken for the
-  answer; a redirect followed; a write failure waited out; an answer refused
-  for memory taken as a verdict on the URL; and, in the harness, a port, the
-  GET boundary either way, the engine's bound and a body ended short each
-  caught by an invariant, and the core's holdings, cap, due times and
-  resumes by a scripted run.
 - **The fuzz harness's invariants**: a cancel reported twice; a write after
   the engine said it would write nothing more; a handler run for a refused
   request; unread content past its bound; responses out of order; and a
@@ -3725,17 +3546,11 @@ The list, by the rule each plant breaks:
   field or the other syntax read, the first value of `X-Forwarded-Proto` taken,
   the scheme of the ending element dropped, a forwarded host put over an
   absolute target, a proxy's connections capped as a client's.
-- **The revocation fetcher's wiring in the server**: a cancel that looks for
-  the loop of the last connection and not of the one that is leaving, and a
-  cancel that never reaches the core; a client that leaves mid-dial leaving its
-  fetch and dial standing, or mid-answer leaving the connection open; a
-  canceled dial never freed, and one freed with memory refused at its start; a
-  pressed budget never retried and a retry that does not move the loop's
-  timer; the server-wide bound on answer bytes taken per loop; the totals of a
-  loop's fetcher dropped with it; a reloaded listener left without its
-  fetcher; an `ldap:` URL ended the fetch and not skipped, and an `ldap:`-only
-  certificate not left to the policy; and, in the allocation sweep, the loop's
-  fetcher and the dial's record not given back when memory is refused.
+- **The revocation fetcher's wiring**: the address policy or the allow callback
+  not passed on; each bound and clock left at its default; a fetch that does not
+  say which server it is for; a listener's evidence store unused; a caller's
+  fetcher accepted; a reloaded listener left without the fetcher; and its counts
+  under each other's names.
 - **Post-handshake authentication**: an HTTP/2 stream reset that never wakes
   the driver; the question's clock never armed, or ending after the deadline
   and not at it; the wait counted against a request body's clocks; a

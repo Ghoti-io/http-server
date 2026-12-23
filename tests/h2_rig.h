@@ -380,7 +380,7 @@ class Rig : public Reader {
 
   /** Make the engine and take its opening frames. */
   void Start() {
-    ASSERT_EQ(ghsrv_engine_create(GHSRV_ROLE_SERVER, GHSRV_ENGINE_HTTP2,
+    ASSERT_EQ(ghsrv_engine_create(GHSRV_ENGINE_HTTP2,
                   &limits, &timeouts, now, allocator, &e),
         GHSRV_OK);
     Drain();
