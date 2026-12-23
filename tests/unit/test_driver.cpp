@@ -1341,6 +1341,33 @@ TEST(H2Socket, AGoawayIsNotLostToAReset) {
       << "[check: h2-goaway-reset]";
 }
 
+// So does that of an error that comes once the stream it is on is answered and
+// gone: here a header block goes on that began while the stream was open.
+TEST(H2Socket, AnErrorOnAStreamAnsweredMeanwhileIsToldToo) {
+  Clear rig;
+  rig.on_request = [&](GHSRV_Request * r) { rig.got.push_back(r); };
+  rig.Start();
+  rig.Send(Preface() + SettingsAck() + Headers(1, h2rig::Post(), false) +
+      h2rig::Data(1, "x", true) + Headers(1, {{"x-a", "1"}}, true, false));
+  rig.Run();
+  ASSERT_EQ(rig.got.size(), 1u);
+  const GHSRV_ResponseHead head = Sized(200, 0);
+  rig.Call([&] {
+    EXPECT_EQ(ghsrv_request_respond(rig.got[0], &head, 1, nullptr), GHSRV_OK);
+  });
+  rig.Run();
+  ASSERT_FALSE(rig.Ended());
+  rig.Send(h2rig::MakeFrame(
+      GHTTP_H2_CONTINUATION, GHTTP_H2_FLAG_END_HEADERS, 1, ""));
+  rig.Run();
+  h2rig::Reader wire;
+  wire.Add(rig.Received());
+  EXPECT_EQ(wire.Sections(1).size(), 1u);
+  EXPECT_GT(wire.goaway(), 0);
+  EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
+  EXPECT_FALSE(gnio_script_closed_abortively(rig.script));
+}
+
 // A stopping server tells an HTTP/2 client twice (RFC 9113 section 6.8):
 // first that no more will be taken, then which were; what was taken is
 // answered whole.

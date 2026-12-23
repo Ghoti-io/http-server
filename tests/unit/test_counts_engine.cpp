@@ -873,6 +873,24 @@ TEST(CountsEngine, Http2SaysWhyTheConnectionEnded) {
   }
 }
 
+// Whatever error the codec returns ends the connection with a GOAWAY, and the
+// code kept is the one sent. This one comes of a header block whose stream the
+// response ends before the block does.
+TEST(CountsEngine, Http2EndsAnyCodecErrorWithAGoawayOfItsCode) {
+  H2 p;
+  p.Open();
+  p.Feed(Headers(1, Post(), false) + h2rig::Data(1, "x", true) +
+      Headers(1, {{"x-a", "1"}}, true, false));
+  ASSERT_EQ(End(p.e).cause, GHSRV_CONNECTION_NONE);
+  ASSERT_EQ(p.Respond(1, 200, 1), GHSRV_OK);
+  p.Feed(MakeFrame(GHTTP_H2_CONTINUATION, GHTTP_H2_FLAG_END_HEADERS, 1, ""));
+  h2rig::Reader wire;
+  wire.Add(p.out);
+  EXPECT_GT(wire.goaway(), 0) << "[check: h2-codec-error-silent]";
+  EXPECT_EQ(static_cast<int64_t>(End(p.e).h2_code), wire.goaway());
+  EXPECT_NE(End(p.e).cause, GHSRV_CONNECTION_NONE);
+}
+
 TEST(CountsEngine, Http2CountsEachConnectionTimeout) {
   struct Row {
     GHSRV_TimeoutKind kind;

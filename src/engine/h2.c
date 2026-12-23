@@ -2060,7 +2060,16 @@ static GHSRV_Result h2_feed(GHSRV_Engine * e, uint64_t now_ms,
         h->codec, used < len ? data + used : NULL, most, &n, &cev);
     used += n;
     if (r != GHTTP_OK) {
-      codec_ended(h);
+      if (codec_failed(h)) {
+        codec_ended(h);
+      } else {
+        // An error the codec has not made the connection's own: no GOAWAY is
+        // queued and no code kept, and the peer is told all the same.
+        ghsrv_engine_note_end(e, r == GHTTP_ERR_OOM
+                ? GHSRV_CONNECTION_OUT_OF_MEMORY
+                : GHSRV_CONNECTION_INTERNAL);
+        end_connection(h, GHTTP_H2_INTERNAL_ERROR);
+      }
       break;
     }
     if (cev.type == GHTTP_H2_EVENT_NEED_MORE) {

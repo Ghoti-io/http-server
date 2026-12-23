@@ -11644,6 +11644,14 @@ plant h2-timeout-overwritten src/engine/h2.c testCounts_engine \
       s->timeout = timeout;
     }' \
     '    s->timeout = timeout;'
+plant h2-codec-error-silent src/engine/h2.c testCounts_engine \
+  'CountsEngine.Http2EndsAnyCodecErrorWithAGoawayOfItsCode @ h2-codec-error-silent' \
+    '      if (codec_failed(h)) {
+        codec_ended(h);
+      } else {' \
+    '      if (1) {
+        codec_ended(h);
+      } else {'
 plant h2-codec-memory-as-error src/engine/h2.c testCounts_engine \
   'CountsEngine.Http2SaysWhenMemoryEndedIt @ h2-codec-memory' \
     '      ghsrv_engine_note_end(e, GHSRV_CONNECTION_OUT_OF_MEMORY);
