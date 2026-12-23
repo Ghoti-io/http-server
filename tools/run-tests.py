@@ -47,7 +47,9 @@ RAN = re.compile(r"^\[=+\] (\d+) tests? from \d+ test suites? ran\.", re.M)
 PASSED = re.compile(r"^\[  PASSED  \] (\d+) tests?\.", re.M)
 SKIPPED = re.compile(r"^\[  SKIPPED \] ([\w/]+\.[\w/]+)$", re.M)
 FAILED = re.compile(r"^\[  FAILED  \] ([\w/]+\.[\w/]+)(?:,.*)?$", re.M)
-FOUND = re.compile(r"ERROR: \w+Sanitizer|WARNING: \w+Sanitizer|runtime error:|Failure$|^terminate called")
+FOUND = re.compile(r"ERROR: \w+Sanitizer|WARNING: \w+Sanitizer|runtime error:|Failure$|^terminate called"
+    # Valgrind's own.
+    r"|^==\d+== (?:Invalid |Conditional jump|Use of uninit|Syscall param|Mismatched |Source and dest|Argument |Process terminating)")
 TAIL = 60
 
 
