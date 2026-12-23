@@ -2,9 +2,11 @@
 # name	gate	with	file	find	put	says (see tools/check-gate-plants.py)
 asan-overflow	test-asan	TEST_ONLY=testWs_message	src/message/ws_message.c	gcu_allocator_malloc(a, n + 1);	gcu_allocator_malloc(a, n);	AddressSanitizer: heap-buffer-overflow
 asan-leak	test-asan	TEST_ONLY=testWs_message TEST_FILTER=WsMessage.AHandshakeOverHttp11IsAnswered101WithTheAccept	src/message/ws_message.c	  gcu_allocator_free(a, method);\n		LeakSanitizer: detected memory leaks
+asan-example-leak	test-asan	TEST_ONLY=testEcho_ws	examples/echo_ws.h	  free(c);\n  if (kind == ECHO_WS_PUSH) {	  if (kind == ECHO_WS_PUSH) {	LeakSanitizer: detected memory leaks
 ubsan-overflow	test-asan	TEST_ONLY=testWs_message	src/message/ws_message.c	  char * p = gcu_allocator_malloc(a, n + 1);\n	  volatile int most = 0x7fffffff;\n  most = most + (int)(n | 1);\n  char * p = gcu_allocator_malloc(a, n + 1);\n	runtime error: signed integer overflow
 valgrind-uninitialized	test-valgrind	TEST_ONLY=testWs_message	src/message/ws_message.c	    p[n] = 0;\n		uninitialised value
 valgrind-leak	test-valgrind	TEST_ONLY=testWs_message TEST_FILTER=WsMessage.AHandshakeOverHttp11IsAnswered101WithTheAccept	src/message/ws_message.c	  gcu_allocator_free(a, method);\n		definitely lost
+valgrind-example-overread	test-valgrind	TEST_ONLY=testEcho_ws TEST_FILTER=EchoWs.CloseWithACodeClosesWithIt	examples/echo_ws.h	strtoul(value, NULL, 10);\n    }	strtoul(head->target + 10, NULL, 10);\n    }	Invalid read of size 1
 tsan-linger-unlocked	test-tsan	TEST_ONLY=testServer TEST_FILTER=Reload.GoesOnDuringAStop	src/server/server.c	  const uint64_t linger = server->timeouts.linger_ms;\n  (void)GCU_MUTEX_UNLOCK(server->lock);	  (void)GCU_MUTEX_UNLOCK(server->lock);\n  const uint64_t linger = server->timeouts.linger_ms;	ThreadSanitizer: data race
 tsan-canceled-unlocked	test-tsan	TEST_ONLY=testWatch TEST_FILTER=Watch.TheCancelIsSeenFromAnotherThread	src/request/request.c	  (void)GCU_MUTEX_LOCK(request->lock);\n  const int gone = request->cancelled;\n  (void)GCU_MUTEX_UNLOCK(request->lock);	  const int gone = request->cancelled;	ThreadSanitizer: data race
 fuzz-h1-out-of-order	fuzz-run-h1_engine	FUZZ_ARGS=-runs=0	src/engine/h1.c	  h->x.st.content_complete = 1;\n  h->rd = H1_READ_WAIT;	  h->x.st.content_complete = 1;\n  h->rd = H1_READ_IDLE;	invariant: responses out of order

@@ -218,6 +218,7 @@ echo_ws_helper(GCU_THREAD_FUNC_ARG_T arg) {
   const EchoWsKind kind = c->kind;
   const unsigned count = c->count;
   const unsigned ms = c->ms;
+  free(c);
   if (kind == ECHO_WS_PUSH) {
     for (unsigned i = 0; i < count; i++) {
       char text[32];
@@ -383,7 +384,13 @@ static inline void echo_ws_upgrade(GHSRV_Request * request, void * user) {
     c->ms = echo_ws_number(head->target, head->target_len, "ms", 1);
   } else if (head->target_len > 10 && memcmp(head->target, "/ws/close/", 10) == 0) {
     c->kind = ECHO_WS_CLOSE;
-    c->code = (unsigned)strtoul(head->target + 10, NULL, 10);
+    // The target ends at its length, not with a zero.
+    const size_t n = head->target_len - 10;
+    if (n < sizeof value) {
+      memcpy(value, head->target + 10, n);
+      value[n] = '\0';
+      c->code = (unsigned)strtoul(value, NULL, 10);
+    }
   } else if (!echo_ws_path_is(head, "/ws/echo") &&
       !echo_ws_path_is(head, "/ws/origin")) {
     // Not a WebSocket route: the application's own refusal.
