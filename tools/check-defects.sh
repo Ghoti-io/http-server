@@ -2838,14 +2838,6 @@ plant wiping-realloc-leaves examples/wiping.h testWiping \
     '  free((WipingHeader *)p - 1);
   return q;'
 
-# What the loop's stack holds of the last message left there.
-plant wiping-stack-left examples/wiping.h testWiping \
-  'Wiping.NothingReceivedIsLeftWhenTheAllocatorOverwrites @ wiping-covers' \
-    '  below();
-}' \
-    '  (void)below;
-}'
-
 # The application's own `on_closed` taken and then overwritten.
 plant net-on-closed-taken src/server/listener.c testListener \
   'ListenerConfig.NetsFieldsTheServerSetsMustBeUnset @ net-on-closed-refused' \

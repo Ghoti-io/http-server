@@ -44,7 +44,6 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
-#include <future>
 #include <random>
 #include <string>
 #include <thread>
@@ -359,19 +358,6 @@ void WsReadOn(GHSRV_Request * r) {
   }
 }
 
-// Overwrites what the server's one loop left on its thread's stack, which is
-// no allocator's: the WebSocket codec's last pieces.
-void WipeStack(GHSRV_Server * server) {
-  std::promise<void> done;
-  GCU_Loop_Op op;
-  gcu_loop_op_init(&op, [](GCU_Loop_Op *, void * u) {
-    wiping_stack();
-    static_cast<std::promise<void> *>(u)->set_value();
-  }, &done);
-  ASSERT_EQ(gnio_server_post(ghsrv_server_net(server), &op), GNIO_OK);
-  done.get_future().wait();
-}
-
 // Runs the client against a server that allocates with @p allocator, and
 // searches: at once, or until nothing is found or some time has passed.
 void Exchange(const GHSRV_Allocator * allocator, bool wait, std::string * found) {
@@ -445,7 +431,6 @@ void Exchange(const GHSRV_Allocator * allocator, bool wait, std::string * found)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   ASSERT_EQ(s.Stats().connections, 0u);
-  ASSERT_NO_FATAL_FAILURE(WipeStack(s.server));
   *found = Search(masked);
   for (int i = 0; wait && !found->empty() && i < 20; i++) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));

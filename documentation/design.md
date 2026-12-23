@@ -2269,11 +2269,12 @@ it: a client in another process sends a secret in the target, the fields, the
 content, a trailer and WebSocket messages (one compressed), in the clear and over
 TLS 1.2 and 1.3, over HTTP/1.1 and HTTP/2, and when its connections have ended
 the test searches all of the server process's writable memory for the secret.
-One place is no allocator's: the WebSocket codec unmasks and inflates in pieces
-on the stack of the loop's thread, up to 8 KiB of them, and the last stay there
-until later calls overwrite them. `wiping_stack()` in the same header overwrites
-them from a callback posted to the loop, and the test calls it before it
-searches. Neither reaches what the application copied, the kernel's socket
+What a library works on outside its blocks, on the stack (the WebSocket codec's
+pieces), it overwrites before the call returns. The libraries are linked with
+`-z now`, since a call bound at its first use has the dynamic linker save the
+vector registers on the stack, with what a copy left in them; a program that
+relies on this links itself so too, as the examples do (`examples/wiping.h`).
+Nothing of this reaches what the application copied, the kernel's socket
 buffers, or a page written to swap.
 
 At the limit itself an allocation fails, and the rules for running out of

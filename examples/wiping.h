@@ -34,14 +34,16 @@
  *  - the overwriting must not be one the compiler may drop as a store nobody
  *    reads.
  *
- * No allocator covers the stack of the thread that did the work: the WebSocket
- * codec unmasks and inflates a message a piece at a time there, and the last
- * pieces stay until later calls overwrite them. wiping_stack() overwrites them,
- * called on that thread from as shallow a frame as the work was started from;
- * for a server's loop that is a callback posted to it (gnio_server_post(), which
- * reaches one loop, or gcu_loop_post() for a loop the application attached).
+ * The libraries overwrite what a call of theirs worked on outside the
+ * allocator's blocks, on the stack, before it returns, and bind their calls into
+ * each other when they are loaded. A program's own calls are bound at their
+ * first use unless it is linked with `-Wl,-z,now` too, as the examples are:
+ * bound late, the first call of a function has the dynamic linker save the
+ * vector registers on the stack, and with them octets that a copy just moved.
+ * It is the program's flag that counts for a library linked into it statically.
+ * On Windows a program's imports are bound when it is loaded.
  *
- * Neither covers what the application copies out of a request, what the
+ * This does not cover what the application copies out of a request, what the
  * operating system holds, or a page the system has written to its swap space.
  */
 
@@ -117,22 +119,6 @@ static inline void * wiping_realloc(void * ctx, void * p, size_t n) {
   memcpy(q, p, old < n ? old : n);
   wiping_free(ctx, p);
   return q;
-}
-
-/** How much of the stack wiping_stack() overwrites. */
-#define WIPING_STACK_BYTES 65536
-
-static inline void wiping_stack_below(void) {
-  unsigned char below[WIPING_STACK_BYTES];
-  wiping_clear(below, sizeof below);
-}
-
-/** Overwrites what earlier, deeper calls left on this thread's stack. */
-static inline void wiping_stack(void) {
-  // Through a pointer the compiler must read, so that the frame is a real one
-  // below this.
-  static void (*volatile const below)(void) = wiping_stack_below;
-  below();
 }
 
 /** The allocator. It keeps nothing and may be used from any thread. */
