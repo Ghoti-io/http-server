@@ -8490,9 +8490,9 @@ plant early-enabled-refused src/server/listener.c testEarly_listener \
 # The public call refusing early data, as when it was not built.
 plant early-listen-refused src/server/server.c testEarly_listener \
   'EarlyListener.ThePublicCallListensWithEarlyData @ early-listen-refused' \
-    'const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
+    'const ListenOn on = {address, NULL, (GCU_Socket_Native)0, address->family};
   return listen_on(server, &on, config, out_listener);' \
-    'const ListenOn on = {address, (GCU_Socket_Native)0, address->family};
+    'const ListenOn on = {address, NULL, (GCU_Socket_Native)0, address->family};
   if (config != NULL && config->early_data.enabled) {
     return GHSRV_ERR_UNSUPPORTED;
   }
@@ -8501,9 +8501,9 @@ plant early-listen-refused src/server/server.c testEarly_listener \
 # An adopted socket refused early data, as when it was not built.
 plant early-adopt-refused src/server/server.c testEarly_listener \
   'EarlyListener.AnAdoptedSocketTakesEarlyDataToo @ early-adopt-refused' \
-    'const ListenOn on = {NULL, native, family};
+    'const ListenOn on = {NULL, NULL, native, family};
   return listen_on(server, &on, config, out_listener);' \
-    'const ListenOn on = {NULL, native, family};
+    'const ListenOn on = {NULL, NULL, native, family};
   if (config != NULL && config->early_data.enabled) {
     return GHSRV_ERR_UNSUPPORTED;
   }
@@ -8512,9 +8512,9 @@ plant early-adopt-refused src/server/server.c testEarly_listener \
 # An adopted socket whose tickets carry no allowance.
 plant early-adopt-unoffered src/server/server.c testEarly_listener \
   'EarlyListener.AnAdoptedSocketTakesEarlyDataToo @ early-adopt-allowance' \
-    'const ListenOn on = {NULL, native, family};
+    'const ListenOn on = {NULL, NULL, native, family};
   return listen_on(server, &on, config, out_listener);' \
-    'const ListenOn on = {NULL, native, family};
+    'const ListenOn on = {NULL, NULL, native, family};
   GHSRV_ListenerConfig plain;
   if (config != NULL) {
     plain = *config;
