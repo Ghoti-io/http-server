@@ -177,7 +177,25 @@ CC := cc
 # shape is reported at level 1 and silent at 0, 2, and 3. Do not simplify it
 # to `*(int *)&local`, which fires at every level from 1 up and certifies
 # nothing. check-aliasing is the measurement.
-CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wfloat-conversion -fstrict-aliasing -Wstrict-aliasing=1 -Wno-error=unused-function -Wfatal-errors -std=c17 $(OPT_CFLAGS) -g $(EXTRA_CFLAGS)
+#
+# Hardening: a stack protector, probes that keep a large frame from stepping
+# over the guard page, landing pads for indirect branches, and the C library's
+# checked calls. Each is probed, because a compiler refuses what its target does
+# not have (-fcf-protection outside x86) and -Werror would break the build. A
+# distribution's compiler may define _FORTIFY_SOURCE already, and it is an error
+# without optimization, which BUILD=debug and the coverage build turn off.
+# The sanitizers check the C library's calls themselves, and know them by their
+# ordinary names, so a build with one does without the checked ones.
+# check-harden judges what came of it.
+ghsrv_flag_ok = $(shell printf 'int ghsrv_flag_probe(void);\n' | \
+	$(CC) $(1) -O2 -Werror -x c -c -o /dev/null - >/dev/null 2>&1 && printf '%s' '$(1)')
+HARDEN_CFLAGS := $(call ghsrv_flag_ok,-fstack-protector-strong) \
+	$(call ghsrv_flag_ok,-fstack-clash-protection) \
+	$(call ghsrv_flag_ok,-fcf-protection=full)
+ifeq ($(filter -O0 -fsanitize=%,$(OPT_CFLAGS) $(EXTRA_CFLAGS)),)
+HARDEN_CFLAGS += $(call ghsrv_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
+endif
+CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wfloat-conversion -fstrict-aliasing -Wstrict-aliasing=1 -Wno-error=unused-function -Wfatal-errors -std=c17 $(OPT_CFLAGS) -g $(HARDEN_CFLAGS) $(EXTRA_CFLAGS)
 ifeq ($(OS_NAME), Windows)
 CFLAGS += -DGHSRV_STATIC
 CXXFLAGS += -DGHSRV_STATIC
@@ -187,6 +205,13 @@ CXXFLAGS += -include winsock2.h
 endif
 LIB_CFLAGS := $(CFLAGS) -fvisibility=hidden -DGHSRV_BUILD $(EXTRA_CFLAGS)
 LDFLAGS := -L /usr/lib -lstdc++ -lm $(EXTRA_LDFLAGS)
+ifeq ($(OS_NAME), Linux)
+# Every call into another library is bound at load, and the table of them is
+# read-only from then on. Bound late, a call's first use runs the dynamic
+# linker, which saves the vector registers on the stack, and octets that a copy
+# left in them would stay there. Windows binds a DLL's imports at load as it is.
+LDFLAGS += -Wl,-z,relro,-z,now
+endif
 ifdef PREFIX
 LDFLAGS += -Wl,-rpath,$(LIB_INSTALL_PATH)/$(SUITE)
 ifeq ($(OS_NAME), Windows)
@@ -240,7 +265,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-symbols is right to reject in a shipping library.
 # check-specs needs the pinned texts, which tools/specs/fetch.sh fetches once,
 # and fails without them.
-TEST_GATES ?= check-symbols check-aliasing check-stamps check-counters check-edges examples check-sanitizer-build \
+TEST_GATES ?= check-symbols check-aliasing check-stamps check-harden check-counters check-edges examples check-sanitizer-build \
 	check-specs fuzz-replay check-fuzz-ub check-gate-tools check-defects-selftest check-defects check-lifetime-anchors check-bench \
 	check-interop-runner check-interop-pins check-interop-differences check-interop-peers
 # Gates of that list to leave out of one run (SKIP_GATES=check-defects).
@@ -410,7 +435,7 @@ check-bench: ## Fail unless the benchmark's judging tells a slowdown from none a
 	$(PYTHON) -B tools/bench/bench.py selftest
 
 .PHONY: test-tsan check-alloc-sweep check-gate-tools check-gate-plants
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-counters check-aliasing check-edges check-specs check-defects check-defects-selftest check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime interop-all interop-peers check-interop-runner check-interop-pins check-interop-differences check-interop-peers
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-harden check-counters check-aliasing check-edges check-specs check-defects check-defects-selftest check-interop interop-plants interop-build check-lifetime-anchors check-container-lifetime interop-all interop-peers check-interop-runner check-interop-pins check-interop-differences check-interop-peers
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -468,6 +493,9 @@ check-aliasing: ## Fail if -Wstrict-aliasing is not armed at level 1
 		printf 'check-aliasing: CFLAGS resolves to -Wstrict-aliasing=%s; only level 1 reports this probe.\n' "$$level" >&2; \
 	fi; \
 	exit 1
+
+check-harden: $(APP_DIR)/$(TARGET) ## Fail if a hardening flag was lost, or the library binds calls late
+	@$(PYTHON) tools/check-harden.py '$(CC)' $< $(LIB_CFLAGS)
 
 check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a variable
 	@python3 tools/check-stamps.py
@@ -782,6 +810,9 @@ test-valgrind-quiet: test-valgrind ## The same: it already prints one line for e
 # ASan + UBSan, in their own tree
 ####################################################################
 
+# As HARDEN_CFLAGS leaves _FORTIFY_SOURCE out of a build with a sanitizer.
+UNFORTIFIED_CFLAGS = $(filter-out -D_FORTIFY_SOURCE=%,$(CFLAGS))
+
 UBSAN_CHECKS := undefined,float-cast-overflow
 ASAN_UBSAN_FLAGS := -fsanitize=address,$(UBSAN_CHECKS) -fno-sanitize-recover=$(UBSAN_CHECKS) -fno-omit-frame-pointer -g -O1
 COV_BUILD_DIR := ./build/$(BUILD)-cov
@@ -795,7 +826,7 @@ ASAN_DEPFILES := $(ASAN_LIBOBJECTS:.o=.d) \
 -include $(ASAN_DEPFILES)
 ASAN_ARCHIVE := $(ASAN_APP_DIR)/$(STATIC_TARGET)
 ASAN_SELF_LIBRARY := -Wl,--whole-archive $(ASAN_ARCHIVE) -Wl,--no-whole-archive $(DEP_LIBS)
-ASAN_CFLAGS := $(CFLAGS) $(ASAN_UBSAN_FLAGS) -DGHSRV_BUILD
+ASAN_CFLAGS := $(UNFORTIFIED_CFLAGS) $(ASAN_UBSAN_FLAGS) -DGHSRV_BUILD
 ASAN_CXXFLAGS := $(CXXFLAGS) $(ASAN_UBSAN_FLAGS)
 ASAN_LDFLAGS := $(LDFLAGS) $(ASAN_UBSAN_FLAGS)
 ifeq ($(UNAME_S), Linux)
@@ -864,7 +895,7 @@ TSAN_DEPFILES := $(TSAN_LIBOBJECTS:.o=.d) \
 -include $(TSAN_DEPFILES)
 TSAN_ARCHIVE := $(TSAN_APP_DIR)/$(STATIC_TARGET)
 TSAN_SELF_LIBRARY := -Wl,--whole-archive $(TSAN_ARCHIVE) -Wl,--no-whole-archive $(DEP_LIBS)
-TSAN_CFLAGS := $(CFLAGS) $(TSAN_FLAGS) -DGHSRV_BUILD -fPIC
+TSAN_CFLAGS := $(UNFORTIFIED_CFLAGS) $(TSAN_FLAGS) -DGHSRV_BUILD -fPIC
 TSAN_CXXFLAGS := $(CXXFLAGS) $(TSAN_FLAGS)
 TSAN_LDFLAGS := $(LDFLAGS) $(TSAN_FLAGS)
 

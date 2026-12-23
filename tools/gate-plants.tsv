@@ -15,3 +15,9 @@ fuzz-fetch-port	fuzz-run-fetch	FUZZ_ARGS=-runs=0	src/fetch/url.c	  r.port = 80;	
 fuzz-early-twice	fuzz-run-early	FUZZ_ARGS=-runs=0	src/session/session.c	    s->config.handler(r, s->config.handler_user);	    s->config.handler(r, s->config.handler_user);\n    s->config.handler(r, s->config.handler_user);	invariant: early-twice
 fuzz-core-overflow	fuzz-run-core	FUZZ_ARGS=-runs=0	src/http-server.c	const char * ghsrv_version_string(void) {	const char * ghsrv_version_string(void) {\n  volatile int most = 0x7fffffff;\n  most = most + 1;	runtime error: signed integer overflow
 sweep-store-leak	check-alloc-sweep	SWEEP_ONLY=early	src/early/store.c	    gcu_allocator_free(s->allocator, entries);\n    gcu_allocator_free(s->allocator, heads);\n    gcu_allocator_free(s->allocator, heap);\n    return 0;	    gcu_allocator_free(s->allocator, entries);\n    gcu_allocator_free(s->allocator, heads);\n    return 0;	blocks left allocated
+calls-bound-late	check-harden		Makefile	LDFLAGS += -Wl,-z,relro,-z,now	LDFLAGS += -Wl,-z,relro,-z,lazy	binds its calls late
+relocations-writable	check-harden		Makefile	LDFLAGS += -Wl,-z,relro,-z,now	LDFLAGS += -Wl,-z,norelro,-z,now	no read-only relocations
+stack-protector-lost	check-harden		Makefile	$(call ghsrv_flag_ok,-fstack-protector-strong)		no stack protector
+stack-clash-lost	check-harden		Makefile	$(call ghsrv_flag_ok,-fstack-clash-protection)		no stack clash protection
+cf-protection-lost	check-harden		Makefile	$(call ghsrv_flag_ok,-fcf-protection=full)		no control-flow protection
+fortify-lost	check-harden		Makefile	$(call ghsrv_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)		no fortified calls
