@@ -220,14 +220,13 @@ build.
   examples
   (*Interoperability* below).
 - The pinned texts of *Standards*, fetched by `tools/specs/fetch.sh`.
-- Unit tests of all of the above; six fuzz harnesses: `fuzz_forwarded.cpp`,
+- Unit tests of all of the above; five fuzz harnesses: `fuzz_forwarded.cpp`,
   which drives the forwarding fields' walk; `fuzz_core.cpp`, which
   drives the result strings, both settings at every value, by member, by name
   and through a reload, NULL settings, and engine creation in every protocol
   and at every creation time, the edges of the time range included; `fuzz_h1_engine.cpp`, which drives the
   HTTP/1.1 engine (*The HTTP/1.1 server engine*); `fuzz_h2_engine.cpp`,
-  which drives the HTTP/2 engine; `fuzz_ws_engine.cpp`, which drives the
-  WebSocket engine; and
+  which drives the HTTP/2 engine; and
   `fuzz_early.cpp`, which drives a session in its early window and the
   anti-replay store; and the gates `make test`
   runs. Each harness decodes every multi-byte field from fixed-width
@@ -1044,10 +1043,11 @@ HTTP/1.1 and over HTTP/2 (RFC 8441), with permessage-deflate (RFC 7692).
 reports at the end. The parts are these: the `http` codec has the handshake
 bytes, the frames, compression and the closing handshake; the message layer
 decides, for both versions alike, whether a request is a handshake, how it is
-answered and whether its `Origin` is allowed; a sans-I/O engine
-(`src/engine/ws.c`), like the other two, holds everything about one WebSocket,
-all its timers included; the two HTTP engines carry it; and the session holds
-the handle. It is the server's end of a WebSocket only.
+answered and whether its `Origin` is allowed; the codec's
+`ws_session.h`, a sans-I/O engine like the other two, holds everything about one
+WebSocket, all its timers included; the two HTTP engines carry it; and the
+session (`src/session/session_ws.c`) gives it the server's limits and timeouts,
+counts what it reports, and holds the handle. It is the server's end of a WebSocket only.
 
 **Registration.** The server's handler is fixed when the server is made, like
 its ordinary handler. Without one every request is ordinary, `Upgrade` is a

@@ -56,7 +56,6 @@
 #include <ghoti.io/http-server/request.h>
 #include <ghoti.io/http-server/websocket.h>
 
-#include "../engine/ws_internal.h"
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/loop.h>

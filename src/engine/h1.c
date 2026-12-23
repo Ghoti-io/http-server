@@ -45,13 +45,13 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include "engine_internal.h"
-#include "rate_internal.h"
 #include "policy_internal.h"
 #include "../message/message_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/http/headers.h>
 #include <ghoti.io/http/parser.h>
+#include <ghoti.io/http/rate.h>
 #include <ghoti.io/http/request.h>
 #include <ghoti.io/http/rules.h>
 
@@ -182,9 +182,9 @@ typedef struct H1 {
   int head_early;    ///< The head being read began in early data.
   int head_octet;    ///< An octet of the request itself has arrived, after
                      ///< any empty lines before it.
-  GHSRV_Rate body;           ///< The request content's clocks (rate.c).
+  GHTTP_Rate body;           ///< The request content's clocks.
   int body_on;               ///< The body timers run for this exchange.
-  GHSRV_Rate wr;             ///< What is written: the last progress, or output's start.
+  GHTTP_Rate wr;             ///< What is written: the last progress, or output's start.
   int write_win_running;
   int linger_running;
   uint64_t linger_start;
@@ -327,7 +327,7 @@ static void output_started(H1 * h, size_t before) {
   if (before == 0 && h->out_len > 0) {
     uint64_t now = h->e->now_ms;
     h->write_win_running = 1;
-    ghsrv_rate_open_window(&h->wr, now);
+    ghttp_rate_open_window(&h->wr, now);
   }
 }
 
@@ -527,7 +527,7 @@ static int put_simple_response(H1 * h, unsigned status) {
     h->out_len = before;
     return 0;
   }
-  ghsrv_rate_set_grace(
+  ghttp_rate_set_grace(
       &h->wr, h->e->now_ms, h->e->timeouts.write_rate_grace_ms);
   output_started(h, before);
   h->e->answered = status;
@@ -1072,7 +1072,7 @@ static int head_target(H1 * h, const GHTTP_Request * req) {
 
 static void body_timers_start(H1 * h) {
   uint64_t now = h->e->now_ms;
-  ghsrv_rate_start(&h->body, now, h->e->timeouts.body_rate_grace_ms);
+  ghttp_rate_start(&h->body, now, h->e->timeouts.body_rate_grace_ms);
   h->body_on = 1;
 }
 
@@ -1080,7 +1080,7 @@ static void body_timers_start(H1 * h) {
 // resumes after the application caught up, or the rest of a request is
 // discarded after its response. A window begun before is not the peer's.
 static void body_timers_restart(H1 * h, uint64_t now) {
-  ghsrv_rate_restart(&h->body, now);
+  ghttp_rate_restart(&h->body, now);
   h->body_on = 1;
 }
 
@@ -1280,11 +1280,11 @@ static int body_timing(const H1 * h) {
 static void roll_windows(H1 * h, uint64_t now) {
   const GHSRV_Timeouts * t = &h->e->timeouts;
   if (body_timing(h) && !h->body.failed) {
-    ghsrv_rate_roll(&h->body, now, t->body_rate_window_ms,
+    ghttp_rate_roll(&h->body, now, t->body_rate_window_ms,
         t->body_min_bytes_per_second);
   }
   if (h->write_win_running && h->out_len > 0 && !h->wr.failed) {
-    ghsrv_rate_roll(&h->wr, now, t->write_rate_window_ms,
+    ghttp_rate_roll(&h->wr, now, t->write_rate_window_ms,
         t->write_min_bytes_per_second);
   }
 }
@@ -1310,9 +1310,9 @@ static uint64_t h1_next_deadline(const GHSRV_Engine * e) {
     if (h->wr.failed) {
       return e->now_ms;
     }
-    d = ghsrv_rate_stall_at(&h->wr, t->write_stall_ms);
+    d = ghttp_rate_stall_at(&h->wr, t->write_stall_ms);
     if (h->write_win_running) {
-      d = min_u64(d, ghsrv_rate_window_end(&h->wr, t->write_rate_window_ms));
+      d = min_u64(d, ghttp_rate_window_end(&h->wr, t->write_rate_window_ms));
     }
   }
   if (cs == GHSRV_ENGINE_CLOSED) {
@@ -1343,8 +1343,8 @@ static uint64_t h1_next_deadline(const GHSRV_Engine * e) {
     if (h->body.failed) {
       return e->now_ms;
     }
-    d = min_u64(d, ghsrv_rate_stall_at(&h->body, t->body_stall_ms));
-    d = min_u64(d, ghsrv_rate_window_end(&h->body, t->body_rate_window_ms));
+    d = min_u64(d, ghttp_rate_stall_at(&h->body, t->body_stall_ms));
+    d = min_u64(d, ghttp_rate_window_end(&h->body, t->body_rate_window_ms));
   }
   return d;
 }
@@ -1360,7 +1360,7 @@ static int run_timers(H1 * h, uint64_t now) {
   // Write progress first, and in a closing state too: output the peer does
   // not take is dropped with an abortive close.
   if (h->out_len > 0 &&
-      (h->wr.failed || now >= ghsrv_rate_stall_at(&h->wr, t->write_stall_ms))) {
+      (h->wr.failed || now >= ghttp_rate_stall_at(&h->wr, t->write_stall_ms))) {
     h->wr.failed = 0;
     on_timeout(h, GHSRV_TIMEOUT_WRITE_PROGRESS);
     return 1;
@@ -1391,7 +1391,7 @@ static int run_timers(H1 * h, uint64_t now) {
   }
   if (body_timing(h) &&
       (h->body.failed ||
-          now >= ghsrv_rate_stall_at(&h->body, t->body_stall_ms))) {
+          now >= ghttp_rate_stall_at(&h->body, t->body_stall_ms))) {
     h->body.failed = 0;
     on_timeout(h, GHSRV_TIMEOUT_BODY_PROGRESS);
     return 1;
@@ -1459,7 +1459,7 @@ static void body_progress(H1 * h, size_t n) {
     body_timers_start(h);
   }
   uint64_t now = h->e->now_ms;
-  ghsrv_rate_progress(&h->body, now, n);
+  ghttp_rate_progress(&h->body, now, n);
 }
 
 // Follows the request line through bytes the parser has taken.
@@ -1769,7 +1769,7 @@ static GHSRV_Result h1_output_consume(
   }
   roll_windows(h, now_ms);
   if (h->write_win_running) {
-    ghsrv_rate_progress(&h->wr, now_ms, n);
+    ghttp_rate_progress(&h->wr, now_ms, n);
   } else {
     h->wr.last = now_ms;
   }
@@ -1966,7 +1966,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     h->out_len = before;
     return GHSRV_ERR_OOM;
   }
-  ghsrv_rate_set_grace(&h->wr, e->now_ms, e->timeouts.write_rate_grace_ms);
+  ghttp_rate_set_grace(&h->wr, e->now_ms, e->timeouts.write_rate_grace_ms);
   output_started(h, before);
   ghsrv_engine_count_response(e, status);
   if (closing) {
@@ -2286,7 +2286,7 @@ GHSRV_Result ghsrv_h1_too_early(
     close_now(h, GHSRV_ENGINE_CLOSED);
     return GHSRV_OK;
   }
-  ghsrv_rate_set_grace(&h->wr, engine->now_ms,
+  ghttp_rate_set_grace(&h->wr, engine->now_ms,
       engine->timeouts.write_rate_grace_ms);
   output_started(h, before);
   engine->answered = 425;
@@ -2358,7 +2358,7 @@ GHSRV_Result ghsrv_h1_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
       h->out_len = before;
       return GHSRV_ERR_OOM;
     }
-    ghsrv_rate_set_grace(&h->wr, now_ms, engine->timeouts.write_rate_grace_ms);
+    ghttp_rate_set_grace(&h->wr, now_ms, engine->timeouts.write_rate_grace_ms);
     output_started(h, before);
     exchange_forget(h);
     h->rd = H1_READ_STOPPED;
@@ -2382,7 +2382,7 @@ GHSRV_Result ghsrv_h1_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
     h->out_len = before;
     return GHSRV_ERR_OOM;
   }
-  ghsrv_rate_set_grace(&h->wr, now_ms, engine->timeouts.write_rate_grace_ms);
+  ghttp_rate_set_grace(&h->wr, now_ms, engine->timeouts.write_rate_grace_ms);
   output_started(h, before);
   ghsrv_engine_count_response(engine, status);
   engine->end.status = (uint16_t)status;

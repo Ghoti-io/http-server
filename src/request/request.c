@@ -35,6 +35,7 @@
 
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/cutil/fiber.h>
+#include <ghoti.io/http/ws_session.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -1286,7 +1287,7 @@ void ghsrv_ws_options_default(GHSRV_WsOptions * options) {
   }
   memset(options, 0, sizeof *options);
   options->deflate.enabled = true;
-  options->compress_min_bytes = GHSRV_WS_COMPRESS_MIN_DEFAULT;
+  options->compress_min_bytes = GHTTP_WS_SESSION_DEFAULT_COMPRESS_MIN;
 }
 
 GHSRV_Result ghsrv_ws_accept(GHSRV_Request * request,

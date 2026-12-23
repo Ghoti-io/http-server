@@ -1,11 +1,9 @@
 /**
  * @file
  *
- * What the WebSocket engine's tests share: frames written by hand from RFC
- * 6455 section 5.2 (so the tests do not borrow the library's own writer), a
- * reader of the frames the engine wrote, a client built on the codec, and a
- * rig that drives an engine in virtual time with an application that reads
- * every delivery at once, or does not read at all.
+ * What the WebSocket tests share: frames written by hand from RFC 6455 section
+ * 5.2 (so the tests do not borrow the library's own writer), a reader of the
+ * frames the server wrote, and a client built on the codec.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -14,8 +12,6 @@
 #define GHSRV_TESTS_WS_RIG_H
 
 #include <gtest/gtest.h>
-
-#include "../src/engine/ws_internal.h"
 
 #include <ghoti.io/http-server/http-server.h>
 #include <ghoti.io/http/http.h>
@@ -207,165 +203,6 @@ struct Client {
   std::string Binary(const std::string & s) {
     EXPECT_EQ(ghttp_ws_conn_send_message(c, GHTTP_WS_MESSAGE_BINARY, s.data(), s.size()), GHTTP_OK);
     return Take();
-  }
-};
-
-/** Limits and timeouts as a test starts them. */
-inline GHSRV_Limits default_limits() {
-  GHSRV_Limits l;
-  ghsrv_limits_default(&l);
-  return l;
-}
-inline GHSRV_Timeouts default_timeouts() {
-  GHSRV_Timeouts t;
-  ghsrv_timeouts_default(&t);
-  return t;
-}
-
-/** An engine and the application on top of it, in virtual time. */
-struct Rig {
-  GHSRV_Limits limits = default_limits();
-  GHSRV_Timeouts timeouts = default_timeouts();
-  GHSRV_WsParams params;
-  GHTTP_WsNegotiated neg;
-  const GHSRV_Allocator * allocator = nullptr;
-  GHSRV_Ws * ws = nullptr;
-  uint64_t now = 1000;
-
-  std::vector<Delivery> got;  // every delivery taken
-  std::string out;            // every octet of output consumed
-  bool reading = true;        // the application takes every delivery as it comes
-  bool write_out = true;      // the transport takes every octet at once
-
-  Rig() {
-    std::memset(&params, 0, sizeof params);
-    ghttp_ws_negotiated_default(&neg);
-  }
-  ~Rig() { ghsrv_ws_destroy(ws); }
-  Rig(const Rig &) = delete;
-  Rig & operator=(const Rig &) = delete;
-
-  GHSRV_Result Make() {
-    params.limits = &limits;
-    params.timeouts = &timeouts;
-    params.allocator = allocator;
-    params.negotiated = neg.deflate ? &neg : nullptr;
-    return ghsrv_ws_create(&params, now, &ws);
-  }
-
-  /** Take one delivery if there is one. */
-  bool TakeOne() {
-    GHSRV_WsEvent e;
-    if (!ghsrv_ws_take(ws, now, &e)) {
-      return false;
-    }
-    Delivery d;
-    d.type = e.type;
-    d.binary = e.binary;
-    d.data.assign(reinterpret_cast<const char *>(e.data), e.len);
-    d.more = e.more;
-    d.fragments = e.fragments;
-    d.compressed = e.compressed;
-    d.code = e.code;
-    d.clean = e.clean;
-    got.push_back(d);
-    return true;
-  }
-
-  /** Consume all the output at once. */
-  void Flush() {
-    size_t n = 0;
-    const uint8_t * p = ghsrv_ws_output(ws, &n);
-    if (n > 0) {
-      out.append(reinterpret_cast<const char *>(p), n);
-      EXPECT_EQ(ghsrv_ws_output_consume(ws, now, n), GHSRV_OK);
-    }
-  }
-
-  /** Run until nothing more can happen without time or octets. */
-  void Settle() {
-    for (int guard = 0; guard < 1000000; guard++) {
-      bool did = false;
-      if (reading && ghsrv_ws_has_delivery(ws)) {
-        did = TakeOne() || did;
-      }
-      if (write_out && ghsrv_ws_output_size(ws) > 0) {
-        Flush();
-        did = true;
-      }
-      if (reading && ghsrv_ws_wants_read(ws) && ghsrv_ws_pending(ws)) {
-        size_t used = 0;
-        ghsrv_ws_feed(ws, now, nullptr, 0, &used);
-        did = true;
-      }
-      if (!did) {
-        return;
-      }
-    }
-    FAIL() << "Settle did not settle";
-  }
-
-  /** Offer octets as a carrier would: what is used is dropped, the rest offered again. */
-  size_t Feed(const std::string & bytes) {
-    size_t off = 0;
-    for (int guard = 0; guard < 1000000; guard++) {
-      Settle();
-      if (off >= bytes.size() || !ghsrv_ws_wants_read(ws)) {
-        break;
-      }
-      size_t used = 0;
-      EXPECT_EQ(ghsrv_ws_feed(ws, now,
-                    reinterpret_cast<const uint8_t *>(bytes.data()) + off, bytes.size() - off, &used),
-          GHSRV_OK);
-      off += used;
-      if (used == 0 && !ghsrv_ws_has_delivery(ws)) {
-        break;
-      }
-    }
-    Settle();
-    return off;
-  }
-
-  /** One octet at a time. */
-  void FeedBytewise(const std::string & bytes) {
-    for (char c : bytes) {
-      Feed(std::string(1, c));
-    }
-  }
-
-  /** Move time and run the clocks. */
-  void At(uint64_t t) {
-    now = t;
-    ghsrv_ws_tick(ws, now);
-    Settle();
-  }
-
-  std::vector<Frame> Frames() const { return frames_of(out); }
-
-  /** The deliveries, the parts of a message joined. */
-  std::vector<Delivery> Joined() const {
-    std::vector<Delivery> r;
-    Delivery acc;
-    bool open = false;
-    for (const Delivery & d : got) {
-      if (d.type != GHSRV_WS_EV_MESSAGE || (!d.more && !open)) {
-        r.push_back(d);
-        continue;
-      }
-      if (!open) {
-        acc = d;
-        open = true;
-      } else {
-        acc.data += d.data;
-      }
-      if (!d.more) {
-        acc.more = false;
-        acc.fragments = d.fragments;
-        r.push_back(acc);
-        open = false;
-      }
-    }
-    return r;
   }
 };
 

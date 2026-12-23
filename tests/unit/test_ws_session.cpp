@@ -1094,6 +1094,71 @@ TEST(WsSessionOptions, AMessageCapOfItsOwnIsKept) {
   CapOf(&GHSRV_WsOptions::max_message_bytes, "[check: accept-message-cap]");
 }
 
+// What came of sending a server with small limits these octets: the code of its Close,
+// 0 for none.
+int CodeAfter(void (*limit)(GHSRV_Limits &), const std::string & octets) {
+  Rig t;
+  limit(t.limits);
+  t.Make();
+  t.In(Handshake());
+  GHSRV_WsOptions o;
+  ghsrv_ws_options_default(&o);
+  o.max_message_bytes = 1u << 20;  // more than the server allows, so it changes nothing
+  o.max_frame_payload = 1u << 20;
+  EXPECT_EQ(t.Accept(&o), GHSRV_OK);
+  (void)t.Out();
+  t.Read();
+  t.In(octets);
+  auto frames = wsrig::frames_of(t.Out());
+  return frames.empty() || frames.back().opcode != 8 ? 0 : frames.back().code();
+}
+
+TEST(WsSession, AWebSocketThatFailedCannotBeClosedOrPinged) {
+  Rig t;
+  t.Make();
+  t.Open();
+  t.In(wsrig::frame(3, "x"));  // no such opcode; the Close that answers it is still queued
+  EXPECT_EQ(ghsrv_ws_close(t.hooked[0], 1000, nullptr, 0, nullptr), GHSRV_ERR_CANCELLED)
+      << "[check: failed-ws-close]";
+  EXPECT_EQ(ghsrv_ws_ping(t.hooked[0], "p", 1, nullptr), GHSRV_ERR_CANCELLED)
+      << "[check: failed-ws-ping]";
+}
+
+TEST(WsSessionOptions, TheServersLimitsHoldAndNoWebSocketRaisesThem) {
+  const std::string long_text = wsrig::text(std::string(65, 'a'));
+  EXPECT_EQ(CodeAfter([](GHSRV_Limits & l) { l.ws_max_message_bytes = 65;
+                l.ws_max_frame_payload = 65; l.ws_stream_chunk_bytes = 65; }, long_text), 0);
+  EXPECT_EQ(CodeAfter([](GHSRV_Limits & l) { l.ws_max_message_bytes = 64;
+                l.ws_max_frame_payload = 64; l.ws_stream_chunk_bytes = 64; }, long_text), 1009)
+      << "[check: server-cap-raised]";
+  const std::string three = wsrig::frame(1, "a", false) + wsrig::frame(0, "b", false)
+      + wsrig::frame(0, "c", true);
+  EXPECT_EQ(CodeAfter([](GHSRV_Limits & l) { l.ws_max_fragments = 3; }, three), 0);
+  EXPECT_NE(CodeAfter([](GHSRV_Limits & l) { l.ws_max_fragments = 2; }, three), 0)
+      << "[check: server-fragments]";
+  const std::string pongs = wsrig::pong() + wsrig::pong() + wsrig::pong();
+  EXPECT_EQ(CodeAfter([](GHSRV_Limits & l) { l.ws_max_control_per_interval = 3; }, pongs), 0);
+  EXPECT_NE(CodeAfter([](GHSRV_Limits & l) { l.ws_max_control_per_interval = 2; }, pongs), 0)
+      << "[check: server-control-frames]";
+}
+
+TEST(WsSessionOptions, AStreamedMessageComesInPartsOfTheServersSize) {
+  Rig t;
+  t.limits.ws_stream_chunk_bytes = 8;
+  t.Make();
+  t.In(Handshake());
+  GHSRV_WsOptions o;
+  ghsrv_ws_options_default(&o);
+  o.streaming = true;
+  ASSERT_EQ(t.Accept(&o), GHSRV_OK);
+  (void)t.Out();
+  t.Read();
+  t.In(wsrig::text(std::string(20, 'a')));
+  ASSERT_TRUE(t.reads.back().has_event);
+  EXPECT_EQ(t.reads.back().d.data.size(), 8u) << "[check: server-chunk]";
+  EXPECT_TRUE(t.reads.back().d.more);
+}
+
 TEST(WsSessionOptions, AFrameCapOfItsOwnIsKept) {
   CapOf(&GHSRV_WsOptions::max_frame_payload, "[check: accept-frame-cap]");
 }

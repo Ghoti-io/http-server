@@ -22,8 +22,8 @@
  * @file
  *
  * The WebSocket half of a session: the accept state machine, the handle's
- * calls, and the pump between the carrier and the WebSocket engine
- * (engine/ws.c).
+ * calls, and the pump between the carrier and the WebSocket's own session
+ * (ghoti.io/http/ws_session.h), which is called its engine here.
  *
  * **The session owns the WebSocket.** The HTTP engines know a request, a
  * 101 and, over HTTP/2, a tunnel; the WebSocket engine knows frames. This file
@@ -50,12 +50,13 @@
 #include <ghoti.io/http-server/macros.h>
 
 #include "session_private.h"
-#include "../engine/rate_internal.h"
 
 #include "../message/message_internal.h"
 #include "../message/ws_message_internal.h"
 
 #include <ghoti.io/cutil/allocator.h>
+#include <ghoti.io/http/rate.h>
+#include <ghoti.io/http/ws_session.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -76,7 +77,7 @@ struct GHSRV_WsConn {
   GHSRV_Session * s;
   GHSRV_Request * r;       ///< The handle; NULL once let go.
   WscState state;
-  GHSRV_Ws * ws;
+  GHTTP_WsSession * ws;
   GHSRV_Call * accept;     ///< The accept waiting for the request to end.
   GHSRV_WsHandshake hs;
   int has_hs;
@@ -217,18 +218,18 @@ static void heap_remove(GHSRV_Session * s, GHSRV_WsConn * wc) {
 // the connection back to see it. So such a one has a deadline for that.
 static void arm_recheck(GHSRV_WsConn * wc) {
   if (wc->state != WSC_OPEN || wc->carrier_ended || wc->orphan ||
-      !ghsrv_ws_waiting(wc->ws)) {
+      !ghttp_ws_session_waiting(wc->ws)) {
     wc->recheck_at = 0;
     return;
   }
   const uint64_t t = ghsrv_sess_now(wc->s);
   if (wc->recheck_at == 0 || wc->recheck_at <= t) {
-    wc->recheck_at = ghsrv_rate_add_sat(t, WS_RECHECK_MS);
+    wc->recheck_at = ghttp_rate_add_sat(t, WS_RECHECK_MS);
   }
 }
 
 static uint64_t conn_deadline(const GHSRV_WsConn * wc) {
-  uint64_t d = ghsrv_ws_next_deadline(wc->ws);
+  uint64_t d = ghttp_ws_session_next_deadline(wc->ws);
   return wc->recheck_at != 0 && wc->recheck_at < d ? wc->recheck_at : d;
 }
 
@@ -349,7 +350,7 @@ static GHSRV_WsEndClass end_class(uint16_t code) {
 static void uncount(GHSRV_WsConn * wc) {
   if (wc->open) {
     wc->open = 0;
-    wc->s->stats.ws_ended[end_class(ghsrv_ws_end_code(wc->ws))]++;
+    wc->s->stats.ws_ended[end_class(ghttp_ws_session_end_code(wc->ws))]++;
     if (wc->s->config.ws_open != NULL) {
       (void)gcu_atomic_size_fetch_sub(wc->s->config.ws_open, 1);
     }
@@ -384,7 +385,7 @@ static void conn_free(GHSRV_WsConn * wc) {
     wc->r->ws = NULL;
   }
   uncount(wc);
-  ghsrv_ws_destroy(wc->ws);
+  ghttp_ws_session_destroy(wc->ws);
   if (wc->has_hs) {
     ghsrv_message_ws_handshake_release(&wc->hs);
   }
@@ -616,6 +617,108 @@ static int keep_agreed(GHSRV_WsConn * wc) {
   return 1;
 }
 
+// The WebSocket's own caps lower the server's and never raise them; 0 is none.
+static size_t lowered(size_t server, size_t own) {
+  return own != 0 && own < server ? own : server;
+}
+
+static uint32_t clamp_u32(size_t v) {
+  return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+}
+
+static void ws_timeout(const GHSRV_WsConn * wc, GHSRV_TimeoutKind which) {
+  ghsrv_engine_count_timeout(wc->s->engine, which);
+  if (!wc->h2) {
+    ghsrv_engine_note_timeout(wc->s->engine, which);
+  }
+}
+
+// Counts what the engine reports and, over HTTP/1.1, where the connection ends with
+// the WebSocket, notes why. A tunnel's HTTP/2 connection goes on without it.
+static void ws_report(void * ctx, GHTTP_WsSessionReport what, int detail) {
+  const GHSRV_WsConn * wc = ctx;
+  GHSRV_Engine * e = wc->s->engine;
+  GHSRV_ConnectionCause cause = GHSRV_CONNECTION_INTERNAL;
+  switch (what) {
+  case GHTTP_WS_REPORT_PING:
+    // It ends nothing.
+    ghsrv_engine_count_timeout(e, GHSRV_TIMEOUT_WS_PING);
+    return;
+  case GHTTP_WS_REPORT_IDLE:
+    ws_timeout(wc, GHSRV_TIMEOUT_WS_IDLE);
+    return;
+  case GHTTP_WS_REPORT_SLOW_FRAME:
+    ws_timeout(wc, GHSRV_TIMEOUT_BODY_PROGRESS);
+    return;
+  case GHTTP_WS_REPORT_SLOW_WRITE:
+    ws_timeout(wc, GHSRV_TIMEOUT_WRITE_PROGRESS);
+    return;
+  case GHTTP_WS_REPORT_NO_CLOSE:
+    ws_timeout(wc, GHSRV_TIMEOUT_WS_CLOSE);
+    return;
+  case GHTTP_WS_REPORT_STOPPED:
+    ws_timeout(wc, (GHSRV_TimeoutKind)detail);
+    return;
+  case GHTTP_WS_REPORT_TOO_BIG:
+  case GHTTP_WS_REPORT_TOO_MANY:
+    if (!wc->h2) {
+      ghsrv_engine_note_limit(e, what == GHTTP_WS_REPORT_TOO_BIG
+              ? GHSRV_LIMIT_WS_SIZE
+              : GHSRV_LIMIT_WS_CALM);
+    }
+    return;
+  case GHTTP_WS_REPORT_PROTOCOL:
+    cause = GHSRV_CONNECTION_CODEC_ERROR;
+    break;
+  case GHTTP_WS_REPORT_OUT_OF_MEMORY:
+    cause = GHSRV_CONNECTION_OUT_OF_MEMORY;
+    break;
+  case GHTTP_WS_REPORT_PEER_ENDED:
+    cause = GHSRV_CONNECTION_PEER_CLOSED;
+    break;
+  case GHTTP_WS_REPORT_INTERNAL:
+    break;
+  }
+  if (!wc->h2) {
+    ghsrv_engine_note_end(e, cause);
+  }
+}
+
+// The engine of an accepted WebSocket: the server's limits and timeouts, and what the
+// handler asked for.
+static void session_config(GHSRV_WsConn * wc, GHTTP_WsSessionConfig * p) {
+  GHSRV_Session * s = wc->s;
+  const GHSRV_Limits * l = &s->engine->limits;
+  const GHSRV_Timeouts * t = &s->engine->timeouts;
+  ghttp_ws_session_config_default(p);
+  p->allocator = s->allocator;
+  p->negotiated = &wc->hs.negotiated;
+  p->limits.max_message_bytes = lowered(l->ws_max_message_bytes, wc->max_message);
+  p->limits.max_frame_payload = lowered(l->ws_max_frame_payload, wc->max_frame);
+  p->limits.max_fragments = clamp_u32(l->ws_max_fragments);
+  p->limits.max_control_per_interval = clamp_u32(l->ws_max_control_per_interval);
+  p->limits.max_expansion_ratio = l->ws_max_expansion_ratio;
+  p->part_bytes = wc->streaming ? l->ws_stream_chunk_bytes : 0;
+  p->compress_min_bytes = wc->compress_min;
+  p->output_max_bytes = l->output_max_bytes;
+  // HTTP/1.1: the engine's own clocks run on what the connection writes. In a
+  // tunnel they are the stream's, which the HTTP/2 engine keeps.
+  p->owns_transport = !wc->h2;
+  p->ping_ms = t->ws_ping_interval_ms;
+  p->idle_ms = t->ws_idle_ms;
+  p->close_ms = t->ws_close_ms;
+  p->frame_pace = (GHTTP_WsPace){.stall_ms = t->body_stall_ms,
+      .grace_ms = t->body_rate_grace_ms,
+      .window_ms = t->body_rate_window_ms,
+      .min_bytes_per_second = t->body_min_bytes_per_second};
+  p->write_pace = (GHTTP_WsPace){.stall_ms = t->write_stall_ms,
+      .grace_ms = t->write_rate_grace_ms,
+      .window_ms = t->write_rate_window_ms,
+      .min_bytes_per_second = t->write_min_bytes_per_second};
+  p->report = ws_report;
+  p->report_ctx = wc;
+}
+
 // The request is complete (HTTP/1.1): the 100 owed, the 101, and the engine.
 static void progress(GHSRV_WsConn * wc) {
   GHSRV_Session * s = wc->s;
@@ -639,23 +742,11 @@ static void progress(GHSRV_WsConn * wc) {
     refuse_plain(wc, 503);
     return;
   }
-  GHSRV_WsParams p;
-  memset(&p, 0, sizeof p);
-  p.limits = &s->engine->limits;
-  p.timeouts = &s->engine->timeouts;
-  p.allocator = s->allocator;
-  p.negotiated = &wc->hs.negotiated;
-  p.streaming = wc->streaming;
-  p.compress_min_bytes = wc->compress_min;
-  p.max_message_bytes = wc->max_message;
-  p.max_frame_payload = wc->max_frame;
-  // HTTP/1.1: the engine's own clocks run on what the connection writes. In a
-  // tunnel they are the stream's, which the HTTP/2 engine keeps.
-  p.write_clocks = wc->h2 ? 0 : 1;
-  p.carrier = s->engine;
-  GHSRV_Ws * ws = NULL;
+  GHTTP_WsSessionConfig p;
+  session_config(wc, &p);
+  GHTTP_WsSession * ws = NULL;
   uint64_t t = ghsrv_sess_now(s);
-  if (ghsrv_ws_create(&p, t, &ws) != GHSRV_OK) {
+  if (ghttp_ws_session_create(&p, t, &ws) != GHTTP_OK) {
     refuse_plain(wc, 503);
     return;
   }
@@ -665,7 +756,7 @@ static void progress(GHSRV_WsConn * wc) {
       : ghsrv_h1_ws_answer(
             s->engine, t, r->exchange, 101, wc->resp, wc->resp_count, 1);
   if (res != GHSRV_OK) {
-    ghsrv_ws_destroy(ws);
+    ghttp_ws_session_destroy(ws);
     refuse_plain(wc, 503);
     return;
   }
@@ -721,7 +812,7 @@ int ghsrv_sessws_on_end(GHSRV_Session * s, GHSRV_Request * r) {
 static void tunnel_octets(
     GHSRV_Session * s, GHSRV_WsConn * wc, const GHSRV_EngineEvent * ev) {
   if (wc->carrier_ended || (wc->ws != NULL &&
-          ghsrv_ws_phase(wc->ws) >= GHSRV_WS_DONE)) {
+          ghttp_ws_session_phase(wc->ws) >= GHTTP_WS_SESSION_DONE)) {
     (void)ghsrv_engine_consume(
         s->engine, ghsrv_sess_now(s), ev->exchange, ev->len);
     return;
@@ -736,7 +827,7 @@ static void tunnel_octets(
     uint8_t * p = gcu_allocator_realloc(s->allocator, wc->in, cap);
     if (p == NULL) {
       if (wc->ws != NULL) {
-        ghsrv_ws_out_of_memory(wc->ws, ghsrv_sess_now(s));
+        ghttp_ws_session_out_of_memory(wc->ws, ghsrv_sess_now(s));
         mark_dirty(wc);
       } else {
         s->engine->answered = 0;
@@ -894,36 +985,51 @@ static int hold_view(GHSRV_Session * s, GHSRV_Request * r, GHSRV_WsEvent * ev) {
   return 1;
 }
 
+static GHSRV_WsEvent event_of(const GHTTP_WsDelivery * d) {
+  return (GHSRV_WsEvent){
+      .type = d->type == GHTTP_WS_DELIVERY_CLOSE ? GHSRV_WS_EV_CLOSE
+                                                 : GHSRV_WS_EV_MESSAGE,
+      .binary = d->binary != 0,
+      .data = d->data,
+      .len = d->len,
+      .more = d->more != 0,
+      .fragments = d->fragments,
+      .compressed = d->compressed != 0,
+      .code = d->code,
+      .clean = d->clean != 0};
+}
+
 // Hands the held delivery to the waiting read. Non-zero when it moved.
 static int deliver(GHSRV_WsConn * wc, int let_go) {
   GHSRV_Session * s = wc->s;
   GHSRV_Request * r = wc->r;
-  GHSRV_Ws * ws = wc->ws;
-  if (!ghsrv_ws_has_delivery(ws)) {
+  GHTTP_WsSession * ws = wc->ws;
+  if (!ghttp_ws_session_has_delivery(ws)) {
     return 0;
   }
   if (wc->orphan || r == NULL) {
-    GHSRV_WsEvent drop;
-    (void)ghsrv_ws_take(ws, ghsrv_sess_now(s), &drop);
+    GHTTP_WsDelivery drop;
+    (void)ghttp_ws_session_take(ws, ghsrv_sess_now(s), &drop);
     return 1;
   }
   if (r->read == NULL) {
     return 0;
   }
-  GHSRV_WsEvent ev;
-  if (!ghsrv_ws_take(ws, ghsrv_sess_now(s), &ev)) {
+  GHTTP_WsDelivery d;
+  if (!ghttp_ws_session_take(ws, ghsrv_sess_now(s), &d)) {
     return 0;
   }
+  GHSRV_WsEvent ev = event_of(&d);
   GHSRV_Call * c = r->read;
   r->read = NULL;
   if (!hold_view(s, r, &ev)) {
     ghsrv_call_deliver_ws_read(c, GHSRV_ERR_OOM, NULL);
-    ghsrv_ws_out_of_memory(ws, ghsrv_sess_now(s));
+    ghttp_ws_session_out_of_memory(ws, ghsrv_sess_now(s));
     return 1;
   }
   if (ev.type == GHSRV_WS_EV_MESSAGE) {
     // Nothing further is decoded until the reader has returned.
-    ghsrv_ws_hold(ws);
+    ghttp_ws_session_hold(ws);
     wc->sends_at_hold = wc->sends_in;
   }
   ghsrv_call_deliver_ws_read(c, GHSRV_OK, &ev);
@@ -950,28 +1056,45 @@ static void reader_returned(GHSRV_WsConn * wc) {
   if (wc->sends_in != wc->sends_at_hold && wc->sends_out < wc->sends_in) {
     wc->release_after = wc->sends_in;
   } else {
-    ghsrv_ws_release(wc->ws, ghsrv_sess_now(wc->s));
+    ghttp_ws_session_release(wc->ws, ghsrv_sess_now(wc->s));
+  }
+}
+
+static GHSRV_Result ws_result(GHTTP_Result r) {
+  switch (r) {
+  case GHTTP_OK:
+    return GHSRV_OK;
+  case GHTTP_ERR_LIMIT:
+    return GHSRV_ERR_LIMIT;
+  case GHTTP_ERR_OOM:
+    return GHSRV_ERR_OOM;
+  case GHTTP_ERR_IO:
+    return GHSRV_ERR_IO;
+  case GHTTP_ERR_INVALID:
+    return GHSRV_ERR_INVALID;
+  default:
+    return GHSRV_ERR_INTERNAL;
   }
 }
 
 // Gives the engine the sends that fit.
 static int send_queue(GHSRV_WsConn * wc) {
   GHSRV_Session * s = wc->s;
-  GHSRV_Ws * ws = wc->ws;
+  GHTTP_WsSession * ws = wc->ws;
   int moved = 0;
   while (wc->sends != NULL) {
     GHSRV_Call * c = wc->sends;
-    GHSRV_WsPhase phase = ghsrv_ws_phase(ws);
+    GHTTP_WsSessionPhase phase = ghttp_ws_session_phase(ws);
     GHSRV_Result res = GHSRV_OK;
     size_t took = 0;
-    if (phase != GHSRV_WS_OPEN) {
+    if (phase != GHTTP_WS_SESSION_OPEN) {
       // A Close went ahead of it (a drain, idle): not framed, not sent.
       res = GHSRV_ERR_CANCELLED;
-    } else if (!ghsrv_ws_room(ws)) {
+    } else if (!ghttp_ws_session_room(ws)) {
       break;
     } else {
-      res = ghsrv_ws_engine_send(ws, ghsrv_sess_now(s), c->ws_binary,
-          c->data + c->taken, c->len - c->taken, c->end, &took);
+      res = ws_result(ghttp_ws_session_send(ws, ghsrv_sess_now(s), c->ws_binary,
+          c->data + c->taken, c->len - c->taken, c->end, &took));
       c->taken += took;
       moved |= took > 0;
       if (res == GHSRV_OK && c->taken < c->len) {
@@ -986,7 +1109,7 @@ static int send_queue(GHSRV_WsConn * wc) {
     wc->sends_out++;
     if (wc->release_after != 0 && wc->sends_out >= wc->release_after) {
       wc->release_after = 0;
-      ghsrv_ws_release(ws, ghsrv_sess_now(s));
+      ghttp_ws_session_release(ws, ghsrv_sess_now(s));
     }
     ghsrv_call_complete(c, res);
     moved = 1;
@@ -998,26 +1121,27 @@ static int send_queue(GHSRV_WsConn * wc) {
 // once its Close is written, or at once for an abort.
 static int carrier_end(GHSRV_WsConn * wc) {
   GHSRV_Session * s = wc->s;
-  GHSRV_Ws * ws = wc->ws;
-  GHSRV_WsPhase phase = ghsrv_ws_phase(ws);
-  if (wc->carrier_ended || (phase != GHSRV_WS_DONE && phase != GHSRV_WS_ABORTED)) {
+  GHTTP_WsSession * ws = wc->ws;
+  GHTTP_WsSessionPhase phase = ghttp_ws_session_phase(ws);
+  if (wc->carrier_ended ||
+      (phase != GHTTP_WS_SESSION_DONE && phase != GHTTP_WS_SESSION_ABORTED)) {
     return 0;
   }
-  if (phase == GHSRV_WS_DONE && ghsrv_ws_output_size(ws) > 0) {
+  if (phase == GHTTP_WS_SESSION_DONE && ghttp_ws_session_output_size(ws) > 0) {
     return 0;
   }
   wc->carrier_ended = 1;
   uncount(wc);
   // A peer that has closed its side has nothing to be reset or waited for.
   ghsrv_h1_upgraded_end(s->engine, ghsrv_sess_now(s),
-      phase == GHSRV_WS_ABORTED && !s->input_ended, s->input_ended);
+      phase == GHTTP_WS_SESSION_ABORTED && !s->input_ended, s->input_ended);
   // The engine reads (and discards) again from here, as after any response.
   s->ws_upgraded = 0;
   return 1;
 }
 
 static int pump_conn(GHSRV_Session * s, GHSRV_WsConn * wc) {
-  GHSRV_Ws * ws = wc->ws;
+  GHTTP_WsSession * ws = wc->ws;
   int moved = 0;
   for (int round = 0; round < 256; round++) {
     int did = 0;
@@ -1025,16 +1149,16 @@ static int pump_conn(GHSRV_Session * s, GHSRV_WsConn * wc) {
     // The peer's octets, as far as the engine reads. Those that arrived as
     // early data can be a replay's, and are kept until the handshake has
     // completed (RFC 8470 section 3).
-    if (!s->early_window && s->ws_upgraded && ghsrv_ws_wants_read(ws) &&
-        (s->in_len > 0 || ghsrv_ws_pending(ws))) {
-      const int had = ghsrv_ws_has_delivery(ws);
+    if (!s->early_window && s->ws_upgraded && ghttp_ws_session_wants_read(ws) &&
+        (s->in_len > 0 || ghttp_ws_session_pending(ws))) {
+      const int had = ghttp_ws_session_has_delivery(ws);
       size_t used = 0;
-      (void)ghsrv_ws_feed(ws, t, s->in_len > 0 ? s->in + s->in_at : &kNone,
+      (void)ghttp_ws_session_feed(ws, t, s->in_len > 0 ? s->in + s->in_at : &kNone,
           s->in_len, &used);
       if (used > 0) {
         ghsrv_sess_input_take(&s->in_at, &s->in_len, used);
         did = 1;
-      } else if (!had && ghsrv_ws_has_delivery(ws)) {
+      } else if (!had && ghttp_ws_session_has_delivery(ws)) {
         did = 1;
       }
     }
@@ -1045,9 +1169,9 @@ static int pump_conn(GHSRV_Session * s, GHSRV_WsConn * wc) {
     // not be lost for a 1006.
     if (!s->early_window && s->ws_upgraded && s->input_ended &&
         s->in_len == 0 &&
-        !wc->input_end_sent && ghsrv_ws_wants_read(ws)) {
+        !wc->input_end_sent && ghttp_ws_session_wants_read(ws)) {
       wc->input_end_sent = 1;
-      ghsrv_ws_input_ended(ws, t);
+      ghttp_ws_session_input_ended(ws, t);
       did = 1;
     }
     did |= carrier_end(wc);
@@ -1064,18 +1188,18 @@ static int pump_conn(GHSRV_Session * s, GHSRV_WsConn * wc) {
 // stream's reset at once for an abort.
 static int carrier_end_h2(GHSRV_WsConn * wc) {
   GHSRV_Session * s = wc->s;
-  GHSRV_WsPhase phase = ghsrv_ws_phase(wc->ws);
+  GHTTP_WsSessionPhase phase = ghttp_ws_session_phase(wc->ws);
   if (wc->carrier_ended ||
-      (phase != GHSRV_WS_DONE && phase != GHSRV_WS_ABORTED)) {
+      (phase != GHTTP_WS_SESSION_DONE && phase != GHTTP_WS_SESSION_ABORTED)) {
     return 0;
   }
-  if (phase == GHSRV_WS_DONE && ghsrv_ws_output_size(wc->ws) > 0) {
+  if (phase == GHTTP_WS_SESSION_DONE && ghttp_ws_session_output_size(wc->ws) > 0) {
     return 0;
   }
   wc->carrier_ended = 1;
   uncount(wc);
   uint64_t t = ghsrv_sess_now(s);
-  if (phase == GHSRV_WS_ABORTED) {
+  if (phase == GHTTP_WS_SESSION_ABORTED) {
     (void)ghsrv_engine_abort(s->engine, t, wc->exchange);
   } else {
     // Never the connection: the stream's END_STREAM, and the engine waits
@@ -1091,7 +1215,7 @@ static int carrier_end_h2(GHSRV_WsConn * wc) {
 // WebSocket delivers given to the application, what the application sent
 // given to the WebSocket, and the end of both.
 static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
-  GHSRV_Ws * ws = wc->ws;
+  GHTTP_WsSession * ws = wc->ws;
   if (ws == NULL) {
     return 0;
   }
@@ -1102,18 +1226,18 @@ static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
     uint64_t t = ghsrv_sess_now(s);
     // As HTTP/1.1's: nothing of the tunnel's is decoded before the handshake
     // has completed.
-    if (!s->early_window && ghsrv_ws_wants_read(ws) &&
-        (wc->in_len > 0 || ghsrv_ws_pending(ws))) {
-      const int had = ghsrv_ws_has_delivery(ws);
+    if (!s->early_window && ghttp_ws_session_wants_read(ws) &&
+        (wc->in_len > 0 || ghttp_ws_session_pending(ws))) {
+      const int had = ghttp_ws_session_has_delivery(ws);
       size_t used = 0;
-      (void)ghsrv_ws_feed(ws, t,
+      (void)ghttp_ws_session_feed(ws, t,
           wc->in_len > 0 ? wc->in + wc->in_at : &kNone, wc->in_len, &used);
       if (used > 0) {
         ghsrv_sess_input_take(&wc->in_at, &wc->in_len, used);
         // Credit for what the engine has used, and for no more.
         (void)ghsrv_engine_consume(s->engine, t, wc->exchange, used);
         did = 1;
-      } else if (!had && ghsrv_ws_has_delivery(ws)) {
+      } else if (!had && ghttp_ws_session_has_delivery(ws)) {
         did = 1;
       }
     }
@@ -1123,9 +1247,9 @@ static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
     // engine is reading: a Close among the octets held must not be lost.
     if (!s->early_window && wc->peer_ended && wc->in_len == 0 &&
         !wc->input_end_sent &&
-        ghsrv_ws_wants_read(ws)) {
+        ghttp_ws_session_wants_read(ws)) {
       wc->input_end_sent = 1;
-      ghsrv_ws_peer_half_closed(ws, t);
+      ghttp_ws_session_peer_half_closed(ws, t);
       did = 1;
     }
     did |= carrier_end_h2(wc);
@@ -1138,10 +1262,10 @@ static int pump_h2(GHSRV_Session * s, GHSRV_WsConn * wc) {
     conn_free(wc);
     return moved;
   }
-  if (!wc->carrier_ended && ghsrv_ws_output_size(ws) > 0) {
+  if (!wc->carrier_ended && ghttp_ws_session_output_size(ws) > 0) {
     // Its octets wait for the engine's window and its turn.
     s->engine->ops->want_write(s->engine, wc->exchange,
-        ghsrv_ws_output_size(ws));
+        ghttp_ws_session_output_size(ws));
   }
   arm_recheck(wc);
   retime_conn(wc);
@@ -1183,7 +1307,7 @@ int ghsrv_sessws_write(GHSRV_Session * s, uint64_t exchange) {
   uint64_t t = ghsrv_sess_now(s);
   size_t n = 0;
   const uint8_t * out = wc->ws != NULL && !wc->carrier_ended
-      ? ghsrv_ws_output(wc->ws, &n)
+      ? ghttp_ws_session_output(wc->ws, &n)
       : NULL;
   if (out == NULL || n == 0) {
     s->engine->ops->want_write(s->engine, exchange, 0);
@@ -1193,7 +1317,7 @@ int ghsrv_sessws_write(GHSRV_Session * s, uint64_t exchange) {
   GHSRV_Result res =
       ghsrv_engine_send_body(s->engine, t, exchange, out, n, 0, &took);
   if (took > 0) {
-    (void)ghsrv_ws_output_consume(wc->ws, t, took);
+    (void)ghttp_ws_session_output_consume(wc->ws, t, took);
     mark_dirty(wc);
   }
   if (res != GHSRV_OK) {
@@ -1216,7 +1340,7 @@ int ghsrv_sessws_poll(GHSRV_Session * s) {
   for (size_t i = 0; i < s->wtun_n; i++) {
     GHSRV_WsConn * wc = s->wtun[i];
     if (wc->ws != NULL) {
-      ghsrv_ws_shutdown_as(wc->ws, t, t + s->engine->timeouts.ws_close_ms,
+      ghttp_ws_session_shutdown(wc->ws, t, t + s->engine->timeouts.ws_close_ms,
           GHSRV_TIMEOUT_WS_CLOSE);
       mark_dirty(wc);
     }
@@ -1229,7 +1353,7 @@ void ghsrv_sessws_shutdown_tunnels(GHSRV_Session * s, uint64_t deadline_ms) {
   for (size_t i = 0; i < s->wtun_n; i++) {
     GHSRV_WsConn * wc = s->wtun[i];
     if (wc->ws != NULL) {
-      ghsrv_ws_shutdown(wc->ws, t, deadline_ms);
+      ghttp_ws_session_shutdown(wc->ws, t, deadline_ms, GHSRV_TIMEOUT_DRAIN);
       mark_dirty(wc);
     }
   }
@@ -1297,12 +1421,12 @@ static GHSRV_Result perform_inner(
   if (wc->state != WSC_OPEN) {
     return wc->state == WSC_ENDED ? GHSRV_ERR_CANCELLED : GHSRV_ERR_INVALID;
   }
-  GHSRV_Ws * ws = wc->ws;
+  GHTTP_WsSession * ws = wc->ws;
   uint64_t t = ghsrv_sess_now(s);
   GHSRV_Result res = GHSRV_OK;
   // Nothing can be sent once the connection or stream under it has ended.
   if (c->kind != GHSRV_CALL_WS_READ &&
-      (wc->carrier_ended || ghsrv_ws_phase(ws) == GHSRV_WS_ABORTED)) {
+      (wc->carrier_ended || ghttp_ws_session_phase(ws) == GHTTP_WS_SESSION_ABORTED)) {
     return GHSRV_ERR_CANCELLED;
   }
   switch (c->kind) {
@@ -1313,7 +1437,7 @@ static GHSRV_Result perform_inner(
     r->read = c;
     return GHSRV_OK;
   case GHSRV_CALL_WS_SEND:
-    if (ghsrv_ws_phase(ws) != GHSRV_WS_OPEN) {
+    if (ghttp_ws_session_phase(ws) != GHTTP_WS_SESSION_OPEN) {
       return GHSRV_ERR_INVALID;
     }
     c->next = NULL;
@@ -1322,10 +1446,14 @@ static GHSRV_Result perform_inner(
     wc->sends_in++;
     return GHSRV_OK;
   case GHSRV_CALL_WS_PING:
-    res = ghsrv_ws_engine_ping(ws, t, c->data, c->len);
+    res = ghttp_ws_session_ended(ws)
+        ? GHSRV_ERR_CANCELLED
+        : ws_result(ghttp_ws_session_ping(ws, t, c->data, c->len));
     break;
   case GHSRV_CALL_WS_CLOSE:
-    res = ghsrv_ws_engine_close(ws, t, c->ws_code, c->data, c->len);
+    res = ghttp_ws_session_ended(ws)
+        ? GHSRV_ERR_CANCELLED
+        : ws_result(ghttp_ws_session_close(ws, t, c->ws_code, c->data, c->len));
     break;
   default:
     return GHSRV_ERR_INVALID;
@@ -1345,7 +1473,7 @@ int ghsrv_sessws_abort(GHSRV_Session * s, GHSRV_Request * r) {
   if (!wc->h2) {
     ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_APPLICATION);
   }
-  ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
+  ghttp_ws_session_abort(wc->ws, ghsrv_sess_now(s));
   mark_dirty(wc);
   return 1;
 }
@@ -1357,7 +1485,7 @@ void ghsrv_sessws_owed(GHSRV_Session * s, GHSRV_Request * r) {
     return;
   }
   if (what == GHSRV_WS_OWED_FAILURE) {
-    ghsrv_ws_out_of_memory(wc->ws, ghsrv_sess_now(s));
+    ghttp_ws_session_out_of_memory(wc->ws, ghsrv_sess_now(s));
   } else {
     reader_returned(wc);
   }
@@ -1379,11 +1507,11 @@ int ghsrv_sessws_released(GHSRV_Session * s, GHSRV_Request * r) {
   // which says the application failed), and whatever the peer sends is read
   // and dropped so that its Close can arrive.
   wc->orphan = 1;
-  if (ghsrv_ws_phase(wc->ws) == GHSRV_WS_OPEN) {
+  if (ghttp_ws_session_phase(wc->ws) == GHTTP_WS_SESSION_OPEN) {
     if (!wc->h2) {
       ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_APPLICATION);
     }
-    (void)ghsrv_ws_engine_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);
+    (void)ghttp_ws_session_close(wc->ws, ghsrv_sess_now(s), 1011, NULL, 0);
   }
   ghsrv_request_cancelled(r);
   ghsrv_sess_let_go(s, r);
@@ -1404,14 +1532,15 @@ void ghsrv_sessws_gone(GHSRV_Session * s, GHSRV_Request * r) {
     conn_free(wc);
     break;
   case WSC_OPEN: {
-    GHSRV_WsPhase phase = ghsrv_ws_phase(wc->ws);
-    if (!wc->orphan && phase != GHSRV_WS_DONE && phase != GHSRV_WS_ABORTED) {
+    GHTTP_WsSessionPhase phase = ghttp_ws_session_phase(wc->ws);
+    if (!wc->orphan && phase != GHTTP_WS_SESSION_DONE &&
+        phase != GHTTP_WS_SESSION_ABORTED) {
       // The request was taken from under an open WebSocket (the connection
       // ended): the WebSocket ends with it.
-      ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
+      ghttp_ws_session_abort(wc->ws, ghsrv_sess_now(s));
     }
     // A read that is waiting is given the end, which is what it waits for.
-    if (r->read != NULL && ghsrv_ws_has_delivery(wc->ws)) {
+    if (r->read != NULL && ghttp_ws_session_has_delivery(wc->ws)) {
       wc->r = r;
       (void)deliver(wc, 0);
       wc->r = NULL;
@@ -1435,7 +1564,7 @@ int ghsrv_sessws_carrier_gone(GHSRV_Session * s, uint64_t exchange) {
   // Nothing more can be read or written, whatever the phase: what was queued
   // for the peer is dropped, or the tunnel would wait for it for as long as
   // the connection lasts.
-  ghsrv_ws_abort(wc->ws, ghsrv_sess_now(s));
+  ghttp_ws_session_abort(wc->ws, ghsrv_sess_now(s));
   wc->carrier_ended = 1;
   wc->carrier_reset = 1;
   wc->in_at = 0;
@@ -1457,13 +1586,13 @@ const uint8_t * ghsrv_sessws_output(const GHSRV_Session * s, size_t * len) {
     *len = 0;
     return NULL;
   }
-  return ghsrv_ws_output(wc->ws, len);
+  return ghttp_ws_session_output(wc->ws, len);
 }
 
 void ghsrv_sessws_output_consume(GHSRV_Session * s, size_t n) {
   GHSRV_WsConn * wc = s->wsc;
   if (wc != NULL && wc->ws != NULL) {
-    (void)ghsrv_ws_output_consume(wc->ws, ghsrv_sess_now(s), n);
+    (void)ghttp_ws_session_output_consume(wc->ws, ghsrv_sess_now(s), n);
   }
 }
 
@@ -1481,27 +1610,28 @@ void ghsrv_sessws_tick(GHSRV_Session * s) {
   GHSRV_WsConn * wc = s->wsc;
   const uint64_t t = ghsrv_sess_now(s);
   if (wc != NULL && wc->ws != NULL) {
-    ghsrv_ws_tick(wc->ws, t);
+    ghttp_ws_session_tick(wc->ws, t);
   }
   // The tunnels whose deadline has come, and no others.
   while (s->wheap_n > 0 && s->wheap[0]->deadline <= t) {
     GHSRV_WsConn * due = s->wheap[0];
     heap_remove(s, due);
-    ghsrv_ws_tick(due->ws, t);
+    ghttp_ws_session_tick(due->ws, t);
     mark_dirty(due);
   }
 }
 
 int ghsrv_sessws_wants_read(const GHSRV_Session * s) {
   GHSRV_WsConn * wc = s->wsc;
-  return wc != NULL && wc->ws != NULL && ghsrv_ws_wants_read(wc->ws);
+  return wc != NULL && wc->ws != NULL && ghttp_ws_session_wants_read(wc->ws);
 }
 
 void ghsrv_sessws_shutdown(GHSRV_Session * s, uint64_t deadline_ms) {
   GHSRV_WsConn * wc = s->wsc;
   if (wc != NULL && wc->ws != NULL) {
     ghsrv_engine_note_end(s->engine, GHSRV_CONNECTION_DRAIN);
-    ghsrv_ws_shutdown(wc->ws, ghsrv_sess_now(s), deadline_ms);
+    ghttp_ws_session_shutdown(
+        wc->ws, ghsrv_sess_now(s), deadline_ms, GHSRV_TIMEOUT_DRAIN);
   }
 }
 

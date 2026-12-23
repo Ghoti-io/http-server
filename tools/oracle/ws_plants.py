@@ -17,10 +17,11 @@ interop.py's PLANTS. A file named `http:PATH` is in the HTTP library's tree
 WS_PLANTS = [
     # The message and frame caps removed: the 9.1 and 9.2 cases from 4 MiB up
     # are echoed, and the known differences say they end 1009.
-    ("interop-ws-message-cap-off", "src/engine/ws.c", "autobahn-ws-default-9",
-     [("  cl.max_frame_payload = frame;\n  cl.max_message_bytes = msg;\n",
-       "  cl.max_frame_payload = (size_t)1 << 30;\n"
-       "  cl.max_message_bytes = (size_t)1 << 30;\n")]),
+    ("interop-ws-message-cap-off", "src/session/session_ws.c", "autobahn-ws-default-9",
+     [("  p->part_bytes = wc->streaming",
+       "  p->limits.max_frame_payload = (uint64_t)1 << 30;\n"
+       "  p->limits.max_message_bytes = (uint64_t)1 << 30;\n"
+       "  p->part_bytes = wc->streaming")]),
     # A text message is never checked for UTF-8.
     ("interop-ws-utf8-off", "http:src/http/ws_conn.c", "autobahn-ws-default-6",
      [("      && ghttp_ws_utf8_feed(&c->utf8, p, n) != GHTTP_OK) {\n"

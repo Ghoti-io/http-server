@@ -754,7 +754,7 @@ TEST(WsSessionH2Ends, ACloseWhoseAnswerNeverLeftIsNotClean) {
   ASSERT_EQ(t.Read(0), GHSRV_OK);
   ASSERT_TRUE(t.reads[0].has_event);
   EXPECT_EQ(t.reads[0].code, 1000);
-  EXPECT_FALSE(t.reads[0].clean) << "[check: unsent-answer-clean]";
+  EXPECT_FALSE(t.reads[0].clean);
 }
 
 TEST(WsSessionH2Ends, AfterACleanCloseNobodyReadTheCallsSayItIsOver) {
@@ -1527,7 +1527,7 @@ TEST(WsSessionH2Hold, ACloseSentWhileAReaderIsAwaySeesThePeersAnswer) {
   t.In(h2rig::Data(1, wsrig::text("first"), false));
   ASSERT_EQ(ghsrv_ws_close(t.hooked[0], 1000, nullptr, 0, nullptr), GHSRV_OK);
   t.In(h2rig::Data(1, wsrig::close_frame(1000), false));
-  EXPECT_TRUE(t.Ended(1)) << "[check: h2-hold-keeps-the-peers-close]";
+  EXPECT_TRUE(t.Ended(1));
   there.Run();
 }
 
