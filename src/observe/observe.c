@@ -184,6 +184,16 @@ void ghsrv_report_request(const GHSRV_ObservedConn * conn,
   }
 }
 
+// Overwrites a report that had a path in it, which is the client's text and is
+// not to be left on the stack: through a pointer the compiler must read, so that
+// it cannot drop the call as a store nobody reads.
+static void clear_path(GHSRV_RequestReport * report) {
+  static void * (*volatile const set)(void *, int, size_t) = memset;
+  if (report->has_path) {
+    (void)set(report->path, 0, sizeof report->path);
+  }
+}
+
 // What a request that was made came to.
 static void report_made(const GHSRV_ObservedConn * conn, GHSRV_Request * r,
     GHSRV_RequestReport * out) {
@@ -427,6 +437,7 @@ static void give(GHSRV_ObservedConn * c, const GHSRV_ReportNode * node) {
     GHSRV_RequestReport report;
     report_made(c, node->request, &report);
     config->on_request(config->user_data, &report);
+    clear_path(&report);
   } else {
     // By way of void: GCC before 16 warns of a cast from a struct's first member
     // to the struct at the level of -Wstrict-aliasing this is built with.

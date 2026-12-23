@@ -306,6 +306,23 @@ int RunClient(const std::string & secret, uint16_t clear, uint16_t tls) {
       }
     }
   }
+  // What follows a record that TLS refuses is read and thrown away, for as long
+  // as the server takes to tell why.
+  for (int i = 0; i < 2; i++) {
+    tls_loopback::Client c;
+    if (!c.Connect(tls)) {
+      return Failed(7, c);
+    }
+    const std::string bad("\x17\x03\x03\x00\x40", 5);
+    if (!c.sock.Send(bad + Repeated(secret, 4 + kBody / kSecret))) {
+      return Failed(8, c);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    (void)c.sock.Send(Repeated(secret, kBody / kSecret));
+    if (!c.sock.ReadToEnd()) {
+      return Failed(9, c);
+    }
+  }
   // Again and last, so that nothing later overwrites what it left on the
   // stack of the server's loop.
   return WebSocketInClear(secret, clear) ? 0 : 6;
@@ -315,6 +332,7 @@ int RunClient(const std::string & secret, uint16_t clear, uint16_t tls) {
 
 std::atomic<size_t> g_content{0};
 std::atomic<size_t> g_messages{0};
+std::atomic<size_t> g_paths{0};
 
 void ReadOn(GHSRV_Request * r);
 void OnContent(GHSRV_Request * r, GHSRV_Result result, const uint8_t *,
@@ -383,10 +401,25 @@ void Exchange(const GHSRV_Allocator * allocator, bool wait, std::string * found)
   close(pipes[0]);
   g_content = 0;
   g_messages = 0;
+  g_paths = 0;
   tls_loopback::ServerTls tls;
   tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   loopback::Server s;
   s.config.allocator = allocator;
+  // Reports with a path in them, to a hook that keeps nothing.
+  s.observe = false;
+  s.config.observe.include_path = true;
+  s.config.observe.on_request = [](void *, const GHSRV_RequestReport * r) {
+    g_paths += r->has_path;
+  };
+  std::atomic<size_t> failures{0};
+  s.config.observe.user_data = &failures;
+  s.config.observe.on_connection =
+      [](void * user, const GHSRV_ConnectionReport * r) {
+        if (r->reason == GNIO_END_TLS_FAILED) {
+          ++*static_cast<std::atomic<size_t> *>(user);
+        }
+      };
   s.on_request = ReadOn;
   s.websocket.upgrade = [](GHSRV_Request * r, void *) {
     GHSRV_WsOptions o;
@@ -424,6 +457,7 @@ void Exchange(const GHSRV_Allocator * allocator, bool wait, std::string * found)
   ASSERT_EQ(WEXITSTATUS(status), 0) << "that exchange failed in the client";
   EXPECT_EQ(g_content, 8u * kBody);
   EXPECT_EQ(g_messages, 4u * (kBody + kBody / 2));
+  EXPECT_GT(g_paths, 0u);
   for (int i = 0; i < 500 * loopback::Slower(); i++) {
     if (s.Stats().connections == 0) {
       break;
@@ -431,6 +465,7 @@ void Exchange(const GHSRV_Allocator * allocator, bool wait, std::string * found)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   ASSERT_EQ(s.Stats().connections, 0u);
+  EXPECT_EQ(failures, 2u);
   *found = Search(masked);
   for (int i = 0; wait && !found->empty() && i < 20; i++) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
