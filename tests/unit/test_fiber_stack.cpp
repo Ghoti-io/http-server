@@ -208,6 +208,9 @@ TEST(FiberStack, TheStatedSizeHasAQuarterToSpare) {
   if (kInstrumented) {
     GTEST_SKIP() << "an instrumented build's frames are not the library's";
   }
+  if (loopback::UnderValgrind()) {
+    GTEST_SKIP() << "Valgrind reports the look at what is left on the stack";
+  }
   size_t used = 0;
   Drive(256 * 1024, &used);
   DriveWs(256 * 1024, &used);

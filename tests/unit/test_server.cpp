@@ -1222,7 +1222,7 @@ TEST(Reload, WhatIsInForceIsOneReloads) {
   uint64_t last = 0;
   const auto begin = std::chrono::steady_clock::now();
   for (size_t n = 0; (n < 200000 || changes < 1000) &&
-       ElapsedMs(begin) < 10000;
+       ElapsedMs(begin) < 10000u * static_cast<unsigned>(loopback::Slower());
        n++) {
     const All a = InForce(srv.server);
     const uint64_t i = a.limits.body_max_bytes - 5000u;

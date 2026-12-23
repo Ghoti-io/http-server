@@ -110,6 +110,13 @@ inline int Slower() {
   return n > 0 ? n : 1;
 }
 
+// Valgrind keeps the limit on descriptors itself, and calls what is on a stack
+// and was not written there uninitialized: a test that needs either skips.
+inline bool UnderValgrind() {
+  const char * preload = std::getenv("LD_PRELOAD");
+  return preload != nullptr && std::strstr(preload, "vgpreload") != nullptr;
+}
+
 // How a read ended.
 enum class End { kData, kClosed, kReset, kTimeout };
 
@@ -231,10 +238,11 @@ struct Client {
   }
 
   // Reads until @p done says the bytes so far are enough, the server
-  // closes, or @p ms passes in all.
+  // closes, or @p ms passes in all, times Slower().
   bool ReadUntil(const std::function<bool(const std::string &)> & done,
       int ms = 10000) {
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    auto end = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(ms * Slower());
     while (!done(got)) {
       auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
           end - std::chrono::steady_clock::now())
@@ -252,7 +260,8 @@ struct Client {
 
   // Reads until the server closes (or resets) the connection.
   bool ReadToEnd(int ms = 10000) {
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    auto end = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(ms * Slower());
     for (;;) {
       auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
           end - std::chrono::steady_clock::now())

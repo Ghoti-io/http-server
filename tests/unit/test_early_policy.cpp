@@ -140,7 +140,8 @@ TEST(EarlyPolicy, WithoutAClassifierNothingRunsEarly) {
 TEST(EarlyPolicy, AnAnswerThatIsNoneOfTheThreeDefers) {
   const Head h;
   Asked a;
-  a.answer = static_cast<GHSRV_EarlyClass>(7);
+  // The one value past the three that C++ lets this type hold.
+  a.answer = static_cast<GHSRV_EarlyClass>(3);
   EXPECT_EQ(ghsrv_early_policy(&h.head, 1, 0, Asked::Classify, &a).action,
       kHold);
 }

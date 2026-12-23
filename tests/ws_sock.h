@@ -56,7 +56,8 @@ inline std::string StatusLine(const std::string & s) {
 
 /** Waits (10 s at most) until @p done holds. */
 inline bool WaitFor(const std::function<bool()> & done, int ms = 10000) {
-  auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  auto end = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(ms * loopback::Slower());
   while (!done()) {
     if (std::chrono::steady_clock::now() >= end) {
       return false;

@@ -1019,6 +1019,9 @@ TEST(Events, AListenerThatFailed) {
 
 // No descriptors for two accepts in a row; then there are.
 TEST(Events, AnAcceptThatWaits) {
+  if (loopback::UnderValgrind()) {
+    GTEST_SKIP() << "Valgrind does not run the kernel out of descriptors";
+  }
   loopback::Server s;
   GHSRV_ListenerConfig config;
   ghsrv_listener_config_default(&config);
