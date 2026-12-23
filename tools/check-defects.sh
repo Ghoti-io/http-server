@@ -10611,6 +10611,24 @@ plant event-close-no-loop-silent src/server/events.c testEvents \
   'Events.AListenerGivenBackAfterAStopIsToldOf @ close-without-a-loop-counted' \
     '    next = node->next;
     dropped(q);' '    next = node->next;'
+plant close-failure-hidden src/server/server.c testEvents \
+  'Events.ACloseThatCannotBeAskedForIsReported @ close-not-asked-told' \
+    '  give_back(server, r);
+  call_done(server);
+  return result;
+}
+
+// For tests: run by a stop' \
+    '  give_back(server, r);
+  call_done(server);
+  return GHSRV_OK;
+}
+
+// For tests: run by a stop'
+plant close-failure-forgets src/server/server.c testEvents \
+  'Events.ACloseThatCannotBeAskedForIsReported @ close-asked-again' \
+    '    r->net = listener;
+    r->given_back = 0;' ''
 plant event-reserve-leaked src/server/events.c testEvents \
   'Events @ event-freed' \
     '  while (q->reserve != NULL) {
@@ -12036,6 +12054,14 @@ if [ -n "$untagged" ]; then
   printf 'check-defects: tags with no plant:%s\n' "$untagged" >&2
   fail=1
 fi
+n_only=0
+for only in ${GHOTI_PLANT_ONLY:-}; do
+  n_only=$((n_only + 1))
+  if [ ! -e "$QUEUE/only.$n_only" ]; then
+    printf 'check-defects: GHOTI_PLANT_ONLY: %s matches no plant\n' "$only" >&2
+    fail=1
+  fi
+done
 expected=$(grep -c '^plant ' "$0")
 if [ "$total" -ne "$expected" ]; then
   printf 'check-defects: %s plant lines in %s, %s of them run: a plant below the verdict, or one that did not run\n' \
@@ -12052,21 +12078,12 @@ if [ $fail -ne 0 ]; then
     "$total" "$caught" "$failed_plants" >&2
   exit 1
 fi
+printf 'check-defects: %s plants run, %s caught by their named test\n' \
+  "$((total - skipped))" "$caught"
 if [ $skipped -gt 0 ]; then
   printf 'check-defects: a partial run, not the gate: %d plants skipped by GHOTI_PLANT_ONLY\n' \
     "$skipped"
   exit 0
-n_only=0
-for only in ${GHOTI_PLANT_ONLY:-}; do
-  n_only=$((n_only + 1))
-  if [ ! -e "$QUEUE/only.$n_only" ]; then
-    printf 'check-defects: GHOTI_PLANT_ONLY: %s matches no plant\n' "$only" >&2
-    fail=1
-  fi
-done
 fi
-printf 'check-defects: %s plants run, %s caught by their named test\n' "$total" "$caught"
 printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'
 exit 0
-printf 'check-defects: %s plants run, %s caught by their named test\n' \
-  "$((total - skipped))" "$caught"

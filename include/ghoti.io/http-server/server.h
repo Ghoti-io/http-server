@@ -545,9 +545,9 @@ GHSRV_API GHSRV_Result ghsrv_server_adopt_listener(GHSRV_Server * server,
  *
  * @param server The server.
  * @param shared The description. It opens one socket: not to be passed again,
- *        whatever the result, except after ::GHSRV_ERR_REFUSED for a server
- *        that is stopping or a refused configuration, which open nothing. On
- *        a failure the other process's socket is not affected.
+ *        whatever the result. After a refusal it may or may not have been
+ *        opened (a stop can begin meanwhile), so have the other process make
+ *        another. On a failure that process's socket is not affected.
  * @param family As for ghsrv_server_adopt_listener().
  * @param config As for ghsrv_server_listen().
  * @param out_listener As for ghsrv_server_listen().
@@ -638,7 +638,9 @@ GHSRV_API GHSRV_Result ghsrv_server_rotate_ticket_key(GHSRV_Server * server,
  * @param listener A listener of this server.
  * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL or a listener that is not
  *         one of this server's; ::GHSRV_ERR_REFUSED while the server is being
- *         destroyed.
+ *         destroyed; ::GHSRV_ERR_IO when the system would not wake the
+ *         listener's loop: it is open and the server's as before, and the
+ *         call can be made again.
  */
 GHSRV_API GHSRV_Result ghsrv_server_close_listener(
     GHSRV_Server * server, GNIO_Listener * listener);

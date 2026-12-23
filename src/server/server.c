@@ -955,16 +955,17 @@ GHSRV_Result ghsrv_server_close_listener(
   // come to have the same address.
   r->net = NULL;
   r->given_back = 1;
-  const int gone = r->closed && r->users == 0;
-  if (gone) {
-    unlist(server, r);
-  }
-  server->calls++; // held until `net` has been asked
+  r->users++; // and the server, held until `net` has been asked
+  server->calls++;
   (void)GCU_MUTEX_UNLOCK(server->lock);
-  if (gone) {
-    ghsrv_listener_free(r);
-  }
   const GHSRV_Result result = from_net(gnio_listener_close(listener));
+  if (result != GHSRV_OK) { // it is open still
+    (void)GCU_MUTEX_LOCK(server->lock);
+    r->net = listener;
+    r->given_back = 0;
+    (void)GCU_MUTEX_UNLOCK(server->lock);
+  }
+  give_back(server, r);
   call_done(server);
   return result;
 }

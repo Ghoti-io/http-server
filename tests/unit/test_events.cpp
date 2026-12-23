@@ -51,7 +51,9 @@
 #include <thread>
 #include <vector>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 using counts::Read;
@@ -360,6 +362,50 @@ TEST(Events, AListenerGivenBackAfterAStopIsToldOf) {
   EXPECT_EQ(ghsrv_server_close_listener(o.server, all[1]), GHSRV_OK);
   EXPECT_EQ(o.Dropped(), 1u) << "[check: close-without-a-loop-counted]";
 }
+
+#ifdef __linux__
+// The system will not wake the listener's loop: the call says so, and the
+// listener is as it was.
+TEST(Events, ACloseThatCannotBeAskedForIsReported) {
+  OneLoop o;
+  o.Attach();
+  std::vector<GNIO_Listener *> all;
+  ASSERT_NO_FATAL_FAILURE(o.Listen(1, &all));
+  EXPECT_EQ(o.Closes(), 0u);
+  // The loop is woken by a write to an eventfd: the only one here, so that a
+  // device which takes no octet can stand in for it.
+  int wake = -1;
+  for (int fd = 3; fd < 1024; fd++) {
+    char at[64];
+    const ssize_t n =
+        readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), at, sizeof at);
+    if (n > 0 && std::string(at, static_cast<size_t>(n)) ==
+            "anon_inode:[eventfd]") {
+      ASSERT_EQ(wake, -1);
+      wake = fd;
+    }
+  }
+  ASSERT_GE(wake, 0);
+  const int kept = dup(wake);
+  const int full = open("/dev/full", O_WRONLY | O_CLOEXEC);
+  ASSERT_GE(kept, 0);
+  ASSERT_GE(full, 0);
+  ASSERT_EQ(dup2(full, wake), wake);
+  const GHSRV_Result r = ghsrv_server_close_listener(o.server, all[0]);
+  ASSERT_EQ(dup2(kept, wake), wake);
+  close(kept);
+  close(full);
+  EXPECT_EQ(r, GHSRV_ERR_IO) << "[check: close-not-asked-told]";
+  EXPECT_EQ(o.Closes(), 0u);
+  EXPECT_EQ(ghsrv_server_close_listener(o.server, all[0]), GHSRV_OK)
+      << "[check: close-asked-again]";
+  EXPECT_EQ(o.Closes(), 1u);
+}
+#else
+TEST(Events, ACloseThatCannotBeAskedForIsReported) {
+  GTEST_SKIP() << "a loop's wake is made to fail through /proc and /dev/full";
+}
+#endif
 
 // Before the server has a loop its events wait for one, in their order.
 TEST(Events, TheyWaitForALoop) {
