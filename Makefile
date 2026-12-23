@@ -180,22 +180,46 @@ CC := cc
 #
 # Hardening: a stack protector, probes that keep a large frame from stepping
 # over the guard page, landing pads for indirect branches, and the C library's
-# checked calls. Each is probed, because a compiler refuses what its target does
-# not have (-fcf-protection outside x86) and -Werror would break the build. A
-# distribution's compiler may define _FORTIFY_SOURCE already, and it is an error
-# without optimization, which BUILD=debug and the coverage build turn off.
-# The sanitizers check the C library's calls themselves, and know them by their
-# ordinary names, so a build with one does without the checked ones.
-# check-harden judges what came of it.
-ghsrv_flag_ok = $(shell printf 'int ghsrv_flag_probe(void);\n' | \
-	$(CC) $(1) -O2 -Werror -x c -c -o /dev/null - >/dev/null 2>&1 && printf '%s' '$(1)')
+# checked calls. Each is probed, because a compiler does not have what its
+# target does not (-fcf-protection outside x86). check-harden judges what came
+# of it.
+BASE_CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wfloat-conversion -fstrict-aliasing -Wstrict-aliasing=1 -Wno-error=unused-function -Wfatal-errors -std=c17 $(OPT_CFLAGS) -g
+# ghsrv_flag_ok answers with the flags it was given if this compiler takes them, and
+# with nothing if not. It asks the way the library is compiled, because an
+# easier question gets a yes that the build then takes back:
+#   - with the library's own flags, -Werror among them. Clang takes
+#     -fstack-clash-protection for macOS and Windows with only a warning that it
+#     did nothing, and that warning would stop the build at its first object;
+#   - on a source that includes a C library header. Only those read
+#     _FORTIFY_SOURCE, and glibc warns of level 3 under a compiler older than
+#     GCC 12, where the answer has to be no for level 2 to be asked about.
+# --coverage is left out, since it would write its notes file beside /dev/null.
+# The source shows its array to another function, or clang does without it.
+# \043 is a number sign: make versions differ on how one is quoted here.
+HARDEN_PROBE_CFLAGS := $(BASE_CFLAGS) $(filter-out --coverage -fprofile%,$(EXTRA_CFLAGS))
+HARDEN_PROBE_SOURCE := \043include <string.h>\n\
+void ghsrv_harden_seen(char * copy);\n\
+void ghsrv_harden_probe(char * into, const char * from, size_t n);\n\
+void ghsrv_harden_probe(char * into, const char * from, size_t n) {\n\
+  char copy[1 << 18];\n  memcpy(copy, from, n);\n  ghsrv_harden_seen(copy);\n\
+  memcpy(into, copy, n);\n}\n
+ghsrv_flag_ok = $(shell printf '$(HARDEN_PROBE_SOURCE)' | \
+	$(CC) $(HARDEN_PROBE_CFLAGS) $(1) -x c -c -o /dev/null - >/dev/null 2>&1 && printf '%s' '$(1)')
 HARDEN_CFLAGS := $(call ghsrv_flag_ok,-fstack-protector-strong) \
 	$(call ghsrv_flag_ok,-fstack-clash-protection) \
 	$(call ghsrv_flag_ok,-fcf-protection=full)
-ifeq ($(filter -O0 -fsanitize=%,$(OPT_CFLAGS) $(EXTRA_CFLAGS)),)
-HARDEN_CFLAGS += $(call ghsrv_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
+# _FORTIFY_SOURCE does nothing at -O0, whatever asked for that (a debug build,
+# coverage), and some C libraries warn of it there. A sanitizer checks the C
+# library's calls itself, and knows them by their ordinary names.
+ifneq ($(lastword $(filter -O%,$(HARDEN_PROBE_CFLAGS))),-O0)
+ifeq ($(filter -fsanitize=%,$(HARDEN_PROBE_CFLAGS)),)
+HARDEN_CFLAGS += $(or \
+	$(call ghsrv_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3), \
+	$(call ghsrv_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2))
 endif
-CFLAGS := -pedantic-errors -Wall -Wextra -Werror -Wfloat-conversion -fstrict-aliasing -Wstrict-aliasing=1 -Wno-error=unused-function -Wfatal-errors -std=c17 $(OPT_CFLAGS) -g $(HARDEN_CFLAGS) $(EXTRA_CFLAGS)
+endif
+
+CFLAGS := $(BASE_CFLAGS) $(HARDEN_CFLAGS) $(EXTRA_CFLAGS)
 ifeq ($(OS_NAME), Windows)
 CFLAGS += -DGHSRV_STATIC
 CXXFLAGS += -DGHSRV_STATIC
@@ -210,7 +234,8 @@ ifeq ($(OS_NAME), Linux)
 # read-only from then on. Bound late, a call's first use runs the dynamic
 # linker, which saves the vector registers on the stack, and octets that a copy
 # left in them would stay there. Windows binds a DLL's imports at load as it is.
-LDFLAGS += -Wl,-z,relro,-z,now
+HARDEN_LDFLAGS := -Wl,-z,relro,-z,now
+LDFLAGS += $(HARDEN_LDFLAGS)
 endif
 ifdef PREFIX
 LDFLAGS += -Wl,-rpath,$(LIB_INSTALL_PATH)/$(SUITE)
@@ -494,8 +519,75 @@ check-aliasing: ## Fail if -Wstrict-aliasing is not armed at level 1
 	fi; \
 	exit 1
 
-check-harden: $(APP_DIR)/$(TARGET) ## Fail if a hardening flag was lost, or the library binds calls late
-	@$(PYTHON) tools/check-harden.py '$(CC)' $< $(LIB_CFLAGS)
+# The hardening flags, read back: a probe that stops matching, a flag lost from a
+# variable, or one a tool took and did nothing with, all look like flags that
+# worked. On Linux:
+#
+#   what to ask for   is what this compiler and C library can do, found out here
+#                     and not taken from HARDEN_CFLAGS, which is what is being
+#                     judged: a flag is asked for if, with the library's own
+#                     flags, it is accepted and changes the code of one function;
+#   the compiler      has to make different code of that function when the flag
+#                     is turned off after LIB_CFLAGS, so it was on in them. The
+#                     same flags twice have to make the same code;
+#   the library       has to have RELRO and BIND_NOW, the canary's failure call,
+#                     and a checked copy. The control is that function built with
+#                     none of them, where each has to be found missing.
+HARDEN_DIR := $(BUILD_DIR)/harden
+check-harden: ## Fail if the library was not built and linked with the hardening flags
+check-harden: $(APP_DIR)/$(TARGET)
+	@if [ -n '$(call ghsrv_flag_ok,-fghsrv-not-a-real-flag)' ]; then \
+		printf 'check-harden: the probe accepted a flag that does not exist, so it certifies nothing\n' >&2; \
+		exit 1; \
+	fi
+	@if [ -z '$(strip $(HARDEN_CFLAGS))' ]; then \
+		printf 'check-harden: no hardening flag survived the probe on this platform\n' >&2; \
+		exit 1; \
+	fi
+ifeq ($(OS_NAME), Linux)
+	@fail() { printf '\033[0;31mcheck-harden: %s\033[0m\n' "$$*" >&2; exit 1; }; \
+	command -v readelf >/dev/null 2>&1 || fail 'readelf is required'; \
+	mkdir -p $(HARDEN_DIR) && printf '$(HARDEN_PROBE_SOURCE)' > $(HARDEN_DIR)/probe.c || exit 1; \
+	base() { $(CC) $(HARDEN_PROBE_CFLAGS) "$$@" -g0 -S -o - $(HARDEN_DIR)/probe.c 2>/dev/null; }; \
+	built() { $(CC) $(LIB_CFLAGS) "$$@" -g0 -S -o - $(HARDEN_DIR)/probe.c; }; \
+	with=$$(built) && again=$$(built) || fail 'the probe did not compile with LIB_CFLAGS'; \
+	[ "$$with" = "$$again" ] || fail 'the same flags made different code, so this certifies nothing'; \
+	offs=; wanted='relro now'; \
+	judge() { \
+		off=$$1; mark=$$2; shift 2; \
+		on=$$(base "$$@") && none=$$(base "$$off") && [ "$$on" != "$$none" ] || return 0; \
+		offs="$$offs $$off"; wanted="$$wanted$$mark"; \
+		without=$$(built "$$off") || fail "the probe did not compile with $$off"; \
+		[ "$$with" != "$$without" ] || fail "$$off changes nothing, so what it turns off is not on in LIB_CFLAGS"; \
+	}; \
+	judge -fno-stack-protector ' canary' -fstack-protector-strong; \
+	judge -fno-stack-clash-protection '' -fstack-clash-protection; \
+	judge -fcf-protection=none '' -fcf-protection=full; \
+	judge -U_FORTIFY_SOURCE ' checked-copies' -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2; \
+	missing() { \
+		dynamic=$$(readelf -dW "$$1") && segments=$$(readelf -lW "$$1") && \
+			symbols=$$(readelf --dyn-syms -W "$$1") || { echo unreadable; return; }; \
+		found=; \
+		case $$segments in *GNU_RELRO*) found="$$found relro" ;; esac; \
+		case $$dynamic in *BIND_NOW*) found="$$found now" ;; esac; \
+		case $$symbols in *__stack_chk_fail*) found="$$found canary" ;; esac; \
+		case $$symbols in *_chk@*|*"_chk "*) found="$$found checked-copies" ;; esac; \
+		lacks=; \
+		for property in $$wanted; do \
+			case " $$found " in *" $$property "*) ;; *) lacks="$$lacks $$property" ;; esac; \
+		done; \
+		echo $$lacks; \
+	}; \
+	$(CC) $(LIB_CFLAGS) $$offs -shared -Wl,-z,norelro,-z,lazy \
+		-o $(HARDEN_DIR)/control.so $(HARDEN_DIR)/probe.c || fail 'the control did not build'; \
+	control=$$(missing $(HARDEN_DIR)/control.so); \
+	[ "$$control" = "$$wanted" ] || \
+		fail "built without any of it, the control was found missing only \"$$control\" of \"$$wanted\", so this certifies nothing"; \
+	library=$$(missing $(APP_DIR)/$(TARGET)); \
+	[ -z "$$library" ] || fail "$(TARGET) is missing: $$library"; \
+	printf 'check-harden: the library has %s; each of%s changes the code\n' "$$wanted" "$$offs"
+endif
+	@printf 'check-harden: %s\n' '$(strip $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS))'
 
 check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a variable
 	@python3 tools/check-stamps.py
@@ -810,8 +902,6 @@ test-valgrind-quiet: test-valgrind ## The same: it already prints one line for e
 # ASan + UBSan, in their own tree
 ####################################################################
 
-# As HARDEN_CFLAGS leaves _FORTIFY_SOURCE out of a build with a sanitizer.
-UNFORTIFIED_CFLAGS = $(filter-out -D_FORTIFY_SOURCE=%,$(CFLAGS))
 
 UBSAN_CHECKS := undefined,float-cast-overflow
 ASAN_UBSAN_FLAGS := -fsanitize=address,$(UBSAN_CHECKS) -fno-sanitize-recover=$(UBSAN_CHECKS) -fno-omit-frame-pointer -g -O1
@@ -826,7 +916,7 @@ ASAN_DEPFILES := $(ASAN_LIBOBJECTS:.o=.d) \
 -include $(ASAN_DEPFILES)
 ASAN_ARCHIVE := $(ASAN_APP_DIR)/$(STATIC_TARGET)
 ASAN_SELF_LIBRARY := -Wl,--whole-archive $(ASAN_ARCHIVE) -Wl,--no-whole-archive $(DEP_LIBS)
-ASAN_CFLAGS := $(UNFORTIFIED_CFLAGS) $(ASAN_UBSAN_FLAGS) -DGHSRV_BUILD
+ASAN_CFLAGS := $(CFLAGS) -U_FORTIFY_SOURCE $(ASAN_UBSAN_FLAGS) -DGHSRV_BUILD
 ASAN_CXXFLAGS := $(CXXFLAGS) $(ASAN_UBSAN_FLAGS)
 ASAN_LDFLAGS := $(LDFLAGS) $(ASAN_UBSAN_FLAGS)
 ifeq ($(UNAME_S), Linux)
@@ -895,7 +985,7 @@ TSAN_DEPFILES := $(TSAN_LIBOBJECTS:.o=.d) \
 -include $(TSAN_DEPFILES)
 TSAN_ARCHIVE := $(TSAN_APP_DIR)/$(STATIC_TARGET)
 TSAN_SELF_LIBRARY := -Wl,--whole-archive $(TSAN_ARCHIVE) -Wl,--no-whole-archive $(DEP_LIBS)
-TSAN_CFLAGS := $(UNFORTIFIED_CFLAGS) $(TSAN_FLAGS) -DGHSRV_BUILD -fPIC
+TSAN_CFLAGS := $(CFLAGS) -U_FORTIFY_SOURCE $(TSAN_FLAGS) -DGHSRV_BUILD -fPIC
 TSAN_CXXFLAGS := $(CXXFLAGS) $(TSAN_FLAGS)
 TSAN_LDFLAGS := $(LDFLAGS) $(TSAN_FLAGS)
 
