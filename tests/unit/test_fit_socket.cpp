@@ -195,6 +195,7 @@ TEST(FitSettings, AFile) {
                      "body_max_bytes\t99\nnet.max_connections 7\n"
                      "net.max_connections_per_address 6\n"
                      "net.max_unsent_bytes 70000\n"
+                     "net.max_unread_bytes 700000\n"
                      "net.budget_bytes 5000000\n"
                      "body_max_bytes 100",
                 &s),
@@ -206,6 +207,7 @@ TEST(FitSettings, AFile) {
   want.net.max_connections = 7;
   want.net.max_connections_per_address = 6;
   want.net.max_unsent_bytes = 70000;
+  want.net.max_unread_bytes = 700000;
   want.net.budget_bytes = 5000000;
   EXPECT_EQ(s.timeouts.h1_idle_ms, 1234u);
   EXPECT_EQ(std::memcmp(&s.timeouts, &want.timeouts, sizeof s.timeouts), 0)

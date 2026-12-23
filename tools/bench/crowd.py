@@ -22,6 +22,9 @@ The kinds, opened in the order given:
   h2-tls   idle HTTP/2 over TLS 1.3, after one request and its response
   reader   asks for a large body in the clear and reads none of it
   upload   sends content in the clear that the server never consumes
+  grown    uploads content that the server does consume, in bursts, for which
+           the kernel gives the server a large receive buffer; then asks for a
+           large body, reads none of it, and fills that buffer
 
 Each connection comes from an address of 127.0.0.0/8 that has at most
 PER_ADDRESS of them, so that no cap on one client's connections is met. A few
@@ -61,8 +64,14 @@ BODY = 1 << 30
 # has stopped reading.
 READER_WINDOW = 4096
 UPLOAD = 512 * 1024
+# A `grown` one's: how many requests of how much content, and the pause after
+# each burst. The kernel takes it for the path's round trip, and sizes the
+# receive buffer for what was read in one.
+ROUNDS, CONTENT, GAP = 24, 8 << 20, 0.05
+BURST = 1 << 20
+PIECE = bytes(1 << 18)
 
-KINDS = ("h1", "h1-tls", "h2-tls", "reader", "upload")
+KINDS = ("h1", "h1-tls", "h2-tls", "reader", "upload", "grown")
 
 
 def frame(kind, flags, stream, payload=b""):
@@ -93,13 +102,14 @@ class Conn:
         host = number // PER_ADDRESS + 1
         self.sock = socket.socket()
         self.sock.setblocking(False)
-        if kind == "reader":
+        if kind in ("reader", "grown"):
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF,
                                  READER_WINDOW)
         self.sock.bind(("127.%d.%d.%d" % (
             1 + (host >> 16), host >> 8 & 255, host & 255), 0))
         self.sock.connect_ex(("127.0.0.1", port))
         self.quiet = None  # Since when an upload has had no more to do.
+        self.rounds, self.body, self.again = ROUNDS, 0, None
         self.since = time.monotonic()
 
     def request(self, port):
@@ -119,6 +129,8 @@ class Conn:
 
     def step(self):
         """Goes on until the socket would block; what it now waits for."""
+        if self.kind == "grown":
+            return self.grow()
         try:
             if self.shaking:
                 if not isinstance(self.sock, ssl.SSLSocket):
@@ -149,6 +161,57 @@ class Conn:
         except OSError:
             self.lost()
         return select.EPOLLIN
+
+    def grow(self):
+        """A burst, and then a pause. The last request is for a body; what is
+        sent after it is never read, and when no more goes it is held."""
+        self.again = None
+        sent = 0
+        try:
+            while sent < BURST or not self.rounds:
+                if not self.out and not self.body and self.rounds:
+                    self.rounds -= 1
+                    self.body = CONTENT
+                    self.out = (b"POST /sink HTTP/1.1\r\nHost: toy.test\r\n"
+                                b"Content-Length: %d\r\n\r\n" % CONTENT)
+                    if not self.rounds:
+                        self.body = 1 << 62  # The rest: until no more goes.
+                        self.out = (b"GET /bytes/%d HTTP/1.1\r\n"
+                                    b"Host: toy.test\r\n\r\n" % BODY)
+                if self.out:
+                    self.out = self.out[self.sock.send(self.out):]
+                    continue
+                n = self.sock.send(memoryview(PIECE)[:self.body])
+                self.body -= n
+                sent += n
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.lost()
+            return 0
+        now = time.monotonic()
+        if self.rounds or sent or self.quiet is None:
+            self.quiet = now
+            self.since = max(self.since, now - PATIENCE / 2)
+        if self.rounds:
+            # The small answers, or a refusal.
+            try:
+                data = self.sock.recv(4096)
+            except BlockingIOError:
+                data = None
+            except OSError:
+                data = b""
+            if data == b"" or data and b" 200 " not in data[:16] \
+                    and data.startswith(b"HTTP/"):
+                if data:
+                    self.settle("answered")
+                self.lost()
+                return 0
+        if now - self.quiet > QUIET:
+            self.settle("held")
+            return select.EPOLLRDHUP
+        self.again = now + GAP
+        return 0
 
     def look(self):
         """An upload's answer, or its end, that is there without waiting."""
@@ -286,11 +349,19 @@ def main(argv):
         if not said and not settling:
             print(json.dumps(counts(asked, conns)), flush=True)
             said = True
-        for fd, event in poll.poll(0.25):
+        now = time.monotonic()
+        for fd, conn in list(settling.items()):
+            if conn.again is not None and conn.again <= now:
+                move(fd, conn)
+        growing = any(c.again is not None for c in settling.values())
+        for fd, event in poll.poll(0.005 if growing else 0.25):
             conn = by_fd.get(fd)
             if conn is None:
                 continue
-            if conn.kind == "reader" and conn.state == "held":
+            if conn.again is not None and not event & (
+                    select.EPOLLHUP | select.EPOLLERR | select.EPOLLRDHUP):
+                continue
+            if conn.kind in ("reader", "grown") and conn.state == "held":
                 # Never read. That it has ended is all there is to learn.
                 conn.lost()
                 del by_fd[fd]

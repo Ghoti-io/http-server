@@ -26,7 +26,8 @@
  * ::ghsrv_timeouts_name gives, so every limit and every timeout of the library
  * can be set with no list of them here, and those of the connections below as
  * `net.max_connections`, `net.max_connections_per_address`,
- * `net.max_unsent_bytes` and `net.budget_bytes`. Of a name given twice the later counts.
+ * `net.max_unsent_bytes`, `net.max_unread_bytes` and `net.budget_bytes`. Of a
+ * name given twice the later counts.
  *
  *     # A quiet connection is closed after half a minute.
  *     h1_idle_ms 30000
@@ -64,6 +65,7 @@ static inline GHSRV_Result fit_settings_set(
       : strcmp(name, "net.max_connections_per_address") == 0
       ? &s->net.max_connections_per_address
       : strcmp(name, "net.max_unsent_bytes") == 0 ? &s->net.max_unsent_bytes
+      : strcmp(name, "net.max_unread_bytes") == 0 ? &s->net.max_unread_bytes
       : strcmp(name, "net.budget_bytes") == 0 ? &s->net.budget_bytes
                                               : NULL;
   uint64_t old = 0;

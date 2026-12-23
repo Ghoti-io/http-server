@@ -22,9 +22,10 @@ memory.peak is the most the kernel ever charged to it. A crowd in another
 container (crowd.py) opens connections until the budget refuses them: idle
 ones over HTTP/1.1, in the clear and over TLS 1.3, and over HTTP/2, uploads the
 application does not consume, and clients that ask for a gigabyte and do not
-read it.
+read it. Another crowd uploads fast first, which the application does consume,
+and then asks for the same and sends on.
 
-`check` runs four:
+`check` runs six:
 
   the program        what the kernel charged, less the kernel's socket buffers
                      and less the process before its first connection, must be
@@ -38,6 +39,10 @@ read it.
   no bound on what   the program with `net.max_unsent_bytes` past what the
   is unsent          option takes, whose socket buffers must be over what the
                      first run's are held to
+  fast uploaders     the other crowd, whose socket buffers must be within what
+                     its receive buffers may grow to; the budget is not pressed
+  no bound on what   the same with `net.max_unread_bytes` past what the option
+  is unread          takes, which must be over
 
 The budget counts what is asked for, and memory that is asked for and never
 written is not charged. The C library is therefore told to fill each block
@@ -46,10 +51,9 @@ counted memory nobody touched. `measure --unfilled` shows how much that is.
 
 Socket buffers are the kernel's, and no allocator of this process sees them, so
 the budget cannot count them. They are judged by themselves (sockets()): net
-bounds what the kernel holds unsent for a connection, and what it holds received
-is its own limit's (tcp_rmem).
+bounds what the kernel holds for a connection, unsent and unread.
 
-Exits 0 when all four went as they must, 1 when one did not, and 2 when
+Exits 0 when all six went as they must, 1 when one did not, and 2 when
 nothing could be measured. It needs cgroup version 2 and Linux 5.19.
 """
 
@@ -70,6 +74,9 @@ THREADS = 4
 LOAD = {"h1-tls": 300, "h2-tls": 300, "h1": 100, "upload": 50,
         "reader": 1000}
 LIGHT = {"h1-tls": 30}
+# By themselves, for the kernel's buffers alone: a server that is pressed ends a
+# connection before it has uploaded much.
+GROWN = {"grown": 60}
 
 # What the kernel charges and the budget cannot count, by what it is. Each was
 # measured for each kind of connection by itself, and rounded up.
@@ -94,14 +101,18 @@ MAX_UNSENT = 128 << 10   # net's default
 # Not read by a server that waits: what a connection's receive buffer starts
 # with (tcp_rmem), which one nobody reads does not grow past.
 RECEIVED = 128 << 10
+# Read fast by a server that then waits: the most its receive buffer grows to,
+# which is net's default and counts the pages and headers.
+MAX_UNREAD = 2 << 20
 
 
 def sockets(crowd):
     """The most the kernel's buffers for @p crowd may hold."""
     unread = crowd["reader"]["held"] if "reader" in crowd else 0
     uploads = crowd["upload"]["held"] if "upload" in crowd else 0
-    return (2 * (unread * (MAX_UNSENT + SEGMENT) + uploads * RECEIVED)
-            + FIXED)
+    grown = crowd["grown"]["held"] if "grown" in crowd else 0
+    return (2 * ((unread + grown) * (MAX_UNSENT + SEGMENT)
+                 + uploads * RECEIVED) + grown * MAX_UNREAD + FIXED)
 
 
 def slack(budget, connections):
@@ -224,13 +235,25 @@ def check(a):
     caught = ours > most
     print("  %s" % ("caught" if caught else "NOT CAUGHT"))
 
-    print("no bound on what is unsent", flush=True)
-    r = run(a.program, a.prefix, BUDGET, LOAD,
-            settings={"net.max_unsent_bytes": 1 << 31})
+    print("clients that upload fast before they stop reading", flush=True)
+    r = run(a.program, a.prefix, BUDGET, GROWN)
     show(r)
+    if r["crowd"]["grown"]["held"] < GROWN["grown"]:
+        raise Failure("not all of them were held")
     sock, most = judge_sockets(r)
-    unbound = sock > most
-    print("  %s" % ("caught" if unbound else "NOT CAUGHT"))
+    bounded = bounded and sock <= most
+    print("  %s" % ("within" if sock <= most
+                    else "SOCKET BUFFERS OVER THEIR BOUND"))
+
+    unbound = True
+    for what, load in (("unsent", LOAD), ("unread", GROWN)):
+        print("no bound on what is %s" % what, flush=True)
+        r = run(a.program, a.prefix, BUDGET, load,
+                settings={"net.max_%s_bytes" % what: 1 << 31})
+        show(r)
+        sock, most = judge_sockets(r)
+        unbound = unbound and sock > most
+        print("  %s" % ("caught" if sock > most else "NOT CAUGHT"))
 
     ok = good and bounded and light and caught and unbound
     print("check-budget: %s" % (

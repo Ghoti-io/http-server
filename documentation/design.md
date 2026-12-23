@@ -2249,7 +2249,11 @@ that is out of the machine's memory is killed. A deployment that must hold
 - the machine's memory: the budget, and the kernel's socket buffers beside it,
   which no allocator sees. For a client that does not read they are about 190 KiB
   with `net.max_unsent_bytes` at its 128 KiB, so 1.8 GiB if all 10,000 do not;
-  64 KiB there halves it. On Windows the setting does nothing;
+  64 KiB there halves it. For a client whose upload is not read they are 128
+  KiB, and at most `net.max_unread_bytes`, 2 MiB, for one that was read fast
+  first: the system gives a fast reader a larger buffer, and it stays when the
+  reading stops. A server whose clients do not upload over long paths can set
+  it lower. On Windows neither setting does anything;
 - or `net.max_connections` lowered to what the budget holds, where a refusal by
   count is preferred to one by memory.
 
@@ -3427,11 +3431,15 @@ themselves: at rest they must be at most twice what the connections that do not
 read may have unsent (`net`'s `max_unsent_bytes` and one segment past it) and
 what an upload nobody reads may have received (128 KiB, where Linux starts a
 receive buffer). Twice, because the kernel charges a segment's pages and its
-header and not only its octets. A run in which the budget's own peak stays
+header and not only its octets. Another crowd is judged by its socket buffers
+alone: its clients first upload content the application does consume, in bursts
+that make the kernel give the connection a large receive buffer, then ask for a
+body, read none of it and send on. Each may have `net`'s `max_unread_bytes`
+beside what is unsent. A run in which the budget's own peak stays
 under its pressure share, or that refuses nobody, is an error and no pass. The
 gate shows each time that a light crowd is that error, that a copy whose
 TLS contexts are allocated outside the budget is caught, and that so is a server
-told not to bound what is unsent.
+told not to bound what is unsent, and one told not to bound what is unread.
 
 The C library is told to fill every block it gives, since memory that is asked
 for and never written is not charged and would leave room for memory nobody

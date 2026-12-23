@@ -35,6 +35,8 @@
  *    been taken into the connection's output.
  *  - `POST /hold`: asks for the content once and never again, and holds the
  *    request until it is canceled: an upload that nobody consumes.
+ *  - `POST /sink`: reads the content to its end, and answers the 13 octets
+ *    below.
  *  - `GET /fiber`: the 13 octets below, from a fiber made for the request,
  *    which parks until each part of the response is taken. 500 where there is
  *    no fiber to be had.
@@ -165,6 +167,21 @@ static void hold_read(GHSRV_Request * request, GHSRV_Result result,
   (void)user;
 }
 
+// The content of `/sink`: each piece given back by asking for the next.
+static void sink_read(GHSRV_Request * request, GHSRV_Result result,
+    const uint8_t * data, size_t len, int end, void * user) {
+  (void)data;
+  (void)len;
+  (void)user;
+  if (result != GHSRV_OK) {
+    ghsrv_request_release(request);
+  } else if (end) {
+    answer(request, small, sizeof small - 1);
+  } else if (ghsrv_request_read(request, sink_read, NULL, NULL) != GHSRV_OK) {
+    ghsrv_request_release(request);
+  }
+}
+
 static void hold_canceled(GHSRV_Request * request, void * user) {
   (void)user;
   ghsrv_request_release(request);
@@ -263,6 +280,7 @@ static void handler(GHSRV_Request * request, void * user) {
   (void)user;
   static const char bytes[] = "/bytes/";
   static const char hold[] = "/hold";
+  static const char sink[] = "/sink";
   static const char fiber[] = "/fiber";
   const GHSRV_RequestHead * head = ghsrv_request_head(request);
   if (head->target_len == sizeof hold - 1 &&
@@ -273,6 +291,11 @@ static void handler(GHSRV_Request * request, void * user) {
       return;
     }
     (void)ghsrv_request_read(request, hold_read, NULL, NULL);
+    return;
+  }
+  if (head->target_len == sizeof sink - 1 &&
+      memcmp(head->target, sink, sizeof sink - 1) == 0) {
+    sink_read(request, GHSRV_OK, NULL, 0, 0, NULL);
     return;
   }
   if (head->target_len == sizeof fiber - 1 &&
