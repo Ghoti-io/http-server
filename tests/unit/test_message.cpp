@@ -52,79 +52,7 @@ GHSRV_Outcome Untouched() {
   return o;
 }
 
-GHSRV_SentLength Start(GHSRV_ContentRule rule, int declared, uint64_t len) {
-  GHSRV_SentLength c;
-  std::memset(&c, 0x5A, sizeof c);
-  EXPECT_EQ(ghsrv_message_length_start(&c, rule, declared, len), GHSRV_OK);
-  return c;
-}
-
 }  // namespace
-
-// ---- The content-length count ------------------------------------------------
-
-TEST(MessageLength, FramedContentMustMeetItsDeclaredLengthExactly) {
-  GHSRV_SentLength c = Start(GHSRV_CONTENT_FRAMED, 1, 10);
-  EXPECT_EQ(ghsrv_message_length_end(&c), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_length_add(&c, 4), GHSRV_OK);
-  EXPECT_EQ(ghsrv_message_length_add(&c, 0), GHSRV_OK);
-  EXPECT_EQ(ghsrv_message_length_end(&c), GHSRV_ERR_INVALID);
-  // One byte past the declared length is refused, and leaves the count.
-  EXPECT_EQ(ghsrv_message_length_add(&c, 7), GHSRV_ERR_INVALID);
-  EXPECT_EQ(c.sent, 4u);
-  EXPECT_EQ(ghsrv_message_length_add(&c, 6), GHSRV_OK);
-  EXPECT_EQ(ghsrv_message_length_end(&c), GHSRV_OK);
-  EXPECT_EQ(ghsrv_message_length_add(&c, 1), GHSRV_ERR_INVALID);
-}
-
-TEST(MessageLength, UndeclaredFramedContentHasNoBound) {
-  GHSRV_SentLength c = Start(GHSRV_CONTENT_FRAMED, 0, 12345);
-  EXPECT_EQ(c.length, 0u);
-  EXPECT_EQ(ghsrv_message_length_end(&c), GHSRV_OK);
-  EXPECT_EQ(ghsrv_message_length_add(&c, SIZE_MAX), GHSRV_OK);
-  EXPECT_EQ(ghsrv_message_length_end(&c), GHSRV_OK);
-}
-
-// A response to HEAD or a 304 may declare the length of the content it does
-// not carry: the end is not a shortfall, and any content is refused.
-TEST(MessageLength, ADeclaredLengthWithNoContentIsNotAShortfall) {
-  for (int declared : {0, 1}) {
-    GHSRV_SentLength c = Start(GHSRV_CONTENT_NONE, declared, 5000);
-    EXPECT_EQ(ghsrv_message_length_end(&c), GHSRV_OK) << declared;
-    EXPECT_EQ(ghsrv_message_length_add(&c, 0), GHSRV_OK) << declared;
-    EXPECT_EQ(ghsrv_message_length_add(&c, 1), GHSRV_ERR_INVALID) << declared;
-    EXPECT_EQ(c.sent, 0u);
-    EXPECT_EQ(ghsrv_message_length_end(&c), GHSRV_OK) << declared;
-  }
-}
-
-// A 2xx to CONNECT declares no length, and its tunnel has none.
-TEST(MessageLength, ATunnelDeclaresNoLength) {
-  GHSRV_SentLength c;
-  EXPECT_EQ(ghsrv_message_length_start(&c, GHSRV_CONTENT_TUNNEL, 1, 10),
-      GHSRV_ERR_INVALID);
-  c = Start(GHSRV_CONTENT_TUNNEL, 0, 0);
-  EXPECT_EQ(ghsrv_message_length_add(&c, 1 << 20), GHSRV_OK);
-  EXPECT_EQ(ghsrv_message_length_end(&c), GHSRV_OK);
-}
-
-TEST(MessageLength, RefusesNullAndARuleOutsideTheEnum) {
-  GHSRV_SentLength c;
-  std::memset(&c, 0x5A, sizeof c);
-  const GHSRV_SentLength untouched = c;
-  EXPECT_EQ(ghsrv_message_length_start(nullptr, GHSRV_CONTENT_FRAMED, 0, 0),
-      GHSRV_ERR_INVALID);
-  // 0 and 4 lie within the range the enumeration can hold.
-  for (int rule : {0, 4}) {
-    EXPECT_EQ(ghsrv_message_length_start(
-                  &c, static_cast<GHSRV_ContentRule>(rule), 0, 0),
-        GHSRV_ERR_INVALID)
-        << rule;
-  }
-  EXPECT_EQ(std::memcmp(&c, &untouched, sizeof c), 0);
-  EXPECT_EQ(ghsrv_message_length_add(nullptr, 1), GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_length_end(nullptr), GHSRV_ERR_INVALID);
-}
 
 // ---- The date (RFC 9110 sections 5.6.7 and 6.6.1) --------------------------------
 
@@ -307,69 +235,6 @@ TEST(MessageExpect, RefusesBadArguments) {
       GHSRV_ERR_INVALID);
   EXPECT_EQ(ghsrv_message_expect(&m, GHSRV_EXPECT_AT_HEAD,
                 &s, nullptr),
-      GHSRV_ERR_INVALID);
-}
-
-// ---- The content rule (RFC 9110 sections 6.4.1, 9.3.2, 9.3.6) --------------------
-
-TEST(MessageContent, HeadOneXxTwoOhFourAndThreeOhFourCarryNone) {
-  for (GHSRV_EngineKind kind : kKinds) {
-    GHSRV_MessageInfo m = AResponse(kind);
-    GHSRV_ContentRule rule;
-    // A response to HEAD, whatever its status.
-    for (uint16_t status : {200, 404, 500}) {
-      m.status = status;
-      ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
-      EXPECT_EQ(rule, GHSRV_CONTENT_NONE) << status;
-    }
-    m.method = "GET";
-    m.method_len = 3;
-    for (uint16_t status : {100, 103, 199, 204, 304}) {
-      m.status = status;
-      ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
-      EXPECT_EQ(rule, GHSRV_CONTENT_NONE) << status;
-    }
-    for (uint16_t status : {200, 205, 302, 404, 599}) {
-      m.status = status;
-      ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
-      EXPECT_EQ(rule, GHSRV_CONTENT_FRAMED) << status;
-    }
-  }
-}
-
-TEST(MessageContent, ATwoXxToConnectIsATunnelAndOnlyThat) {
-  GHSRV_MessageInfo m = AResponse(GHSRV_ENGINE_HTTP1);
-  m.method = "CONNECT";
-  m.method_len = 7;
-  GHSRV_ContentRule rule;
-  for (uint16_t status : {200, 299}) {
-    m.status = status;
-    ASSERT_EQ(ghsrv_message_content_rule(&m, &rule),
-        GHSRV_OK);
-    EXPECT_EQ(rule, GHSRV_CONTENT_TUNNEL);
-  }
-  m.status = 407;
-  ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
-  EXPECT_EQ(rule, GHSRV_CONTENT_FRAMED);
-  // Methods are case-sensitive: "connect" is not CONNECT.
-  m.method = "connect";
-  m.status = 200;
-  ASSERT_EQ(ghsrv_message_content_rule(&m, &rule), GHSRV_OK);
-  EXPECT_EQ(rule, GHSRV_CONTENT_FRAMED);
-}
-
-TEST(MessageContent, RefusesBadArguments) {
-  GHSRV_MessageInfo m = AResponse(GHSRV_ENGINE_HTTP1);
-  GHSRV_ContentRule rule;
-  for (uint16_t status : {0, 99, 600}) {
-    m.status = status;
-    EXPECT_EQ(ghsrv_message_content_rule(&m, &rule),
-        GHSRV_ERR_INVALID);
-  }
-  m.status = 200;
-  EXPECT_EQ(ghsrv_message_content_rule(nullptr, &rule),
-      GHSRV_ERR_INVALID);
-  EXPECT_EQ(ghsrv_message_content_rule(&m, nullptr),
       GHSRV_ERR_INVALID);
 }
 

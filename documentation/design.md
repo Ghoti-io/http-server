@@ -676,12 +676,13 @@ the reasons:
   its emptiness, `Content-Length: 0` or the last chunk alone, since a 205 is
   not among the responses RFC 9112 section 6.3 reads as empty. A trailer
   section refuses the fields that must be acted on before the content (RFC
-  9110 sections 6.5.1 and 6.5.2): `TE` and `Trailer`; `Host`; `Expect`,
+  9110 sections 6.5.1 and 6.5.2), by the codec's
+  `ghttp_field_may_be_trailer()`: `TE` and `Trailer`; `Host`; `Expect`,
   `Max-Forwards`, `Range` and the `If-*` preconditions; the six
   authentication fields; `Age`, `Cache-Control`, `Expires`, `Pragma`,
   `Date`, `Location`, `Retry-After` and `Vary`; `Content-Type`,
   `Content-Encoding`, `Content-Language`, `Content-Location` and
-  `Content-Range`; `Set-Cookie` (RFC 6265 section 4.1); and `Strict-Transport-Security`,
+  `Content-Range`; `Cookie` and `Set-Cookie` (RFC 6265 sections 4.1 and 4.2); and `Strict-Transport-Security`,
   besides the
   framing fields refused everywhere. A 1xx to an HTTP/1.0 request is
   dropped, since that client cannot read one (RFC 9110 section 15.2), and the call succeeds. The application
@@ -1296,15 +1297,16 @@ that has gone).
 RFC 9110 gives every HTTP version the same rules about messages, and the two
 engines differ only in how they put them on the wire. Those rules are written
 once, in one internal layer both engines call, so a rule cannot hold in one
-version and drift in the other:
+version and drift in the other. The `ghttp_` ones are the codec's: they hold for
+whoever sends a message, so the client runtime follows the same ones:
 
 | Rule | Entry point | HTTP/1.1 | HTTP/2 |
 | --- | --- | --- | --- |
 | `Expect: 100-continue` (RFC 9110, 10.1.1), asked at three points of the exchange: at the head, another expectation is answered 417, and any is ignored in HTTP/1.0; when the handler first asks for the content or returns without a final response, 100 is sent if it was not; before a final response sent without a 100, HTTP/1.1 closes after it (the client may be withholding the content or sending it, so the connection's next bytes are unknowable) | `ghsrv_message_expect` | a status line; close after a final response with no 100 | an interim HEADERS; the stream is reset after a response if its content is incomplete (RFC 9113, 8.1) |
-| No content after HEAD, 1xx, 204 and 304, and none of the framing fields in 1xx or 204; a 2xx to CONNECT is a tunnel, with neither `Transfer-Encoding` nor `Content-Length` (RFC 9110, 6.4.1 and 9.3.6) | `ghsrv_message_content_rule` | no body; for a tunnel, no framing fields | END_STREAM on the HEADERS |
+| No content after HEAD, 1xx, 204 and 304, and none of the framing fields in 1xx or 204; a 2xx to CONNECT is a tunnel, with neither `Transfer-Encoding` nor `Content-Length` (RFC 9110, 6.4.1 and 9.3.6) | `ghttp_response_content_rule` | no body; for a tunnel, no framing fields | END_STREAM on the HEADERS |
 | The framing fields are the library's: `Content-Length`, `Transfer-Encoding` and their HTTP/2 equivalents, and `Date`; `Server` is never added | `ghsrv_message_check_fields` | | |
 | `Date` as an IMF-fixdate (RFC 9110, 5.6.7 and 6.6.1), whose year has four digits, so a time outside years 1 to 9999 is refused | `ghsrv_message_date` | | |
-| Content sent is checked against the length the head declared, under the content rule: framed content must meet the length exactly; a head with no content (HEAD, 304) may declare the length of content it does not carry, so its end is never a shortfall and any content after it is refused; a tunnel declares none. A mismatch aborts the exchange so the peer sees an incomplete message, never a complete wrong one | `ghsrv_message_length_start`, `_add`, `_end` | no terminating chunk, or the length unmet | RST_STREAM |
+| Content sent is checked against the length the head declared, under the content rule: framed content must meet the length exactly; a head with no content (HEAD, 304) may declare the length of content it does not carry, so its end is never a shortfall and any content after it is refused; a tunnel declares none. A mismatch aborts the exchange so the peer sees an incomplete message, never a complete wrong one | `ghttp_sent_length_start`, `_add`, `_end` | no terminating chunk, or the length unmet | RST_STREAM |
 | A refused request gets the status for its cause (400 malformed, 505 version, 501 transfer coding or method, 414 target, 431 fields or trailers, 413 content, 400 chunk line, 417 expectation, 421 authority not served, 501 an extended CONNECT's protocol, 503 out of memory, 500 internal), unless its response has started; and two causes that arise only before dispatch, over the memory budget and draining, are 503 and close in HTTP/1.1 and `REFUSED_STREAM` in HTTP/2, which RFC 9113 section 8.7 allows only for a stream no handler has seen (so the exchange state says whether it was dispatched). The 425 for early data is not in this table (*Early data*) | `ghsrv_message_refusal_outcome` | status and close | status where RFC 9113 allows one, then a reset; `REFUSED_STREAM` before dispatch |
 | An application that releases a request, or fails an exchange, with no response head given (RFC 9110, 15.6.1) | `ghsrv_engine_fail` | 500 and close | 500 on the stream, then `RST_STREAM NO_ERROR` if the request is not complete |
 | What each timeout does when it fires (*Limits and timeouts*); the timeout kinds are tied to the fields of `GHSRV_Timeouts` by a test whose table must grow with the struct | `ghsrv_message_timeout_outcome` | | |

@@ -29,6 +29,7 @@
 #include "message_internal.h"
 
 #include <ghoti.io/http/h2frame.h>
+#include <ghoti.io/http/rules.h>
 
 #include <stddef.h>
 #include <string.h>
@@ -55,22 +56,6 @@ static int name_is(const char * name, size_t len, const char * lit) {
     }
   }
   return 1;
-}
-
-static int method_is(const GHSRV_MessageInfo * m, const char * lit) {
-  // Methods are case-sensitive (RFC 9110 section 9.1).
-  size_t n = strlen(lit);
-  return m->method != NULL && m->method_len == n &&
-      memcmp(m->method, lit, n) == 0;
-}
-
-// tchar (RFC 9110 section 5.6.2).
-static int is_tchar(unsigned char c) {
-  if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-      (c >= 'A' && c <= 'Z')) {
-    return 1;
-  }
-  return strchr("!#$%&'*+-.^_`|~", c) != NULL && c != '\0';
 }
 
 static int is_ows(unsigned char c) {
@@ -185,28 +170,6 @@ GHSRV_Result ghsrv_message_expect(const GHSRV_MessageInfo * request,
   return GHSRV_OK;
 }
 
-// ---- Content (RFC 9110 sections 6.4.1, 9.3.6, 15) ----------------------------
-
-GHSRV_Result ghsrv_message_content_rule(
-    const GHSRV_MessageInfo * response, GHSRV_ContentRule * out_rule) {
-  if (response == NULL || out_rule == NULL ||
-      response->status < 100 || response->status > 599 ||
-      (response->method == NULL && response->method_len != 0)) {
-    return GHSRV_ERR_INVALID;
-  }
-  const uint16_t s = response->status;
-  // 1xx, 204 and 304 never carry content (RFC 9110 sections 15.2, 15.3.5,
-  // 15.4.5), and a response to HEAD carries none whatever it says (9.3.2).
-  if (s < 200 || s == 204 || s == 304 || method_is(response, "HEAD")) {
-    *out_rule = GHSRV_CONTENT_NONE;
-  } else if (s < 300 && method_is(response, "CONNECT")) {
-    *out_rule = GHSRV_CONTENT_TUNNEL;
-  } else {
-    *out_rule = GHSRV_CONTENT_FRAMED;
-  }
-  return GHSRV_OK;
-}
-
 // ---- The fields the library owns ---------------------------------------------
 
 static int field_is_owned(GHSRV_EngineKind kind, const GHSRV_Field * f) {
@@ -224,27 +187,6 @@ static int field_is_owned(GHSRV_EngineKind kind, const GHSRV_Field * f) {
   return name_is(f->name, f->name_len, "date");
 }
 
-static int field_is_well_formed(const GHSRV_Field * f) {
-  if (f->name == NULL || f->name_len == 0 ||
-      (f->value == NULL && f->value_len != 0)) {
-    return 0;
-  }
-  for (size_t i = 0; i < f->name_len; i++) {
-    if (!is_tchar((unsigned char)f->name[i])) {
-      return 0;
-    }
-  }
-  // field-value: VCHAR, obs-text, SP and HTAB (RFC 9110 section 5.5); no
-  // other control character, so no CR or LF can end the line early.
-  for (size_t i = 0; i < f->value_len; i++) {
-    const unsigned char c = (unsigned char)f->value[i];
-    if ((c < 0x20 && c != '\t') || c == 0x7F) {
-      return 0;
-    }
-  }
-  return 1;
-}
-
 GHSRV_Result ghsrv_message_check_fields(const GHSRV_MessageInfo * message) {
   if (message == NULL ||
       !kind_is_valid(message->kind) ||
@@ -253,7 +195,8 @@ GHSRV_Result ghsrv_message_check_fields(const GHSRV_MessageInfo * message) {
   }
   for (size_t i = 0; i < message->field_count; i++) {
     const GHSRV_Field * f = &message->fields[i];
-    if (!field_is_well_formed(f) || field_is_owned(message->kind, f)) {
+    if (!ghttp_field_is_sendable(f->name, f->name_len, f->value, f->value_len) ||
+        field_is_owned(message->kind, f)) {
       return GHSRV_ERR_INVALID;
     }
   }
@@ -267,41 +210,10 @@ GHSRV_Result ghsrv_message_check_trailers(const GHSRV_MessageInfo * message) {
   if (r != GHSRV_OK) {
     return r;
   }
-  // "Many fields cannot be processed outside the header section because
-  // their evaluation is necessary prior to receiving the content" (section
-  // 6.5.1): framing, routing, request modifiers, authentication, response
-  // controls and the content's format, and the fields whose own definitions
-  // keep them to the header section (Trailer, section 6.6.2; Set-Cookie, RFC
-  // 6265 section 4.1).
-  static const char * const forbidden[] = {
-      // Framing and the connection (RFC 9112 sections 6 and 9.6).
-      "te", "trailer",
-      // Routing (RFC 9110 section 7.2).
-      "host",
-      // Request modifiers: controls and preconditions (sections 10.1, 13).
-      "expect", "max-forwards", "range", "if-match", "if-none-match",
-      "if-modified-since", "if-unmodified-since", "if-range",
-      // Authentication (section 11).
-      "authorization", "proxy-authorization", "www-authenticate",
-      "proxy-authenticate", "authentication-info",
-      "proxy-authentication-info",
-      // Response controls (sections 10.2, and RFC 9111 sections 5.1-5.3).
-      "age", "cache-control", "expires", "pragma", "date", "location",
-      "retry-after", "vary",
-      // The content's format (sections 8.3, 8.4, 8.5, 8.7, 14.4).
-      "content-type", "content-encoding", "content-language",
-      "content-location", "content-range",
-      // State (RFC 6265 section 4.1).
-      "set-cookie",
-      // A policy for the whole response, sent once in its header section
-      // (RFC 6797 section 7.1).
-      "strict-transport-security"};
   for (size_t i = 0; i < message->field_count; i++) {
     const GHSRV_Field * f = &message->fields[i];
-    for (size_t j = 0; j < sizeof forbidden / sizeof forbidden[0]; j++) {
-      if (name_is(f->name, f->name_len, forbidden[j])) {
-        return GHSRV_ERR_INVALID;
-      }
+    if (!ghttp_field_may_be_trailer(f->name, f->name_len)) {
+      return GHSRV_ERR_INVALID;
     }
   }
   return GHSRV_OK;
@@ -374,67 +286,6 @@ GHSRV_Result ghsrv_message_date(
   put2(p + 23, (unsigned)(sec % 60));
   memcpy(p + 25, " GMT", 4);
   p[GHSRV_DATE_LENGTH] = '\0';
-  return GHSRV_OK;
-}
-
-// ---- The content-length count -------------------------------------------------
-
-GHSRV_Result ghsrv_message_length_start(GHSRV_SentLength * out_check,
-    GHSRV_ContentRule rule, int declared, uint64_t length) {
-  if (out_check == NULL) {
-    return GHSRV_ERR_INVALID;
-  }
-  switch (rule) {
-  case GHSRV_CONTENT_NONE:
-  case GHSRV_CONTENT_FRAMED:
-    break;
-  case GHSRV_CONTENT_TUNNEL:
-    // A 2xx to CONNECT carries no Content-Length (RFC 9110 section 9.3.6).
-    if (declared) {
-      return GHSRV_ERR_INVALID;
-    }
-    break;
-  default:
-    return GHSRV_ERR_INVALID;
-  }
-  out_check->rule = rule;
-  out_check->declared = declared != 0;
-  out_check->length = declared ? length : 0;
-  out_check->sent = 0;
-  return GHSRV_OK;
-}
-
-GHSRV_Result ghsrv_message_length_add(GHSRV_SentLength * check, size_t n) {
-  if (check == NULL) {
-    return GHSRV_ERR_INVALID;
-  }
-  if (n == 0) {
-    return GHSRV_OK;
-  }
-  // A response to HEAD, or a 304, declares the length of content it does
-  // not carry (RFC 9110 sections 8.6, 9.3.2 and 15.4.5), so none may follow.
-  if (check->rule == GHSRV_CONTENT_NONE) {
-    return GHSRV_ERR_INVALID;
-  }
-  if (check->declared) {
-    if ((uint64_t)n > check->length - check->sent) {
-      return GHSRV_ERR_INVALID;
-    }
-  } else if ((uint64_t)n > UINT64_MAX - check->sent) {
-    return GHSRV_ERR_INVALID;
-  }
-  check->sent += (uint64_t)n;
-  return GHSRV_OK;
-}
-
-GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check) {
-  if (check == NULL) {
-    return GHSRV_ERR_INVALID;
-  }
-  if (check->rule == GHSRV_CONTENT_FRAMED && check->declared &&
-      check->sent != check->length) {
-    return GHSRV_ERR_INVALID;
-  }
   return GHSRV_OK;
 }
 

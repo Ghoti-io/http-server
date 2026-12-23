@@ -27,7 +27,9 @@
  * The HTTP/1.1 and HTTP/2 engines call these instead of each carrying its own
  * copy, so a rule cannot hold in one version and drift in the other. Each
  * rule is stated for a server: of a request, the side receiving it; of a
- * response, the side sending it.
+ * response, the side sending it. What holds for whoever sends a message is in
+ * the codec's `rules.h`: which fields can be sent, whether a response has
+ * content, and the length declared against the length sent.
  *
  * References: RFC 9110 sections 5.6.7 (dates), 6.4.1 and 6.6.1 (content and
  * `Date`), 8.6 (`Content-Length`), 10.1.1 (`Expect`), 15 (status codes);
@@ -101,41 +103,8 @@ typedef enum GHSRV_ExpectAction {
   GHSRV_EXPECT_CLOSE_AFTER
 } GHSRV_ExpectAction;
 
-/** @brief Whether a response carries content, and how it ends. */
-typedef enum GHSRV_ContentRule {
-  /**
-   * No content, whatever the fields say: a response to HEAD, a 1xx, 204 or
-   * 304. A 1xx or 204 also carries no `Content-Length` or
-   * `Transfer-Encoding`.
-   */
-  GHSRV_CONTENT_NONE = 1,
-  /**
-   * A 2xx to CONNECT: the connection (HTTP/1.1) or the stream (HTTP/2)
-   * becomes a tunnel. The response carries neither `Transfer-Encoding` nor
-   * `Content-Length` (RFC 9110 section 9.3.6).
-   */
-  GHSRV_CONTENT_TUNNEL,
-  /** Content framed by the library: a length, chunks, or DATA frames. */
-  GHSRV_CONTENT_FRAMED
-} GHSRV_ContentRule;
-
 /** @brief The length of an IMF-fixdate, "Sun, 06 Nov 1994 08:49:37 GMT". */
 #define GHSRV_DATE_LENGTH 29
-
-/**
- * @brief The content sent so far against the length the head declared.
- *
- * A mismatch aborts the exchange so the peer sees an incomplete message, never
- * a complete wrong one. The content rule decides what the declared length
- * means: for ::GHSRV_CONTENT_NONE (a response to HEAD, a 304) it is the length
- * of content that is not sent, so no content may follow whatever it says.
- */
-typedef struct GHSRV_SentLength {
-  GHSRV_ContentRule rule; ///< Whether content follows the head.
-  int declared;           ///< Non-zero when the head declared a length.
-  uint64_t length;        ///< The declared length.
-  uint64_t sent;          ///< Bytes of content sent so far.
-} GHSRV_SentLength;
 
 /** @brief What the engine does about a refusal or a timeout. */
 typedef enum GHSRV_OutcomeAction {
@@ -220,17 +189,6 @@ GHSRV_Result ghsrv_message_expect(const GHSRV_MessageInfo * request, GHSRV_Expec
 int ghsrv_message_expects_continue(const GHSRV_MessageInfo * request);
 
 /**
- * @brief Whether a response carries content (RFC 9110, sections 6.4.1 and
- *        9.3.6; RFC 9112, section 6.3; RFC 9113, section 8.1).
- *
- * @param response The response, with the method it answers.
- * @param[out] out_rule The rule.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL argument or a status
- *         outside 100 to 599.
- */
-GHSRV_Result ghsrv_message_content_rule(const GHSRV_MessageInfo * response, GHSRV_ContentRule * out_rule);
-
-/**
  * @brief Check that the fields an application gave leave the framing and the
  *        connection to the library, and could not split a message.
  *
@@ -256,19 +214,11 @@ GHSRV_Result ghsrv_message_check_fields(
  *        refuses every field that cannot be acted on after the content (RFC
  *        9110 sections 6.5.1 and 6.5.2).
  *
- * Refused besides the fields the library owns: `TE` and `Trailer` (framing);
- * `Host` (routing); `Expect`, `Max-Forwards`, `Range` and the `If-*`
- * preconditions (request modifiers); `Authorization`,
- * `Proxy-Authorization`, `WWW-Authenticate`, `Proxy-Authenticate`,
- * `Authentication-Info` and `Proxy-Authentication-Info` (authentication);
- * `Age`, `Cache-Control`, `Expires`, `Pragma`, `Date`, `Location`,
- * `Retry-After` and `Vary` (response controls); `Content-Type`,
- * `Content-Encoding`, `Content-Language`, `Content-Location` and
- * `Content-Range` (the content's format); and `Set-Cookie` (RFC 6265
- * section 4.1).
+ * Refused besides the fields the library owns is what
+ * ghttp_field_may_be_trailer() refuses.
  *
  * @return As ::ghsrv_message_check_fields; ::GHSRV_ERR_INVALID also for a
- *         field above.
+ *         field that is no trailer.
  */
 GHSRV_Result ghsrv_message_check_trailers(
     const GHSRV_MessageInfo * message);
@@ -292,43 +242,6 @@ GHSRV_Result ghsrv_message_check_trailers(
  */
 GHSRV_Result ghsrv_message_date(
     int64_t unix_seconds, char out_date[GHSRV_DATE_LENGTH + 1]);
-
-/**
- * @brief Start counting the content of a message against its declared length.
- *
- * @param[out] out_check The count.
- * @param rule Whether content follows the head, from
- *        ::ghsrv_message_content_rule (or ::GHSRV_CONTENT_FRAMED for a
- *        request).
- * @param declared Non-zero when the head declared a length.
- * @param length The declared length.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for a NULL @p out_check, a rule
- *         outside the enum, or a length declared for a tunnel (RFC 9110
- *         section 9.3.6).
- */
-GHSRV_Result ghsrv_message_length_start(GHSRV_SentLength * out_check,
-    GHSRV_ContentRule rule, int declared, uint64_t length);
-
-/**
- * @brief Count content about to be sent.
- *
- * @param check The count.
- * @param n The bytes about to be sent.
- * @return ::GHSRV_OK; ::GHSRV_ERR_INVALID for NULL, for any content after a
- *         head that has none (::GHSRV_CONTENT_NONE), or for bytes that would
- *         pass the declared length; the count is then unchanged.
- */
-GHSRV_Result ghsrv_message_length_add(GHSRV_SentLength * check, size_t n);
-
-/**
- * @brief Check the content at its end against the declared length.
- *
- * @param check The count.
- * @return ::GHSRV_OK, always for a head with no content whatever length it
- *         declared; ::GHSRV_ERR_INVALID for NULL, or when less than the
- *         declared length of framed content was sent.
- */
-GHSRV_Result ghsrv_message_length_end(const GHSRV_SentLength * check);
 
 /**
  * @brief What a refused request gets: the status for each cause, and whether

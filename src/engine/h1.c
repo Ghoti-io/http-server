@@ -53,6 +53,7 @@
 #include <ghoti.io/http/headers.h>
 #include <ghoti.io/http/parser.h>
 #include <ghoti.io/http/request.h>
+#include <ghoti.io/http/rules.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -123,7 +124,7 @@ typedef struct H1Exchange {
   uint64_t received;        ///< Content bytes read so far.
   size_t unread;            ///< Reported and not yet taken by the application.
   H1Write wr;
-  GHSRV_SentLength sent;    ///< The response content's length check.
+  GHTTP_SentLength sent;    ///< The response content's length check.
   int chunked;              ///< The response is chunked.
   int close_delimited;      ///< The response's content ends with the connection.
   int closing;              ///< The response says `Connection: close`.
@@ -1901,12 +1902,12 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     return GHSRV_OK;
   }
 
-  GHSRV_ContentRule rule;
-  if (ghsrv_message_content_rule(&info, &rule) !=
-      GHSRV_OK) {
+  GHTTP_ContentRule rule;
+  if (ghttp_response_content_rule(info.method, info.method_len,
+          info.status, &rule) != GHTTP_OK) {
     return GHSRV_ERR_INVALID;
   }
-  if (rule == GHSRV_CONTENT_TUNNEL) {
+  if (rule == GHTTP_CONTENT_TUNNEL) {
     // A 2xx to CONNECT starts a tunnel, which is not supported.
     return GHSRV_ERR_UNSUPPORTED;
   }
@@ -1918,13 +1919,13 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
     return GHSRV_ERR_INVALID;
   }
   // A response that ends now with content declared is a short one.
-  if (rule == GHSRV_CONTENT_FRAMED && end && head->declares_length &&
+  if (rule == GHTTP_CONTENT_FRAMED && end && head->declares_length &&
       head->content_length > 0) {
     return GHSRV_ERR_INVALID;
   }
-  GHSRV_SentLength sent;
-  if (ghsrv_message_length_start(&sent, rule, head->declares_length,
-          head->content_length) != GHSRV_OK) {
+  GHTTP_SentLength sent;
+  if (ghttp_sent_length_start(&sent, rule, head->declares_length != 0,
+          head->content_length) != GHTTP_OK) {
     return GHSRV_ERR_INVALID;
   }
   GHSRV_ExpectAction expect;
@@ -1942,7 +1943,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
       put_response_fields(h, head->fields, head->field_count, status);
   if (ok && head->declares_length) {
     ok = put_u64_field(h, "Content-Length", head->content_length);
-  } else if (ok && rule == GHSRV_CONTENT_FRAMED) {
+  } else if (ok && rule == GHTTP_CONTENT_FRAMED) {
     if (end) {
       ok = out_str(h, "Content-Length: 0\r\n");
     } else if (h->x.version_minor >= 1) {
@@ -1993,7 +1994,7 @@ static GHSRV_Result h1_respond(GHSRV_Engine * e, uint64_t now_ms,
 // met cuts the response off.
 static GHSRV_Result end_content(
     H1 * h, const GHSRV_Field * trailers, size_t trailer_count) {
-  if (ghsrv_message_length_end(&h->x.sent) != GHSRV_OK) {
+  if (ghttp_sent_length_end(&h->x.sent) != GHTTP_OK) {
     cut_off_response(h);
     return GHSRV_ERR_INVALID;
   }
@@ -2026,7 +2027,7 @@ static GHSRV_Result h1_send_body(GHSRV_Engine * e, uint64_t now_ms,
   }
   size_t take = 0;
   if (len > 0) {
-    if (h->x.sent.rule == GHSRV_CONTENT_NONE) {
+    if (h->x.sent.rule == GHTTP_CONTENT_NONE) {
       // A response to HEAD carries no content (RFC 9110 section 9.3.2); a
       // handler that serves GET and HEAD alike has it dropped. A 204 or 304
       // given content is a mistake.
@@ -2059,8 +2060,10 @@ static GHSRV_Result h1_send_body(GHSRV_Engine * e, uint64_t now_ms,
           h->out_len = before;
           return GHSRV_ERR_OOM;
         }
-        if (rule_result(h, ghsrv_message_length_add(&h->x.sent, take)) !=
-            GHSRV_OK) {
+        if (rule_result(h,
+                ghttp_sent_length_add(&h->x.sent, take) == GHTTP_OK
+                    ? GHSRV_OK
+                    : GHSRV_ERR_INVALID) != GHSRV_OK) {
           h->out_len = before;
           internal_failure(h);
           return GHSRV_ERR_INVALID;

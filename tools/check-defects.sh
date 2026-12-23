@@ -503,18 +503,6 @@ plant expect-no-close-after src/message/message.c testMessage \
     '      a = GHSRV_EXPECT_CLOSE_AFTER;' \
     '      a = GHSRV_EXPECT_NONE;'
 
-# A 204 framed as content, so Content-Length goes on it.
-plant content-length-on-204 src/message/message.c testMessage \
-  'MessageContent.HeadOneXxTwoOhFourAndThreeOhFourCarryNone' \
-    '  if (s < 200 || s == 204 || s == 304 || method_is(response, "HEAD")) {' \
-    '  if (s < 200 || s == 304 || method_is(response, "HEAD")) {'
-
-# A 2xx to CONNECT framed as content, so it gets Transfer-Encoding.
-plant te-on-connect-2xx src/message/message.c testMessage \
-  'MessageContent.ATwoXxToConnectIsATunnelAndOnlyThat' \
-    '  } else if (s < 300 && method_is(response, "CONNECT")) {' \
-    '  } else if (0) {'
-
 # A handler's Content-Length let through to the head.
 plant handler-content-length-honored src/message/message.c testMessage \
   'MessageFields.TheFramingAndConnectionFieldsAreTheLibrarys' \
@@ -662,7 +650,7 @@ plant last-chunk-after-failure src/engine/h1.c testH1_engine \
 # A body shorter than its Content-Length sent as complete.
 plant short-body-complete src/engine/h1.c testH1_engine \
   'H1MidBody.AShortDeclaredBodyIsCutOff' \
-    '  if (ghsrv_message_length_end(&h->x.sent) != GHSRV_OK) {' \
+    '  if (ghttp_sent_length_end(&h->x.sent) != GHTTP_OK) {' \
     '  if (0) {'
 
 # Content that ends with the connection, cut off by an orderly close: the
@@ -1123,11 +1111,17 @@ plant long-line-target-400 src/engine/h1.c testH1_engine \
     '          h->line_target_len + kShortestLineAround > h->max_line) {' \
     '          h->line_target_len + kShortestLineAround == 0) {'
 
-# Content-Type let into a trailer section.
+# The codec's rule for a trailer section not asked.
 plant trailer-content-type src/message/message.c testH1_engine \
   'H1Framing.TrailersRefuseFieldsTheHeadMustCarry' \
-    '      "content-type", "content-encoding",' \
-    '      "content-encoding",'
+    '    if (!ghttp_field_may_be_trailer(f->name, f->name_len)) {' \
+    '    if (f->name_len == 0) {'
+
+# The codec's rule for a field not asked, so one can split the head.
+plant field-splits-head src/message/message.c testMessage \
+  'MessageFields.NoFieldCanSplitTheHead' \
+    '    if (!ghttp_field_is_sendable(f->name, f->name_len, f->value, f->value_len) ||' \
+    '    if (f->name_len == 0 ||'
 
 # Any scheme taken in an absolute-form target.
 plant absolute-any-scheme src/engine/h1.c testH1_engine \
@@ -2466,12 +2460,6 @@ plant hsts-on-421 src/engine/policy.c testTls \
   'Tls421.ARequestForAnotherOriginIsRefusedAndTheConnectionClosed @ no-hsts-on-421' \
     '  return status >= 200 && status != 421 && https;' \
     '  return status >= 200 && https;'
-
-# The policy allowed in a trailer section.
-plant hsts-in-trailers src/message/message.c testH1_engine \
-  'H1Secure.StrictTransportSecurityIsNoTrailer @ hsts-not-in-trailers' \
-    '      "strict-transport-security"};' \
-    '      "x-never-sent"};'
 
 # A request over TLS called `http`.
 plant scheme-from-config src/engine/h1.c testH1_engine \
@@ -4746,8 +4734,8 @@ plant h2-205-length src/engine/h2.c testH2_engine \
 
 plant h2-205-content src/engine/h2.c testH2_engine \
   'H2Response.AnInterimAndA205AreHeldToTheirRules @ h2-205-content' \
-    's->no_data = rule == GHSRV_CONTENT_NONE || status == 205;' \
-    's->no_data = rule == GHSRV_CONTENT_NONE;'
+    's->no_data = rule == GHTTP_CONTENT_NONE || status == 205;' \
+    's->no_data = rule == GHTTP_CONTENT_NONE;'
 
 plant h2-answered-expectation-untimed src/engine/h2.c testH2_engine \
   'H2Clocks.ContentIsTimedOnceAResponseStandsInForThe100 @ h2-answered-expectation-untimed' \

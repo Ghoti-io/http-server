@@ -44,6 +44,7 @@
 #include <ghoti.io/http/h2conn.h>
 #include <ghoti.io/http/request.h>
 #include <ghoti.io/http/response.h>
+#include <ghoti.io/http/rules.h>
 
 #include <string.h>
 
@@ -124,7 +125,7 @@ typedef struct H2Stream {
   unsigned no_data : 1;   ///< The response carries no content.
   unsigned end_held : 1;  ///< The response ends once its head is written.
   GHSRV_ExchangeState st;
-  GHSRV_SentLength sent; ///< The content given against the declared length.
+  GHTTP_SentLength sent; ///< The content given against the declared length.
   uint64_t received;     ///< Octets of request content so far.
   size_t unread;         ///< Of them, reported and not yet taken.
   size_t credit_held;    ///< Of them, without connection credit given back.
@@ -2343,12 +2344,12 @@ static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
     return settled(h, exchange, send_interim(h, s, head));
   }
 
-  GHSRV_ContentRule rule;
-  if (ghsrv_message_content_rule(&info, &rule) !=
-      GHSRV_OK) {
+  GHTTP_ContentRule rule;
+  if (ghttp_response_content_rule(info.method, info.method_len,
+          info.status, &rule) != GHTTP_OK) {
     return GHSRV_ERR_INVALID;
   }
-  if (rule == GHSRV_CONTENT_TUNNEL) {
+  if (rule == GHTTP_CONTENT_TUNNEL) {
     // A 2xx to CONNECT starts a tunnel, which is not supported.
     return GHSRV_ERR_UNSUPPORTED;
   }
@@ -2359,13 +2360,13 @@ static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
       (status == 204 || (status == 205 && head->content_length > 0))) {
     return GHSRV_ERR_INVALID;
   }
-  if (rule == GHSRV_CONTENT_FRAMED && end && head->declares_length &&
+  if (rule == GHTTP_CONTENT_FRAMED && end && head->declares_length &&
       head->content_length > 0) {
     return GHSRV_ERR_INVALID;
   }
-  GHSRV_SentLength sent;
-  if (ghsrv_message_length_start(&sent, rule, head->declares_length,
-          head->content_length) != GHSRV_OK) {
+  GHTTP_SentLength sent;
+  if (ghttp_sent_length_start(&sent, rule, head->declares_length != 0,
+          head->content_length) != GHTTP_OK) {
     return GHSRV_ERR_INVALID;
   }
   GHTTP_Response * r = build_response(h, s->https, status, head->fields,
@@ -2377,7 +2378,7 @@ static GHSRV_Result h2_respond(GHSRV_Engine * e, uint64_t now_ms,
   s->responded = 1;
   s->st.response_started = 1;
   s->sent = sent;
-  s->no_data = rule == GHSRV_CONTENT_NONE || status == 205;
+  s->no_data = rule == GHTTP_CONTENT_NONE || status == 205;
   s->end_held = end != 0;
   if (h->order[H2_BY_HELD].n > 0 || !output_has_room(h)) {
     ghsrv_engine_count_response(e, status);
@@ -2500,7 +2501,7 @@ static GHSRV_Result h2_send_body(GHSRV_Engine * e, uint64_t now_ms,
       abandon(h, s);
       return settled(h, exchange, GHSRV_ERR_CANCELLED);
     }
-    if (ghsrv_message_length_add(&s->sent, taken) != GHSRV_OK) {
+    if (ghttp_sent_length_add(&s->sent, taken) != GHTTP_OK) {
       e->internal_errors++;
       abandon(h, s);
       return settled(h, exchange, GHSRV_ERR_INVALID);
@@ -2556,7 +2557,7 @@ static GHSRV_Result h2_send_trailers(GHSRV_Engine * e, uint64_t now_ms,
   if (ghsrv_message_check_trailers(&info) != GHSRV_OK) {
     return write_refused(h, s, GHSRV_ERR_INVALID);
   }
-  if (ghsrv_message_length_end(&s->sent) != GHSRV_OK) {
+  if (ghttp_sent_length_end(&s->sent) != GHTTP_OK) {
     abandon(h, s);
     return settled(h, exchange, GHSRV_ERR_INVALID);
   }
@@ -2788,9 +2789,9 @@ GHSRV_Result ghsrv_h2_ws_answer(GHSRV_Engine * engine, uint64_t now_ms,
   s->end_held = !accept;
   // The tunnel carries opaque octets, with no length to count; a refusal has
   // none of its own.
-  if (ghsrv_message_length_start(&s->sent,
-          accept ? GHSRV_CONTENT_TUNNEL : GHSRV_CONTENT_FRAMED, !accept, 0) !=
-      GHSRV_OK) {
+  if (ghttp_sent_length_start(&s->sent,
+          accept ? GHTTP_CONTENT_TUNNEL : GHTTP_CONTENT_FRAMED, !accept, 0) !=
+      GHTTP_OK) {
     ghttp_response_destroy(r);
     s->responded = 0;
     s->tunnel = 0;
