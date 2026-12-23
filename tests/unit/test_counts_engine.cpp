@@ -613,6 +613,22 @@ TEST(CountsEngine, Http1SaysWhyAnOrderlyConnectionEnded) {
   }
 }
 
+// An error of the codec's that it has not made the connection's own is this
+// library's fault: the peer is told so, and so is the report.
+TEST(CountsEngine, AnErrorTheCodecKeptNothingOf) {
+  for (int memory : {0, 1}) {
+    Peer p(GHSRV_ENGINE_HTTP2);
+    p.Open();
+    ghsrv_h2_test_feed_fault(p.e, memory);
+    p.Feed(Headers(1, Get()));
+    EXPECT_EQ(At(Of(p.e), N("goaway_out", GHTTP_H2_INTERNAL_ERROR)), 1u)
+        << "[check: unkept-error-code] " << memory;
+    EXPECT_EQ(End(p.e).cause,
+        memory ? GHSRV_CONNECTION_OUT_OF_MEMORY : GHSRV_CONNECTION_INTERNAL)
+        << "[check: unkept-error-cause] " << memory;
+  }
+}
+
 // What the caller refuses of a request it was told of.
 TEST(CountsEngine, ARefusalTheCallerAsksForIsCounted) {
   for (auto kind : {GHSRV_ENGINE_HTTP1, GHSRV_ENGINE_HTTP2}) {

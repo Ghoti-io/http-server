@@ -2797,6 +2797,22 @@ plant closed-reloaded src/server/server.c testTls \
     '      : server->stopping || server->destroying || r->closed' \
     '      : server->stopping || server->destroying'
 
+# An error the codec kept nothing of, taken for the peer's.
+plant h2-unkept-error-silent src/engine/h2.c testCounts_engine \
+  'CountsEngine.AnErrorTheCodecKeptNothingOf @ unkept-error-code' \
+    '      if (codec_failed(h)) {
+        codec_ended(h);
+      } else {' \
+    '      if (1) {
+        codec_ended(h);
+      } else {'
+plant h2-unkept-error-cause src/engine/h2.c testCounts_engine \
+  'CountsEngine.AnErrorTheCodecKeptNothingOf @ unkept-error-cause' \
+    '                : GHSRV_CONNECTION_INTERNAL);
+        end_connection(h, GHTTP_H2_INTERNAL_ERROR);' \
+    '                : GHSRV_CONNECTION_CODEC_ERROR);
+        end_connection(h, GHTTP_H2_INTERNAL_ERROR);'
+
 # A listener closed by itself that goes on listening.
 plant close-not-asked src/server/server.c testTls \
   'TlsClose.ItsConnectionsAreServedOnAndItsAddressIsFree @ close-told' \
@@ -10484,6 +10500,7 @@ plant revocation-freed-uncounted src/server/revocation.c testRevocation_server \
 plant event-inline src/server/events.c testEvents \
   'Events.NoneIsToldInsideTheCallThatLedToIt @ event-inside-a-call' \
     '    q->waiting++;
+    node->counted = 1;
     append(q, node);
     send_all(q);
   }
@@ -10500,7 +10517,6 @@ plant event-waiting-for-ever src/server/events.c testEvents \
     '      q->waiting--;' ''
 plant event-taken-uncounted src/server/events.c testEvents \
   'Events.SoManyAreUntoldWithTheOnesTaken @ event-taken-bound' \
-    node->counted = 1;
     '  q->last = &q->first;
   return all;' '  q->last = &q->first;
   q->waiting = 0;
@@ -10575,22 +10591,6 @@ plant event-no-loop-silent src/server/events.c testEvents \
   'Events.WithNoLoopToComeTheyAreCountedDropped @ event-no-loop-dropped' \
     '    next = node->next;
     dropped(q);' '    next = node->next;'
-plant event-drop-uncounted src/server/events.c testEvents \
-  'Events.OneWithNoMemoryIsCountedDropped @ event-dropped' \
-    '  if (node == NULL) {
-    dropped(q);
-    return;' \
-    '  if (node == NULL) {
-    return;'
-plant event-leaked src/server/events.c testEvents \
-  'Events @ event-freed' \
-    '  if (node != &q->stop) {
-    gcu_allocator_free(q->allocator, node);
-  }' '  (void)q;
-  (void)node;'
-plant event-uncounted src/observe/observe.c testEvents \
-  'Events @ report-event-counted' \
-    '    ghsrv_counts_add(&observer->counts->hook_calls[GHSRV_HOOK_EVENT], 1);' ''
 plant event-close-not-reserved src/server/server.c testEvents \
   'Events.EveryListenerClosedIsToldOf @ every-close-told' \
     '    ghsrv_events_tell_reserved(&((GHSRV_Server *)ctx)->events, &f);' \
@@ -10613,6 +10613,22 @@ plant event-reserve-leaked src/server/events.c testEvents \
     '  while (q->reserve != NULL) {
     ghsrv_events_unreserve(q);
   }' ''
+plant event-drop-uncounted src/server/events.c testEvents \
+  'Events.OneWithNoMemoryIsCountedDropped @ event-dropped' \
+    '  if (node == NULL) {
+    dropped(q);
+    return;' \
+    '  if (node == NULL) {
+    return;'
+plant event-leaked src/server/events.c testEvents \
+  'Events @ event-freed' \
+    '  if (node != &q->stop) {
+    gcu_allocator_free(q->allocator, node);
+  }' '  (void)q;
+  (void)node;'
+plant event-uncounted src/observe/observe.c testEvents \
+  'Events @ report-event-counted' \
+    '    ghsrv_counts_add(&observer->counts->hook_calls[GHSRV_HOOK_EVENT], 1);' ''
 plant event-unzeroed src/observe/observe.c testEvents \
   'Events.EveryFieldIsItsOwnFact @ report-event-zeroed' \
     '  memset(out, 0, sizeof *out);

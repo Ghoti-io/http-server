@@ -516,6 +516,14 @@ void ghsrv_h1_test_fault(GHSRV_Engine * engine, GHSRV_H1Fault fault);
 void ghsrv_h2_test_fault(GHSRV_Engine * engine);
 
 /**
+ * @brief Has an HTTP/2 server engine's codec answer its next input with an
+ *        error, @p memory saying whether for want of it, and keep nothing of
+ *        that: what no input is known to bring about. Not for anything but
+ *        tests.
+ */
+void ghsrv_h2_test_feed_fault(GHSRV_Engine * engine, int memory);
+
+/**
  * @brief ::ghsrv_engine_create with the protocol's table given rather than
  *        looked up.
  *

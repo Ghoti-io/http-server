@@ -174,6 +174,7 @@ typedef struct H2Order {
 typedef struct H2 {
   GHSRV_Engine * e;
   int fault;         ///< A test's: message.h's rules answer with an error.
+  GHTTP_Result feed_fault; ///< A test's: the codec answers its input so.
   GHTTP_H2Conn * codec;
   int settings_seen; ///< The peer's preface and first SETTINGS are in.
   int settings_acked;
@@ -2059,13 +2060,17 @@ static GHSRV_Result h2_feed(GHSRV_Engine * e, uint64_t now_ms,
     GHTTP_Result r = ghttp_h2_conn_feed(
         h->codec, used < len ? data + used : NULL, most, &n, &cev);
     used += n;
+    if (h->feed_fault != GHTTP_OK) {
+      r = h->feed_fault;
+    }
     if (r != GHTTP_OK) {
       if (codec_failed(h)) {
         codec_ended(h);
       } else {
         // An error the codec has not made the connection's own: no GOAWAY is
         // queued and no code kept, and the peer is told all the same. No
-        // input is known that the codec answers so.
+        // input is known that the codec answers so; a test has it do so with
+        // ghsrv_h2_test_feed_fault().
         ghsrv_engine_note_end(e, r == GHTTP_ERR_OOM
                 ? GHSRV_CONNECTION_OUT_OF_MEMORY
                 : GHSRV_CONNECTION_INTERNAL);
@@ -3048,6 +3053,13 @@ static size_t h2_unread_bound(const GHSRV_Engine * e) {
 void ghsrv_h2_test_fault(GHSRV_Engine * engine) {
   if (engine != NULL && engine->ops == &ghsrv_h2_server_ops) {
     state_of(engine)->fault = 1;
+  }
+}
+
+void ghsrv_h2_test_feed_fault(GHSRV_Engine * engine, int memory) {
+  if (engine != NULL && engine->ops == &ghsrv_h2_server_ops) {
+    state_of(engine)->feed_fault =
+        memory ? GHTTP_ERR_OOM : GHTTP_ERR_INVALID;
   }
 }
 
