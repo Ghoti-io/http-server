@@ -1363,7 +1363,7 @@ TEST(H2Socket, AnErrorOnAStreamAnsweredMeanwhileIsToldToo) {
   h2rig::Reader wire;
   wire.Add(rig.Received());
   EXPECT_EQ(wire.Sections(1).size(), 1u);
-  EXPECT_GT(wire.goaway(), 0);
+  EXPECT_EQ(wire.goaway(), GHTTP_H2_STREAM_CLOSED);
   EXPECT_TRUE(gnio_script_peer_saw_fin(rig.script));
   EXPECT_FALSE(gnio_script_closed_abortively(rig.script));
 }

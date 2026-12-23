@@ -2064,7 +2064,8 @@ static GHSRV_Result h2_feed(GHSRV_Engine * e, uint64_t now_ms,
         codec_ended(h);
       } else {
         // An error the codec has not made the connection's own: no GOAWAY is
-        // queued and no code kept, and the peer is told all the same.
+        // queued and no code kept, and the peer is told all the same. No
+        // input is known that the codec answers so.
         ghsrv_engine_note_end(e, r == GHTTP_ERR_OOM
                 ? GHSRV_CONNECTION_OUT_OF_MEMORY
                 : GHSRV_CONNECTION_INTERNAL);

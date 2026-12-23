@@ -873,9 +873,10 @@ TEST(CountsEngine, Http2SaysWhyTheConnectionEnded) {
   }
 }
 
-// Whatever error the codec returns ends the connection with a GOAWAY, and the
-// code kept is the one sent. This one comes of a header block whose stream the
-// response ends before the block does.
+// An error the codec returns ends the connection with a GOAWAY, and the code
+// kept is the one sent. This one comes of a header block whose stream the
+// response ends before the block does: it is for a closed stream (RFC 9113
+// section 5.1).
 TEST(CountsEngine, Http2EndsAnyCodecErrorWithAGoawayOfItsCode) {
   H2 p;
   p.Open();
@@ -886,9 +887,9 @@ TEST(CountsEngine, Http2EndsAnyCodecErrorWithAGoawayOfItsCode) {
   p.Feed(MakeFrame(GHTTP_H2_CONTINUATION, GHTTP_H2_FLAG_END_HEADERS, 1, ""));
   h2rig::Reader wire;
   wire.Add(p.out);
-  EXPECT_GT(wire.goaway(), 0) << "[check: h2-codec-error-silent]";
-  EXPECT_EQ(static_cast<int64_t>(End(p.e).h2_code), wire.goaway());
-  EXPECT_NE(End(p.e).cause, GHSRV_CONNECTION_NONE);
+  EXPECT_EQ(wire.goaway(), GHTTP_H2_STREAM_CLOSED);
+  EXPECT_EQ(End(p.e).h2_code, GHTTP_H2_STREAM_CLOSED);
+  EXPECT_EQ(End(p.e).cause, GHSRV_CONNECTION_CODEC_ERROR);
 }
 
 TEST(CountsEngine, Http2CountsEachConnectionTimeout) {
