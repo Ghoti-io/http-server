@@ -212,7 +212,9 @@ typedef enum GHSRV_ForwardedSyntax {
  * anyone else they are ordinary fields. Declare exactly the fields the proxy
  * writes: a proxy that writes only one family passes the client's own copy
  * of another through, so a field it does not write is the client's to
- * choose. The prefixes are also given to `net` as `forwarding_proxies`, so
+ * choose. An IPv4 client that came to a dual-stack listener is an IPv4 client
+ * for them: an IPv4 prefix has it, and an IPv6 one, `::/0` included, does not
+ * (gnio_prefix_match()). The prefixes are also given to `net` as `forwarding_proxies`, so
  * that a proxy's connections are counted against
  * `max_connections_per_proxy` rather than the per-client cap.
  */

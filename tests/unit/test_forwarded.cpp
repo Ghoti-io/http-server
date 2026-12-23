@@ -156,6 +156,19 @@ TEST(Forwarded, TheClientIsTheFirstHopThatIsNoListedProxy) {
       "forwarded|192.0.2.60|192.0.2.60:0|-|-");
 }
 
+// A list of every IPv6 proxy has no IPv4 one on it, in whatever form it is
+// written: the walk ends there, and what it says of others is not believed.
+TEST(Forwarded, AnIPv6PrefixTrustsNoIPv4Hop) {
+  Walk w(GHSRV_FORWARDED_FORWARDED);
+  w.proxies[1] = Prefix("::", 0);
+  const std::string mapped =
+      w.One("for=192.0.2.9, for=\"[::ffff:192.0.2.5]\"");
+  EXPECT_EQ(mapped.find("192.0.2.9"), std::string::npos) << mapped;
+  EXPECT_NE(mapped.find("192.0.2.5"), std::string::npos) << mapped;
+  EXPECT_EQ(w.One("for=192.0.2.9, for=\"[2001:db8::5]\""),
+      "forwarded|192.0.2.9|192.0.2.9:0|-|-");
+}
+
 TEST(Forwarded, LinesAreWalkedFromTheLast) {
   Walk w(GHSRV_FORWARDED_FORWARDED);
   EXPECT_EQ(w.Read({{"forwarded", "for=192.0.2.1"},

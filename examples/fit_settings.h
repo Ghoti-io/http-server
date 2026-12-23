@@ -27,7 +27,10 @@
  * can be set with no list of them here, and those of the connections below as
  * `net.max_connections`, `net.max_connections_per_address`,
  * `net.max_unsent_bytes`, `net.max_unread_bytes` and `net.budget_bytes`. Of a
- * name given twice the later counts.
+ * name given twice the later counts. `net.max_unread_bytes` below 65536 is
+ * taken and can make uploads crawl, since the window is then less than a
+ * client's largest segment: on loopback at once, and with an Ethernet's
+ * segments from about 16384 down.
  *
  *     # A quiet connection is closed after half a minute.
  *     h1_idle_ms 30000

@@ -399,10 +399,12 @@ TEST(Proxy, AnIpv6PrefixOverItsBitsIsRefused) {
   EXPECT_EQ(ghsrv_listener_config_problem(&p.config), nullptr);
 }
 
-// An IPv4 client on a listener of both reaches it IPv4-mapped, and an IPv4
-// prefix lists it all the same.
-TEST(Proxy, AnIpv4MappedPeerIsListed) {
-  Proxied p;
+namespace {
+
+// What a listener of both families that trusts one prefix makes of an IPv4
+// client's forwarding field: the client reaches it IPv4-mapped.
+void AskMapped(const char * prefix, unsigned bits, std::string * out) {
+  Proxied p(GHSRV_FORWARDED_FORWARDED, prefix, bits);
   p.srv.observe = false; // The server is made here, not by its rig.
   p.config.net.dual_stack = true;
   GHSRV_Server * server = nullptr;
@@ -416,9 +418,19 @@ TEST(Proxy, AnIpv4MappedPeerIsListed) {
   GCU_Socket_Address bound;
   ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
   p.srv.port = bound.port;
-  EXPECT_EQ(Ask(p, Get(kForwarded)),
-      "forwarded|192.0.2.9|192.0.2.9:0|http|b.example")
+  *out = Ask(p, Get(kForwarded));
+}
+
+} // namespace
+
+// An IPv4 prefix lists it all the same, and an IPv6 one does not.
+TEST(Proxy, AnIpv4MappedPeerIsListed) {
+  std::string said;
+  ASSERT_NO_FATAL_FAILURE(AskMapped("127.0.0.1", 32, &said));
+  EXPECT_EQ(said, "forwarded|192.0.2.9|192.0.2.9:0|http|b.example")
       << "[check: mapped-peer-listed]";
+  ASSERT_NO_FATAL_FAILURE(AskMapped("::", 0, &said));
+  EXPECT_EQ(said.rfind("direct|", 0), 0u) << said;
 }
 
 // A proxy's `proto` says how the client reached it, not what an absolute-form
