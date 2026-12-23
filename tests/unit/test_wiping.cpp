@@ -51,6 +51,7 @@
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -487,12 +488,179 @@ TEST(Wiping, TheSearchFindsWhatIsLeftOtherwise) {
   EXPECT_NE(found, "");
 }
 
+// ---- What a loop's stack keeps -------------------------------------------------
+
+struct OnStack {
+  uint8_t masked[kSecret];
+  std::atomic<uintptr_t> from{0}; // the stack of the server's loop
+  std::atomic<uintptr_t> to{0};
+  std::atomic<size_t> reports{0};
+  std::atomic<size_t> seen{0}; // reports on that stack with the path in them
+};
+OnStack g_stack;
+
+// How often the secret stands in @p size octets at @p at.
+size_t CountIn(const uint8_t * at, size_t size) {
+  size_t n = 0;
+  for (size_t i = 0; i + kSecret <= size; i++) {
+    size_t same = 0;
+    while (same < kSecret && (at[i + same] ^ kMask) == g_stack.masked[same]) {
+      same++;
+    }
+    n += same == kSecret;
+  }
+  return n;
+}
+
+// How often it stands on the loop's stack, all of it, used now or not.
+size_t CountOnStack() {
+  const int mem = open("/proc/self/mem", O_RDONLY);
+  EXPECT_GE(mem, 0);
+  static uint8_t page[4096 + kSecret];
+  size_t n = 0;
+  for (uintptr_t at = g_stack.from; at < g_stack.to; at += 4096) {
+    const size_t want =
+        g_stack.to - at < sizeof page ? g_stack.to - at : sizeof page - 1;
+    const ssize_t got = pread(mem, page, want, static_cast<off_t>(at));
+    if (got > 0) {
+      n += CountIn(page, static_cast<size_t>(got));
+    }
+  }
+  close(mem);
+  return n;
+}
+
+// A path this long is most of what a report has room for. What the loop does
+// after a report overwrites the start of a report's place, and with it a short
+// path whether or not the server has.
+constexpr size_t kPathSecrets = 15;
+
+std::string LongGet(const std::string & secret, const std::string & host, bool last) {
+  return "GET /" + Repeated(secret, kPathSecrets) + " HTTP/1.1\r\nHost: " + host +
+      (last ? "\r\nConnection: close\r\n\r\n" : "\r\n\r\n");
+}
+
+std::string LongGetH2(const std::string & secret, const std::string & host) {
+  return "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + H2Frame(4, 0, 0, "") +
+      H2Frame(1, 5, 1, "\x82\x87\x44" +
+          H2String("/" + Repeated(secret, kPathSecrets)) + "\x41" +
+          H2String(host));
+}
+
+// AddressSanitizer gives a function's locals a place outside the stack, to see
+// a use of them after it returned, so the report these look for is not there.
+#ifdef __SANITIZE_ADDRESS__
+constexpr bool kLocalsMoved = true;
+#else
+constexpr bool kLocalsMoved = false;
+#endif
+
+// One connection to a server of its own, whose last work is the report of
+// @p shape's last request: 0 a GET, 1 a GET that ends the connection, 2 two
+// requests with content, 3 and 4 a GET and a POST over HTTP/2. @p version is
+// TLS's, or 0 for none.
+void LeavesNothing(unsigned version, int shape) {
+  SCOPED_TRACE("TLS " + std::to_string(version) + ", shape " +
+      std::to_string(shape));
+  MakeMasked(g_stack.masked);
+  g_stack.reports = 0;
+  g_stack.seen = 0;
+  const GHSRV_Allocator wiping = wiping_allocator();
+  tls_loopback::ServerTls tls;
+  tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  GHSRV_ListenerConfig config;
+  ghsrv_listener_config_default(&config);
+  config.tls = version != 0 ? &tls.settings : nullptr;
+  loopback::Server s;
+  s.config.allocator = &wiping;
+  s.observe = false;
+  s.config.observe.include_path = true;
+  s.config.observe.on_request = [](void *, const GHSRV_RequestReport * r) {
+    pthread_attr_t attr;
+    void * low = nullptr;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+      (void)pthread_attr_getstack(&attr, &low, &size);
+      (void)pthread_attr_destroy(&attr);
+    }
+    g_stack.from = reinterpret_cast<uintptr_t>(low);
+    g_stack.to = g_stack.from + size;
+    const uintptr_t at = reinterpret_cast<uintptr_t>(r->path);
+    g_stack.seen += at >= g_stack.from && at < g_stack.to &&
+        CountIn(reinterpret_cast<const uint8_t *>(r->path), sizeof r->path) > 0;
+    g_stack.reports++;
+  };
+  s.on_request = ReadOn;
+  s.Start(&config);
+  std::string secret;
+  for (uint8_t b : g_stack.masked) {
+    secret += static_cast<char>(b ^ kMask);
+  }
+  // The port too: a request for another authority is refused before it is one,
+  // and its report is made in the budget's memory and not on the stack.
+  const std::string host = "toy.test:" + std::to_string(s.port);
+  const std::string text = shape == 2 ? Http1(secret, host)
+      : shape == 3                    ? LongGetH2(secret, host)
+      : shape == 4                    ? Http2(secret, host)
+                                      : LongGet(secret, host, shape == 1);
+  const size_t requests = shape == 2 ? 2 : 1;
+  loopback::Client clear;
+  tls_loopback::Client sealed;
+  if (version == 0) {
+    ASSERT_TRUE(clear.Connect(s.port));
+    ASSERT_TRUE(clear.Send(text));
+  } else {
+    tls_loopback::Offer offer;
+    offer.versions = version;
+    if (shape >= 3) {
+      offer.alpn = {"h2"};
+    }
+    ASSERT_TRUE(sealed.Connect(s.port, offer));
+    ASSERT_TRUE(sealed.Send(text));
+  }
+  for (int i = 0; i < 1000 && g_stack.reports < requests; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(g_stack.reports, requests);
+  ASSERT_EQ(g_stack.seen, requests) << "the report was not on the loop's stack";
+  // The client is silent, so the loop has nothing more to do and sleeps.
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(CountOnStack(), 0u);
+}
+
+TEST(Wiping, AReportsPathIsNotLeftOnTheStack) {
+  if (kLocalsMoved) {
+    GTEST_SKIP() << "this build keeps its locals off the loop's stack";
+  }
+  LeavesNothing(0, 0);
+  LeavesNothing(0, 1);
+}
+
+TEST(Wiping, NothingReceivedIsLeftOnTheStack) {
+  if (kLocalsMoved) {
+    GTEST_SKIP() << "this build keeps its locals off the loop's stack";
+  }
+  LeavesNothing(0, 2);
+  for (unsigned version :
+      {unsigned{GTLS_VERSION_TLS13}, unsigned{GTLS_VERSION_TLS12}}) {
+    for (int shape = 0; shape < 5; shape++) {
+      LeavesNothing(version, shape);
+    }
+  }
+}
+
 #else
 
 TEST(Wiping, TheSearchFindsWhatIsLeftOtherwise) {
   GTEST_SKIP() << "the process's memory is searched through /proc";
 }
 TEST(Wiping, NothingReceivedIsLeftWhenTheAllocatorOverwrites) {
+  GTEST_SKIP() << "the process's memory is searched through /proc";
+}
+TEST(Wiping, AReportsPathIsNotLeftOnTheStack) {
+  GTEST_SKIP() << "the process's memory is searched through /proc";
+}
+TEST(Wiping, NothingReceivedIsLeftOnTheStack) {
   GTEST_SKIP() << "the process's memory is searched through /proc";
 }
 

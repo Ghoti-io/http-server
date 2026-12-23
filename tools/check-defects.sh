@@ -2851,6 +2851,14 @@ plant wiping-realloc-leaves examples/wiping.h testWiping \
     '  free((WipingHeader *)p - 1);
   return q;'
 
+# A path that was reported, left where the report stood on the loop's stack.
+plant report-path-left src/observe/observe.c testWiping \
+  'Wiping.AReportsPathIsNotLeftOnTheStack' \
+    '    config->on_request(config->user_data, &report);
+    clear_path(&report);' \
+    '    config->on_request(config->user_data, &report);
+    (void)clear_path;'
+
 # The application's own `on_closed` taken and then overwritten.
 plant net-on-closed-taken src/server/listener.c testListener \
   'ListenerConfig.NetsFieldsTheServerSetsMustBeUnset @ net-on-closed-refused' \
