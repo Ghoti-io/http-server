@@ -563,7 +563,8 @@ ifeq ($(OS_NAME), Linux)
 	judge -fno-stack-protector ' canary' -fstack-protector-strong; \
 	judge -fno-stack-clash-protection '' -fstack-clash-protection; \
 	judge -fcf-protection=none '' -fcf-protection=full; \
-	judge -U_FORTIFY_SOURCE ' checked-copies' -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2; \
+	$(if $(filter -fsanitize=%,$(HARDEN_PROBE_CFLAGS)),,judge -U_FORTIFY_SOURCE ' checked-copies' \
+		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2;) \
 	missing() { \
 		dynamic=$$(readelf -dW "$$1") && segments=$$(readelf -lW "$$1") && \
 			symbols=$$(readelf --dyn-syms -W "$$1") || { echo unreadable; return; }; \
