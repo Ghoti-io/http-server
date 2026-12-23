@@ -35,6 +35,8 @@
  *   instead (RFC 9110 section 10.1.1).
  * - The response declares `Content-Length` when the request did, and is
  *   otherwise framed by the server (chunked to HTTP/1.1).
+ * - HTTP/2 content of no declared length shows only when it is read, so any
+ *   HTTP/2 request but a `GET` without a `Content-Length` is read.
  * - `HEAD`, and a request with no content, get an empty 200; a `GET` gets
  *   `generate` bytes of a fixed pattern instead when `generate` is set
  *   (::echo_pattern says which byte is where).
@@ -821,6 +823,12 @@ static inline void echo_handler(GHSRV_Request * request, void * user_data) {
     } else if (echo_name_is(f, "transfer-encoding", 17)) {
       has_content = 1;
     }
+  }
+  unsigned major = 0;
+  unsigned minor = 0;
+  (void)ghsrv_request_version(request, &major, &minor);
+  if (!has_length && !is_get && major == 2) {
+    has_content = 1;
   }
   GHSRV_ResponseHead h;
   memset(&h, 0, sizeof h);

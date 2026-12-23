@@ -480,6 +480,41 @@ TEST(EchoBounded, AnHttp2ReaderThatStallsIsHeldWithinTheBudget) {
   EXPECT_LT(gnio_budget_peak(b), 512u * 1024);
 }
 
+// HTTP/2 has no field that says there is content of a length not known.
+TEST(EchoHttp2, ReturnsContentOfNoDeclaredLength) {
+  loopback::Server srv;
+  EchoConfig echo{};
+  srv.config.handler = echo_handler;
+  srv.config.handler_user = &echo;
+  srv.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(srv.port));
+  ASSERT_TRUE(c.Send(h2rig::Preface() + h2rig::SettingsAck() +
+      h2rig::Headers(1, h2rig::Post(), false) + h2rig::Data(1, "one ") +
+      h2rig::Data(1, "two", true) + h2rig::Headers(3, h2rig::Post())));
+  h2rig::Reader wire;
+  std::string content[4];
+  size_t taken = 0, at = 0;
+  int ended = 0;
+  EXPECT_TRUE(c.ReadUntil([&](const std::string & s) {
+    wire.Add(s.substr(taken));
+    taken = s.size();
+    for (; at < wire.frames.size(); at++) {
+      const auto & f = wire.frames[at];
+      if (f.type == GHTTP_H2_DATA && f.stream < 4) {
+        content[f.stream] += f.payload;
+      }
+      if ((f.type == GHTTP_H2_DATA || f.type == GHTTP_H2_HEADERS) &&
+          (f.flags & GHTTP_H2_FLAG_END_STREAM) != 0) {
+        ended++;
+      }
+    }
+    return ended == 2;
+  }, 10000));
+  EXPECT_EQ(content[1], "one two") << "[check: echo-h2-content-unsaid]";
+  EXPECT_EQ(content[3], "");
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {

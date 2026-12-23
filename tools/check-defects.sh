@@ -1882,6 +1882,13 @@ plant echo-answers-before-reading examples/echo.h testEcho \
   if (ghsrv_request_respond(request, &h, 0, NULL) != GHSRV_OK ||
       ghsrv_request_read(request, echo_read, x, NULL) != GHSRV_OK) {'
 
+# The echo taking an HTTP/2 upload without a Content-Length for one that has no
+# content.
+plant echo-h2-content-unsaid examples/echo.h testEcho \
+  'EchoHttp2.ReturnsContentOfNoDeclaredLength @ echo-h2-content-unsaid' \
+    '  if (!has_length && !is_get && major == 2) {' \
+    '  if (!has_length && !is_get && major == 9) {'
+
 # The echo reading a request that has no content instead of answering it
 # empty, so its response is chunked and carries a body.
 plant echo-get-without-content-read examples/echo.h testEcho \
