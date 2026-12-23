@@ -70,6 +70,7 @@
 #   GHOTI_PLANT_ONLY      shell patterns, separated by spaces: only the plants
 #                         whose names match one are run, and the gate says how many it skipped.
 #                         For trying new plants; the gate is the full list.
+#                         A pattern that matches no plant is an error.
 
 set -u
 
@@ -235,10 +236,12 @@ plant() {
   total=$((total + 1))
   if [ -n "${GHOTI_PLANT_ONLY:-}" ]; then
     wanted=0
+    n_only=0
     for only in $GHOTI_PLANT_ONLY; do
+      n_only=$((n_only + 1))
       # shellcheck disable=SC2254
       case $name in
-        $only) wanted=1 ;;
+        $only) wanted=1; : > "$QUEUE/only.$n_only" ;;
       esac
     done
     if [ $wanted -eq 0 ]; then
@@ -12050,8 +12053,20 @@ if [ $fail -ne 0 ]; then
   exit 1
 fi
 if [ $skipped -gt 0 ]; then
-  printf 'check-defects: %d plants skipped by GHOTI_PLANT_ONLY; this is not the gate\n' "$skipped"
+  printf 'check-defects: a partial run, not the gate: %d plants skipped by GHOTI_PLANT_ONLY\n' \
+    "$skipped"
+  exit 0
+n_only=0
+for only in ${GHOTI_PLANT_ONLY:-}; do
+  n_only=$((n_only + 1))
+  if [ ! -e "$QUEUE/only.$n_only" ]; then
+    printf 'check-defects: GHOTI_PLANT_ONLY: %s matches no plant\n' "$only" >&2
+    fail=1
+  fi
+done
 fi
 printf 'check-defects: %s plants run, %s caught by their named test\n' "$total" "$caught"
 printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'
 exit 0
+printf 'check-defects: %s plants run, %s caught by their named test\n' \
+  "$((total - skipped))" "$caught"

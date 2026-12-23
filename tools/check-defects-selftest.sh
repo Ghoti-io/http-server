@@ -117,6 +117,7 @@ S=tools/check-defects.sh
 
 run caught "$S" fail 0 "$last: caught by"
 run passed "$S" pass 1 "PASSED with the defect planted"
+run unmatched "$S" fail 1 "no-such-plant matches no plant" "$last no-such-plant"
 
 # The last plant with its anchor edited so that it matches nothing.
 python3 - "$WORK/lib/$S" "$WORK/lib/tools/stale.sh" "$last" <<'PY'
