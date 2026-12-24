@@ -566,10 +566,12 @@ TEST(Counters, NoAdditionIsLostBetweenThreads) {
   for (std::thread & t : threads) {
     t.join();
   }
-  EXPECT_EQ(shared.counts.refusals[GHSRV_REFUSE_FIELDS], 80000u);
-  EXPECT_EQ(shared.counts.requests_dispatched, 160000u);
-  EXPECT_EQ(shared.counts.cancel_watches_fired, 80000u)
-      << "[check: count-atomic]";
+  // All three under one check: which of them loses a race differs from run to run.
+  EXPECT_TRUE(shared.counts.refusals[GHSRV_REFUSE_FIELDS] == 80000u &&
+      shared.counts.requests_dispatched == 160000u &&
+      shared.counts.cancel_watches_fired == 80000u)
+      << "[check: count-atomic] " << shared.counts.refusals[GHSRV_REFUSE_FIELDS] << " "
+      << shared.counts.requests_dispatched << " " << shared.counts.cancel_watches_fired;
   ghsrv_counts_add(nullptr, 1);
 }
 
