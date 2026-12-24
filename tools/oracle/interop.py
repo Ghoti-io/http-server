@@ -735,11 +735,11 @@ PLANTS = [
       ("  if (h->rd == H1_READ_HEAD && now >= add_sat(h->head_start, t->h1_head_ms)) {",
        "  if (0) {")]),
     ("interop-body-floor-removed", "src/engine/h1.c", "slow-body",
-     [("    ghsrv_rate_roll(&h->body, now, t->body_rate_window_ms,\n        t->body_min_bytes_per_second);",
-       "    ghsrv_rate_roll(&h->body, now, t->body_rate_window_ms,\n        0);")]),
+     [("    ghttp_rate_roll(&h->body, now, t->body_rate_window_ms,\n        t->body_min_bytes_per_second);",
+       "    ghttp_rate_roll(&h->body, now, t->body_rate_window_ms,\n        0);")]),
     ("interop-slow-read-write-timeout-removed", "src/engine/h1.c", "slow-read",
-     [("    ghsrv_rate_roll(&h->wr, now, t->write_rate_window_ms,\n        t->write_min_bytes_per_second);",
-       "    ghsrv_rate_roll(&h->wr, now, t->write_rate_window_ms,\n        0);")]),
+     [("    ghttp_rate_roll(&h->wr, now, t->write_rate_window_ms,\n        t->write_min_bytes_per_second);",
+       "    ghttp_rate_roll(&h->wr, now, t->write_rate_window_ms,\n        0);")]),
     # The head timer at a quarter of its time: every connection is closed
     # well inside the upper bound, so only the lower bound can catch it.
     ("interop-head-timeout-early", "src/engine/h1.c", "slow-head",
@@ -1212,7 +1212,7 @@ EXPECT = {
     'interop-h2spec-tls-trailers-end-the-connection':
         '147 cases\n  failed and not listed: generic/4\t'
         'Sends a POST request with trailers',
-    'interop-ws-message-cap-off': '9.1.4: behaviorClose OK, listed FAILED',
+    'interop-ws-message-cap-off': 'ws-default 9.1.4: passes and is listed',
     'interop-ws-utf8-off': (
         'ws-default: 66 problem(s)', '6.3.1: FAILED/FAILED and not listed'),
     # A server that answers nothing fails the rest of the part too.
@@ -1381,33 +1381,37 @@ def build_example(tree, prefix):
                       + r.stderr[-3000:])
 
 
-def build_other_copy(source, key, scratch, prefix, path, edits):
-    """A copy of another library's tree @p source with @p edits applied, built
-    and installed into a prefix of its own; the example then finds it ahead of
-    @p prefix."""
-    option, library = OTHERS[key]
-    if source is None:
-        raise Failure("this plant edits %s: %s names it" % (library, option))
-    copy = os.path.join(scratch, "other")
-    copy_sources(source, copy)
-    for old, new in edits:
-        edit(copy, path, old, new)
+def build_other_copies(trees, scratch, prefix, others):
+    """A copy of each other library's tree that @p others, [(path, old, new)]
+    by the keys of OTHERS, edits, built and installed into one prefix of its
+    own; the example then finds it ahead of @p prefix. They are built in the
+    order of OTHERS, each against those before it."""
     inst = os.path.join(scratch, "other-prefix")
     os.makedirs(inst)
-    cmd = lifetime.command(
-        ENGINE, BUILD_IMAGE, ["make", "-j4", "install",
-                              "BUILD=" + common.BUILD, "PREFIX=" + inst],
-        BUILD_LIFETIME,
-        engine_args() +
-        ["-v", "%s:%s:z" % (copy, copy), "-v", "%s:%s:z" % (inst, inst)] +
-        common.prefix_mount(prefix) +
-        ["-w", copy,
-         "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig" % common.pfx(prefix)])
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    never_started("the build of " + library, r.returncode, r.stderr)
-    if r.returncode != 0:
-        raise Failure("the plant in %s did not build:\n" % library
-                      + r.stdout[-3000:] + r.stderr[-3000:])
+    for key, (option, library) in OTHERS.items():
+        if key not in others:
+            continue
+        if trees[key] is None:
+            raise Failure("this plant edits %s: %s names it" % (library, option))
+        copy = os.path.join(scratch, "other-" + key.rstrip(":"))
+        copy_sources(trees[key], copy)
+        for path, old, new in others[key]:
+            edit(copy, path, old, new)
+        cmd = lifetime.command(
+            ENGINE, BUILD_IMAGE, ["make", "-j4", "install",
+                                  "BUILD=" + common.BUILD, "PREFIX=" + inst],
+            BUILD_LIFETIME,
+            engine_args() +
+            ["-v", "%s:%s:z" % (copy, copy), "-v", "%s:%s:z" % (inst, inst)] +
+            common.prefix_mount(prefix) +
+            ["-w", copy,
+             "-e", "PKG_CONFIG_PATH=%s/share/pkgconfig:%s/share/pkgconfig"
+             % (inst, common.pfx(prefix))])
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        never_started("the build of " + library, r.returncode, r.stderr)
+        if r.returncode != 0:
+            raise Failure("the plant in %s did not build:\n" % library
+                          + r.stdout[-3000:] + r.stderr[-3000:])
     return inst
 
 
@@ -1558,14 +1562,24 @@ def build_plant(name, control, scratch, prefix, trees):
     _name, path, _case, edits = next(p for p in PLANTS if p[0] == name)
     copy = os.path.join(scratch, "tree")
     subprocess.run(["cp", "-a", control, copy], check=True)
-    key = other_of(path)
-    if key:
-        common.EXTRA_PREFIXES[:] = [build_other_copy(
-            trees[key], key, scratch, prefix, path[len(key):], edits)]
-    else:
-        for old, new in edits:
-            edit(copy, path, old, new)
+    apply_edits(trees, copy, scratch, prefix,
+                [(path, old, new) for old, new in edits])
     build_example(copy, prefix)
+
+
+def apply_edits(trees, copy, scratch, prefix, edits):
+    """The @p edits, (path, old, new): this library's in @p copy, and the other
+    libraries' in copies of their own, which are built here."""
+    others = {}
+    for path, old, new in edits:
+        key = other_of(path)
+        if key:
+            others.setdefault(key, []).append((path[len(key):], old, new))
+        else:
+            edit(copy, path, old, new)
+    if others:
+        common.EXTRA_PREFIXES[:] = [
+            build_other_copies(trees, scratch, prefix, others)]
 
 
 def try_plant(name, scratch, prefix, app_dir):
@@ -1594,14 +1608,13 @@ def try_plant(name, scratch, prefix, app_dir):
     return True
 
 
-def build_peers(control, scratch, prefix, without):
+def build_peers(control, scratch, prefix, without, trees):
     """As build_plant, with the plant of every peer of containers/PEERS but
     those of @p without."""
     copy = os.path.join(scratch, "tree")
     subprocess.run(["cp", "-a", control, copy], check=True)
-    for path, old, new in peers.edits(
-            [r for r in peers.read() if r[0] not in without]):
-        edit(copy, path, old, new)
+    apply_edits(trees, copy, scratch, prefix, peers.edits(
+        [r for r in peers.read() if r[0] not in without]))
     build_example(copy, prefix)
 
 
@@ -1609,6 +1622,8 @@ def try_peer(name, scratch, prefix, app_dir, without):
     """Whether the peer @p name notices its plant among all the others, or,
     being one of @p without, has nothing to say."""
     _peer, case, plant = next(r for r in peers.read() if r[0] == name)
+    inst = os.path.join(scratch, "other-prefix")
+    common.EXTRA_PREFIXES[:] = [inst] if os.path.isdir(inst) else []
     passed, said = run_case(os.path.join(scratch, "tree"), prefix, app_dir,
                             case)
     if name in without:
@@ -1653,7 +1668,7 @@ def run_one(a, tree, prefix):
     elif a.scratch and not a.plant:
         ok = True
         if a.control:
-            build_peers(a.control, a.scratch, prefix, a.without)
+            build_peers(a.control, a.scratch, prefix, a.without, trees_of(a))
         else:
             ok = try_peer(a.peer, a.scratch, prefix, a.app_dir, a.without)
     else:
@@ -1726,7 +1741,8 @@ def schedule(a, tree, prefix, scratch):
     for group in groups:
         without = ",".join(group)
         word = "peers-but-%s" % without if without else "peers"
-        mine = os.path.join(scratch, word)
+        # A comma in the path would split the linker's -rpath option.
+        mine = os.path.join(scratch, word.replace(",", "+"))
         os.mkdir(mine)
         args = ["--tree", tree, "--scratch", mine] + \
             (["--without", without] if without else [])
