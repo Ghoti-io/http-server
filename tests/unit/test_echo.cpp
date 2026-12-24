@@ -280,7 +280,7 @@ TEST(EchoBounded, ALargeBodyIsEchoedWithinASmallerBudget) {
   std::this_thread::sleep_for(std::chrono::seconds(1));
   const bool answered = c.ReadUntil([](const std::string & s) {
     return loopback::HasResponses(s, 1);
-  }, 30000);
+  }, 120000); // under Valgrind the whole of it takes most of 90 s
   if (!answered) {
     c.ShutWrite(); // so that a sender stuck on a full socket returns
   }

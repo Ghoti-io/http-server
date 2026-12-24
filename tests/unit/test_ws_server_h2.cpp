@@ -387,9 +387,11 @@ TYPED_TEST(WsH2, TheHundredAndFirstTunnelIsRefusedAndTheOnesOpenGoOn) {
   }
   const uint32_t over = 1 + 2 * most;
   ASSERT_TRUE(h.Send(h2rig::Headers(over, h.ConnectFields(), false)));
-  ASSERT_TRUE(h.Pump([&] {
-    return h.wire.reset(over) >= 0 && f.ws.seen.accepted >= static_cast<int>(most);
-  })) << "[check: h2-sock-tunnel-limit]";
+  // Waited for apart: Pump() looks again only when octets arrive, and the last
+  // tunnel may be accepted after the last of them.
+  ASSERT_TRUE(h.Pump([&] { return h.wire.reset(over) >= 0; }))
+      << "[check: h2-sock-tunnel-limit]";
+  ASSERT_TRUE(f.ws.seen.WaitAccepted(static_cast<int>(most)));
   EXPECT_EQ(h.wire.reset(over), static_cast<int64_t>(GHTTP_H2_REFUSED_STREAM));
   // One of the open ones still carries its traffic.
   ASSERT_TRUE(h.SendWs(1, wsrig::text("first")));
