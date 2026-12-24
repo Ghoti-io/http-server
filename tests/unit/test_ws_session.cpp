@@ -357,7 +357,7 @@ TEST(WsSession, ContentOverTheCapIs413AndTheConnectionCloses) {
     ASSERT_EQ(t.Accept(), GHSRV_OK);
     EXPECT_FALSE(t.accepted.done);
     std::string chunk = std::string(1000, 'x');
-    char head[16];
+    char head[32];
     std::snprintf(head, sizeof head, "%zx\r\n", chunk.size());
     for (int i = 0; i < 6 && !t.accepted.done; i++) {
       t.In(std::string(head) + chunk + "\r\n");
