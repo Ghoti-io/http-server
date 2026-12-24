@@ -650,8 +650,8 @@ PLANTS = [
      [("  if (o->nist) {\n", "  if (o->nist && o->id_count == 0) {\n")]),
     # How a list or a status is asked for.
     ("interop-ocsp-long-get", "fetch:src/fetch/request.c", "openssl-ocsp-post",
-     [("    if (cr == GCERT_OK && n <= GCFETCH_GET_URL_MAX &&",
-       "    if (cr == GCERT_OK && n <= 4096 &&")]),
+     [("        sent_len(&g) <= GCFETCH_GET_URL_MAX) {",
+       "        sent_len(&g) <= 4096) {")]),
     ("interop-ocsp-unknown-served", "examples/echo_server.c",
      "openssl-ocsp-unknown", HARD_IGNORED),
     ("interop-ocsp-no-nonce", "examples/echo_server.c", "openssl-ocsp-nonce",

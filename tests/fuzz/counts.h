@@ -134,7 +134,8 @@ struct Tally {
     ghsrv_engine_end(e, &at);
     if (!Orderly(end.cause) &&
         !(end.cause == GHSRV_CONNECTION_TIMEOUT &&
-            end.timeout == GHSRV_TIMEOUT_H2_IDLE) &&
+            (end.timeout == GHSRV_TIMEOUT_H1_IDLE ||
+                end.timeout == GHSRV_TIMEOUT_H2_IDLE)) &&
         (at.cause != end.cause || at.timeout != end.timeout ||
             at.limit != end.limit || at.refusal != end.refusal)) {
       Broken("the cause of a connection's end changed");

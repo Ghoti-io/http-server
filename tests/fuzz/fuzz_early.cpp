@@ -55,7 +55,9 @@
  * - `early-time`: the clock the session is told, made as the driver makes it,
  *   stands still until the handshake completes and never goes back;
  * - `early-output`: before the handshake completes no more 200 or 100
- *   responses are written than the application has given.
+ *   responses are written than the application has given. A 100 is given by a
+ *   handler that takes a request expecting one and returns without an answer
+ *   (RFC 9110 section 10.1.1).
  */
 
 #include <ghoti.io/http-server/http-server.h>
@@ -70,6 +72,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <strings.h>
 #include <map>
 #include <set>
 #include <string>
@@ -307,6 +310,12 @@ struct App {
       }
       if (ghsrv_request_early(r) == GHSRV_EARLY_NONE) {
         Broken("early-unmarked");
+      }
+      for (size_t i = 0; i < h->field_count; i++) {
+        if (h->fields[i].name_len == 6 &&
+            strncasecmp(h->fields[i].name, "expect", 6) == 0) {
+          answered++;
+        }
       }
     }
   }

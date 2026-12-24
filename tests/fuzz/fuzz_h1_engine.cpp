@@ -312,7 +312,11 @@ struct Run {
       wire.append(reinterpret_cast<const char *>(p), len);
       Check(ghsrv_engine_output_consume(e, now, len));
     }
-    if (closed && !dropped && unparsed.empty()) {
+    // A response that ends with the connection is ended by the sending side's
+    // close, which comes before the connection's (RFC 9112 section 9.6).
+    const bool sending_over =
+        closed || ghsrv_engine_close_state(e) == GHSRV_ENGINE_WRITE_DONE;
+    if (sending_over && !dropped && unparsed.empty()) {
       GHTTP_Event ev = GHTTP_EVENT_NEED_MORE;
       if (ghttp_parser_finish(client, &ev) == GHTTP_OK &&
           ev == GHTTP_EVENT_END) {
