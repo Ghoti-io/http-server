@@ -1036,10 +1036,13 @@ TSAN_TEST_EXECUTABLES := $(addprefix $(TSAN_APP_DIR)/,$(addsuffix $(EXE_EXTENSIO
 # a failed program and not a warning in a passing log.
 TSAN_RUN_OPTIONS := halt_on_error=1 exitcode=66 second_deadlock_stack=1
 
+# LD_BIND_NOW: a call bound at its first use has the loader save the processor's vector
+# registers on the stack, with whatever a copy left in them, which the wiping tests
+# find. The released libraries are linked `-z now` and bind nothing late.
 test-tsan: $(call chosen,$(TSAN_TEST_EXECUTABLES)) ## Build with ThreadSanitizer and run the tests (every Ghoti.io dependency in PREFIX built with it too)
 	@sh tools/require-tsan-deps.sh $(firstword $(call chosen,$(TSAN_TEST_EXECUTABLES))) "$(LIB_INSTALL_PATH)/$(SUITE)"
 	@$(RUN_TESTS) --title 'ThreadSanitizer' --logs $(TSAN_BUILD_DIR)/logs \
-		--env LD_PRELOAD= --env TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" \
+		--env LD_PRELOAD= --env TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" --env LD_BIND_NOW=1 \
 		--env LD_LIBRARY_PATH="$(LIB_INSTALL_PATH)/$(SUITE)$(if $(DEP_LIB_DIRS),:$(DEP_LIB_DIRS))" \
 		$(call chosen,$(TSAN_TEST_EXECUTABLES))
 
