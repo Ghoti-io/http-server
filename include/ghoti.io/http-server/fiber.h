@@ -224,8 +224,9 @@ GHSRV_API GHSRV_Result ghsrv_fiber_ws_send_handover(
  * ::GHSRV_ERR_CANCELLED when the request was canceled. A response that has
  * ended, or ends meanwhile, cannot be canceled, so only the deadline ends the
  * wait, and with ::GHSRV_FIBER_NO_DEADLINE that is ::GHSRV_ERR_INVALID. On a
- * WebSocket whose connection or stream is gone it is ::GHSRV_ERR_CANCELLED,
- * with the `CLOSE` still to be read. Uses one of the
+ * WebSocket whose connection or stream is gone it is ::GHSRV_ERR_CANCELLED.
+ * A read left at its deadline then hands over the `CLOSE`; with none left,
+ * a fiber's read is ::GHSRV_ERR_CANCELLED too. Uses one of the
  * request's ::GHSRV_WATCH_MAX cancel watches while it parks
  * (::GHSRV_ERR_LIMIT when none is left).
  */

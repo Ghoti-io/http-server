@@ -408,6 +408,34 @@ TEST(FiberWs, ACloseInAReadLeftAtItsDeadlineIsKept) {
   w.s.Destroy();
 }
 
+// The `CLOSE` of a client that vanishes is handed to a read that was waiting;
+// a fiber with none is told only that the request is canceled.
+TEST(FiberWs, AVanishedClientLeavesNoCloseForAFiberThatWasNotReading) {
+  WsServer w;
+  std::atomic<bool> parked{false};
+  std::atomic<int> result{-1};
+  w.body = [&](const GHSRV_FiberEnv & env, GHSRV_Request * r) {
+    Accept(env, r);
+    parked = true;
+    GHSRV_FiberWake why;
+    EXPECT_EQ(ghsrv_fiber_sleep(&env, r, ghsrv_fiber_deadline_in(5000), &why),
+        GHSRV_ERR_CANCELLED);
+    GHSRV_WsEvent ev;
+    result = ghsrv_fiber_ws_read(
+        &env, r, ghsrv_fiber_deadline_in(1000), &ev, &why);
+  };
+  w.Start();
+  Client c;
+  ASSERT_TRUE(c.Connect(w.s.srv.port));
+  ASSERT_TRUE(c.Send(wssock::Handshake()));
+  ASSERT_TRUE(c.ReadUntil(wssock::HeadIn));
+  ASSERT_TRUE(wssock::WaitFor([&] { return parked.load(); }));
+  c.Close();
+  EXPECT_TRUE(w.s.Idle());
+  EXPECT_EQ(result.load(), GHSRV_ERR_CANCELLED);
+  w.s.Destroy();
+}
+
 // A fiber that leaves a read and lets the request go has let go of it: the
 // client is told 1011, and its answer is read, whether the read brought a
 // message nobody took or nothing.

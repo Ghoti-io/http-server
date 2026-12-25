@@ -118,6 +118,9 @@ TEST(FitSocket, HowItEnds) {
     SCOPED_TRACE("the client is gone");
     Client c;
     open(c);
+    // A client gone before the fiber reads again ends it with no `CLOSE`.
+    // This is the other way, so the fiber is given time to be reading.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
     c.Close();
     EXPECT_TRUE(WaitFor([&] { return s.Fibers() == 0; }))
         << "[check: fit-ws-gone]";
