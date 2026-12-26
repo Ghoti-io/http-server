@@ -943,7 +943,9 @@ void CallsWithNoCompletion(bool from_another_thread) {
   std::_Exit(testing::Test::HasFailure() ? 1 : 0);
 }
 
-TEST(WsSessionH2Calls, ACallWithNoCompletionIsNotReadAfterItIsDone) {
+// Named for gtest to run it first: with the defect it looks for, an earlier test
+// reads freed memory too, and ends the program before this one is reached.
+TEST(WsSessionH2CallsDeathTest, ACallWithNoCompletionIsNotReadAfterItIsDone) {
   EXPECT_EXIT(CallsWithNoCompletion(false), testing::ExitedWithCode(0), "")
       << "[check: h2-null-done-loop]";
   EXPECT_EXIT(CallsWithNoCompletion(true), testing::ExitedWithCode(0), "")

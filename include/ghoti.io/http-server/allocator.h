@@ -54,7 +54,12 @@ extern "C" {
 typedef GCU_Allocator GHSRV_Allocator;
 
 /**
- * @brief Get the default allocator (stdlib-backed).
+ * @brief Get the default allocator: the C library's, overwriting what it frees.
+ *
+ * This is cutil's gcu_allocator_wiping(), so that passwords, cookies and tokens
+ * do not stay in freed memory. A program that would rather not pay for that
+ * passes gcu_allocator_default(). A block from this allocator is released by
+ * it, not by `free()`.
  *
  * @return Pointer to a process-global allocator instance.
  */

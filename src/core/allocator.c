@@ -30,5 +30,5 @@
 #include <ghoti.io/http-server/allocator.h>
 
 const GHSRV_Allocator * ghsrv_allocator_default(void) {
-  return gcu_allocator_default();
+  return gcu_allocator_wiping();
 }

@@ -25,7 +25,7 @@
  * octets. A client in a process of its own sends a secret in every part of a
  * request, over each protocol, and once its connections have ended this
  * process's memory is searched for the secret: with an allocator that
- * overwrites what it frees (examples/wiping.h) it must be nowhere, whichever
+ * overwrites what it frees (the default) it must be nowhere, whichever
  * library held it. The secret is never whole in this process otherwise: it is
  * kept, and compared, with a mask over it.
  */
@@ -34,7 +34,6 @@
 
 #include "../tls_loopback.h"
 
-#include "../../examples/wiping.h"
 
 #include <ghoti.io/http-server/http-server.h>
 
@@ -475,16 +474,23 @@ void Exchange(const GHSRV_Allocator * allocator, bool wait, std::string * found)
 }
 
 TEST(Wiping, NothingReceivedIsLeftWhenTheAllocatorOverwrites) {
-  const GHSRV_Allocator wiping = wiping_allocator();
+  const GHSRV_Allocator wiping = *gcu_allocator_wiping();
   std::string found;
   ASSERT_NO_FATAL_FAILURE(Exchange(&wiping, true, &found));
   EXPECT_EQ(found, "") << "[check: wiping-covers]";
 }
 
+// A server given no allocator gets one that overwrites.
+TEST(Wiping, NothingReceivedIsLeftWithTheDefaultAllocator) {
+  std::string found;
+  ASSERT_NO_FATAL_FAILURE(Exchange(nullptr, true, &found));
+  EXPECT_EQ(found, "") << "[check: default-wipes]";
+}
+
 // The search can see: with an allocator that overwrites nothing, it finds.
 TEST(Wiping, TheSearchFindsWhatIsLeftOtherwise) {
   std::string found;
-  ASSERT_NO_FATAL_FAILURE(Exchange(nullptr, false, &found));
+  ASSERT_NO_FATAL_FAILURE(Exchange(gcu_allocator_default(), false, &found));
   EXPECT_NE(found, "");
 }
 
@@ -565,7 +571,7 @@ void LeavesNothing(unsigned version, int shape) {
   MakeMasked(g_stack.masked);
   g_stack.reports = 0;
   g_stack.seen = 0;
-  const GHSRV_Allocator wiping = wiping_allocator();
+  const GHSRV_Allocator wiping = *gcu_allocator_wiping();
   tls_loopback::ServerTls tls;
   tls.config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   GHSRV_ListenerConfig config;
@@ -665,29 +671,6 @@ TEST(Wiping, NothingReceivedIsLeftOnTheStack) {
 }
 
 #endif
-
-// What the server asks of an allocator, of the example's.
-TEST(Wiping, TheExamplesAllocatorKeepsTheContract) {
-  const GHSRV_Allocator a = wiping_allocator();
-  char * p = static_cast<char *>(a.realloc_fn(a.ctx, nullptr, 5));
-  ASSERT_NE(p, nullptr);
-  std::memcpy(p, "abcd", 5);
-  p = static_cast<char *>(a.realloc_fn(a.ctx, p, 5000));
-  ASSERT_NE(p, nullptr);
-  EXPECT_STREQ(p, "abcd");
-  EXPECT_EQ(a.realloc_fn(a.ctx, p, SIZE_MAX), nullptr);
-  EXPECT_STREQ(p, "abcd");
-  p = static_cast<char *>(a.realloc_fn(a.ctx, p, 2));
-  ASSERT_NE(p, nullptr);
-  EXPECT_EQ(std::memcmp(p, "ab", 2), 0);
-  a.free_fn(a.ctx, p);
-  a.free_fn(a.ctx, nullptr);
-  EXPECT_EQ(a.calloc_fn(a.ctx, SIZE_MAX / 2, 3), nullptr);
-  p = static_cast<char *>(a.calloc_fn(a.ctx, 10, 3));
-  ASSERT_NE(p, nullptr);
-  EXPECT_EQ(std::string(p, 30), std::string(30, '\0'));
-  a.free_fn(a.ctx, p);
-}
 
 } // namespace
 

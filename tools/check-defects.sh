@@ -2825,15 +2825,13 @@ plant close-record-kept src/server/server.c testTls \
 plant received-past-the-allocator src/server/server.c testWiping \
   'Wiping.NothingReceivedIsLeftWhenTheAllocatorOverwrites @ wiping-covers' \
     '  c.allocator = gnio_budget_allocator(gnio_server_budget(s->net));' \
-    '  c.allocator = ghsrv_allocator_default();'
+    '  c.allocator = gcu_allocator_default();'
 
-# A block that grew and left what it held behind.
-plant wiping-realloc-leaves examples/wiping.h testWiping \
-  'Wiping.NothingReceivedIsLeftWhenTheAllocatorOverwrites @ wiping-covers' \
-    '  wiping_free(ctx, p);
-  return q;' \
-    '  free((WipingHeader *)p - 1);
-  return q;'
+# A server that is given no allocator takes one that overwrites nothing.
+plant default-does-not-wipe src/core/allocator.c testWiping \
+  'Wiping.NothingReceivedIsLeftWithTheDefaultAllocator @ default-wipes' \
+    '  return gcu_allocator_wiping();' \
+    '  return gcu_allocator_default();'
 
 # A path that was reported, left where the report stood on the loop's stack.
 plant report-path-left src/observe/observe.c testWiping \
@@ -5158,7 +5156,7 @@ plant ws-lost-release-fails-tunnel src/session/session.c testWs_session_h2 \
         fail_exchange(s, r);'
 
 plant ws-call-read-after-done src/session/session_ws.c testWs_session_h2 \
-  'WsSessionH2Calls.ACallWithNoCompletionIsNotReadAfterItIsDone @ h2-null-done-loop' \
+  'WsSessionH2CallsDeathTest.ACallWithNoCompletionIsNotReadAfterItIsDone @ h2-null-done-loop' \
     '  *complete = 1;
   return GHSRV_OK;' \
     '  (void)complete;

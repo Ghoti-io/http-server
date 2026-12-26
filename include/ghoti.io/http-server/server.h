@@ -133,8 +133,9 @@ typedef struct GHSRV_ServerConfig {
    * The allocator the budget forwards to; NULL for
    * ::ghsrv_allocator_default. It must be safe to use from every loop's
    * thread. All that connections receive and decrypt is held in memory from
-   * here, so one that overwrites what it frees wipes it
-   * (`examples/wiping.h` is one, and says how the program is linked).
+   * here, and the default overwrites what it frees. A program that relies on
+   * that is linked with `-Wl,-z,now` (bound late, a call saves registers, and
+   * what a copy left in them, on the stack).
    */
   const GHSRV_Allocator * allocator;
   /**

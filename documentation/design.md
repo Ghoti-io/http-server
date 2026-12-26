@@ -161,7 +161,8 @@ build.
   exported symbol is the one that names the shared library, the pkg-config file
   and the install directory.
 - `GHSRV_Allocator`, cutil's `GCU_Allocator` under this library's name, and
-  `ghsrv_allocator_default`.
+  `ghsrv_allocator_default`, which is cutil's wiping allocator: what it frees is
+  overwritten first.
 - `GHSRV_Limits` and `GHSRV_Timeouts`, with `ghsrv_limits_default`,
   `ghsrv_limits_validate`, `ghsrv_timeouts_default` and
   `ghsrv_timeouts_validate`, and the calls that walk, read and set their
@@ -2226,13 +2227,13 @@ that is out of the machine's memory is killed. A deployment that must hold
 - or `net.max_connections` lowered to what the budget holds, where a refusal by
   count is preferred to one by memory.
 
-**Wiping what was received.** No library here overwrites a request's octets when
-it frees them (keys and TLS secrets are another matter, and `tls` wipes those).
-An application that needs it gives the server an allocator that overwrites what
-it frees, as `GHSRV_ServerConfig.allocator`: everything a connection, its TLS,
-its parsers, its requests and its WebSocket messages hold comes from the budget,
-and the budget's memory from that allocator. `examples/wiping.h` is such an
-allocator, with the three things it has to get right.
+**Wiping what was received.** The default allocator is cutil's
+`gcu_allocator_wiping()`, which overwrites every block it frees: everything a
+connection, its TLS, its parsers, its requests and its WebSocket messages hold
+comes from the budget, and the budget's memory from that allocator. An
+application that does not want the cost passes `gcu_allocator_default()` as
+`GHSRV_ServerConfig.allocator`, and one that passes an allocator of its own
+decides what that one overwrites.
 `Wiping.NothingReceivedIsLeftWhenTheAllocatorOverwrites` holds the libraries to
 it: a client in another process sends a secret in the target, the fields, the
 content, a trailer and WebSocket messages (one compressed), in the clear and over
@@ -2243,7 +2244,7 @@ What a library works on outside its blocks, on the stack (the WebSocket codec's
 pieces, a report's path), it overwrites before the call returns. The libraries are linked with
 `-z now`, since a call bound at its first use has the dynamic linker save the
 vector registers on the stack, with what a copy left in them; a program that
-relies on this links itself so too, as the examples do (`examples/wiping.h`).
+relies on this links itself so too, as the examples do.
 Nothing of this reaches what the application copied, the kernel's socket
 buffers, or a page written to swap.
 

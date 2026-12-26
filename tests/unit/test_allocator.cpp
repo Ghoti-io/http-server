@@ -14,7 +14,7 @@
 
 TEST(Allocator, DefaultIsCutilsDefault) {
   ASSERT_NE(ghsrv_allocator_default(), nullptr);
-  EXPECT_EQ(ghsrv_allocator_default(), gcu_allocator_default());
+  EXPECT_EQ(ghsrv_allocator_default(), gcu_allocator_wiping());
 }
 
 int main(int argc, char ** argv) {
